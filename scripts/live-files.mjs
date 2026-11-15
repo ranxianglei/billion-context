@@ -185,6 +185,9 @@ export const LIVE_FILES = [
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.
     "tests/egress-restart-e2e.test.ts",
+    // #6831: runs the import-graph gate script as a child process against a
+    // throwaway git fixture; no sockets — the entry is for the tripwire
+    "tests/check-test-import-graph.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
