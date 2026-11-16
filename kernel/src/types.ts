@@ -623,6 +623,10 @@ export interface Config {
   preserveRecentTools?: string[];
   preserveRecentMessages: number;
   preserveRecentTokens: number;
+  /** Pin the very first user message unconditionally as the prefix-cache head
+   *  anchor (`true`, default) or dynamically allow pruning it once covered as
+   *  long as another uncovered user message survives (`false`). */
+  preserveFirstUser?: boolean;
   modelContextLimit: number;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
