@@ -188,6 +188,8 @@
 | `network.postResponseLingerMs` | number | 5000 | BILI_POST_RESPONSE_LINGER_MS | レスポンス完了後のプロキシ起因のクローズに対するグレースフルクローズの予算: ソケットはピアの FIN/TLS close_notify を待って保持され、期限時に破棄される (reason=linger-backstop)。 |
 | `network.allowPrivateHttpProviders` | boolean | false | BILI_ALLOW_PRIVATE_HTTP_PROVIDERS | オプトイン (#2984): プライベートネットワーク (RFC1918, 127/8, リンクローカル, ULA, *.local/.lan/.internal) 上のプレーン HTTP プロバイダーを、エージェントレジストリのインテークおよびサマリーエンドポイントのガードに許可する。デフォルトでは無効 — プレーンテキストはループバックのみ許可; 公開 IP/ドメインおよび CGNAT (100.64/10) は常に拒否される。1/true で有効化。 |
 | `network.receiveBodyBytes` | number | 5368709120 | BILI_RECEIVE_BODY_BYTES | 受信ステージで 413 を返す前に、リクエストごとにメモリに読み込む最大ワイヤーバイト数。ハードコードされた 100 MiB から 5 GiB に引き上げられ (#3128 オーナー決定)、マルチギガバイトの単一リクエストがソケットリセットされることなく受け入れられるようになった。また、デコードされたリクエストが共有される 2 つの大型デコードアドミッションスロットの 1 つを消費する閾値でもある。WebSocket レーンは固定の 100 MiB のサーフェスを維持する。 |
+| `network.maxLargeDecodedRequests` | number | 2 | BILI_MAX_LARGE_DECODED_REQUESTS | 同時にアドミッション可能なバンド超過デコードリクエストの上限——503 request_body_busy の予算 (#5794 の帯分け、#7277 の設定可能化)。min(network.receiveBodyBytes, network.largeDecodedAdmissionBytes) を超えるデコードボディは要求が完了するまで 1 つのスロットを消費し、その後のリクエストは 503 retry-after を受ける。デフォルト 2; 0 = すべてのバンド超過ボディを拒否。長時間実行中のストリーミング応答 (数分級の 6M トークンセッション) が全スロットを占有し、後続の大リクエストが回復不能に 503 する (#7277 の 3 本目的大リクエストが必ず 503 の症状) 場合は引き上げる。 |
+| `network.largeDecodedAdmissionBytes` | number | 33554432 | BILI_LARGE_DECODED_ADMISSION_BYTES | デコードバイト数がこの値を超えると 1 つの大型デコードアドミッションスロットを消費する (#5794; 従来は 32 MiB ハードコード、#7277 で設定可能に)。このサイズのボディはシングルスレッドの取り込み+パースに数秒かかり、スロット予算が守る対象はまさにそこ。network.receiveBodyBytes とも交互に効く——小さい方が勝つ (オペレータが受信上限を小さく設定すれば、そちらが厳しく効いたまま)。 |
 | `network.decodedBodyBytes` | number | 10737418240 | BILI_DECODED_BODY_BYTES | コンテンツエンコーディング展開 (gzip/deflate/br/zstd) 後の最大デコードバイト数。デコード中に増分チェックされる (デコードステージ 413)。デフォルトは受信予算の 2 倍で、従来の decode=2x-wire の関係を反映し、デコンプレッションボムから守る。 |
 | `network.outboundBodyBytes` | number | 5368709120 | BILI_OUTBOUND_BODY_BYTES | 上流に転送される再構築リクエストの最大バイト数 (転送ステージ 413)。最終ボディ文字列の UTF-8 バイト数としてカウントされる。fetch 前にチェックされるため、予算超過の再構築は上流のウォッチドッグ割り当てに到達しない。 |
 | `network.ingestBodyBytes` | number | 0 | BILI_INGEST_BODY_BYTES | デコード後 (#5794 item 2) の JSON.parse + 正規化スイープのためのコストバンド (デコードバイト数)。これを超過するテキスト主体のボディは、スイープ前に実行可能な 413 (ステージ ingest) で拒否される。なぜなら、32 MiB を超えるパース可能なテキストボディはすでに約 800 万トークンであり、すべての実際のモデルウィンドウを超えており、それをパースするためにイベントループの時間を数秒消費する (51.2 MiB / 29,619 メッセージのインシデント: 1 ラウンドあたり 5.5–7.2 秒、ローカル CPU の 54.6%、FATAL 747 秒) ことは成功に終わらないためである。画像を含むボディはすべてのレーンで免除される: base64 ピクセルは設計上トークンメーターから除外される (画像は別途請求され、生バイト数では決して失格にならない — #496/#1800/#857) ため、バンド超過の画像量は、アドミッションスロットと受信上限によって管理される (過大画像フレームは上流自身のバイト判定 — close 1009 等 — にそのまま向かい、プロキシは実サイズで診断を報告; #3909 / #3701; Responses レーンは完全に免除)。アドミッション SLOTS (network.receiveBodyBytes 閾値) とは異なる: スロットは大型デコードの並行性を制限するが、この上限は単一のボディを制限する。#7426 以降デフォルト無効 (デフォルト 0, 全レーン): 再送信レーン (opencode / dsh) は毎ターン生台帳全体を再送信し bili が折りたたむため、受信の生バイト数は折りたたみ後コンテキストの代理にならない — バイト数を設定すると再有効化できる。 |
@@ -2008,9 +2010,11 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_INGEST_BODY_BYTES` | `network.ingestBodyBytes` | 0 |
 | `BILI_INVARIANT_JUDGE` | `diagnostics.invariantJudge` | true |
 | `BILI_KEEP_ALIVE_TIMEOUT_MS` | `network.keepAliveTimeoutMs` | 5000 |
+| `BILI_LARGE_DECODED_ADMISSION_BYTES` | `network.largeDecodedAdmissionBytes` | 33554432 |
 | `BILI_LOG_BUDGET_BYTES` | `diagnostics.logBudgetBytes` | 268435456 (256 MiB, floor 1 MiB) |
 | `BILI_LOG_MASK_HOSTS` | `maskHosts` | true |
 | `BILI_LOG_RETENTION_HOURS` | `diagnostics.logRetentionHours` | 48 (floor 1) |
+| `BILI_MAX_LARGE_DECODED_REQUESTS` | `network.maxLargeDecodedRequests` | 2 |
 | `BILI_MAX_MESSAGES` | `network.maxMessages` | 0 |
 | `BILI_MAX_SESSIONS` | `sessions.max` | 256 |
 | `BILI_MAX_SHRINK_PER_COMPRESS` | `network.maxShrinkPerCompress` | unset |
