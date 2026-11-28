@@ -188,6 +188,49 @@ test("#7068: nameless enabled entry + official package NOT installed yields NO a
     assert.deepEqual(detectCostAdvisories(hermeticEnv(root)), []);
 });
 
+test("#7068: scan the loader entry's own fields in patch and insert lists", () => {
+    const root = tmp("bili-7068-entry-fields-");
+    const env = hermeticEnv(root);
+    const cases: Array<[string[], number]> = [
+        [[`- name: "${PLUGIN}"`, `  id: ${PATCH_ID}`], 1],
+        [[`- id: ${PATCH_ID}`, "  config:", "    model:", "      name: other", `  name: "${PLUGIN}"`], 1],
+        [["- insert:", "    - id: community-helper", "      name: community-helper", "      config:", "        items:",
+          `          - id: ${PATCH_ID}`, `            name: "${PLUGIN}"`], 0],
+        [["- insert:", `    - name: "${PLUGIN}"`, `      id: ${PATCH_ID}`], 1],
+    ];
+    for (const [lines, count] of cases) {
+        _clearCostAdvisoryCache();
+        writeProfilePatchLines(root, "main", lines);
+        assert.equal(detectCostAdvisories(env).length, count, lines.join("\n"));
+    }
+    for (const truth of ["true", "True", "TRUE"]) {
+        const lines = ["- insert:", "    - id: group", "      name: group", `      group: ${truth}`, "      config:",
+            `        - name: "${PLUGIN}"`, `          id: ${PATCH_ID}`];
+        _clearCostAdvisoryCache();
+        writeProfilePatchLines(root, "main", lines);
+        assert.equal(detectCostAdvisories(env).length, 1, `group: ${truth}`);
+    }
+});
+
+test("#7932: group accepts YAML 1.1 truthy-on forms (yes/on), matching dsh loader truthiness", () => {
+    const root = tmp("bili-7932-group-bool-");
+    const env = hermeticEnv(root);
+    for (const truth of ["true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON"]) {
+        const lines = ["- insert:", "    - id: group", "      name: group", `      group: ${truth}`, "      config:",
+            `        - name: "${PLUGIN}"`, `          id: ${PATCH_ID}`];
+        _clearCostAdvisoryCache();
+        writeProfilePatchLines(root, "main", lines);
+        assert.equal(detectCostAdvisories(env).length, 1, `group: ${truth} should index its config children`);
+    }
+    for (const falsy of ["false", "False", "FALSE"]) {
+        const lines = ["- insert:", "    - id: group", "      name: group", `      group: ${falsy}`, "      config:",
+            `        - name: "${PLUGIN}"`, `          id: ${PATCH_ID}`];
+        _clearCostAdvisoryCache();
+        writeProfilePatchLines(root, "main", lines);
+        assert.equal(detectCostAdvisories(env).length, 0, `group: ${falsy} should NOT index its config children`);
+    }
+});
+
 test("#7068: unscoped official name (without the @scope/ prefix) still reports", () => {
     _clearCostAdvisoryCache();
     const root = tmp("bili-7068-unscoped-");

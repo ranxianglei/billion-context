@@ -94,6 +94,13 @@ test("#2861: disabled: true override on the loader id suppresses the notice", ()
     assert.deepEqual(detectHostPluginNotices(hermeticEnv(root)), []);
 });
 
+test("#2861: a nested config disabled flag belongs to application data", () => {
+    const root = tmp("bili-2861-nested-disabled-");
+    writeProfilePkg(root, "main", fullGatePkg());
+    writeProfilePatch(root, "main", [`- id: ${DEP}`, "  config:", "    disabled: true"]);
+    assert.equal(detectHostPluginNotices(hermeticEnv(root)).length, 1);
+});
+
 test("#2861: disabled: true on an UNRELATED entry does not suppress (attribution reset works)", () => {
     _clearHostPluginNoticeCache();
     const root = tmp("bili-2861-otherdisabled-");

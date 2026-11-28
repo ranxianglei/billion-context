@@ -46,44 +46,29 @@ export function dshProfileDirs(env: NodeJS.ProcessEnv = process.env): string[] {
 // — cordis.patch.yml entry parsing (#3838) ————————————————————————————————
 
 export interface DshPatchEntry {
-    /** Loader id as written in the `- id:` line (surrounding quotes stripped). */
+    /** Loader id as written in the entry (surrounding quotes stripped). */
     id: string;
-    /** True when the entry's own block carries an indented `disabled:` line
-     *  whose value declares the row off (isDisabledValue — #7128). */
+    /** True when the entry's own `disabled:` value declares the row off (#7128). */
     disabled: boolean;
-    /** Package name as written in the entry's indented `name:` line (surrounding
+    /** Package name as written in the entry's own `name:` field (surrounding
      *  quotes stripped) — the package dsh actually loads for this loader id.
      *  undefined when the entry carries no name line (#7068). */
     name?: string;
 }
 
-/** Parse top-level `- id:` entries out of cordis.patch.yml content. Line-based
- *  and forgiving — a malformed line simply yields no entry. A new `- id:` line
- *  or ANY other top-level list item closes the previous entry, so a stray
- *  `disabled:` or `name:` line cannot leak into the wrong block; only an
- *  INDENTED `disabled:` inside the entry's own block counts as disabling it
- *  when its value declares the row off (#3838: the #2462 cost-advisory scan
- *  ignored the flag entirely and fired for explicitly disabled plugins; the
- *  value is evaluated by isDisabledValue, so `!!js`, YAML 1.1 `yes`/`on`, and
- *  quoted forms count — #7128), and only an INDENTED `name:` inside the block
- *  is captured as the entry's package identity (#7068: the advisory matched on
- *  the loader id alone and misfired for community plugins whose id collides —
- *  the `name` line is what dsh actually loads for that id). The first `name:`
- *  line of a block wins; the value is undefined when the entry carries none.
- *  Duplicate ids are kept per occurrence — callers decide how duplicates
- *  combine. The single source of truth for patch-layer enablement semantics:
- *  both the #2462 cost advisory and the #2861 host-plugin notice scan through
- *  this so they can never drift apart. */
-/** #7128: is this `disabled:` value a "row is off" declaration?
+/** #7128/#7932: is this patch-field value a YAML 1.1 "on" declaration?
  *
- *  The patch layer is YAML with one extension: dsh's loader also accepts
- *  `disabled: !!js <expr>`, and the dump of a stock web profile carries four
- *  such forms today. A text scan cannot evaluate an expression, so a declared
- *  `!!js` value is treated as "the user turned this row off". That is the
- *  safer error direction for both consumers: under-reporting a cost hint beats
- *  nagging someone who already disabled the plugin, and the host-plugin notice
- *  is suppressed exactly when the user acted. Plain booleans are still read
- *  exactly, including YAML 1.1's `yes`/`on` and quoted forms. */
+ *  Shared discipline for the two boolean patch fields dsh reads by truthiness:
+ *  `disabled:` (row off) and `group:` (entry indexes its `config` children).
+ *  The patch layer is YAML with one extension — dsh also accepts `!!js <expr>`
+ *  values, and the dump of a stock web profile carries four such forms today.
+ *  A text scan cannot evaluate an expression, so a declared `!!js` value is
+ *  treated as "on". That is the safer error direction for both consumers:
+ *  under-reporting a cost hint (missing a group) beats nagging someone who
+ *  already disabled the plugin. Plain booleans are read exactly, including
+ *  YAML 1.1's `yes`/`on` and quoted forms. (dsh itself accepts ANY truthy
+ *  value — `no`/`off`/`1`/arbitrary strings — so this deliberately
+ *  under-accepts those: a safe miss, never a false positive.) */
 function isDisabledValue(raw: string): boolean {
     let v = raw.trim();
     // A YAML comment needs whitespace before '#', so split there and keep the rest out.
@@ -98,44 +83,61 @@ function isDisabledValue(raw: string): boolean {
     return /^(?:true|yes|on)$/i.test(v);
 }
 
+/** Read block-style patch lists without evaluating Cordis expressions. Entry metadata
+ *  belongs to sibling keys of one mapping. Only insert lists and a loader group's
+ *  config contain further entries; ordinary config mappings/lists are plugin data. */
 export function parseDshPatchEntries(text: string): DshPatchEntry[] {
-    const itemRe = /^\s*-\s*id\s*:\s*(\S+)/;
-    const listItemRe = /^\s*-\s/;
-    const disabledRe = /^\s+disabled\s*:\s*(.*)$/;
-    const nameRe = /^\s+name\s*:\s*(\S+)/;
-    const out: DshPatchEntry[] = [];
-    let current: DshPatchEntry | undefined;
-    for (const line of text.split(/\r?\n/)) {
-        const m = line.match(itemRe);
-        if (m) {
-            if (current) out.push(current);
-            let v = m[1];
-            if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-            v = v.trim();
-            current = v.length > 0 ? { id: v, disabled: false } : undefined;
-            continue;
-        }
-        if (listItemRe.test(line)) {
-            if (current) out.push(current);
-            current = undefined;
-            continue;
-        }
-        if (current) {
-            const disabled = line.match(disabledRe);
-            if (disabled && isDisabledValue(disabled[1] ?? "")) current.disabled = true;
-            if (current.name === undefined) {
-                const n = line.match(nameRe);
-                if (n) {
-                    let v = n[1];
-                    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-                    v = v.trim();
-                    if (v.length > 0) current.name = v;
+    const lines = text.split(/\r?\n/).map((line) => {
+        const body = line.trimStart();
+        return { indent: line.length - body.length, body };
+    }).filter(({ body }) => body && !body.startsWith("#") && body !== "---" && body !== "...");
+
+    const result: DshPatchEntry[] = [];
+    const dash = /^-(?:\s+|$)/;
+    function readList(start: number, end: number, patches: boolean): void {
+        const indent = lines[start].indent;
+        for (let i = start; i < end;) {
+            const head = lines[i];
+            let next = i + 1;
+            while (next < end && lines[next].indent > indent) next++;
+            const marker = head.body.match(dash);
+            if (marker && head.indent === indent) {
+                const firstKey = head.body.slice(marker[0].length);
+                const fieldIndent = firstKey ? indent + marker[0].length : lines[i + 1]?.indent;
+                const fields: Array<{ key: string; value: string; children: number; end: number }> = [];
+                for (let j = i; j < next; j++) {
+                    if (j !== i && lines[j].indent !== fieldIndent) continue;
+                    const field = /^([\w-]+)\s*:\s*(.*)$/.exec(j === i ? firstKey : lines[j].body);
+                    if (!field) continue;
+                    const previous = fields.at(-1);
+                    if (previous) previous.end = j;
+                    fields.push({ key: field[1], value: field[2], children: j + 1, end: next });
+                }
+                const scalar = (key: string): string | undefined => {
+                    const value = fields.find((f) => f.key === key)?.value;
+                    const token = value?.match(/^(?:"([^"]*)"|'([^']*)'|([^\s#]+))/);
+                    return (token?.[1] ?? token?.[2] ?? token?.[3])?.trim() || undefined;
+                };
+                const id = scalar("id");
+                if (id) {
+                    const name = scalar("name");
+                    const disabled = fields.some((f) => f.key === "disabled" && isDisabledValue(f.value));
+                    result.push({ id, disabled, ...(name ? { name } : {}) });
+                }
+                const group = isDisabledValue(scalar("group") ?? "");
+                for (const field of fields) {
+                    if (!(patches && field.key === "insert") && !(group && field.key === "config")) continue;
+                    if (field.value && !field.value.startsWith("#")) continue;
+                    if (field.children < field.end && dash.test(lines[field.children].body)) {
+                        readList(field.children, field.end, false);
+                    }
                 }
             }
+            i = next;
         }
     }
-    if (current) out.push(current);
-    return out;
+    if (lines.length) readList(0, lines.length, true);
+    return result;
 }
 
 // — legacy managed-block migration (#966) ————————————————————————————————————
