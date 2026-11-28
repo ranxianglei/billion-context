@@ -238,7 +238,7 @@ export const WIRE_RULES: readonly WireRule[] = [
             'bili #6636 production 400 (dsh-fish-soul TTS through bili 0.1.213, Xiaomi MiMo mimo-v2.5-tts over an OpenAI-compatible /chat/completions endpoint): the plugin sends {model, messages:[user, assistant], audio:{format:"mp3",voice:"mimo_default"}, stream:false} with no tools; bili injected the FUNCTION_ACP_TAGS_TIMESTAMPED system prompt as messages[0] plus an <acp> prefix on every message, and the upstream answered 400 "messages[0] system role is not allowed for TTS model". Control experiment in the issue: the same messages undecorated return 200 with audio. Repair: isAudioOutputCall (src/server/side-request.ts) routes tool-less audio requests through the #388 verbatim side passthrough, so neither the system prompt nor the tags are ever injected. The validator keys on the `audio` field, not the model name — the shape, not the spelling, is what makes the call a TTS request.',
     },
     {
-        id: "WC-026",
+        id: "WC-027",
         wire: "google",
         summary:
             'in a conversation that carries thoughtSignatures, a model content holding functionCall parts must carry a signature on some part — Gemini 3+ validates that the FIRST functionCall of each model content is signed (parallel siblings never are) and 400s the request otherwise; a fold that covers the signed head of a parallel batch while a protected sibling survives must not forward the sibling as an unsigned leading call',
@@ -735,7 +735,7 @@ function validateGoogleBody(body: unknown, model?: string): string[] {
             });
         });
     }
-    // WC-026: Gemini 3+ requires the leading functionCall of every model
+    // WC-027: Gemini 3+ requires the leading functionCall of every model
     // content to be signed; judged only in conversations that carry
     // signatures, and satisfied by a signature on any part of that content.
     if (!claudeWire && Array.isArray(body.contents) && JSON.stringify(body.contents).includes('"thoughtSignature"')) {
@@ -745,7 +745,7 @@ function validateGoogleBody(body: unknown, model?: string): string[] {
             const head = parts.findIndex((part) => part.functionCall !== undefined);
             if (head < 0) return;
             const signed = parts.some((part) => typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0);
-            if (!signed) out.push(`WC-026 contents[${i}].parts[${head}]: leading functionCall of a model content carries no thoughtSignature — Gemini 3+ 400s "Function call is missing a thought_signature"`);
+            if (!signed) out.push(`WC-027 contents[${i}].parts[${head}]: leading functionCall of a model content carries no thoughtSignature — Gemini 3+ 400s "Function call is missing a thought_signature"`);
         });
     }
     if (!Array.isArray(body.tools)) return out;
