@@ -1832,7 +1832,7 @@ function isDshDesktopDir(dir: string): boolean {
     return path.basename(dir) === DSH_DESKTOP_PROFILE;
 }
 
-function dshDesktopInstallNote(dir: string | undefined): string | undefined {
+function dshDesktopOwnershipNote(dir: string | undefined): string | undefined {
     if (dir === undefined) return undefined;
     if (dshHasLegacyManagedBlock(dir)) return DSH_DESKTOP_LEGACY_NOTE;
     if (dshProfileDependsOnBili(dir) || dshBundleInstalled(dir)) {
@@ -1922,7 +1922,7 @@ function dshRemove(): string {
             notes.push(`${name}: legacy managed block stripped`);
         }
     }
-    const desktopNote = dshDesktopInstallNote(desktop);
+    const desktopNote = dshDesktopOwnershipNote(desktop);
     if (desktopNote !== undefined) notes.push(desktopNote);
     if (touched.size === 0) {
         if (notes.length > 0) {
@@ -3141,7 +3141,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
             return ["dsh: never initialized on this machine — nothing to update"];
         }
         const desktop = dirs.find(isDshDesktopDir);
-        const desktopNote = dshDesktopInstallNote(desktop);
+        const desktopNote = dshDesktopOwnershipNote(desktop);
         const targets = dirs.filter((dir) => dir !== desktop && dshProfileDependsOnBili(dir));
         if (targets.length === 0) {
             return [desktopNote === undefined
