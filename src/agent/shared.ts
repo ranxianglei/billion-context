@@ -186,10 +186,12 @@ export function effectiveToolTimeoutMs(proxyBase: string, tool: string): number 
     return Math.max(TOOL_TIMEOUT_MS, advertised + TOOL_TIMEOUT_OVERHEAD_MARGIN_MS);
 }
 
-export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic"): Promise<ManifestTool[]> {
+export async function fetchManifest(proxyBase: string, format: "anthropic" | "openai" = "anthropic", onHeaders?: (headers: Record<string, unknown>) => void): Promise<ManifestTool[]> {
     const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, undefined, MANIFEST_TIMEOUT_MS);
     if (!ok || !json || typeof json !== "object") throw new Error(`manifest fetch failed: ${status}`);
     recordManifestToolDuration(proxyBase, json);
+    const headers = (json as { headers?: Record<string, unknown> }).headers;
+    if (headers && typeof headers === "object") onHeaders?.(headers);
     if (format === "openai") {
         // The proxy serves OpenAI entries NESTED — {type:"function",
         // function:{name,description,parameters}} — mirroring the wire injector

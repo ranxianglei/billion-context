@@ -68,6 +68,7 @@ import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoin
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, reportAttributionHealth, reportRuntimeInfo, waitForProxyVersion, type ManifestTool } from "./shared.js";
+import { DSH_MESSAGE_TIMES_HEADER, dshEventTimeHeader, type DshTimedSession } from "../dsh-message-times.js";
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
@@ -185,7 +186,7 @@ export type PluginContext = {
     // snapshot seeds labels for sessions whose `session/title` events all
     // predate this process (resumes); the store lookup re-labels sids with
     // live traffic after a proxy respawn (fresh dedup key, nothing armed).
-    sessions?: { get?: (id: string) => { id?: unknown } | undefined; list?: () => Array<{ id?: unknown }> };
+    sessions?: { get?: (id: string) => DshTimedSession | undefined; list?: () => Array<{ id?: unknown }> };
     sessionTitle?: { get?: (session: unknown) => { title?: unknown } | undefined };
     // #1809: browser HTTP carrier (web/desktop profiles only) — hosts the live
     // /bili/origin route the settings entry polls. Optional like llm/
@@ -982,6 +983,7 @@ function fireGiveUp(): void {
 
 type ToolsOwner = {
     ctx: PluginContext;
+    messageTimesBase?: string;
     closed: boolean;
     restoring: boolean;
     definitions: Map<string, ToolDefinition>;
@@ -1073,8 +1075,12 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     const base = register.base;
     if (toolsAreReady() || base === undefined) return;
     const pending = (async () => {
-        const tools = await fetchManifest(base, "anthropic");
+        let supportsMessageTimes = false;
+        const tools = await fetchManifest(base, "anthropic", (headers) => {
+            supportsMessageTimes = headers.dshMessageTimes === DSH_MESSAGE_TIMES_HEADER;
+        });
         if (owner !== toolsOwner || owner.closed || register.base !== base) return;
+        owner.messageTimesBase = supportsMessageTimes ? base : undefined;
         owner.definitions = new Map(tools.map((tool) => [tool.name, toolDefinition(tool)]));
         restoreTools(owner);
         register.failStreak = 0;
@@ -2198,7 +2204,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // first-party checkpoint-policy plugin). Dispatches WITHOUT a sessionId
     // (auto-review's agentless lane) pass through untouched and keep riding
     // the existing attribution ladder (ambient → negotiated recall).
+    let timeSessions: PluginContext["sessions"];
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
+        ctx.inject(["sessions"], (sub) => {
+            const service = sub.sessions;
+            timeSessions = service;
+            sub.effect?.(() => () => { if (timeSessions === service) timeSessions = undefined; });
+        });
         const onEvent = ctx.on.bind(ctx);
         ctx.inject(["llm"], () => {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
@@ -2772,6 +2784,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
         return effectiveContextWindow(ctx);
     };
 
+    state.httpRequestHeaders = (target, headers) => {
+        const base = toolsOwner?.messageTimesBase;
+        const scope = dispatchScope.getStore();
+        if (!base || register.base !== base || !target.startsWith(`${base}/`) || !scope?.msgIds
+            || headers["x-bili-plugin-purpose"] !== "conversation" || headers["x-bili-plugin-conversation"] !== scope.sid) return;
+        try {
+            const times = dshEventTimeHeader(timeSessions?.get?.(scope.sid), scope.sid, scope.messages, scope.msgIds);
+            if (times !== undefined) return { [DSH_MESSAGE_TIMES_HEADER]: times };
+        } catch {
+            // A disposed session or older service leaves the regular first-seen time in place.
+        }
+    };
     // #2399: fork-child adoption runs before headersFor stamps the child's
     // first plugin request — the proxy then binds the replayed prefix to the
     // adopted parent state on that very request instead of starting fresh.

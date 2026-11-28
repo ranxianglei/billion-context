@@ -20,6 +20,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -56,6 +57,20 @@ test("egressTsStamps derives the live view's msgid→ts map verbatim", () => {
             rawA: 1_730_000_000_000,
             rawB: 1_730_000_001_500,
         });
+    } finally { closeH(h); }
+});
+
+test("cold egress timestamp reconstruction keeps a carried event time on first insert (#6070)", () => {
+    const h = openStore();
+    try {
+        const sessionId = "dsh-cold";
+        const evening = 1700000000001;
+        const morning = evening + 8 * 60 * 60 * 1000;
+        const reply = { id: "reply", role: "assistant", text: "previous", ts: evening };
+        const user = { id: "user", role: "user", text: "next" };
+        const view = recordEgressTurn({ store: h.store, sessionId, prev: undefined, conversation: [reply, user], systemText: undefined, nowMs: morning });
+        recordEgressTurn({ store: h.store, sessionId, prev: view, conversation: [{ ...reply, ts: morning }, user], systemText: undefined, nowMs: morning + 1 });
+        assert.deepEqual(h.store.egressTsStamps(sessionId), { reply: evening, user: morning });
     } finally { closeH(h); }
 });
 

@@ -96,6 +96,9 @@ export interface NativeInterceptState {
      *  mode exactly like pi.ts's before_provider_headers stamp. Returning
      *  undefined sends the request untouched (wire mode). */
     headersFor?: (url: string) => Record<string, string> | undefined;
+    /** Per-request metadata negotiated with the actual HTTP proxy. Re-evaluate
+     *  for a replacement hop; WS connection identity must remain stable. */
+    httpRequestHeaders?: (target: string, headers: Record<string, string>) => Record<string, string> | undefined;
     /** #2399: async pre-send hook — awaited (defensively; a hook error never
      *  breaks the request) per attributed model-API request after the tools
      *  gate clears and BEFORE headersFor is consulted. dsh-native uses it to
@@ -451,6 +454,11 @@ function withHeaders(input: string | URL | Request, init: RequestInit | undefine
         return { input, init: { ...init, headers: { ...(init.headers as Record<string, string>), ...extra } } };
     }
     return { input, init };
+}
+
+function withProxyHeaders(state: NativeInterceptState, input: string | URL | Request, init: RequestInit | undefined, headers: Record<string, string>) {
+    const extra = state.httpRequestHeaders?.(fetchUrlOf(input) ?? "", headers);
+    return withHeaders(input, init, extra === undefined ? headers : { ...headers, ...extra });
 }
 
 /** #3329: the outgoing headers of a dispatch exactly as fetch resolves them —
@@ -1998,7 +2006,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 const fresh = await readyOrigin(state);
                 if (fresh !== undefined && fresh !== baked.origin) target = `${fresh}${baked.pathname}${baked.search}`;
             }
-            const stamped = withHeaders(target === url ? input : makeTarget(target), hoplessForLoopback(target, init), allExtra);
+            const stamped = withProxyHeaders(state, target === url ? input : makeTarget(target), hoplessForLoopback(target, init), allExtra);
             try {
                 state.onDispatch?.(target, target === url ? "self" : "retry");
                 const resp = await send(stamped.input, stamped.init);
@@ -2043,7 +2051,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     // BILLION_CONTEXT_PROXY process-wide in the omp/pi lanes).
                     const u = new URL(target);
                     const retried = `${again}${u.pathname}${u.search}`;
-                    const restamped = withHeaders(makeTarget(retried), hoplessForLoopback(retried, init), allExtra);
+                    const restamped = withProxyHeaders(state, makeTarget(retried), hoplessForLoopback(retried, init), allExtra);
                     state.onDispatch?.(retried, "retry");
                     const resp = await send(restamped.input, restamped.init);
                     try {
@@ -2224,7 +2232,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             const selfRouted = state.headersFor?.(url);
             const selfOutgoing = outgoingHeadersOf(input, init) ?? {};
             const selfPfExtra = pfChannel.pfRequestHeaders({ ...selfOutgoing, ...(selfRouted ?? {}) });
-            const selfStamp = withHeaders(input, hoplessForLoopback(url, init), { ...(selfRouted ?? {}), ...selfPfExtra });
+            const selfStamp = withProxyHeaders(state, input, hoplessForLoopback(url, init), { ...(selfRouted ?? {}), ...selfPfExtra });
             const resp = await send(selfStamp.input, selfStamp.init);
             pfChannel.pfLearnStamp(outgoingHeadersOf(selfStamp.input, selfStamp.init) ?? {}, resp.status, resp.headers);
             noteDispatchMode("proxy");
@@ -2249,7 +2257,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         const branchExtra = { ...rwRouted, ...pfChannel.pfRequestHeaders({ ...rwOutgoing, ...rwRouted }), ...(resignExtra ?? {}) };
         captureStampedWindow(branchExtra); // #5996: remember this lane's resolved window
         try {
-            const stamped = withHeaders(first, hoplessForLoopback(rewritten, init), branchExtra);
+            const stamped = withProxyHeaders(state, first, hoplessForLoopback(rewritten, init), branchExtra);
             const resp = await send(stamped.input, stamped.init);
             try {
                 pfChannel.pfLearnStamp(outgoingHeadersOf(stamped.input, stamped.init) ?? {}, resp.status, resp.headers);
@@ -2273,7 +2281,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     const retriedUrl = `${again}/bili/${url}`;
                     const retried = makeTarget(retriedUrl);
                     state.onDispatch?.(retriedUrl, "retry");
-                    const stamped = withHeaders(retried, hoplessForLoopback(retriedUrl, init), branchExtra);
+                    const stamped = withProxyHeaders(state, retried, hoplessForLoopback(retriedUrl, init), branchExtra);
                     const resp = await send(stamped.input, stamped.init);
                     try {
                         pfChannel.pfLearnStamp(outgoingHeadersOf(stamped.input, stamped.init) ?? {}, resp.status, resp.headers);

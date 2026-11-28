@@ -1,4 +1,5 @@
 import { BILI_HOST_RECOVERY_OWNER_HEADER } from "../util.js";
+import { DSH_MESSAGE_TIMES_HEADER } from "../dsh-message-times.js";
 
 /** Session ids are client-provided verbatim (#286) — sanitize before using
  *  one in a debug-dump FILENAME so a hostile value cannot escape the dir. */
@@ -48,6 +49,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // host↔bili bookkeeping like the pf-* handshake above; the real upstream
     // must never see it.
     "x-bili-msg-ids",
+    DSH_MESSAGE_TIMES_HEADER,
     // zed cloud lane marker: stamped by the /completions envelope classifier in
     // handle() so the prepare* layers can tell the zed wire apart (its response
     // is NDJSON byte-passthrough, so the model-side compress surface is off).

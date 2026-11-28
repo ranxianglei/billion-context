@@ -1907,7 +1907,7 @@ class BatchedViewVerification {
     // #5677: the parsed row rides along with its signature so the FIRST
     // divergent slot can be field-diffed without re-reading the store; the
     // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
+    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown; ts: MessageRow["ts"] }>();
     private readonly keys = new Set<string>();
     private headerDiag: DriftDiagnostics | null = null;
     private drift = false;
@@ -1960,7 +1960,7 @@ class BatchedViewVerification {
     addMessages(rows: MessageRow[]): void {
         for (const row of rows) {
             const raw = JSON.parse(row.content);
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
+            this.messages.set(row.seq, { sig: messageSignature(raw), raw, ts: row.ts });
         }
     }
 
@@ -2013,7 +2013,14 @@ class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
+            let core = expected?.[wantIndex];
+            // serializeForStore writes an explicit event time to messages.ts and
+            // omits it from the content bytes. Verify both against their own columns.
+            if (core?.ts !== undefined && core.ts === rec.ts) {
+                core = { ...core };
+                delete core.ts;
+            }
+            const want = core === undefined ? undefined : messageSignature(core);
             if (want !== undefined && want.digest !== rec.sig.digest) {
                 this.changed(key);
                 if (key === "lastMessages" && expected && !this.tailSlot) {

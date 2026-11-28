@@ -7,7 +7,7 @@ import { rewriteInboundThreadContinue } from "./thread-tracking.js";
 import { captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforgeEnabled } from "./threads-lane.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { applyDshEventTimes, pluginAgentHeader } from "../plugin.js";
 import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -283,6 +283,7 @@ export async function prepareAnthropic(
                         msgidPinMode = "full";
                     }
                 }
+                if (msgidPinMode === "incremental") applyDshEventTimes(msgs, session, req.headers);
                 // #4316 PR2/3: re-attach the ledger seq stamps the lane sent —
                 // the same parallel-array lifecycle as the ids (strip →
                 // validate → apply), so fold coverage can key on seq

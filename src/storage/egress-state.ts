@@ -547,6 +547,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], tra
             rid += 1;
             const ins: InsertOp = { type: "I", rid, msgid: r.msgid, after: last, ref: r.ref, tokens: r.tokens, typeTag: r.type, bytes: r.bytes };
             if (r.role !== undefined) ins.role = r.role;
+            if (r.ts !== undefined) ins.ts = r.ts;
             // Renumber (2026-11-25): a next-view row may already carry its
             // kernel citation number (recordEgressTurn stamps it from the
             // refs ledger); the I op preserves it.

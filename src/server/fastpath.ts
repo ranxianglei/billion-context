@@ -490,16 +490,17 @@ function baseOfRawId(id: string): string {
     return m === null ? id : id.slice(0, 18);
 }
 
-/** In-place head-edit check, IGNORING the `id` field. In a pinned session
+/** In-place head-edit check. In a pinned session
  *  (pluginLaneServerHistory) the seed cores carry host/ledger msgids while a
  *  fresh openaiToCore parse mints content-hash ids, so the id namespace differs
  *  structurally on every turn (#7345) — the id is not a content signal here.
- *  Content/role/shape inequality is still caught via the full JSON minus the
- *  id; a remint with identical bytes is not a rewrite. */
+ *  A carried host event time is also absent from the parsed OpenAI message.
+ *  Compare all wire content, role and shape fields. */
 function headCoreContentDiffers(a: CoreMessage, b: CoreMessage): boolean {
     const strip = (c: CoreMessage): Record<string, unknown> => {
         const rest: Record<string, unknown> = { ...c };
         delete rest.id;
+        delete rest.ts;
         return rest;
     };
     return JSON.stringify(strip(a)) !== JSON.stringify(strip(b));
