@@ -3147,7 +3147,9 @@ export class SessionStore {
      *     shadow/full instance sharing the directory shares index.db (#394
      *     multi-process topology), and each commit ingests before it writes
      *     the file — so a sibling's newer commit bumps the row first and this
-     *     comparison fails, falling back to the exact full read.
+     *     comparison fails, falling back to the exact full read. (shadow/full
+     *     only — legacy has no index and skips this signal, relying on the
+     *     stat stamp below, #7921.)
      *  2. #3406: the token carries the stat of a write that actually LANDED
      *     ("written", stamped after the awaited write resolves — see
      *     stampOwnWrite — including host-debounced saves, whose debounce is
@@ -3176,18 +3178,29 @@ export class SessionStore {
     private ownershipFastPath(incoming: PersistedSession): boolean {
         const own = this.ownCommit.get(incoming.id);
         if (!own) return false;
-        const shadow = this.shadow;
-        if (!shadow || shadow.stats.disabled) return false; // shadow/full only — legacy stays exact
+        // #7921: the in-process counter check (signal #3) applies in EVERY mode —
+        // it is the cheapest signal and the one that keeps this path self-
+        // contained. Legacy used to bail out here (before this check) and re-
+        // read the whole envelope on every save; it now skips only the row-
+        // counter signal below (which needs the index) and relies on the
+        // envelope stat stamp, which is sufficient on its own: any foreign
+        // rewrite (a dual-instance sibling sharing the sessions dir, or a
+        // manual edit) changes the file's size/mtime and fails the stamp check.
         const incRequests = incoming.stats?.requests ?? incoming.requests ?? 0;
         const incBlocks = incoming.state?.nextBlockId ?? 0;
         if (incRequests < own.requests || incBlocks < own.nextBlockId) return false;
-        let row: { requests: number; nextBlockId: number } | null = null;
-        try {
-            row = shadow.sessionCounters(incoming.id);
-        } catch {
-            return false; // sidecar hiccup — full read decides
+        const shadow = this.shadow;
+        if (shadow && !shadow.stats.disabled) {
+            // shadow/full only: the shared index proves no sibling committed
+            // since our last build. Legacy has no index, so it skips this.
+            let row: { requests: number; nextBlockId: number } | null = null;
+            try {
+                row = shadow.sessionCounters(incoming.id);
+            } catch {
+                return false; // sidecar hiccup — full read decides
+            }
+            if (!row || row.requests !== own.requests || row.nextBlockId !== own.nextBlockId) return false;
         }
-        if (!row || row.requests !== own.requests || row.nextBlockId !== own.nextBlockId) return false;
         // #5805: index-only saves (writerOff, or a per-session envelope freeze)
         // never touch the file, so "written" never exists and the proof below
         // would fall back to the expensive full read on EVERY save — on a
