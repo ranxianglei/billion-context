@@ -157,7 +157,7 @@ process.env.BILI_ATTACH_EVIDENCE_GRACE_MS = "30";
 delete process.env.BILLION_CONTEXT_ATTACH;
 delete process.env.BILLION_CONTEXT_PROXY;
 
-import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, selfPackageRoot } from "../src/plugin-install.ts";
+import { dshNativeInstalled, isNpmInstallForm, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
 import { DSH_PATCH_BEGIN, DSH_PATCH_END, dshBundleInstalled, dshProfileDirs, planDshSpawn, stripDshManagedPatch, stripLegacyManagedBlock, _setDshRunnersForTest, type DshPlan } from "../src/dsh-channel.ts";
 
 test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
@@ -469,6 +469,78 @@ test("dsh install/remove on a desktop-only home report honestly instead of abort
         });
     } finally {
         _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("dsh reports a desktop legacy block without offering to migrate or remove it (#7901)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-desktop-legacy-"));
+    const calls: string[][] = [];
+    _setDshRunnersForTest(channelRunner(home, calls));
+    try {
+        await withEnv({ DSH_HOME: home }, () => {
+            const desktop = path.join(home, "profiles", "desktop");
+            fs.mkdirSync(desktop, { recursive: true });
+            const patch = path.join(desktop, "cordis.patch.yml");
+            const original = HEADER + USER_ENTRY + legacyBlockOf("/opt/bili");
+            fs.writeFileSync(patch, original);
+            fs.writeFileSync(path.join(desktop, "package.json"), JSON.stringify({ name: "dsh-profile-desktop" }));
+            const status = () => pluginStatusAll().find((row) => row.agent === "dsh")?.status ?? "";
+            const desktopNote = /desktop: .*legacy managed block.*desktop app/;
+
+            assert.equal(dshNativeInstalled(process.env, "desktop"), true);
+            assert.match(status(), desktopNote);
+            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
+            assert.match(pluginInstall("dsh"), desktopNote);
+            assert.match(pluginRemove("dsh"), desktopNote);
+            assert.equal(calls.length, 0);
+            assert.equal(fs.readFileSync(patch, "utf8"), original);
+
+            const headless = path.join(home, "profiles", "headless");
+            fs.mkdirSync(headless);
+            fs.writeFileSync(path.join(headless, "cordis.patch.yml"), original);
+            assert.match(status(), /rerun 'bili plugin install dsh' to migrate/);
+            assert.match(pluginInstall("dsh"), /headless: legacy managed block stripped/);
+            assert.match(status(), /dsh bundle in 1\/2 profiles/);
+            assert.match(status(), desktopNote);
+            assert.doesNotMatch(status(), /rerun 'bili plugin install dsh'/);
+            assert.match(pluginRemove("dsh"), desktopNote);
+            assert.deepEqual(calls.map((argv) => argv.slice(1, 4)), [
+                ["--profile", "headless", "add"],
+                ["--profile", "headless", "remove"],
+            ]);
+            assert.equal(fs.readFileSync(patch, "utf8"), original);
+        });
+    } finally {
+        _setDshRunnersForTest(undefined);
+        rmrf(home);
+    }
+});
+
+test("manual dsh update excludes the Electron-owned bundle from its channel count (#7901)", async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-update-desktop-"));
+    const latest = "0.1.217";
+    const registry = t.mock.method(globalThis, "fetch", async () => Response.json({ version: latest }));
+    try {
+        await withEnv({ DSH_HOME: home, XDG_CACHE_HOME: path.join(home, "cache") }, async () => {
+            const addProfile = (name: string) => {
+                const dir = path.join(home, "profiles", name);
+                const pkg = path.join(dir, "node_modules", "billion-context");
+                fs.mkdirSync(pkg, { recursive: true });
+                fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "billion-context", version: latest }));
+                fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { "billion-context": latest }, dsh: { profile: { bundles: ["billion-context"] } } }));
+            };
+            const update = () => pluginUpdate(["dsh"], { packageName: "billion-context" });
+            addProfile("desktop");
+            assert.match((await update()).join("\n"), /desktop.*owned by the dsh desktop app/);
+            assert.equal(registry.mock.callCount(), 0);
+            addProfile("headless");
+            const mixed = (await update()).join("\n");
+            assert.equal(registry.mock.callCount(), 1);
+            assert.match(mixed, /0\/1 profile bundle\(s\) refreshed/);
+            assert.match(mixed, /desktop.*owned by the dsh desktop app/);
+        });
+    } finally {
         rmrf(home);
     }
 });
