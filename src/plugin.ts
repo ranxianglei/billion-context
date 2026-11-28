@@ -2785,6 +2785,21 @@ export async function pipePluginChatWithStrip(
         index: number;
     }
     const streams = new Map<string, PipeStream>();
+    // Each block/choice has exactly one visible prose field. Plain deltas
+    // only advance its artifact cursor; keep the full strip pipeline lazy.
+    const proseArtifacts = new Map<number, ReturnType<typeof createBiliArtifactFilter>>();
+    const artifactsFor = (index: number) => {
+        let artifacts = proseArtifacts.get(index);
+        if (!artifacts) {
+            artifacts = createBiliArtifactFilter(onBiliDrop);
+            proseArtifacts.set(index, artifacts);
+        }
+        return artifacts;
+    };
+    const resetStreams = () => {
+        streams.clear();
+        proseArtifacts.clear();
+    };
     const filterFor = (field: string, index: number) => {
         const key = `${field}:${index}`;
         let s = streams.get(key);
@@ -2797,7 +2812,7 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createMarkerLineFilter(onMarkerDrop)), artifactsFor(index)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -2985,7 +3000,7 @@ export async function pipePluginChatWithStrip(
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
-        streams.clear();
+        resetStreams();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -3031,7 +3046,7 @@ export async function pipePluginChatWithStrip(
         log?.("[plugin] upstream stream cut after headers with zero visible output; re-issuing the request once (#2171)");
         sawTerminal = false;
         finalFinishReason = undefined;
-        streams.clear();
+        resetStreams();
         try {
             await reader.cancel();
         } catch {
@@ -3085,7 +3100,7 @@ export async function pipePluginChatWithStrip(
         delete lastChunkMeta["finishReason"];
         retryIndexOffset = blocksForwarded;
         inRetry = true;
-        streams.clear();
+        resetStreams();
         try {
             await reader.cancel();
         } catch {
@@ -3151,10 +3166,10 @@ export async function pipePluginChatWithStrip(
             })
             .join("\n");
     };
-    const flushTails = (): string => {
+    const flushTails = (fieldEnded = false): string => {
         let out = "";
         for (const s of streams.values()) {
-            const tail = s.filter.flush();
+            const tail = s.filter.flush(fieldEnded);
             if (tail.length > 0) {
                 out += syntheticTail(s, tail);
                 const replyIndex = protocol === "anthropic" ? s.index + (inRetry ? retryIndexOffset : 0) : s.index;
@@ -3356,10 +3371,12 @@ export async function pipePluginChatWithStrip(
                 // tool-call emission: route it to the filter so the
                 // whole-field decision runs (m00885). Degenerate-close
                 // residue (#2190) rides the same routing.
+                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
                 if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
                     if (v.length > 0) {
                         keptText = true;
-                        appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v);
+                        if (field === "content") artifactsFor(index).noteForwarded(v);
+                        appendReply(field, index, v);
                         proseAcc += v;
                         // #2190: residue audit — bytes that bypassed the state
                         // machine must be observable, not silent.
@@ -3371,7 +3388,6 @@ export async function pipePluginChatWithStrip(
                     }
                     continue;
                 }
-                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
                 const [released, pushedChanged] = pushField(field, index, v);
                 let clean = released;
                 let changed = pushedChanged;
@@ -3385,7 +3401,7 @@ export async function pipePluginChatWithStrip(
                         proseAcc += tail;
                     }
                 }
-                appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, clean);
+                appendReply(field, index, clean);
                 if (clean.length === 0) droppedText = true;
                 else {
                     keptText = true;
@@ -3471,7 +3487,16 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
-            if (field && typeof cb?.[field] === "string") appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            if (field && typeof cb?.[field] === "string" && cb[field].length > 0) {
+                const index = typeof ev["index"] === "number" ? ev["index"] : 0;
+                if (field === "text") {
+                    artifactsFor(index).noteForwarded(cb[field]);
+                    visibleTextChars += cb[field].length;
+                    answerProse += cb[field];
+                    proseAcc += cb[field];
+                }
+                appendReply(field, index, cb[field]);
+            }
             // #2248: raw exit — content_block_start payloads never enter the filter.
             auditRawForward(rawEvent);
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
@@ -3539,6 +3564,7 @@ export async function pipePluginChatWithStrip(
         // field, so the fast path must not pre-empt it.
         if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
             if (raw.length > 0) {
+                if (field === "text") artifactsFor(index).noteForwarded(raw);
                 appendReply(field, index, raw);
                 proseAcc += raw;
                 // #2190: residue audit — see the twin above.
@@ -3652,6 +3678,7 @@ export async function pipePluginChatWithStrip(
                 if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
                     if (raw.length > 0) {
                         keptText = true;
+                        if (field === "text") artifactsFor(index).noteForwarded(raw);
                         appendReply(field, index, raw);
                         proseAcc += raw;
                         // #2190: residue audit — see the twin above.
@@ -3896,7 +3923,7 @@ export async function pipePluginChatWithStrip(
         // it when the signal follows: an unterminated event is unparseable by
         // the client anyway (same as the pre-#721 bare end).
         if (!truncated && buf.length > 0 && !res.destroyed && !res.writableEnded) await write(offsetRetryIndices(buf));
-        const rest = flushTails();
+        const rest = flushTails(true);
         if (rest.length > 0 && !res.destroyed && !res.writableEnded) await write(offsetRetryIndices(rest));
         // Settle BEFORE res.end() in the finally below: the client can issue
         // its next request (e.g. /__bili/plugin/status, or the follow-up turn
@@ -3938,7 +3965,7 @@ export async function pipePluginChatWithStrip(
         // dangling partial event left in buf is dropped (see EOF path above):
         // written raw it would fuse with the signal frame.
         try {
-            const rest = flushTails();
+            const rest = flushTails(true);
             if (rest.length > 0) await write(offsetRetryIndices(rest));
         } catch {
             /* client half-gone; the emission below is best-effort too */
@@ -4282,15 +4309,56 @@ export async function pipePluginResponsesWithStrip(
     const onBiliDrop = (snippet: string) => {
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const tagFilter = composeStreamFilters(
-        composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
-            createMarkerLineFilter((snippet) => {
-                loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-            }),
-        ),
-        createBiliArtifactFilter(onBiliDrop),
-    );
+    const onMarkerDrop = (snippet: string) => {
+        loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
+    interface OutputTextStream {
+        filter: TagEchoFilter;
+        noteForwarded: (text: string) => void;
+        meta: { item_id: unknown; output_index: unknown; content_index: unknown };
+        done: boolean;
+    }
+    const textStreams = new Map<string, OutputTextStream>();
+    let lastTextStream: OutputTextStream | undefined;
+    const streamFor = (ev: Record<string, unknown>) => {
+        // Consecutive deltas normally share one field. Avoid constructing a
+        // string key and probing the map for every token in that run.
+        if (lastTextStream && lastTextStream.meta.item_id === ev.item_id
+            && lastTextStream.meta.output_index === ev.output_index && lastTextStream.meta.content_index === ev.content_index) return lastTextStream;
+        const item = typeof ev.item_id === "string" ? `id:${ev.item_id}` : `index:${ev.output_index ?? 0}`;
+        const key = `${item}:${ev.content_index ?? 0}`;
+        let stream = textStreams.get(key);
+        if (!stream) {
+            const artifacts = createBiliArtifactFilter(onBiliDrop);
+            stream = {
+                filter: composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createMarkerLineFilter(onMarkerDrop)), artifacts),
+                noteForwarded: artifacts.noteForwarded,
+                meta: { item_id: ev.item_id, output_index: ev.output_index, content_index: ev.content_index },
+                done: false,
+            };
+            textStreams.set(key, stream);
+        }
+        lastTextStream = stream;
+        return stream;
+    };
+    let previousTextStats = { inputChars: 0, outputChars: 0, dropped: false, dropCount: 0 };
+    const textStats = () => {
+        const total = { ...previousTextStats };
+        for (const { filter } of textStreams.values()) {
+            const stats = filter.stats();
+            total.inputChars += stats.inputChars;
+            total.outputChars += stats.outputChars;
+            total.dropped ||= stats.dropped;
+            total.dropCount += stats.dropCount;
+        }
+        return total;
+    };
+    const resetTextStreams = () => {
+        for (const { filter } of textStreams.values()) filter.flush();
+        previousTextStats = textStats();
+        textStreams.clear();
+        lastTextStream = undefined;
+    };
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
     // #1685 witness feed: function_call items carry their name at
@@ -4333,7 +4401,7 @@ export async function pipePluginResponsesWithStrip(
      *  byte-exact for observation. */
     let answerProse = "";
     /** #1778: clean prose forwarded via the byte-identical fast path (never
-     *  enters tagFilter, so stats().outputChars alone misses it). The
+     *  enters the strip pipeline, so stats().outputChars alone misses it). The
      *  degenerate-turn warn (#673) and the retryEmptyTurn gate (#732/#821)
      *  both consult this — missing it false-warned every plain-prose turn on
      *  the plugin responses lane and, worse, let the one-shot retry fire on
@@ -4368,7 +4436,7 @@ export async function pipePluginResponsesWithStrip(
         // forwarded, no partial SSE event left in the buffer.
         if (sawFunctionCall || sawReasoning || visibleTextChars > 0 || fastPathChars > 0 ||
             proseAcc.length > 0 || heldEvents.length > 0 || heldVisibleChars > 0 ||
-            argStreams.size > 0 || responseStatus !== undefined || forwardedAny || buf.length > 0) return false;
+            responseStatus !== undefined || forwardedAny || buf.length > 0) return false;
         if (res.destroyed || res.writableEnded) return false;
         let next: ReadableStream<Uint8Array> | null = null;
         try {
@@ -4386,7 +4454,7 @@ export async function pipePluginResponsesWithStrip(
         heldItemId = undefined;
         heldOutputIndex = undefined;
         heldResponseId = undefined;
-        tagFilter.flush();
+        resetTextStreams();
         try {
             await reader.cancel();
         } catch {
@@ -4421,14 +4489,15 @@ export async function pipePluginResponsesWithStrip(
     let sawTerminal = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
-        const st = tagFilter.stats();
+        const st = textStats();
+        st.outputChars += fastPathChars;
         const msg = degenerateTurnWarning({
             reason: responseStatus,
             terminalReason: "completed",
             toolCalls: sawFunctionCall ? 1 : 0,
             // #1778: fast-path prose bypasses the filter, so surface it here —
             // otherwise every clean-prose turn looks like an empty one.
-            text: fastPathChars > 0 ? { inputChars: st.inputChars, outputChars: st.outputChars + fastPathChars, dropped: st.dropped, dropCount: st.dropCount } : st,
+            text: st,
             sawThinking: sawReasoning,
             wire: "plugin-passthrough-responses",
         });
@@ -4440,7 +4509,7 @@ export async function pipePluginResponsesWithStrip(
     const maybeSummarizeStrips = () => {
         if (stripSummarized) return;
         stripSummarized = true;
-        const total = tagFilter.stats().dropCount;
+        const total = textStats().dropCount;
         if (total > 1) loggerLog("warn", `${who}[tag-echo] stripped ${total} occurrence(s) total in this response`);
     };
     // #1368: once-per-request #361 detector for the Responses pipe — see the
@@ -4455,17 +4524,19 @@ export async function pipePluginResponsesWithStrip(
         if (proseAcc.length === 0 || !session) return;
         scanModelOutputForPhantomAttachments(session.id, proseAcc);
     };
-    let lastDeltaMeta: { item_id?: unknown; output_index?: unknown } | null = null;
-    const flushTail = (after: string) => {
-        const tail = tagFilter.flush();
-        if (tail.length > 0) {
+    const flushTail = (after: string, doneOnly = false) => {
+        let frames = "";
+        for (const stream of textStreams.values()) {
+            if (doneOnly && !stream.done) continue;
+            const tail = stream.filter.flush();
+            if (!tail.length) continue;
             visibleTextChars += tail.length;
             answerProse += tail;
-            const meta = inRetry && heldItemId !== undefined ? { item_id: heldItemId, output_index: heldOutputIndex } : (lastDeltaMeta ?? {});
+            const meta = inRetry && heldItemId !== undefined ? { ...stream.meta, item_id: heldItemId, output_index: heldOutputIndex } : stream.meta;
             appendReplyDelta(meta, tail);
-            return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n` + after;
+            frames += `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n`;
         }
-        return after;
+        return frames + after;
     };
     /** Payload types whose text is reasoning surface, not an answer: upstreams
      *  that inline thinking into item.content[] (vLLM/llama.cpp reasoning_text)
@@ -4630,7 +4701,7 @@ export async function pipePluginResponsesWithStrip(
         // The first attempt's held filter state belongs to text the client never
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
-        tagFilter.flush();
+        resetTextStreams();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -4642,39 +4713,6 @@ export async function pipePluginResponsesWithStrip(
         decoder = new TextDecoder("utf-8");
         buf = "";
         return true;
-    };
-    interface RespArgStream {
-        filter: TagEchoFilter;
-        type: string;
-        field: string;
-        meta: Record<string, unknown>;
-    }
-    const argStreams = new Map<string, RespArgStream>();
-    const argStreamFor = (type: string, field: string, ev: Record<string, unknown>) => {
-        const id = typeof ev["item_id"] === "string" ? ev["item_id"] : String(ev["output_index"] ?? 0);
-        const key = `${type}:${id}`;
-        let s = argStreams.get(key);
-        if (!s) {
-            const meta: Record<string, unknown> = {};
-            for (const k of ["item_id", "output_index", "summary_index"]) {
-                if (ev[k] !== undefined) meta[k] = ev[k];
-            }
-            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
-            argStreams.set(key, s);
-        }
-        return s;
-    };
-    const argAnyPending = () => {
-        for (const s of argStreams.values()) if (s.filter.pending()) return true;
-        return false;
-    };
-    const flushArgTails = () => {
-        let out = "";
-        for (const s of argStreams.values()) {
-            const tail = s.filter.flush();
-            if (tail.length > 0) out += `data: ${JSON.stringify({ type: s.type, ...s.meta, [s.field]: tail })}\n\n`;
-        }
-        return out;
     };
     try {
         let pendingFinal: string | null = null;
@@ -4768,7 +4806,7 @@ export async function pipePluginResponsesWithStrip(
                         const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false };
                         if (typeof ev["arguments"] === "string") wc.args = ev["arguments"];
                         witnessedCalls.set(itemId, wc);
-                        await write(flushArgTails() + rawEvent + "\n\n");
+                        await write(rawEvent + "\n\n");
                         continue;
                     }
                     // #933: done-family events also carry full text payloads — strip those too.
@@ -4780,10 +4818,15 @@ export async function pipePluginResponsesWithStrip(
                         // text still feeds proseAcc so degenerate-turn
                         // accounting sees it.
                         proseAcc += responsesEventText(ev);
-                        await write(flushArgTails() + flushTail(rawEvent + "\n\n"));
+                        await write(rawEvent + "\n\n");
                         continue;
                     }
                     if (type === "response.output_text.done" || type === "response.content_part.done" || type === "response.output_item.done") {
+                        const itemId = ev["item_id"] ?? (ev["item"] as { id?: unknown } | undefined)?.id;
+                        for (const stream of textStreams.values()) {
+                            const sameItem = itemId !== undefined ? itemId === stream.meta.item_id : (ev["output_index"] ?? 0) === (stream.meta.output_index ?? 0);
+                            if (sameItem && (type === "response.output_item.done" || (ev["content_index"] ?? 0) === (stream.meta.content_index ?? 0))) stream.done = true;
+                        }
                         // HELD until the completion event decides the turn (see
                         // retryEmptyTurn): releasing it earlier would hand the
                         // client the echo's own text exactly when the retry is
@@ -4807,16 +4850,10 @@ export async function pipePluginResponsesWithStrip(
                         continue;
                     }
                     if (type === "response.output_item.added") {
-                        // Everything still held belongs to items upstream opened
-                        // before this frame, and strict clients require
-                        // done(itemN) before added(itemN+1) — opencode v2 hard-
-                        // errors on a new reasoning item while the previous one
-                        // is still open (#1061). Flush tails first: a pending
-                        // tag/arg tail belongs to the previous item's text and
-                        // must precede that item's held done. heldVisibleChars
-                        // is kept — flushed text still counts against the
-                        // empty-turn gate.
-                        let out = flushArgTails() + flushTail("");
+                        // Strict clients need done(itemN) before added(itemN+1)
+                        // (#1061). Drain the closed fields ahead of their held
+                        // done events. Interleaved open fields keep their state.
+                        let out = flushTail("", true);
                         for (const held of heldEvents) out += held;
                         heldEvents = [];
                         await write(out + rawEvent + "\n\n");
@@ -4826,11 +4863,7 @@ export async function pipePluginResponsesWithStrip(
                         sawTerminal = true;
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
                             // The retry took over: this attempt's held family and
-                            // its own completion frame are dropped together. Arg
-                            // streams are empty here by construction — a function
-                            // call would have blocked the retry via sawFunctionCall.
-                            for (const s of argStreams.values()) s.filter.flush();
-                            argStreams.clear();
+                            // its own completion frame are dropped together.
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
@@ -4838,8 +4871,6 @@ export async function pipePluginResponsesWithStrip(
                         }
                         const tailFrame = flushTail("");
                         if (tailFrame.length > 0) await write(tailFrame);
-                        const argTail = flushArgTails();
-                        if (argTail.length > 0) await write(argTail);
                         for (const held of heldEvents) await write(held);
                         heldEvents = [];
                         heldVisibleChars = 0;
@@ -4879,7 +4910,9 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field emission head (m00885): the filter's
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
-                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
+                        const stream = streamFor(ev);
+                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !stream.filter.pending()) {
+                            stream.noteForwarded(delta);
                             proseAcc += delta;
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
@@ -4890,8 +4923,7 @@ export async function pipePluginResponsesWithStrip(
                             await write(rawEvent + "\n\n");
                             continue;
                         }
-                        const clean = tagFilter.push(delta);
-                        lastDeltaMeta = { item_id: ev["item_id"], output_index: ev["output_index"] };
+                        const clean = stream.filter.push(delta);
                         if (!inRetry && heldItemId === undefined && ev["item_id"] !== undefined) {
                             heldItemId = ev["item_id"];
                             heldOutputIndex = ev["output_index"];
@@ -4938,7 +4970,7 @@ export async function pipePluginResponsesWithStrip(
         // Stream cut without a done-family event: flush whatever the tag
         // filter still holds so prose is never silently lost.
         if (!res.destroyed && !res.writableEnded) {
-            const rest = flushArgTails() + flushTail("");
+            const rest = flushTail("");
             if (rest.length > 0) await write(rest);
         }
         maybeWarnDegenerate();
@@ -4971,7 +5003,7 @@ export async function pipePluginResponsesWithStrip(
         // the top-level handler, which would close the stream bare. Flush
         // held tag tails first so partial prose is never silently lost.
         try {
-            const rest = flushArgTails() + flushTail("");
+            const rest = flushTail("");
             if (rest.length > 0) await write(rest);
         } catch {
             /* client half-gone; the emission below is best-effort too */

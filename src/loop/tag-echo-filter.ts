@@ -370,7 +370,8 @@ export interface TagEchoFilterStats {
 
 export interface TagEchoFilter {
     push(delta: string): string;
-    flush(): string;
+    /** A framing event may drain pending text while the same field remains open. */
+    flush(fieldEnded?: boolean): string;
     dropped(): boolean;
     /** True while the filter holds a partial-tag tail that a later push may complete. */
     pending(): boolean;
@@ -936,7 +937,7 @@ function tailHoldLen(s: string): number {
     return Math.max(m ? m[0].length : 0, h ? h[0].length : 0);
 }
 
-export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
+export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter & { noteForwarded(text: string): void } {
     let buf = "";
     // True line-head knowledge across chunk boundaries (#5900): buf[0] sits at
     // a line head only where the stream started or the last consumed byte was
@@ -945,6 +946,13 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
     // atLineStart).
     let atLineStart = true;
     let proseEmitted = false;
+    // The plugin's fast path forwards settled text without scanning it for
+    // artifacts again. Only the visible field position affects the next push.
+    const noteForwarded = (text: string) => {
+        if (!text.length) return;
+        if (!proseEmitted && /\S/.test(text)) proseEmitted = true;
+        atLineStart = text.endsWith("\n");
+    };
     let swallowing = false;
     let holdingLine = false;
     let droppedAny = false;
@@ -977,8 +985,7 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
                 return;
             }
             parts.push(text);
-            if (/[^\s]/.test(text)) proseEmitted = true;
-            atLineStart = text.endsWith("\n");
+            noteForwarded(text);
         };
         let openHeld = false;
         for (;;) {
@@ -1064,8 +1071,12 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
         return out;
     };
     return {
+        noteForwarded,
         push: process,
-        flush(): string {
+        flush(fieldEnded = true): string {
+            // A sibling tool or progress frame can drain tails mid-field. A
+            // confirmed header still claims this block/line on the next delta.
+            if (!fieldEnded && (swallowing || holdingLine)) return "";
             let out = "";
             if (swallowing) {
                 if (buf.length > 0) drop(buf);
@@ -1088,6 +1099,7 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
                 buf = "";
                 holdingLine = false;
             }
+            noteForwarded(out);
             outputChars += out.length;
             return out;
         },
@@ -1946,9 +1958,9 @@ export function createMarkerLineFilter(onDrop?: (snippet: string) => void): TagE
 export function composeStreamFilters(a: TagEchoFilter, b: TagEchoFilter): TagEchoFilter {
     return {
         push: (delta: string) => b.push(a.push(delta)),
-        flush: () => {
-            const tail = a.flush();
-            return tail === "" ? b.flush() : b.push(tail) + b.flush();
+        flush: (fieldEnded) => {
+            const tail = a.flush(fieldEnded);
+            return tail === "" ? b.flush(fieldEnded) : b.push(tail) + b.flush(fieldEnded);
         },
         dropped: () => a.dropped() || b.dropped(),
         pending: () => a.pending() || b.pending(),
