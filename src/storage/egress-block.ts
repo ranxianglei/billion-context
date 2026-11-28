@@ -628,7 +628,7 @@ export function egressBlockStateRead(db: SqliteDatabase, sessionId: string): Map
         // #7912: floor recovery first (bounded replay), full-history replay as the 3.4 backstop.
         try {
             const floor = egressLatestCheckpoint(db, sessionId);
-            if (floor) return egressBlockCheckpointRecover(db, sessionId, floor);
+            if (floor) return db.transaction(() => egressBlockCheckpointRecover(db, sessionId, floor));
         } catch (err2) {
             if (!(err2 instanceof EgressBlockCorruptError)) throw err2;
         }
@@ -636,12 +636,17 @@ export function egressBlockStateRead(db: SqliteDatabase, sessionId: string): Map
         const x = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_block_flow WHERE session_id = ?").get(sessionId) as { m: number }).m;
         const { blocks } = egressBlockReplay(db, sessionId, x);
         const nowMs = Date.now();
-        db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(sessionId);
-        let pos = 0;
-        for (const [blockId, snapshot] of blocks) {
-            const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? ORDER BY op_seq DESC LIMIT 1").get(sessionId, blockId) as { op_seq: number; flow_op_seq: number } | undefined;
-            db.prepare(INSERT_BLOCK_STATE).run(sessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), nowMs);
-        }
+        // Atomic rebuild: a crash mid-rebuild must not leave a partial/empty
+        // block state (the message-side egressCheckpointRecover is
+        // transactional for the same reason).
+        db.transaction(() => {
+            db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(sessionId);
+            let pos = 0;
+            for (const [blockId, snapshot] of blocks) {
+                const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? ORDER BY op_seq DESC LIMIT 1").get(sessionId, blockId) as { op_seq: number; flow_op_seq: number } | undefined;
+                db.prepare(INSERT_BLOCK_STATE).run(sessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), nowMs);
+            }
+        });
         loggerLog("warn", `egress block state for session ${sessionId} was damaged; rebuilt from full block flow history (#7912)`);
         return blocks;
     }

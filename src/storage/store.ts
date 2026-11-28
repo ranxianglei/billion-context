@@ -43,7 +43,7 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockReplay,
-    egressBlockView,
+    egressBlockStateRead,
     egressPointFork,
     egressRollback,
     serializeKstateResidual,
@@ -2931,8 +2931,12 @@ export class UnifiedStore {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
 
+    /** The block-state accessor (the serving fast path). Serves the
+     *  materialized view DIRECT; on a damaged copy it self-heals (checkpoint
+     *  floor recovery, else the full-history replay backstop) — the same
+     *  discipline as the message-side egressStateRead (#7912 scope ②). */
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
-        return egressBlockView(this.db, sessionId);
+        return egressBlockStateRead(this.db, sessionId);
     }
 
     /** Fork/rollback reconstruction of the block set at the block's OWN
