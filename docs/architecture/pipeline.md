@@ -7,7 +7,7 @@
 
 ## Responsibility
 
-Every model-traffic request that reaches the proxy passes through this module: inbound bytes are stripped and triaged, converted to the host-agnostic core form, sent through the kernel's fold decision, re-serialized to the client's wire, and streamed back with response-side rewrites. Admin traffic (`/__bili/*`, `/__acp/*`) is triaged out up front and goes to the [webui module](./webui.md).
+Every model-traffic request that reaches the proxy passes through this module: inbound bytes are stripped and triaged, converted to the host-agnostic core form, sent through the kernel's fold decision, re-serialized to the client's wire, and returned as a stream or JSON response after rewriting. Admin traffic (`/__bili/*`, `/__acp/*`) is triaged out up front and goes to the [webui module](./webui.md).
 
 ## Principles
 
@@ -24,6 +24,8 @@ Every model-traffic request that reaches the proxy passes through this module: i
 **Kernel.** The canonical cores plus the session's `CompressionState` go to acp-kernel; the decision and its artifacts come back — see the [kernel module](./kernel.md).
 
 **Unified loop (`src/loop`).** A protocol-neutral core with four wire adapters performs tool adjudication and the prose tag-echo filter (`tag-echo-filter.ts` — prose only, arguments untouched). This is where the two compression modes keep the same code path (KDD #7): plugin mode suppresses tool + nudge injection because the agent owns compression; proxy mode emits the `acp_summary` carrier, re-voiced as a user message so strict backends keep a stable prefix.
+
+**Google non-streaming tool calls.** For a single `generateContent` candidate containing only proxy-owned calls, `src/compress-loop-google.ts` executes the tools under the session lock. It releases the lock before sending the model’s signed parts and a user turn with matching `functionResponse` parts back to Google. Search can therefore lead to decompression and a final model answer in one client request. A mixed turn returns the client’s tools for execution. At the round limit, a tool receipt alone produces an error.
 
 **Egress.** `stream-*` rewrites the upstream SSE per wire (chunk framing, cache-control breakpoints #1637, `wire-body` trailing-user-turn append). On the request side, a user-registerable `egressTransforms[]` pipeline (`src/egress-transforms.ts`, #6003) runs ESM plugins over every outbound model-request body after session processing and before re-sign/v1Wrap — fail-open per plugin, hot-reloadable via `/__bili/config/reload`, an exact no-op when unconfigured. Protocol headers (pf-*/envelope) never leave the proxy — the upstream hop-header list strips them.
 
