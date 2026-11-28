@@ -1,6 +1,6 @@
 # billion-context
 
-<p align="center"><a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ja.md">日本語</a></p>
+<p align="center"><a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ja.md">日本語</a> | <a href="./README.ko.md">한국어</a></p>
 
 <p align="center"><strong>コンテキスト圧縮プラグイン</strong> — <em>billion-context is all you need.</em></p>
 
@@ -10,6 +10,7 @@
 <a href="https://www.npmjs.com/package/billion-context"><img src="https://img.shields.io/npm/v/billion-context.svg?style=flat-square" alt="npm"></a>
 <a href="https://github.com/ranxianglei/billion-context/blob/master/LICENSE"><img src="https://img.shields.io/npm/l/billion-context.svg?style=flat-square" alt="license"></a>
 <a href="https://github.com/ranxianglei/billion-context"><img src="https://img.shields.io/badge/GitHub-ranxianglei%2Fbillion--context-181717?style=flat-square&logo=github" alt="GitHub"></a>
+<a href="https://discord.gg/wSejsBdRf"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
@@ -44,7 +45,7 @@
 
 ---
 
-> **キャッシュの健全性をひと目で：** 健全なセッションでは、プレフィックスキャッシュのヒット率が **95〜97%** に保たれ、圧縮そのもののコストは 2% 以下です。それより低い状態が続く場合は、`/acp` か `/acp-cache` で原因を確認してください（[FAQ](#faq) を参照）。よくある原因は、多い順に、上流のキャッシュの TTL 切れ · モデルの切り替え · bili のバグ（報告してください） · その他／不明です。
+> **キャッシュの健全性をひと目で：** 健全なセッションでは、プレフィックスキャッシュのヒット率が **96〜99%** に保たれ、圧縮そのもののコストは 2% 以下です。それより低い状態が続く場合は、`/acp` か `/acp-cache` で原因を確認してください（[FAQ](#faq) を参照）。よくある原因は、多い順に、上流のキャッシュの TTL 切れ · モデルの切り替え · bili のバグ（報告してください） · その他／不明です。
 
 ## コミュニティ
 
@@ -341,7 +342,7 @@ bili --version
 圧縮の払い直し／上流の TTL またはクライアントの書き換え、に分解されます） · **FOLD ECONOMICS**（折りたたみごとの
 損得：節約したトークンの差し引き、元が取れたかの判定） · **LINE ITEMS**（異常のみ：
 ヒット率 85% 未満またはミス 5000 以上）。目安：**圧縮そのもののコストは 2% 以下**です —
-健全なセッションは **95〜97%** にとどまります。それより低いときは、原因の特定が
+健全なセッションは **96〜99%** にとどまります。それより低いときは、原因の特定が
 よくある容疑者のどれかを、次の順で教えてくれます：① 上流のキャッシュの TTL
 切れ（安定したプレフィックスのミスとして現れ、上位の急増の行がアイドルの
 時間を示します）、② モデルの切り替え、③ bili のバグ（ページを添えて報告してください）、
@@ -482,7 +483,11 @@ bili --host 0.0.0.0           # listen on all interfaces (see host note below)
 bili --debug                 # verbose logging (also: set "debug": true in config)
 bili --passthrough           # forward without compression (smoke-test mode)
 bili --config ~/my-bili.json # use a different config file
-bili update                  # check & install a newer version now (bypasses throttle)
+bili update [version] [--force]  # check & install a newer version now (bypasses throttle); with a version, installs exactly that published version; --force reinstalls even when already on it
+bili pin [duration]          # pin the current version (1h/12h/1d/7d/30d/forever): new versions are reported but not auto-installed (#6804)
+bili unpin                   # release the pin (same as: bili pin --clear)
+bili install <ref> [duration] [--force]  # git ref (ブランチ / タグ / PR 番号 / PR URL) からソースビルドしてインストール;自動ピン(既定 30d、#7806);--force で同一 ref の再ビルド
+bili install status          # インストール済みバージョンとその git ソースを表示
 bili doctor --fix            # converge drifted dsh profile ledgers (manifest spec / lockfile record / bundle copy) to the on-disk version (#3496)
 bili --no-auto-update        # disable self-update for this run
 bili --auto-restart-on-update   # self-restart when a new version is installed (default off)
@@ -515,7 +520,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 プロキシは、起動時と 3 分ごとに npm を確認します。新しいバージョンはその場でインストールされ、通知がログに出ます。**それを使うには `bili` を再起動してください**。ただし、任意の自己再起動（`--auto-restart-on-update` のフラグ、環境変数 `ACP_AUTO_RESTART_ON_UPDATE=1`、または設定の `"autoRestartOnUpdate": true` — デフォルトはオフ）を有効にした場合は別です：処理中のリクエストがゼロのときに、新しいインストールを確認し、接続の受け付けを止め、処理を終わらせ、同じポートで代わりのプロセスを起動し、それが接続を受け付けたら終了します（クライアントは自動で再接続し、セッションの状態はディスク上に残ります）。安全のための関門：処理を終わらせる間の処理中のリクエストがゼロであること、再実行の前のインストールの健全性の確認、そして揺れ動くバージョンがループして再起動し続けないための 10 分間のクールダウンの印です。何かが失敗すると、元のリスナーを再開し、普通の通知に戻ります。
 
-**段階的な展開（#3619）：** 見つかったバージョンが、自動アップデートですぐに適用されることはありません。各インスタンスは、遅延の範囲（組み込みのデフォルトは **15 分〜48 時間**）の中でランダムな時点を 1 つ引き、その時点が来たらアップグレードします。引いた時点は保存されるので、再起動しても引き直すことはありません。そのため、全体のアップグレードはリリースから数分で終わるのではなく、その範囲に分散し、悪いリリースを展開の途中で見つける時間が残ります（#3401/#3600/#3394）。範囲と緊急時の操作は、公開のポリシーファイル（このリポジトリの `auto-update-policy.json`。ETag のキャッシュを使って匿名で取得します）にあります：`hold` は全体の自動アップグレードを凍結し、`blocked` は一覧したバージョンを飛ばし、`pinned` はアップグレードの上限を決めます。設計上、失敗しても開いたままです — 届かないファイルや壊れたファイルはローカルのデフォルトにフォールバックするだけで、このファイルが操作できるのはタイミング／飛ばすもの／固定だけで、何がインストールされるかは決して操作できません。マシンごとの抜け道：手動の `bili update` は `hold`/段階的な展開を迂回します（`blocked`/`pinned` には引き続き従います）。`"staggerMinDelayMs": 0` ＋ `"staggerMaxDelayMs": 0`（または `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`）で、以前のすぐにアップグレードする動作に戻し、`ACP_AUTO_UPDATE=0` で自動アップデートを完全に無効にします。形式と意味の詳細：[docs/configuration.md → `update`](docs/configuration.md#update)。
+**段階的な展開（#3619）：** 見つかったバージョンが、自動アップデートですぐに適用されることはありません。各インスタンスは、遅延の範囲（組み込みのデフォルトは **15 分〜48 時間**）の中でランダムな時点を 1 つ引き、その時点が来たらアップグレードします。引いた時点は保存されるので、再起動しても引き直すことはありません。そのため、全体のアップグレードはリリースから数分で終わるのではなく、その範囲に分散し、悪いリリースを展開の途中で見つける時間が残ります（#3401/#3600/#3394）。範囲と緊急時の操作は、公開のポリシーファイル（このリポジトリの `auto-update-policy.json`。ETag のキャッシュを使って匿名で取得します）にあります：`hold` は全体の自動アップグレードを凍結し、`blocked` は一覧したバージョンを飛ばし、`pinned` はアップグレードの上限を決めます。設計上、失敗しても開いたままです — 届かないファイルや壊れたファイルはローカルのデフォルトにフォールバックするだけで、このファイルが操作できるのはタイミング／飛ばすもの／固定だけで、何がインストールされるかは決して操作できません。マシンごとの抜け道：手動の `bili update` は `hold`/段階的な展開を迂回します（`blocked`/`pinned` には引き続き従います）。`"staggerMinDelayMs": 0` ＋ `"staggerMaxDelayMs": 0`（または `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`）で、以前のすぐにアップグレードする動作に戻し、`ACP_AUTO_UPDATE=0` で自動アップデートを完全に無効にします。ローカルのバージョン固定（#6804）：`bili pin [duration]`（またはパネルの Updates タブ）でインストール済みのバージョンを固定します——チェックは tag チャネルの新しいバージョンを報告し続けますが、固定が期限切れになるまで、または解除されるまでは決して自動インストールされません。プレリリース/一時ビルド（CI の `pr.N` タグなど）からインストールしたバージョンも同様で報告のみに留まります——自動アップグレードは tag チャンネルに従い、チャンネル内でのみ一時ビルドを進めます。明示的なインストール（`bili update [version]`）とアドバイザリ修復は常に優先されます。形式と意味の詳細：[docs/configuration.md → `update`](docs/configuration.md#update)。
 
 動いているプロセスがディスク上のインストールより古い（「stale」）間は、Web UI にバナー（動いているバージョンとインストール済みのバージョン、自動再起動の状態）が表示され、スクリプト用に `GET /__bili/status` が `{version, diskVersion, stale, autoRestartOnUpdate, advisory, updatePolicy, inFlight}` を返します（`advisory` は有効な重大な欠陥の項目か `null` です。下記を参照。`updatePolicy` は #3619 の展開の状態 — ポリシーの出どころ、`hold`/`pinned`/`blocked`、そして期限付きの保留中の段階的なアップグレード — を報告します）。設定の `"autoUpdate": false` か `ACP_AUTO_UPDATE=0` で永続的に無効にできます。
 
@@ -710,7 +715,7 @@ bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]
                                  # print the sweep plan (sessions past retention, zero-ref content rows, ~pages reclaimable), then run the same gc() the HTTP endpoint calls; --dry-run stops after the plan
 ```
 
-`archive`/`restore`/`gc` には統一ストア（`BILI_STORAGE_UNIFIED=shadow|full` または設定ファイルの `storage.unified`）が必要です — 古い形式だけのインストールは、ヒントを示して拒否します。`--days` のデフォルトは `storage.archiveAfterDays`（365）です。スケジューラーはありません：これらは必要なときに実行します。すべてのコマンドが `--json` を受け付けます。
+`archive`/`restore`/`gc` には統一ストア（`BILI_STORAGE_UNIFIED=sqlite|shadow|full` または設定ファイルの `storage.unified` — 既定はすでに純 sqlite）が必要です — 古い形式だけのインストールは、ヒントを示して拒否します。`--days` のデフォルトは `storage.archiveAfterDays`（365）です。スケジューラーはありません：これらは必要なときに実行します。すべてのコマンドが `--json` を受け付けます。
 
 **大きなデータベースでは、完全なバキュームはオフラインの操作です（#4612）。** `--vacuum full`（デフォルト）は、排他的な書き込みのロックのもとで index.db 全体を書き直します — データベースのサイズに比例し、数 GB のデータベースでは数分から数十分かかり、途中の進捗はありません（SQLite の VACUUM はアトミックで、分割できません）。同じセッションのディレクトリからプロキシが動いている間にこれを実行すると、そのプロキシの書き込みが、ストレージの層が劣化するまで止められてしまうので、`storage gc --vacuum full` は**ほかの生きているプロセスがデータベースを持っているときは開始を拒否します**（`index.db.lock` の pid の規律、#4175）：CLI は行動につながるメッセージとともに終了コード 1 で終了し、パネルのエンドポイントは HTTP 409 を返します。先にほかのインスタンスを止めて（または終了を待って）から、やり直してください。オンラインで安全に縮めるには `--vacuum incremental` を使ってください。これは排他的なロックを取らずに、短いトランザクションで空いたページを回収します。参照のない行の削除の走査そのものは、どちらの場合もバッチごとに進捗を表示しながら行われます。
 

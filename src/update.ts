@@ -39,6 +39,7 @@ import { proxyDispatcher } from "./upstream-proxy.js";
 import type { FetchOptions } from "./fetch-util.js";
 import { updateRegistryBase as knobUpdateRegistryBase, updateCheckIntervalMs as knobUpdateCheckIntervalMs, updatePolicyUrl as knobUpdatePolicyUrl, updateStaggerMinDelayMs as knobUpdateStaggerMinDelayMs, updateStaggerMaxDelayMs as knobUpdateStaggerMaxDelayMs } from "./knobs.js";
 import { POLICY_URL_DEFAULT, ensureStaggerDraw, loadUpdatePolicy, resolveStaggerWindow, resolveUpgradeCandidate, setPlannedUpgrade, staggerKey } from "./update-policy.js";
+import { clearPin, formatPinUntil, resolvePinState } from "./update-pin.js";
 
 // BILI_UPDATE_REGISTRY overrides the registry base URL (full URL, e.g. a
 // loopback verdaccio in the hermetic e2e suite, #1153). Unset = production
@@ -92,6 +93,16 @@ export function ownerLaneIntervalMs(rand: () => number = Math.random): number {
 }
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z-.]+)?$/;
 
+/** #6804: true when the version carries a prerelease part — the
+ *  "0.1.46-pr.202.1" shape CI publishes for master temp builds / PR previews.
+ *  Defined through parseSemVer so the prerelease/build split matches
+ *  isVersionNewer exactly: a dash inside build metadata
+ *  ("0.1.46+build.5-pr.1") is still a release. */
+export function isPrereleaseVersion(v: string): boolean {
+    const parsed = parseSemVer(v);
+    return parsed !== undefined && parsed.pre.length > 0;
+}
+
 /** Age after which a lock is stealable even if kill(pid,0) says the holder is
  *  "alive": a real install never takes this long, and a crashed holder whose
  *  pid was reused by an unrelated process looks alive forever. Without this
@@ -115,6 +126,9 @@ let inFlight = false;
 let firstCheckDone = false;
 // #806: dedupe key for the stale-install reminder (version pair).
 let staleWarnKey: string | undefined;
+// #6804: the pin/temp-build hold log line is per-key-once (the check runs
+// every few minutes; the hold message is only news once per transition).
+let pinHoldWarnKey: string | undefined;
 
 export function _resetStaleWarnForTest(): void {
     staleWarnKey = undefined;
@@ -372,9 +386,10 @@ export interface LastInstallRecord {
     from?: string;
     version: string;
     /** How it got here: "auto-update" (background loop), "manual" (explicit
-     *  CLI), "manual-web" (the web panel's explicit install button, #4791), or
+     *  CLI), "manual-web" (the web panel's explicit install button, #4791),
+     *  "manual-cli" (explicit `bili update <version>`, #6804), or
      *  "advisory:<id>" — a critical-bug advisory's rollback form (#1588). */
-    source: "auto-update" | "manual" | "manual-web" | `advisory:${string}`;
+    source: "auto-update" | "manual" | "manual-web" | "manual-cli" | `advisory:${string}`;
     at: number;
 }
 
@@ -776,6 +791,23 @@ function isDshDesktopBiliCopy(installDir: string, real: string, env: NodeJS.Proc
     return dshDesktopCopyPathMatches(installDir, real, anchor, `/node_modules/${DSH_PACKAGE}`, process.platform === "win32");
 }
 
+/** #2082: true when `installDir` is the dsh DESKTOP profile copy that bili
+ *  owns in place (#1575). The self-update lanes use it to arm the boot smoke:
+ *  a proxy running FROM that copy takes the plain self-update path
+ *  (hostManagedInstall exempts the layout), yet it swaps the very copy a
+ *  running dsh respawns its plugin from — the same exposure
+ *  refreshDshDesktopCopy gates. */
+function isDshDesktopInstall(installDir: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+    if (!installDir) return false;
+    let real = installDir;
+    try {
+        real = realpathSync(installDir);
+    } catch {
+        // nonexistent or unreadable — evaluate the literal path
+    }
+    return isDshDesktopBiliCopy(installDir, real, env);
+}
+
 /** #1234/#2199: true when `installDir` is the OpenCode v2 plugin-manager CACHE
  *  copy of billion-context — under $XDG_CACHE_HOME/opencode (default
  *  ~/.cache/opencode) at .../node_modules/billion-context. A bare
@@ -945,7 +977,7 @@ async function verifyEntries(dir: string, label: string): Promise<string | null>
  *
  * Returns a release function if the lock was acquired, or null otherwise.
  */
-async function tryAcquireLock(): Promise<{ release: () => Promise<void> } | null> {
+export async function tryAcquireLock(): Promise<{ release: () => Promise<void> } | null> {
     const pid = process.pid;
     const now = Date.now();
 
@@ -1679,6 +1711,47 @@ export async function checkForUpdate(opts: UpdateOptions, force = false, checkOn
             return;
         }
 
+        // #6804: a local pin (`bili pin` / web panel) is CHECK-ONLY — keep
+        // discovering and reporting newer versions, never auto-install them.
+        // An explicit `bili update` (force) breaks through below and clears
+        // the pin on success. resolvePinState self-sweeps expired/stale
+        // records (deleting the file) so the next cycle starts clean.
+        if (!force) {
+            const pinState = await resolvePinState(currentVersion);
+            if (pinState.kind !== "none") {
+                if (pinState.kind === "active") {
+                    if (checkOnly) {
+                        loggerLog("info", `[update] manual web check: holding ${currentVersion} (pinned ${formatPinUntil(pinState.pin)}) — new version ${latest} reported, NOT installing`);
+                    } else {
+                        const key = `pin ${currentVersion}->${latest}`;
+                        if (pinHoldWarnKey !== key) {
+                            pinHoldWarnKey = key;
+                            loggerLog("info", `[update] holding ${currentVersion} (pinned ${formatPinUntil(pinState.pin)}) — new version ${latest} available, auto-upgrade paused until the pin lifts; \`bili unpin\` or an explicit \`bili update\` breaks through`);
+                        }
+                    }
+                    return { status: "update-available", latest, note: `holding ${currentVersion} — pinned ${formatPinUntil(pinState.pin)}; \`bili unpin\` or an explicit \`bili update\` to move` };
+                }
+                loggerLog("info", `[update] pin on ${pinState.pin.version} ${pinState.kind} — released; auto-upgrade resumes`);
+            }
+            // #6804: an installed prerelease/temp build is NEVER swept to a
+            // release by AUTO-upgrade — the user deliberately picked it, so
+            // check + report only. A prerelease channel target (updateTag=dev)
+            // still moves between temp builds; an explicit `bili update`
+            // (force) still breaks through.
+            if (isPrereleaseVersion(currentVersion) && !isPrereleaseVersion(latest)) {
+                if (checkOnly) {
+                    loggerLog("info", `[update] manual web check: ${currentVersion} is a temp build — release ${latest} reported, NOT auto-installing`);
+                } else {
+                    const key = `temp ${currentVersion}->${latest}`;
+                    if (pinHoldWarnKey !== key) {
+                        pinHoldWarnKey = key;
+                        loggerLog("info", `[update] ${currentVersion} is a temp build — release ${latest} available but NOT auto-installing (auto-upgrade follows the tag channel only); an explicit \`bili update\` breaks through`);
+                    }
+                }
+                return { status: "update-available", latest, note: `${currentVersion} is a temp build — release ${latest} available; auto-upgrade stays on the tag channel, run \`bili update\` to move` };
+            }
+        }
+
         // #3619: remote update policy + staggered rollout. The gate resolves
         // the final install candidate (pin ceiling / blocked stepping) and the
         // per-version upgrade moment; any gate failure degrades to the legacy
@@ -1740,10 +1813,20 @@ export async function checkForUpdate(opts: UpdateOptions, force = false, checkOn
             return;
         }
         try {
-            const result = await installViaTarball(target, tarballUrl, installDir, integrity, shasum, egressDispatcher(opts, tarballUrl));
+            // #2082: when this proxy runs FROM the dsh desktop copy, the
+            // self-update swaps the copy dsh respawns from — same boot smoke
+            // as the refreshDshDesktopCopy lane.
+            const result = await installViaTarball(target, tarballUrl, installDir, integrity, shasum, egressDispatcher(opts, tarballUrl), process.env, { bootSmoke: isDshDesktopInstall(installDir) });
             if (result.ok) {
                 await clearInstallBackoff(bkey);
                 await persistLastInstall(currentVersion, target, force ? "manual" : "auto-update");
+                // #6804: a successful install moves the version, so a local
+                // pin on the old one is stale by definition — release it here
+                // (it would just be re-swept on the next resolve). The
+                // advisory lane does the same in forceInstallVersion.
+                if (await clearPin()) {
+                    loggerLog("info", `[update] cleared local pin on ${currentVersion} (version changed to ${target})`);
+                }
                 loggerLog("info", `[update] installed ${currentVersion} \u2192 ${target}. Restart to finish.`);
                 // #966: dsh profile copies load their own plugin+proxy from the
                 // profile's node_modules — without this they would keep running
@@ -2047,22 +2130,13 @@ export async function installViaTarball(
         }
     }
 
-    // Back up the current install before overwriting. If anything fails after
-    // the copy (partial copy, version drift, corrupted entry), the backup is
-    // restored so the previously working version keeps running.
+    // #6309: the atomic swap renames the current install ASIDE into backupDir,
+    // and that rename requires backupDir to be absent (ENOTEMPTY otherwise) —
+    // so the file backup is created only on the fallback merge-copy path,
+    // into a fresh destination. A pre-existing non-empty backup both kills
+    // the atomic path and makes the re-copy over it trip libuv's self-copy
+    // guard on npm's relative node_modules/.bin symlinks (gate Lane X, 2026-11-14).
     const backupDir = path.join(workDir, "backup");
-    if (!pnpmOldLink) {
-        // The pnpm-link lane needs no file backup: the displaced artifact IS
-        // the link itself (kept at pnpmOldLink) and the store contents it
-        // points into were never touched.
-        try {
-            await cp(installDir, backupDir, { recursive: true, force: true });
-        } catch (e) {
-            // Fail closed: without a backup we refuse to overwrite the running
-            // install — the current version keeps working.
-            return { ok: false, error: `backup of current install failed (install left untouched): ${String(e)}` };
-        }
-    }
 
     const restoreFromBackup = async (): Promise<string | null> => {
         try {
@@ -2079,21 +2153,53 @@ export async function installViaTarball(
         }
     };
 
-    // Copy staging over install dir using Node's built-in fs.cp (Node 16.7+).
-    // Cross-platform — no dependency on the `cp` binary (absent on Windows).
-    // `recursive: true` + the trailing `/.` semantics: fs.cp copies the
-    // *contents* of stagingDir into installDir, merging without nesting.
-    let copyError: string | null = null;
+    // #6309: prefer an atomic directory swap. Copy staging next to the
+    // install dir on the same volume, then rename the current install aside
+    // and rename the prepared copy into place. The old copy is the rollback
+    // source and is only removed after verification. If rename is not
+    // possible (common on Windows while the running install holds handles),
+    // fall back to the previous merge-copy path.
+    const swapCandidate = `${installDir}.update-new-${Date.now()}`;
+    let copiedForSwap = false;
+    let renamedBackup = false;
     try {
-        await cp(stagingDir, installDir, { recursive: true, force: true });
-    } catch (e) {
-        copyError = `failed to copy to install dir: ${String(e)}`;
-    } finally {
+        await cp(stagingDir, swapCandidate, { recursive: true, force: true });
+        copiedForSwap = true;
+        await rename(installDir, backupDir);
+        renamedBackup = true;
+        try {
+            await rename(swapCandidate, installDir);
+        } catch (e) {
+            const swapError = String(e);
+            await rename(backupDir, installDir);
+            renamedBackup = false;
+            throw new Error(swapError);
+        }
         await rm(stagingDir, { recursive: true, force: true });
-    }
-    if (copyError !== null) {
-        const rb = await restoreFromBackup();
-        return { ok: false, error: rb ?? copyError };
+    } catch {
+        if (copiedForSwap) await rm(swapCandidate, { recursive: true, force: true });
+        if (!pnpmOldLink && !renamedBackup) {
+            // File backup for the merge-copy path, created into a FRESH
+            // destination — re-copying over the existing backup tree trips
+            // libuv's self-copy guard on npm's relative .bin symlinks.
+            try {
+                await cp(installDir, backupDir, { recursive: true, force: true });
+            } catch (e) {
+                return { ok: false, error: `backup of current install failed (install left untouched): ${String(e)}` };
+            }
+        }
+        let copyError: string | null = null;
+        try {
+            await cp(stagingDir, installDir, { recursive: true, force: true });
+        } catch (e) {
+            copyError = `failed to copy to install dir: ${String(e)}`;
+        } finally {
+            await rm(stagingDir, { recursive: true, force: true });
+        }
+        if (copyError !== null) {
+            const rb = await restoreFromBackup();
+            return { ok: false, error: rb ?? copyError };
+        }
     }
 
     // Final verification: version must match and every declared entry must
@@ -2131,7 +2237,7 @@ export async function installViaTarball(
 
     // Success: the backup is no longer needed, and neither is the displaced
     // pnpm link (the store copy underneath it was left byte-identical).
-    await rm(backupDir, { recursive: true, force: true });
+    if (!pnpmOldLink) await rm(backupDir, { recursive: true, force: true });
     if (pnpmOldLink) {
         try {
             await unlink(pnpmOldLink);
@@ -2229,6 +2335,11 @@ export async function forceInstallVersion(
     opts: UpdateOptions,
     advisoryId: string,
     installSource?: LastInstallRecord["source"],
+    flags?: { /** A human explicitly asked to (re)install the exact version they are on — a
+     *  repair path for a broken install at the current version (#7806 review). The
+     *  advisory lane must NOT pass this: there, target == current is a
+     *  misconfigured advisory and the no-op guard stands. */
+        allowSameVersion?: boolean },
 ): Promise<{ ok: boolean; error?: string }> {
     if (!installDir) {
         const error = "cannot locate the install directory";
@@ -2236,7 +2347,7 @@ export async function forceInstallVersion(
         return { ok: false, error };
     }
     const diskNow = await readDiskVersion(installDir);
-    if ((diskNow ?? opts.currentVersion) === targetVersion) {
+    if (!flags?.allowSameVersion && (diskNow ?? opts.currentVersion) === targetVersion) {
         // The advisory marks its own target as affected — a misconfiguration.
         // Fail loudly instead of spinning on a no-op install every cycle.
         const error = `advisory ${advisoryId} targets the current version ${targetVersion} (misconfigured advisory)`;
@@ -2268,10 +2379,18 @@ export async function forceInstallVersion(
         // install between the pre-lock read and lock acquisition.
         const diskUnderLock = await readDiskVersion(installDir);
         if (diskUnderLock === targetVersion) return { ok: true };
-        const result = await installViaTarball(targetVersion, doc.tarball, installDir, doc.integrity, doc.shasum, egressDispatcher(opts, doc.tarball));
+        // #2082: same boot smoke as the other lanes when the target is the dsh desktop copy.
+        const result = await installViaTarball(targetVersion, doc.tarball, installDir, doc.integrity, doc.shasum, egressDispatcher(opts, doc.tarball), process.env, { bootSmoke: isDshDesktopInstall(installDir) });
         if (result.ok) {
             const channel = installSource ?? `advisory:${advisoryId}`;
             await persistLastInstall(diskUnderLock ?? opts.currentVersion, targetVersion, channel);
+            // #6804: owner-directed repair (advisory) or an explicit install
+            // beats a local pin — the version changed, the pin is stale by
+            // definition. Release it instead of leaving a record that would
+            // be swept on the next resolve.
+            if (await clearPin()) {
+                loggerLog("info", `[update] cleared local pin on ${diskUnderLock ?? opts.currentVersion} (version changed to ${targetVersion} via ${channel})`);
+            }
             // Advisory callers keep their pre-existing log wording exactly (#4791 review); only explicit sources get the channel label.
             const logLabel = installSource ? channel : `advisory ${advisoryId}`;
             loggerLog("info", `[update] ${logLabel}: installed ${diskUnderLock ?? opts.currentVersion} → ${targetVersion}. Restart to finish.`);

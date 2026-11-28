@@ -73,6 +73,10 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // #7806: PinSource is the machine-level pin's git provenance shape;
+    // consumers read it off PinRecord.source structurally (update-actions.ts
+    // status payload, web badge) — no nominal import needed.
+    ["src/update-pin.ts", new Set(["PinSource"])],
     // #2170 lane-guard: ANY hunk in src/server/side-request.ts forces a paired
     // update of the pinned side-lane suites. These type demotions are
     // behavior-neutral, so we keep the exports rather than churn suites that
@@ -98,6 +102,11 @@ const WAIVERS = new Map([
     // structurally through dshCompactionGateTelemetry()'s return type; keep
     // the export so the channel payload stays named at its definition site.
     ["src/agent/dsh-compaction-disable.ts", new Set(["DshCompactionGateTelemetry"])],
+    // #6003 egress-transform plugin contract: the four match/ctx/result/module
+    // type shapes are referenced only inside src/egress-transforms.ts (callers
+    // consume them through applyEgressTransforms' parameter types); keep the
+    // exports so the user-plugin contract stays named at its definition site.
+    ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
 ]);
 
 const findings = [];
