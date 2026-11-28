@@ -149,11 +149,7 @@ function loadJimp(): Promise<JimpModule | null> {
     return jimpLoad;
 }
 
-// force (#3701 byte-shed ladder): adopts ANY strict byte reduction (not just <80%).
-// The 100 KiB trigger gate applies equally to both; a within-maxDim image is
-// re-encoded only if it exceeds the trigger. The byte-shed caller pre-filters
-// maxDim-fitting images before calling (egress-shed rung B).
-async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number, force = false): Promise<RescaledImage | null> {
+async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number): Promise<RescaledImage | null> {
     try {
         const mod = await loadJimp();
         if (mod === null) return null;
@@ -170,7 +166,7 @@ async function doRescale(mime: RescaledMime, b64: string, origBytes: number, max
         const out = mime === "image/jpeg"
             ? await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY })
             : await img.getBuffer(mime);
-        if (force ? out.length >= origBytes : out.length >= origBytes * KEEP_RATIO) return null;
+        if (out.length >= origBytes * KEEP_RATIO) return null;
         return {
             base64: out.toString("base64"),
             width: tw,
@@ -217,24 +213,6 @@ export function clearRescaleEncodeCache(maxBytesForTest = ENCODE_CACHE_MAX_BYTES
     encodeCache.clear();
     encodeCacheBytes = 0;
     encodeCacheByteLimit = maxBytesForTest;
-}
-
-/** #3701 byte-shed ladder step: forced re-encode at an explicit longest-edge dim.
- *  Unlike rescaleImage there is no trigger gate and no keep-ratio floor — any strict
- *  reduction is adopted; images already within maxDim are left alone. Returns the new
- *  base64 (same mime) or null when nothing was saved (unsupported format, jimp absent,
- *  or the re-encode did not shrink). Cached per hash+dim. */
-export async function shedDownscaleImage(mediaType: string, b64: string, maxDim: number): Promise<string | null> {
-    const mime = normalizeMime(mediaType);
-    if (!mime || typeof b64 !== "string" || b64.length === 0 || !Number.isFinite(maxDim) || maxDim <= 0) return null;
-    const dim = Math.floor(maxDim);
-    const hash = createHash("sha256").update(`${dim}:${b64}`, "utf8").digest("hex");
-    let pending = encodeCache.get(hash)?.pending;
-    if (!pending) {
-        pending = cacheEncode(hash, doRescale(mime, b64, b64Bytes(b64), dim, true));
-    }
-    const r = await pending;
-    return r === null ? null : r.base64;
 }
 
 function formatKb(bytes: number): number {
@@ -554,8 +532,8 @@ export async function applyImageRescalePass(messages: BiliMessage[], ctx: Rescal
 /** Resolve the mNNNNN ref of an image by matching its bytes against the
  *  session's incoming-image index (rebuilt from the raw inbound body every
  *  request). Ambiguous matches (same image under several refs) degrade to a
- *  size-only note rather than guess. Exported for the #3701 byte-shed
- *  placeholders, which quote the same refs. */
+ *  size-only note rather than guess. Exported for the image-rescale
+ *  receipt paths and their tests. */
 export async function refForItemBytes(session: Session, mediaType: string, b64: string): Promise<string | undefined> {
     const index = session.incomingImageIndex;
     if (!index) return undefined;
