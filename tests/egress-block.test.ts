@@ -6,7 +6,7 @@
  *   - replay determinism: same op sequence → same block set, always;
  *   - the three row types (I born, U state-change, D terminal with a full
  *     final snapshot) and their payload shapes;
- *   - point fork: 4-table copy preserves op_seq/log_seq, child inherits
+ *   - point fork: 4-table copy preserves op_seq/rid, child inherits
  *     parent number space;
  *   - kstate sidecar: bounded residual snapshot at row-write time;
  *   - reap semantics: terminal D row (snapshot reaped=true) + physical state

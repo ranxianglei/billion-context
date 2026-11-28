@@ -131,7 +131,7 @@ export type EgressBlockLedgerInput = {
  *  the same snapshots from its incoming rows). Coordinates resolve against
  *  the EGRESS flow view instead of unified rows (an egress-on session has
  *  none): a covered msgid still live in the view carries its canonical
- *  log_seq num; covered ids already D-retired by THIS turn (the fold shape)
+ *  rid (the one-shot message number); covered ids already D-retired by THIS turn (the fold shape)
  *  keep their msgid bounds with 0/0 seqs — the "unknown bounds" shape
  *  ingest uses for unresolvable coverage. The msgid bounds are the
  *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
@@ -679,7 +679,7 @@ export function egressRollback(db: SqliteDatabase, sessionId: string, ckptSeq: n
  *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
  *  column — block rows carry their own op_seq clock, so filtering them by
  *  their op_seq would align two unrelated clocks) to the child session_id,
- *  inside ONE transaction. op_seq/log_seq are preserved verbatim, so the
+ *  inside ONE transaction. op_seq/rid are preserved verbatim, so the
  *  child inherits the parent's number space (nothing re-issued across the
  *  fork). wm >= the parent's flow MAX is the whole-copy special case (the
  *  existing egressFork path). Pre-existing child rows are replaced (an

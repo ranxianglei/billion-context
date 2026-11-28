@@ -14,7 +14,7 @@
 //     retired marks, op order) in the same transaction as the session clone;
 //   - a mid-history fork self-heals: the child's first turn diffs its prefix
 //     against the copied parent view → one D-run covering the dropped tail,
-//     log_seq continues strictly above the parent's high water (never re-
+//     rid continues strictly above the parent's high water (never re-
 //     issued), and the probe passes without legacy downgrade;
 //   - the unified projection of the child is exactly the child's prefix
 //     (cloned rows beyond the branch point are retired by the completeLog
@@ -239,7 +239,7 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
     }
 });
 
-test("#7658 T2: mid-history fork — child's first turn converges one D-run, log_seq never re-issues", async () => {
+test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid never re-issues", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
     try {
