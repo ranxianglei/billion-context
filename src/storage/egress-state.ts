@@ -836,6 +836,21 @@ export function egressCheckpointTrigger(db: SqliteDatabase, sessionId: string, f
     egressWriteCheckpoint(db, sessionId, lastOpSeq, blockOpSeq.m ?? 0);
 }
 
+/** The fold trigger: when `checkpointOnFold` is on, snapshot both rings
+ *  after a fold (a block I op). The message-flow cursor is the current
+ *  egress_flow max (the block append does not touch the message flow); the
+ *  block cursor is the last block op_seq the caller just wrote. No-op when
+ *  the knob is off. Called from the block-append path AFTER the append
+ *  transaction commits (same derived-table discipline as the periodic
+ *  trigger — a missed snapshot is self-healed by the next trigger). */
+export function egressCheckpointFoldTrigger(db: SqliteDatabase, sessionId: string, lastBlockOpSeq: number): void {
+    if (!egressCheckpointOnFold()) return;
+    const opSeq = db
+        .prepare("SELECT MAX(op_seq) AS m FROM egress_flow WHERE session_id = ?")
+        .get(sessionId) as { m: number | null };
+    egressWriteCheckpoint(db, sessionId, opSeq.m ?? 0, lastBlockOpSeq);
+}
+
 /** The serving read (7773): the materialized state DIRECT (ORDER BY pos,
  * no replay) plus the cheap structural twin check, in one read
  * transaction. When the check fails — the COPY is damaged — it is rebuilt

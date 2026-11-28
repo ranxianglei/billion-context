@@ -65,7 +65,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, egressLatestCheckpoint, egressCheckpointAt, buildViewAtFloor, EGRESS_SYSTEM_MSGID, type EgressCheckpointFloor, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, egressLatestCheckpoint, egressCheckpointAt, buildViewAtFloor, egressCheckpointFoldTrigger, EGRESS_SYSTEM_MSGID, type EgressCheckpointFloor, type EgressViewRow } from "./egress-state.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix, egressUsageTruncateAfter } from "./egress-usage.js";
 import { log as loggerLog } from "../logger.js";
 import type { CompressionState } from "acp-kernel";
@@ -500,7 +500,15 @@ export function egressBlockAppend(
             throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
         }
     });
-    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    const opSeqs = Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    // Fold trigger: a block I op is a fold. When checkpointOnFold is on,
+    // snapshot both rings right after it — the knob is documented as doing
+    // exactly this, and the periodic everyOps trigger alone would leave a
+    // full replay window between folds.
+    if (ops.some((op) => op.type === "I")) {
+        egressCheckpointFoldTrigger(db, sessionId, opSeqs[opSeqs.length - 1]);
+    }
+    return opSeqs;
 }
 
 /** Direct read of the MATERIALIZED live view (the serving fast path — ORDER

@@ -359,6 +359,39 @@ test("block checkpoint: write ring + recovery", () => {
     }
 });
 
+test("fold trigger: checkpointOnFold writes a checkpoint on a block I op", () => {
+    const h2 = open();
+    try {
+        const sid = "s-ckpt-fold-trigger";
+        process.env.BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD = "1";
+        try {
+            // 2 message ops (below everyOps=5, no periodic checkpoint).
+            appendInserts(h2.db, sid, 2, 1, Date.now());
+            assert.equal(checkpointCount(h2.db, sid), 0, "no checkpoint before the fold");
+            // A fold: a block I op → the fold trigger writes a checkpoint.
+            egressBlockAppend(h2.db, sid, [{
+                type: "I" as const,
+                blockId: "b1",
+                snapshot: { tier: 1, startMsgid: h("m1"), startSeq: 1, endMsgid: h("m1"), endSeq: 1, supersedesBlockId: null, active: true, reaped: false, one: null, full: "" },
+            }], null, Date.now());
+            assert.equal(checkpointCount(h2.db, sid), 1, "fold trigger wrote a checkpoint");
+            const blkCkpt = h2.db.prepare("SELECT COUNT(*) AS c FROM egress_block_checkpoint WHERE session_id = ?").get(sid) as { c: number };
+            assert.equal(Number(blkCkpt.c), 1, "block ring holds the folded block");
+            // A non-fold (block U op) does NOT trigger another checkpoint.
+            egressBlockAppend(h2.db, sid, [{
+                type: "U" as const,
+                blockId: "b1",
+                snapshot: { tier: 1, startMsgid: h("m1"), startSeq: 1, endMsgid: h("m2"), endSeq: 2, supersedesBlockId: null, active: true, reaped: false, one: null, full: "" },
+            }], null, Date.now());
+            assert.equal(checkpointCount(h2.db, sid), 1, "a block U op (no fold) does not trigger a checkpoint");
+        } finally {
+            delete process.env.BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD;
+        }
+    } finally {
+        close(h2);
+    }
+});
+
 test("egressCheckpointRecover: bounded replay with validation", () => {
     const h2 = open();
     try {
