@@ -89,10 +89,10 @@ test("parseDshPatchEntries: a column-0 `name:` belongs to no entry; first name l
     assert.deepEqual(parseDshPatchEntries(text), [{ id: "a", disabled: false, name: "real" }]);
 });
 
-test("parseDshPatchEntries: a name after a nested list item does not leak into the closed entry", () => {
-    const text = ["- id: a", "  config:", "    list:", "      - item", "  name: too-late", "- id: b"].join("\n");
+test("parseDshPatchEntries: the entry resumes at its sibling name after a nested config list", () => {
+    const text = ["- id: a", "  config:", "    list:", "      - item", "  name: package-a", "- id: b"].join("\n");
     assert.deepEqual(parseDshPatchEntries(text), [
-        { id: "a", disabled: false },
+        { id: "a", disabled: false, name: "package-a" },
         { id: "b", disabled: false },
     ]);
 });
