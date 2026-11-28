@@ -181,3 +181,21 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）；点位 W 的 fork 拷 `at <= W` 前缀（W = 父 flow 在 `op_seq <= W` 处 `MAX(created_at)` 推出）。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
 
 **测试。** `tests/egress-usage.test.ts` — A：存储（DDL/表集、append 序号、fork 整拷/前缀/幂等、删除）；B：发射（精确样本 S、仅 rs=1 的 M 先于 S、零 total 隔离样本 S、有界 stats JSON）；C：重放（字节相等 ledger、M 重武装、坏流降级）；D：载入门（egressAuthority 门、非 egress 跳过、坏流 warn 降级）。
+
+## 13. Checkpoint 环——有界重放、快速恢复、回滚（owner 裁定 2026-11-29，#7912）
+
+**问题。** egress 账本（`egress_flow`/`egress_block_flow`）是 append-only 日志，恢复靠全量重放（`egressRebuildState`/`egressBlockReplay`）——会话越长恢复越慢（10 万行 ~2s）。跨版本升级后，旧前缀行可能在新版本校验下失败（跨版本坏账），全量重放会炸在旧前缀上，会话无法恢复。
+
+**设计。** 两张新表：`egress_checkpoint`（消息环，PK(session_id, ckpt_seq, pos)）+ `egress_block_checkpoint`（块环，同形，block_id TEXT）。只存 id 清单（rid/block_id + 边界游标 op_seq/block_op_seq），不存字节/JSON。消息字节从 flow I 行按 rid 表查找；块 payload 从 `egress_block_flow` 最后一条 I/U 行按 block_id 表查找。
+
+**写环。** 每 `checkpointEveryOps`（默认 100）次 egress op 写一次 checkpoint；环保留最近 `checkpointKeep`（默认 10）个，写新 checkpoint 时自动淘汰最旧（双环、同事务）。`checkpointOnFold`（默认 false）在 fold 事件时触发额外 checkpoint。三个旋钮均 env > config > default（`BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS`/`_KEEP`/`_ON_FOLD` + `storage.egress.{checkpointEveryOps,checkpointKeep,checkpointOnFold}`）。
+
+**恢复。** 最新存活 checkpoint（max ckpt_seq）= 地板 = 初始 live-set。`buildViewAtFloor` 按 rid 表查找重建地板视图；`egressCheckpointRecover` 只重放边界之后的 flow 行（≤ everyOps）过当前版本全量校验。地板之前的前缀**永不重放/永不被判**——跨版本坏账结构性不可能。无存活 checkpoint → 全量重放自愈（3.4 逃生口，一次性响亮告警，**永不回落 legacy**）。
+
+**回滚。** `POST /__bili/admin/egress/rollback` body `{sessionId, ckptSeq}`，单事务：校验 ckptSeq 存在 → 物化 `egress_state` + `egress_block_state` 从两个 checkpoint → 截断消息 flow 到边界 op_seq + 块 flow 到边界 block_op_seq → usage 流同步截断。窗口 = keep × everyOps（默认 ≈ 1000 ops）。
+
+**fork。** 两条 fork 路径（whole-copy `egressFork` + point-fork `egressPointFork`）都拷贝 checkpoint 表（`INSERT...SELECT`；point-fork 只拷 op_seq ≤ wm 的 checkpoint）。
+
+**五纪律。** (0) 无回落铁律：egress 平面永不回落 legacy 架构。(1) 行字母表锁定 {I,D,U}。(2) 重放输入 = 最新 checkpoint 地板 + 后缀 ONLY（全量重放 = 3.4 逃生口）。(3) 不造人工大账本行（~2K 开发纪律）。(4) 全部 egress_* 表只在 egressPlane on 时创建（gate off 不建、空表可 drop、非空冻结告警）。
+
+**测试。** `tests/egress-checkpoint.test.ts` —— 写环（每 N ops、keep K、自动淘汰）、恢复（地板 + 有界重放、前缀永不判）、无 checkpoint 逃生口（全量重放）、回滚（物化 + 截断）、fork（whole-copy + point-fork checkpoint 拷贝）、跨版本 fixture（旧前缀 + 地板 + 新后缀、前缀不判）、块 checkpoint（写环 + 恢复）、有界重放校验、buildViewAtFloor（id 清单 + flow 字节查找）。

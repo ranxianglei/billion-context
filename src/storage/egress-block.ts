@@ -65,8 +65,9 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
-import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
+import { egressMaterializeState, egressStateAt, egressLatestCheckpoint, egressCheckpointAt, buildViewAtFloor, egressCheckpointFoldTrigger, EGRESS_SYSTEM_MSGID, type EgressCheckpointFloor, type EgressViewRow } from "./egress-state.js";
+import { egressUsageForkCopy, egressUsageForkCopyPrefix, egressUsageTruncateAfter } from "./egress-usage.js";
+import { log as loggerLog } from "../logger.js";
 import type { CompressionState } from "acp-kernel";
 
 /**
@@ -499,7 +500,15 @@ export function egressBlockAppend(
             throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
         }
     });
-    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    const opSeqs = Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    // Fold trigger: a block I op is a fold. When checkpointOnFold is on,
+    // snapshot both rings right after it — the knob is documented as doing
+    // exactly this, and the periodic everyOps trigger alone would leave a
+    // full replay window between folds.
+    if (ops.some((op) => op.type === "I")) {
+        egressCheckpointFoldTrigger(db, sessionId, opSeqs[opSeqs.length - 1]);
+    }
+    return opSeqs;
 }
 
 /** Direct read of the MATERIALIZED live view (the serving fast path — ORDER
@@ -582,6 +591,108 @@ export function egressBlockReplay(
     return { blocks, kstate };
 }
 
+/** #7912: reconstruct the block state from a checkpoint floor. For each
+ *  block_id in the floor, fetch the last I/U row from egress_block_flow
+ *  (op_seq <= floor.blockOpSeq), parse the snapshot, and materialize the block
+ *  state (DELETE existing + INSERT new rows). Runs inside the caller's write
+ *  transaction. Throws EgressBlockCorruptError if a block_id has no I/U row at
+ *  or before the boundary (the floor is unusable — the caller falls back to
+ *  full-history replay). */
+export function egressBlockCheckpointRecover(db: SqliteDatabase, sessionId: string, floor: EgressCheckpointFloor): Map<string, EgressBlockSnapshot> {
+    const blocks = new Map<string, EgressBlockSnapshot>();
+    const nowMs = Date.now();
+    db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(sessionId);
+    let pos = 0;
+    for (const blockId of floor.blockIds) {
+        const row = db
+            .prepare("SELECT op_seq, flow_op_seq, payload FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND row_type IN ('I','U') AND op_seq <= ? ORDER BY op_seq DESC LIMIT 1")
+            .get(sessionId, blockId, floor.blockOpSeq) as { op_seq: number; flow_op_seq: number; payload: string } | undefined;
+        if (!row) throw new EgressBlockCorruptError(sessionId, `checkpoint floor: block ${blockId} has no I/U row at or before block_op_seq ${floor.blockOpSeq}`);
+        const snapshot = parseSnapshot(sessionId, row.op_seq, row.payload);
+        blocks.set(blockId, snapshot);
+        db.prepare(INSERT_BLOCK_STATE).run(sessionId, blockId, pos++, row.op_seq, row.flow_op_seq, JSON.stringify(snapshot), nowMs);
+    }
+    return blocks;
+}
+
+/** #7912: read the block state with floor recovery + full-history replay
+ *  fallback. Mirrors egressStateRead (the message-side twin): try the direct
+ *  read first; on EgressBlockCorruptError, try the floor recovery (bounded
+ *  replay); if the floor is unusable, fall back to full-history replay (the
+ *  3.4 backstop). Throws non-corruption errors. */
+export function egressBlockStateRead(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
+    try {
+        return db.readTransaction(() => egressBlockView(db, sessionId));
+    } catch (err) {
+        if (!(err instanceof EgressBlockCorruptError)) throw err;
+        // #7912: floor recovery first (bounded replay), full-history replay as the 3.4 backstop.
+        try {
+            const floor = egressLatestCheckpoint(db, sessionId);
+            if (floor) return db.transaction(() => egressBlockCheckpointRecover(db, sessionId, floor));
+        } catch (err2) {
+            if (!(err2 instanceof EgressBlockCorruptError)) throw err2;
+        }
+        // 3.4 backstop: full-history replay (loud one-time warning).
+        const x = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_block_flow WHERE session_id = ?").get(sessionId) as { m: number }).m;
+        const { blocks } = egressBlockReplay(db, sessionId, x);
+        const nowMs = Date.now();
+        // Atomic rebuild: a crash mid-rebuild must not leave a partial/empty
+        // block state (the message-side egressCheckpointRecover is
+        // transactional for the same reason).
+        db.transaction(() => {
+            db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(sessionId);
+            let pos = 0;
+            for (const [blockId, snapshot] of blocks) {
+                const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? ORDER BY op_seq DESC LIMIT 1").get(sessionId, blockId) as { op_seq: number; flow_op_seq: number } | undefined;
+                db.prepare(INSERT_BLOCK_STATE).run(sessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), nowMs);
+            }
+        });
+        loggerLog("warn", `egress block state for session ${sessionId} was damaged; rebuilt from full block flow history (#7912)`);
+        return blocks;
+    }
+}
+
+/** #7912: rollback to a checkpoint floor. In a single transaction:
+ *  1. Validate the ckptSeq exists in egress_checkpoint (or egress_block_checkpoint).
+ *  2. Read the checkpoint rows (egress_checkpoint + egress_block_checkpoint).
+ *  3. Materialize the egress_state from the egress_checkpoint rows (buildViewAtFloor + egressMaterializeState).
+ *  4. Materialize the egress_block_state from the egress_block_checkpoint rows (egressBlockCheckpointRecover).
+ *  5. Truncate the message flow to op_seq <= boundary.opSeq.
+ *  6. Truncate the block flow to op_seq <= boundary.blockOpSeq.
+ *  7. Truncate the usage stream to at <= the max created_at in the message flow at op_seq <= boundary.opSeq.
+ *  Returns the boundary (opSeq, blockOpSeq). Throws when the ckptSeq does not exist. */
+export function egressRollback(db: SqliteDatabase, sessionId: string, ckptSeq: number): { opSeq: number; blockOpSeq: number } {
+    return db.transaction(() => {
+        // 1. Read the checkpoint rows (validates the ckptSeq exists).
+        const floor = egressCheckpointAt(db, sessionId, ckptSeq);
+        if (!floor) throw new Error(`egress rollback: ckpt_seq ${ckptSeq} not found for session ${sessionId}`);
+        const { opSeq, blockOpSeq } = floor;
+        // 2. Materialize the egress_state from the checkpoint (the floor's
+        //    live-set, bytes looked up from the flow by rid).
+        const view = buildViewAtFloor(db, sessionId, floor);
+        egressMaterializeState(db, sessionId, view, Date.now());
+        // 3. Materialize the egress_block_state from the block checkpoint.
+        egressBlockCheckpointRecover(db, sessionId, floor);
+        // 4. Truncate the message flow to the boundary.
+        db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sessionId, opSeq);
+        // 5. Truncate the block flow to the boundary.
+        db.prepare("DELETE FROM egress_block_flow WHERE session_id = ? AND op_seq > ?").run(sessionId, blockOpSeq);
+        // 6. Invalidate checkpoints NEWER than the target: they describe
+        //    states AFTER the boundary (now-vacated flow rows). Left in
+        //    place, a later state loss would recover from the newest
+        //    surviving checkpoint and silently undo the rollback.
+        db.prepare("DELETE FROM egress_checkpoint WHERE session_id = ? AND ckpt_seq > ?").run(sessionId, ckptSeq);
+        db.prepare("DELETE FROM egress_block_checkpoint WHERE session_id = ? AND ckpt_seq > ?").run(sessionId, ckptSeq);
+        // 7. Truncate the usage stream in sync (at <= the max created_at in
+        //    the message flow at op_seq <= boundary.opSeq).
+        const usageWm = (
+            db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM egress_flow WHERE session_id = ? AND op_seq <= ?").get(sessionId, opSeq) as { m: number }
+        ).m;
+        egressUsageTruncateAfter(db, sessionId, usageWm);
+        return { opSeq, blockOpSeq };
+    });
+}
+
 /** Point fork (#7577 D5, dual-clock ruling): wm is a FLOW watermark
  *  (egress_flow's op_seq space). Copy the parent's egress op logs with
  *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
@@ -618,6 +729,11 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
+        // #7912: the checkpoint rings ride with the fork (the child inherits
+        // the parent's floors — same treatment as the other egress tables).
+        // Idempotent re-fork: replace.
+        db.prepare("DELETE FROM egress_checkpoint WHERE session_id = ?").run(toSessionId);
+        db.prepare("DELETE FROM egress_block_checkpoint WHERE session_id = ?").run(toSessionId);
         // Usage stream (8th egress table): the child inherits the parent's
         // analytics prefix — fork-to-now copies the WHOLE stream (owner
         // ruling: one usage stream per session), a true point fork copies
@@ -649,6 +765,16 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at)
                  SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, created_at FROM egress_block_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
+            // #7912: the checkpoint rings ride with the whole copy (the child
+            // inherits the parent's floors).
+            db.prepare(
+                `INSERT INTO egress_checkpoint (session_id, ckpt_seq, pos, rid, op_seq, block_op_seq)
+                 SELECT ?, ckpt_seq, pos, rid, op_seq, block_op_seq FROM egress_checkpoint WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
+            db.prepare(
+                `INSERT INTO egress_block_checkpoint (session_id, ckpt_seq, pos, block_id, op_seq, block_op_seq)
+                 SELECT ?, ckpt_seq, pos, block_id, op_seq, block_op_seq FROM egress_block_checkpoint WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
             return Number(n.c);
         }
         // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
@@ -675,6 +801,18 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
             const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND flow_op_seq <= ? ORDER BY op_seq DESC LIMIT 1").get(toSessionId, blockId, wm) as { op_seq: number; flow_op_seq: number } | undefined;
             db.prepare(INSERT_BLOCK_STATE).run(toSessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), nowMs);
         }
+        // #7912: the checkpoint rings ride with the point fork — the child
+        // inherits the parent's floors within the watermark (op_seq <= wm; the
+        // block_op_seq is the block-flow boundary at the checkpoint's write
+        // time, which is within the child's block flow by construction).
+        db.prepare(
+            `INSERT INTO egress_checkpoint (session_id, ckpt_seq, pos, rid, op_seq, block_op_seq)
+             SELECT ?, ckpt_seq, pos, rid, op_seq, block_op_seq FROM egress_checkpoint WHERE session_id = ? AND op_seq <= ?`,
+        ).run(toSessionId, fromSessionId, wm);
+        db.prepare(
+            `INSERT INTO egress_block_checkpoint (session_id, ckpt_seq, pos, block_id, op_seq, block_op_seq)
+             SELECT ?, ckpt_seq, pos, block_id, op_seq, block_op_seq FROM egress_block_checkpoint WHERE session_id = ? AND op_seq <= ?`,
+        ).run(toSessionId, fromSessionId, wm);
         return Number(n.c);
     });
 }

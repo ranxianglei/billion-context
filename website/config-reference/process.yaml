@@ -546,3 +546,27 @@ entries:
     desc_en: "GC age sweep window in days (#3463, #3901): sessions idle longer than this are archived - one JSON line appended to a single archive log (archive/archive.jsonl under the sessions directory — no per-session file spray), a tombstone row keeps the label and identity, content/media refs are released, and restore is one POST away. 0 disables the age sweep; POST /__bili/storage/gc always runs and takes ?vacuum=full to shrink an existing index.db (auto_vacuum=INCREMENTAL is always on for new writes). The same operations have a CLI layer (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run], plus bili sessions ls/rm/archive/restore <id> (README 'Storage maintenance CLI' section). Env wins over the file tier."
     desc_zh: "GC 年龄清扫窗口（天，#3463/#3901）：闲置超过该时长的会话被归档 —— 以单行 JSON 追加到单一归档日志（会话目录下的 archive/archive.jsonl——不撒每会话小文件），墓碑行保留标签与身份，释放内容/媒体引用，一条 POST 即可恢复。0 关闭年龄清扫；POST /__bili/storage/gc 始终可用并支持 ?vacuum=full 收缩存量 index.db（新写入始终 auto_vacuum=INCREMENTAL）。同一套操作另有 CLI 层（#3928）：bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]，以及 bili sessions ls/rm/archive/restore <id>（README「存储维护 CLI」一节）。环境变量优先于配置文件层。"
     desc_ja: "日単位の GC 年齢スイープウィンドウ (#3463, #3901): これより長くアイドル状態のセッションはアーカイブされる - 単一のアーカイブログ (セッションディレクトリ配下の archive/archive.jsonl — セッションごとのファイルスプレーなし) に 1 行の JSON が追記され、トombストーン行がラベルとアイデンティティを保持し、コンテンツ/メディア参照が解放され、リストアは 1 つの POST のみで可能。0 は年齢スイープを無効にする; POST /__bili/storage/gc は常に実行され、既存の index.db を縮小するには ?vacuum=full を取る (新規書き込みには常に auto_vacuum=INCREMENTAL が有効)。同じ操作に CLI レイヤーがある (#3928): bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]、および bili sessions ls/rm/archive/restore <id> (README の 'Storage maintenance CLI' セクション)。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointEveryOps
+    type: integer
+    default: "100"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS
+    group: process
+    desc_en: "Egress checkpoint ring write interval (#7912): a checkpoint (dual ring — message live-set + block live-set, ids only) is written every N egress ops. The ring keeps the last K checkpoints (storage.egress.checkpointKeep) and auto-evicts the oldest on write. Recovery uses the latest surviving checkpoint as the floor and replays ONLY the flow rows after the boundary (≤N ops) — the prefix before the floor is never replayed or judged. 1 = a checkpoint after every op (maximum safety, maximum write overhead); larger values reduce write overhead but increase the replay window. Env wins over the file tier."
+    desc_zh: "egress checkpoint 环写间隔（#7912）：每 N 次 egress op 写一次 checkpoint（双环——消息 live-set + 块 live-set，只存 id）。环保留最近 K 个 checkpoint（storage.egress.checkpointKeep），写新 checkpoint 时自动淘汰最旧。恢复用最新存活 checkpoint 作地板，只重放边界之后的 flow 行（≤N ops）——地板之前的前缀永不重放/永不被判。1 = 每次 op 后都写（最大安全、最大写开销）；值越大写开销越小但重放窗口越大。环境变量优先于配置文件层。"
+    desc_ja: "egress チェックポイントリングの書き込み間隔 (#7912): N 個の egress オプごとにチェックポイント (デュアルリング — メッセージライブセット + ブロックライブセット、ID のみ) を書き込む。リングは最後の K 個のチェックポイントを保持し (storage.egress.checkpointKeep)、書き込み時に最古を自動破棄する。リカバリは最新の生存チェックポイントをフロアとして使用し、境界以降のフロー行のみをリプレイする (≤N オプ) — フロアより前のプレフィックスは決してリプレイされず判定されない。1 = 各オプ後にチェックポイント (最大安全、最大書き込みオーバーヘッド); 大きな値は書き込みオーバーヘッドを減らすが高リプレイウィンドウになる。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointKeep
+    type: integer
+    default: "10"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_KEEP
+    group: process
+    desc_en: "Egress checkpoint ring retention (#7912): the number of checkpoints to keep per session. When a new checkpoint is written, the oldest checkpoints beyond this count are evicted (both rings, same transaction). The rollback window is keep × everyOps ops (default 10 × 100 = 1000 ops). Larger values widen the rollback window but increase storage (keep × everyOps × avg rows per ring, KB per session). Env wins over the file tier."
+    desc_zh: "egress checkpoint 环保留数（#7912）：每会话保留的 checkpoint 数量。写新 checkpoint 时，超出该数量的最旧 checkpoint 被淘汰（双环、同事务）。回滚窗口 = keep × everyOps ops（默认 10 × 100 = 1000 ops）。值越大回滚窗口越宽但存储越大（keep × everyOps × 平均每环行数，KB/会话）。环境变量优先于配置文件层。"
+    desc_ja: "egress チェックポイントリングの保持数 (#7912): セッションごとに保持するチェックポイントの数。新しいチェックポイントを書き込むとき、この数を越える最古のチェックポイントが破棄される (デュアルリング、同一トランザクション)。ロールバックウィンドウ = keep × everyOps オプ (デフォルト 10 × 100 = 1000 オプ)。大きな値はロールバックウィンドウを広げるがストレージが増える (keep × everyOps × リングあたり平均行数、KB/セッション)。環境変数がファイル階層より優先される。"
+  - key: storage.egress.checkpointOnFold
+    type: boolean
+    default: "false"
+    env: BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD
+    group: process
+    desc_en: "Egress checkpoint on fold (#7912): when true, a fold event triggers an additional checkpoint (beyond the periodic everyOps trigger). Default false — the periodic trigger is sufficient for most workloads; enable for workloads with frequent folds where the replay window between folds matters. Env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 enables; the file tier uses the boolean value. Env wins over the file tier."
+    desc_zh: "egress fold 时写 checkpoint（#7912）：true 时，fold 事件触发额外 checkpoint（在周期性 everyOps 触发之外）。默认 false——周期性触发对大多数工作负载足够；频繁 fold 且 fold 间重放窗口重要的工作负载可开启。env BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 开启；文件层用布尔值。环境变量优先于配置文件层。"
+    desc_ja: "egress フォールド時チェックポイント (#7912): true のとき、フォールドイベントが追加のチェックポイントを引き起こす (周期的 everyOps トリガーに加えて)。デフォルト false — 周期的トリガーはほとんどのワークロードに十分; フォールドが頻繁でフォールド間のリプレイウィンドウが重要なワークロードでは有効化。環境変数 BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD=1 で有効化; ファイル階層はブール値を使用。環境変数がファイル階層より優先される。"

@@ -2377,6 +2377,31 @@ type FileConfig = {
          *  sweep (archive + tombstone + CAS release). 0 disables; env
          *  BILI_STORAGE_ARCHIVE_AFTER_DAYS wins. Default 365. */
         archiveAfterDays?: number;
+        /** Egress checkpoint ring (#7912, owner design 2026-11-29): the
+         *  bounded-replay recovery + rollback substrate. The egress plane
+         *  NEVER falls back to the legacy architecture — a lost/corrupt
+         *  state recovers from the newest surviving checkpoint floor (the
+         *  live-set id list) plus a bounded replay of the flow rows after
+         *  it; the prefix before the floor is never re-judged. All three
+         *  knobs are env > file > default (src/knobs.ts); they bound the
+         *  checkpoint storage (keep x everyOps x avg rows/ring, KB/session)
+         *  and the write cost (one small tx per everyOps appends). */
+        egress?: {
+            /** Write-ring period: a checkpoint every N flow ops (I/D/U rows).
+             *  env BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS wins. Default
+             *  100. Bounds the recovery replay window to <= N rows. */
+            checkpointEveryOps?: number;
+            /** Ring depth: the newest K checkpoints are kept; the oldest is
+             *  evicted on every write. env
+             *  BILI_STORAGE_EGRESS_CHECKPOINT_KEEP wins. Default 10. The
+             *  rollback window = keep x everyOps ops (default ~1000). */
+            checkpointKeep?: number;
+            /** Second trigger: take a checkpoint at every fold (block I) in
+             *  addition to the periodic every-N-ops trigger. env
+             *  BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD ("1") wins. Default
+             *  false. */
+            checkpointOnFold?: boolean;
+        };
     };
     /** Network & timing knobs (#2030) — every field was an env-only variable
      *  before (BILI_*_MS / BILI_REPLAY_* family); env still wins when set.

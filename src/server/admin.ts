@@ -803,6 +803,41 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
+    // #7912: egress checkpoint rollback — roll the session's egress plane back
+    // to a surviving checkpoint floor (materialize both state replicas from
+    // the checkpoint rings + truncate both flows + the usage stream to the
+    // boundary, in ONE transaction). Loopback-gated like every /__bili/ route;
+    // 501 in legacy mode.
+    if (req.method === "POST" && req.url === "/__bili/admin/egress/rollback") {
+        try {
+            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { sessionId?: unknown; ckptSeq?: unknown };
+            if (typeof parsed.sessionId !== "string" || parsed.sessionId.length === 0) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number }" }));
+                return;
+            }
+            if (typeof parsed.ckptSeq !== "number" || !Number.isInteger(parsed.ckptSeq) || parsed.ckptSeq < 1) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "expected { sessionId: string, ckptSeq: number } — ckptSeq must be a positive integer" }));
+                return;
+            }
+            const store = getStore()?.egressOpLogStore() ?? null;
+            if (!store) {
+                res.writeHead(501, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full (or storage.unified in the config file)" }));
+                return;
+            }
+            const { opSeq, blockOpSeq } = store.egressRollback(parsed.sessionId, parsed.ckptSeq);
+            log("info", `[admin] POST /__bili/admin/egress/rollback session=${parsed.sessionId.slice(0, 12)}… ckptSeq=${parsed.ckptSeq} opSeq=${opSeq} blockOpSeq=${blockOpSeq}`);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, opSeq, blockOpSeq }));
+            return;
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
     // #2671 Phase 2: replica/checkpoint management over the unified store.
     // Loopback-gated like every /__bili/ route; 501 in legacy mode so the
     // operator knows the knob, not the URL, is what is missing.

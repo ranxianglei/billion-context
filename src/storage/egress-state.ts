@@ -113,6 +113,7 @@
 import type { SqliteDatabase } from "./driver.js";
 import { log as loggerLog } from "../logger.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
+import { egressCheckpointEveryOps, egressCheckpointKeep, egressCheckpointOnFold } from "../knobs.js";
 
 export class EgressStateCorruptError extends Error {
     constructor(readonly sessionId: string, readonly reason: string) {
@@ -247,7 +248,7 @@ function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
     return { opSeq: head + 1 };
 }
 
-interface InsertOp {
+export interface InsertOp {
     type: "I";
     msgid: string;
     /** The row's self-issued id — allocated by diffEgressView (dense, above
@@ -602,6 +603,254 @@ export function egressRebuildState(db: SqliteDatabase, sessionId: string): Egres
     });
 }
 
+/** #7912 — the egress checkpoint ring: a bounded-replay floor for the
+ * egress plane. The ring stores ONLY ids (no bytes, no JSON): the message
+ * live-set as (pos, rid) rows and the block live-set as (pos, block_id)
+ * rows, both pinned to the two flows' boundary cursors (op_seq /
+ * block_op_seq) in the SAME transaction. The bytes are looked up from the
+ * flow's I/U rows by rid (message) / the block flow's last I/U row by
+ * block_id (block) at recovery time — the ring is a floor, not a copy.
+ *
+ * Write ring: every `checkpointEveryOps` ops (default 100) the append path
+ * snapshots both rings and evicts the oldest ckpt_seqs beyond
+ * `checkpointKeep` (default 10). `checkpointOnFold` (default false) also
+ * snapshots on a block fold.
+ *
+ * Recovery: the LATEST surviving ckpt_seq is the floor — its id list is the
+ * initial live-set, the bytes come from the flow by rid, and ONLY the flow
+ * rows AFTER the boundary (≤ everyOps) are replayed with full
+ * current-version validation. The prefix before the boundary is NEVER
+ * replayed or judged: a cross-version bad debt (new law judging old rows)
+ * is structurally impossible. No surviving checkpoint → the full-history
+ * replay self-repair (the 3.4 backstop), never a fallback to the legacy
+ * architecture (discipline 0). */
+
+export interface EgressCheckpointFloor {
+    ckptSeq: number;
+    /** The message-flow boundary op_seq pinned by this checkpoint. */
+    opSeq: number;
+    /** The block-flow boundary op_seq pinned by this checkpoint. */
+    blockOpSeq: number;
+    /** The message live-set rids in view (pos) order. */
+    rids: number[];
+    /** The block live-set block_ids in view (pos) order. */
+    blockIds: string[];
+}
+
+/** Read the checkpoint for a given ckpt_seq as a floor. Returns null when
+ * the session has no checkpoint at that ckpt_seq (both rings empty). */
+export function egressCheckpointAt(db: SqliteDatabase, sessionId: string, ckptSeq: number): EgressCheckpointFloor | null {
+    const msgRows = db
+        .prepare(
+            "SELECT pos, rid, op_seq, block_op_seq FROM egress_checkpoint WHERE session_id = ? AND ckpt_seq = ? ORDER BY pos ASC",
+        )
+        .all(sessionId, ckptSeq) as unknown as { pos: number; rid: number; op_seq: number; block_op_seq: number }[];
+    const blkRows = db
+        .prepare(
+            "SELECT pos, block_id, op_seq, block_op_seq FROM egress_block_checkpoint WHERE session_id = ? AND ckpt_seq = ? ORDER BY pos ASC",
+        )
+        .all(sessionId, ckptSeq) as unknown as { pos: number; block_id: string; op_seq: number; block_op_seq: number }[];
+    // Both rings are written in the same transaction, so they share the same
+    // boundary cursors (constant within a ckpt_seq). Take them from the first
+    // row of either ring (a ring with an empty live-set has no rows, but the
+    // other ring's boundary is the same).
+    const first = msgRows.length > 0 ? msgRows[0] : blkRows[0];
+    if (first === undefined) return null;
+    return {
+        ckptSeq,
+        opSeq: first.op_seq,
+        blockOpSeq: first.block_op_seq,
+        rids: msgRows.map((r) => r.rid),
+        blockIds: blkRows.map((r) => r.block_id),
+    };
+}
+
+/** Read the LATEST surviving checkpoint (max ckpt_seq) as a floor. Returns
+ * null when the session has no surviving checkpoint (the recovery falls
+ * back to the full-history replay self-repair). */
+export function egressLatestCheckpoint(db: SqliteDatabase, sessionId: string): EgressCheckpointFloor | null {
+    const maxMsg = db
+        .prepare("SELECT MAX(ckpt_seq) AS m FROM egress_checkpoint WHERE session_id = ?")
+        .get(sessionId) as { m: number | null };
+    const maxBlk = db
+        .prepare("SELECT MAX(ckpt_seq) AS m FROM egress_block_checkpoint WHERE session_id = ?")
+        .get(sessionId) as { m: number | null };
+    const ckptSeq = Math.max(maxMsg.m ?? 0, maxBlk.m ?? 0);
+    if (ckptSeq === 0) return null;
+    return egressCheckpointAt(db, sessionId, ckptSeq);
+}
+
+/** Reconstruct the floor's message view from the id list + the flow's I/U
+ * rows by rid (table lookup, NOT replay). For each rid the I row carries
+ * the tokens/type and the LATEST I/U row carries the current bytes/role
+ * (a U row re-voices the bytes; the tokens/type are immutable after the I).
+ * Throws EgressStateCorruptError when a rid has no I row or a malformed
+ * payload (the floor is unusable — the caller falls back to the
+ * full-history replay). */
+export function buildViewAtFloor(db: SqliteDatabase, sessionId: string, floor: EgressCheckpointFloor): EgressViewRow[] {
+    const rids = floor.rids;
+    if (rids.length === 0) return [];
+    const placeholders = rids.map(() => "?").join(", ");
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND row_type IN ('I', 'U') AND rid IN (${placeholders}) AND op_seq <= ? ORDER BY op_seq ASC`,
+        )
+        .all(sessionId, ...rids, floor.opSeq) as unknown as { op_seq: number; row_type: string; rid: number; msgid: string; payload: string; bytes: string }[];
+    type FlowRow = { op_seq: number; row_type: string; rid: number; msgid: string; payload: string; bytes: string };
+    const iByRid = new Map<number, FlowRow>();
+    const latestByRid = new Map<number, FlowRow>();
+    for (const row of rows) {
+        if (row.row_type === "I") iByRid.set(row.rid, row);
+        latestByRid.set(row.rid, row); // op_seq ASC → the last row per rid wins
+    }
+    const view: EgressViewRow[] = [];
+    for (const rid of rids) {
+        const iRow = iByRid.get(rid);
+        if (iRow === undefined) {
+            throw new EgressStateCorruptError(sessionId, `checkpoint floor rid ${rid} has no I row in the flow`);
+        }
+        const latestRow = latestByRid.get(rid) ?? iRow;
+        let iParsed: { tokens: number; type: string; role?: string; ts?: number };
+        try {
+            iParsed = JSON.parse(iRow.payload) as { tokens: number; type: string; role?: string; ts?: number };
+        } catch {
+            throw new EgressStateCorruptError(sessionId, `checkpoint floor rid ${rid} has a malformed I payload`);
+        }
+        if (typeof iParsed.tokens !== "number" || typeof iParsed.type !== "string") {
+            throw new EgressStateCorruptError(sessionId, `checkpoint floor rid ${rid} has a malformed I payload`);
+        }
+        let role: string | undefined = iParsed.role;
+        if (latestRow.row_type === "U") {
+            let uParsed: { role?: string };
+            try {
+                uParsed = JSON.parse(latestRow.payload) as { role?: string };
+            } catch {
+                throw new EgressStateCorruptError(sessionId, `checkpoint floor rid ${rid} has a malformed U payload`);
+            }
+            if (typeof uParsed.role === "string") role = uParsed.role;
+        }
+        view.push({
+            rid,
+            msgid: iRow.msgid,
+            tokens: iParsed.tokens,
+            type: iParsed.type,
+            bytes: latestRow.bytes,
+            role,
+            ts: iParsed.ts,
+        });
+    }
+    return view;
+}
+
+/** Bounded recovery from a floor: reconstruct the floor's view (id list +
+ * flow byte lookup), replay ONLY the flow rows AFTER the boundary (≤
+ * everyOps) with full current-version validation, and re-materialize the
+ * state. The prefix before the boundary is never replayed or judged. Runs
+ * in its own transaction. Throws EgressStateCorruptError when the floor is
+ * unusable or the suffix does not replay (the caller falls back to the
+ * full-history replay). */
+export function egressCheckpointRecover(db: SqliteDatabase, sessionId: string, floor: EgressCheckpointFloor): EgressViewRow[] {
+    return db.transaction(() => {
+        const view = buildViewAtFloor(db, sessionId, floor);
+        const suffix = db
+            .prepare(
+                "SELECT op_seq, row_type, rid, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC",
+            )
+            .all(sessionId, floor.opSeq) as unknown as FlowRow[];
+        let prevSeq: number | null = floor.opSeq;
+        for (const row of suffix) {
+            if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
+                throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+            }
+            prevSeq = row.op_seq;
+            // applyRow is the pure one-row primitive (full current-version
+            // validation: anchor, dup, payload shape, bytes).
+            applyRow(sessionId, view, row);
+        }
+        egressMaterializeState(db, sessionId, view, Date.now());
+        return view;
+    });
+}
+
+/** Write the checkpoint ring: snapshot BOTH rings (message live-set + block
+ * live-set) at the given boundary cursors in ONE transaction, and evict the
+ * oldest ckpt_seqs beyond the keep window. The new ckpt_seq is one past the
+ * max of both rings (dense per session). Returns the new ckpt_seq. Runs in
+ * its own transaction (the caller's append transaction is already
+ * committed — the ring is a derived table and a missed snapshot is
+ * self-healed by the next trigger). */
+export function egressWriteCheckpoint(db: SqliteDatabase, sessionId: string, opSeq: number, blockOpSeq: number): number {
+    const keep = egressCheckpointKeep();
+    return db.transaction(() => {
+        const maxMsg = db
+            .prepare("SELECT MAX(ckpt_seq) AS m FROM egress_checkpoint WHERE session_id = ?")
+            .get(sessionId) as { m: number | null };
+        const maxBlk = db
+            .prepare("SELECT MAX(ckpt_seq) AS m FROM egress_block_checkpoint WHERE session_id = ?")
+            .get(sessionId) as { m: number | null };
+        const ckptSeq = Math.max(maxMsg.m ?? 0, maxBlk.m ?? 0) + 1;
+        const stateRows = db
+            .prepare("SELECT pos, rid FROM egress_state WHERE session_id = ? ORDER BY pos ASC")
+            .all(sessionId) as unknown as { pos: number; rid: number }[];
+        for (const row of stateRows) {
+            db.prepare(
+                "INSERT INTO egress_checkpoint (session_id, ckpt_seq, pos, rid, op_seq, block_op_seq) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(sessionId, ckptSeq, row.pos, row.rid, opSeq, blockOpSeq);
+        }
+        const blockRows = db
+            .prepare("SELECT pos, block_id FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC")
+            .all(sessionId) as unknown as { pos: number; block_id: string }[];
+        for (const row of blockRows) {
+            db.prepare(
+                "INSERT INTO egress_block_checkpoint (session_id, ckpt_seq, pos, block_id, op_seq, block_op_seq) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(sessionId, ckptSeq, row.pos, row.block_id, opSeq, blockOpSeq);
+        }
+        // Evict the oldest ckpt_seqs beyond the keep window. The ckpt_seqs are
+        // dense (1, 2, 3, ...), so the cutoff is the arithmetic (ckptSeq -
+        // keep + 1): rows with ckpt_seq strictly below it are dropped. Both
+        // rings share the same ckpt_seq set (written together).
+        const cutoff = ckptSeq - keep + 1;
+        if (cutoff > 1) {
+            db.prepare("DELETE FROM egress_checkpoint WHERE session_id = ? AND ckpt_seq < ?").run(sessionId, cutoff);
+            db.prepare("DELETE FROM egress_block_checkpoint WHERE session_id = ? AND ckpt_seq < ?").run(sessionId, cutoff);
+        }
+        return ckptSeq;
+    });
+}
+
+/** The write-ring trigger: snapshot both rings when the append's op_seq
+ * range [firstOpSeq, lastOpSeq] crosses a multiple of `checkpointEveryOps`
+ * (the checkpoint lands at the append's end, lastOpSeq). The block-flow
+ * cursor is the current block-flow max (the ring pins both boundaries in
+ * the same snapshot). No-op when the range does not cross a multiple.
+ * Called from the append path AFTER the append transaction commits (the
+ * ring is a derived table; a missed snapshot is self-healed by the next
+ * trigger, and a crash before the snapshot just loses the floor — the
+ * recovery falls back to the full-history replay). */
+export function egressCheckpointTrigger(db: SqliteDatabase, sessionId: string, firstOpSeq: number, lastOpSeq: number): void {
+    const everyOps = egressCheckpointEveryOps();
+    if (Math.floor(lastOpSeq / everyOps) <= Math.floor((firstOpSeq - 1) / everyOps)) return;
+    const blockOpSeq = db
+        .prepare("SELECT MAX(op_seq) AS m FROM egress_block_flow WHERE session_id = ?")
+        .get(sessionId) as { m: number | null };
+    egressWriteCheckpoint(db, sessionId, lastOpSeq, blockOpSeq.m ?? 0);
+}
+
+/** The fold trigger: when `checkpointOnFold` is on, snapshot both rings
+ *  after a fold (a block I op). The message-flow cursor is the current
+ *  egress_flow max (the block append does not touch the message flow); the
+ *  block cursor is the last block op_seq the caller just wrote. No-op when
+ *  the knob is off. Called from the block-append path AFTER the append
+ *  transaction commits (same derived-table discipline as the periodic
+ *  trigger — a missed snapshot is self-healed by the next trigger). */
+export function egressCheckpointFoldTrigger(db: SqliteDatabase, sessionId: string, lastBlockOpSeq: number): void {
+    if (!egressCheckpointOnFold()) return;
+    const opSeq = db
+        .prepare("SELECT MAX(op_seq) AS m FROM egress_flow WHERE session_id = ?")
+        .get(sessionId) as { m: number | null };
+    egressWriteCheckpoint(db, sessionId, opSeq.m ?? 0, lastBlockOpSeq);
+}
+
 /** The serving read (7773): the materialized state DIRECT (ORDER BY pos,
  * no replay) plus the cheap structural twin check, in one read
  * transaction. When the check fails — the COPY is damaged — it is rebuilt
@@ -622,6 +871,22 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
         }
     });
     if (view !== null) return view;
+    // #7912: the damaged state is recovered from the LATEST surviving
+    // checkpoint floor (bounded replay of the suffix after the boundary)
+    // before the full-history replay self-repair (the 3.4 backstop). The
+    // floor recovery is the normal path; the full-history replay is the
+    // backstop (no surviving checkpoint, or the floor is unusable).
+    const floor = egressLatestCheckpoint(db, sessionId);
+    if (floor !== null) {
+        try {
+            const recovered = egressCheckpointRecover(db, sessionId, floor);
+            loggerLog("warn", `[storage] egress session=${sessionId}: the live view did not match the log (${damage!.reason}) — recovered from checkpoint ${floor.ckptSeq} (floor op_seq ${floor.opSeq}, ${recovered.length} rows, suffix replayed)`);
+            return recovered;
+        } catch (err) {
+            if (!(err instanceof EgressStateCorruptError)) throw err;
+            loggerLog("warn", `[storage] egress session=${sessionId}: checkpoint ${floor.ckptSeq} is unusable (${err.reason}) — falling back to the full flow history replay`);
+        }
+    }
     const rebuilt = egressRebuildState(db, sessionId);
     loggerLog("warn", `[storage] egress session=${sessionId}: the live view did not match the log (${damage!.reason}) — rebuilt from the full flow history (${rebuilt.length} rows)`);
     return rebuilt;
@@ -711,7 +976,7 @@ export function egressStateAppend(
     nowMs: number,
 ): number[] {
     if (ops.length === 0) return [];
-    return db.transaction(() => {
+    const opSeqs = db.transaction(() => {
         const seqs = nextSeqs(db, sessionId);
         const frontier = egressRowHighWater(db, sessionId);
         for (const op of ops) {
@@ -733,6 +998,11 @@ export function egressStateAppend(
         }
         return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
     });
+    // #7912: checkpoint trigger (every N ops) — after the append commits, in
+    // its own transaction (the ring is a derived table; a missed snapshot is
+    // self-healed by the next trigger).
+    egressCheckpointTrigger(db, sessionId, opSeqs[0], opSeqs[opSeqs.length - 1]);
+    return opSeqs;
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
@@ -754,7 +1024,7 @@ export function egressAppendTurn(
     nowMs: number,
     guard: { baseSeq: number },
 ): EgressViewRow[] {
-    return db.transaction(() => {
+    const stamped = db.transaction(() => {
         const seqs = nextSeqs(db, sessionId);
         if (seqs.opSeq - 1 !== guard.baseSeq) {
             throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
@@ -779,6 +1049,11 @@ export function egressAppendTurn(
         }
         return stamped;
     });
+    // #7912: checkpoint trigger (every N ops) — after the append commits, in
+    // its own transaction. The op_seq range is [baseSeq+1, baseSeq+ops.length]
+    // (the guard pins baseSeq = the op_seq the caller's view was at).
+    egressCheckpointTrigger(db, sessionId, guard.baseSeq + 1, guard.baseSeq + ops.length);
+    return stamped;
 }
 
 /** Replay the FLOW table up to (and including) op_seq x — the rollback /
@@ -812,6 +1087,8 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
         if (Number(n.c) === 0) return 0; // no egress rows — nothing to copy
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
+        db.prepare("DELETE FROM egress_checkpoint WHERE session_id = ?").run(toSessionId);
+        db.prepare("DELETE FROM egress_block_checkpoint WHERE session_id = ?").run(toSessionId);
         db.prepare(
             `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at)
              SELECT ?, op_seq, row_type, rid, msgid, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
@@ -819,6 +1096,17 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
         db.prepare(
             `INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at)
              SELECT ?, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        // #7912: the checkpoint rings ride with the whole copy (the child
+        // inherits the parent's floors — same treatment as the other egress
+        // tables). Idempotent re-fork: replace.
+        db.prepare(
+            `INSERT INTO egress_checkpoint (session_id, ckpt_seq, pos, rid, op_seq, block_op_seq)
+             SELECT ?, ckpt_seq, pos, rid, op_seq, block_op_seq FROM egress_checkpoint WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        db.prepare(
+            `INSERT INTO egress_block_checkpoint (session_id, ckpt_seq, pos, block_id, op_seq, block_op_seq)
+             SELECT ?, ckpt_seq, pos, block_id, op_seq, block_op_seq FROM egress_block_checkpoint WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         // The usage event stream rides with the whole copy (owner ruling:
         // one usage stream per session) — idempotent re-fork: replace.
@@ -931,13 +1219,34 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
  * never walks back from). Non-corruption errors are rethrown (this
  * ladder's consumer DELETES rows — it must never run on a guess). */
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
+    // #7912: the walk-back integrates with the floor — when a floor survives,
+    // the scan starts from the floor's boundary (its prefix is healthy by
+    // construction: the checkpoint was written when the flow was healthy),
+    // bounding the scan to the suffix after it. No floor → full-history scan
+    // (the 3.4 backstop). A floor that is itself unusable (a rid has no I
+    // row, a malformed payload) falls back to the full-history scan.
+    const floor = egressLatestCheckpoint(db, sessionId);
+    let view: EgressViewRow[];
+    let startSeq: number;
+    if (floor !== null) {
+        try {
+            view = buildViewAtFloor(db, sessionId, floor);
+            startSeq = floor.opSeq;
+        } catch (err) {
+            if (!(err instanceof EgressStateCorruptError)) throw err;
+            view = [];
+            startSeq = 0;
+        }
+    } else {
+        view = [];
+        startSeq = 0;
+    }
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC",
         )
-        .all(sessionId) as unknown as FlowRow[];
-    let view: EgressViewRow[] = [];
-    let prevSeq: number | null = null;
+        .all(sessionId, startSeq) as unknown as FlowRow[];
+    let prevSeq: number | null = startSeq === 0 ? null : startSeq;
     for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         try {
@@ -952,8 +1261,15 @@ export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq
             if (i > 0 && view.length > 0) {
                 return { seq: rows[i - 1].op_seq, view };
             }
+            // The first suffix row does not apply: the healthy prefix is the
+            // floor's prefix (if a floor) — return it (seq = the floor's
+            // boundary), or null when there is no floor (or the floor's
+            // prefix is empty).
+            if (view.length > 0) {
+                return { seq: startSeq, view };
+            }
             return null;
         }
     }
-    return view.length > 0 ? { seq: rows[rows.length - 1].op_seq, view } : null;
+    return view.length > 0 ? { seq: rows.length > 0 ? rows[rows.length - 1].op_seq : startSeq, view } : null;
 }

@@ -131,6 +131,14 @@ export function egressUsageDelete(db: SqliteDatabase, sessionId: string): number
   return Number(b.changes);
 }
 
+/** #7912: truncate the usage stream to `at <= boundaryAt` (the rollback
+ *  endpoint's sync truncation — the usage stream is truncated in sync with
+ *  the message flow and block flow). Returns the number of rows deleted. */
+export function egressUsageTruncateAfter(db: SqliteDatabase, sessionId: string, boundaryAt: number): number {
+  const b = db.prepare("DELETE FROM egress_usage WHERE session_id = ? AND at > ?").run(sessionId, Math.floor(boundaryAt));
+  return Number(b.changes);
+}
+
 // ── session_ext materialized stats row ────────────────────────────────────
 // "usage:stats" — the bounded materialized view of the stream (the ext
 // twin of flow/state: the stream is truth, the row is a fast read that is

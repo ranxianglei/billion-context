@@ -64,14 +64,14 @@ function tablesOf(db: Db): string[] {
         .sort();
 }
 
-const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
+const EG_CORE_TABLES = ["egress_block_checkpoint", "egress_block_flow", "egress_block_state", "egress_checkpoint", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
 const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 10 tables; convergence back to 22)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 10 core+egress tables; a legacy open converges the 12 back in", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
@@ -82,19 +82,19 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 22 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 22 tables, as before this change)", () => {
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 22, `legacy fresh db keeps all 22 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -447,7 +447,7 @@ function readOnlyDb(p: string): InstanceType<typeof DatabaseSync> {
     return new DatabaseSync(p, { readOnly: true });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, identity row first request, no big kv blobs", async () => {
+test("B1: fresh eg-mode database after a real pinned lane — exactly 10 tables, identity row first request, no big kv blobs", async () => {
     const h = await harness("1");
     try {
         // --- the identity row lands with the FIRST request (before any flush)
@@ -471,7 +471,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, 
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, EG_CORE_TABLES, `fresh eg db after real traffic has exactly the 8 core+egress tables (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, EG_CORE_TABLES, `fresh eg db after real traffic has exactly the 10 core+egress tables (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)
