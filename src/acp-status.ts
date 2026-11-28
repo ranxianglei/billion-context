@@ -182,6 +182,14 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // structured context view by default; pass protectedMass:true for the
     // on-demand ledger here.
     const wantProtectedMass = args.protectedMass === true;
+    // A compressed drilldown reads the block ledger even when the message view is missing.
+    const checkRetained = ctx.messages.length === 0 && (!scope || scope === "uncompressed");
+    const retainedRefs = checkRetained ? Object.keys(ctx.session.state.messageRefs?.byRef ?? {}).length : 0;
+    const retainedBlocks = checkRetained ? ctx.session.state.blocks.filter((b) => b.active).length : 0;
+    const viewUnavailable = retainedRefs > 0 || retainedBlocks > 0;
+    if (viewUnavailable && scope === "uncompressed") {
+        return toolOk("⚠️ LIVE MESSAGE VIEW UNAVAILABLE — uncompressed messages and ranges are unknown. Send a model request with this conversation's history, then retry acp_status.");
+    }
     let base = buildStatusReport(ctx.session.state, ctx.messages, defaultCountTokens, {
         scope,
         view,
@@ -224,9 +232,6 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     // not by measurement; a retained session must never read as "nothing to
     // compress". Gated on retained state so a genuinely fresh session keeps
     // today's exact output.
-    const retainedRefs = Object.keys(ctx.session.state.messageRefs?.byRef ?? {}).length;
-    const retainedBlocks = ctx.session.state.blocks.filter((b) => b.active).length;
-    const viewUnavailable = ctx.messages.length === 0 && (retainedRefs > 0 || retainedBlocks > 0);
     if (viewUnavailable) {
         extra.push("");
         extra.push(`⚠️ LIVE MESSAGE VIEW UNAVAILABLE — the session retains ${retainedRefs} ref(s) and ${retainedBlocks} active block(s), but no message view is readable right now (resident-pool eviction or process restart, and the unified store has no readable copy). Every view-derived figure above and below (uncompressed breakdown, nudge, compressible ranges) reflects the MISSING VIEW, not an empty conversation. Any model request restores the view (#3126); re-run acp_status after that turn for true figures.`);

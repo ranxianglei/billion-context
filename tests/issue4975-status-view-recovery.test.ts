@@ -101,6 +101,15 @@ function mockRes(): { res: http.ServerResponse; status(): number; body(): string
 
 const DEPS: PluginToolDeps = { core: createCore(), config: defaultConfig(200_000), log: () => {} };
 
+async function statusReceipt(id: string, args: Record<string, unknown> = {}): Promise<string> {
+    const out = mockRes();
+    await handlePluginTool(JSON.stringify({ conversationId: id, tool: "acp_status", args }), out.res, DEPS);
+    assert.equal(out.status(), 200);
+    const json = JSON.parse(out.body()) as { ok: boolean; result: string };
+    assert.equal(json.ok, true);
+    return json.result;
+}
+
 function makeStoredSession(id: string, lastMessages: CoreMessage[]) {
     const base = makeAcpSession(id, {});
     return {
@@ -112,17 +121,27 @@ function makeStoredSession(id: string, lastMessages: CoreMessage[]) {
     } as never;
 }
 
-async function withStore<T>(fn: (store: SessionStore) => Promise<T>): Promise<T> {
+async function withStore<T>(fn: (store: SessionStore, reopen: () => void) => Promise<T>, mode = "full"): Promise<T> {
     const dir = mkdtempSync(join(tmpdir(), "s4975-store-"));
+    const previousMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = mode;
     process.env.BILI_PERSIST_ZSTD = "0";
-    const store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
+    const options = { enabled: true, dir, debounceMs: 0 };
+    let store = new SessionStore(options);
     _setStoreForTest(store);
     try {
-        return await fn(store);
+        return await fn(store, () => {
+            store.closeQuietly();
+            resetWorld();
+            store = new SessionStore(options);
+            _setStoreForTest(store);
+        });
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
         _setStoreForTest(new SessionStore({ enabled: false }));
+        if (previousMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = previousMode;
         delete process.env.BILI_PERSIST_ZSTD;
     }
 }
@@ -204,16 +223,8 @@ test("#4975: evicted acp_status tool call recovers the stored view — receipt b
             }
             await store.writeNow(makeStoredSession(evictedId, MESSAGES));
 
-            const call = async (id: string): Promise<string> => {
-                const out = mockRes();
-                await handlePluginTool(JSON.stringify({ conversationId: id, tool: "acp_status", args: {} }), out.res, DEPS);
-                assert.equal(out.status(), 200);
-                const json = JSON.parse(out.body()) as { ok: boolean; result: string };
-                assert.equal(json.ok, true);
-                return json.result;
-            };
-            const evicted = await call(evictedId);
-            const resident = await call(residentId);
+            const evicted = await statusReceipt(evictedId);
+            const resident = await statusReceipt(residentId);
             assert.ok(!evicted.includes("LIVE MESSAGE VIEW IS UNAVAILABLE") && !evicted.includes("LIVE MESSAGE VIEW UNAVAILABLE"), "no false marker when the store view was served");
             // default scope renders CONTEXT BREAKDOWN — the text share must be
             // non-zero (the zeros of the incident are exactly what this pins out)
@@ -224,6 +235,77 @@ test("#4975: evicted acp_status tool call recovers the stored view — receipt b
         resetWorld();
     }
 });
+
+for (const mode of ["legacy", "full"]) {
+    test(`#4975: scoped tool receipts after a real ${mode} store reopen`, async () => {
+        resetWorld();
+        try {
+            await withStore(async (store, reopen) => {
+                const id = `s4975-scoped-${mode}`;
+                const messages: CoreMessage[] = [
+                    { id: "q1", role: "user", contentType: "text", text: "old question" },
+                    { id: "a1", role: "assistant", contentType: "text", text: "old answer" },
+                    { id: "q2", role: "user", contentType: "text", text: "new question" },
+                ];
+                const session = getSession(id, { protocol: "openai" });
+                session.metadata.pluginAgent = "dsh";
+                session.state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+                rememberPluginMessages(id, messages, messages);
+                session.lastMessages = messages;
+                session.lastMessagesFolded = false;
+                const drilldowns = async (sid: string) => [
+                    await statusReceipt(sid, { scope: "uncompressed", view: "messages" }),
+                    await statusReceipt(sid, { scope: "uncompressed", view: "ranges" }),
+                ];
+                const warm = await drilldowns(id);
+                assert.match(warm[0], /\| 3 msgs/);
+                assert.match(warm[1], /\| 3 visible messages/);
+                await store.writeNow(session);
+
+                const folded = getSession(id + "-folded", { protocol: "openai" });
+                folded.state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+                const ids = messages.map((m) => m.id);
+                folded.state.blocks.push({
+                    blockId: "b1", runId: "r1", topic: "questions", tier: 1, summary: "One answer and two questions",
+                    directMessageIds: ids, effectiveMessageIds: ids, directBlockIds: [], compressedTokens: 9,
+                    createdAt: 1, survivedCount: 0, generation: "young", active: true,
+                });
+                folded.lastMessages = messages;
+                folded.lastMessagesFolded = false;
+                rememberPluginMessages(folded.id, messages, messages);
+                const covered = await drilldowns(folded.id);
+                await store.writeNow(folded);
+                reopen();
+
+                const cold = getSession(id, { protocol: "openai" });
+                assert.equal(Object.keys(cold.state.messageRefs.byRef).length, 3);
+                assert.ok(!cold.transient?.pluginMessages?.original?.length && !cold.pluginSnapshot?.length);
+                const fresh = getSession(id + "-fresh", { protocol: "openai" });
+                const empty = await drilldowns(fresh.id);
+                assert.match(empty[0], /\| 0 msgs/);
+                assert.match(empty[1], /\| 0 visible messages/);
+                assert.doesNotMatch(empty.join("\n"), /UNAVAILABLE/);
+                assert.deepEqual(covered, empty, "the readable, fully covered view has zero uncompressed messages");
+                const receipts = await drilldowns(id);
+                if (mode === "legacy") {
+                    const warning = "⚠️ LIVE MESSAGE VIEW UNAVAILABLE — uncompressed messages and ranges are unknown. Send a model request with this conversation's history, then retry acp_status.";
+                    assert.deepEqual(receipts, [warning, warning]);
+                    rememberPluginMessages(id, messages, messages);
+                    assert.deepEqual(await drilldowns(id), warm);
+                } else {
+                    assert.deepEqual(receipts, warm);
+                }
+                assert.equal(getSession(folded.id, { protocol: "openai" }).state.blocks[0]?.blockId, "b1");
+                const compressed = await statusReceipt(folded.id, { scope: "compressed" });
+                assert.match(compressed, /COMPRESSED — 1 blocks/);
+                assert.match(compressed, /b1 /);
+                assert.doesNotMatch(compressed, /UNAVAILABLE/);
+            }, mode);
+        } finally {
+            resetWorld();
+        }
+    });
+}
 
 test("#4975: evicted acp_status with no readable store copy → explicit marker through the endpoint, CJK note suppressed", async () => {
     resetWorld();
