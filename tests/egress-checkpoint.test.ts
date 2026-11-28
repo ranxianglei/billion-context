@@ -281,32 +281,58 @@ test("fork: point-fork copies checkpoints within the watermark", () => {
     }
 });
 
-test("cross-version fixture: prefix not replayed, only suffix replayed", () => {
+test("cross-version fixture: a prefix that fails current validation is never judged", () => {
     const h2 = open();
     try {
         const sid = "s-ckpt-crossver";
-        // Append 10 ops (checkpoint at 5).
-        appendInserts(h2.db, sid, 10, 1, Date.now());
+        // ops 1,2: insert m1, m2 → live {1, 2}.
+        appendInserts(h2.db, sid, 2, 1, Date.now());
+        // op 3: delete m2 (rid 2) → live {1}. m2's I row (op 2) is now OUT of
+        // the live set, so buildViewAtFloor will never touch it.
+        egressStateAppend(h2.db, sid, [{ type: "D", start: 2, end: 2 }], Date.now());
+        // Checkpoint at op 3: floor live set = {1} (rid 1 only).
+        egressWriteCheckpoint(h2.db, sid, 3, 0);
+        // Corrupt the PREFIX row op 2 (m2's I row) with a malformed payload —
+        // it simulates an old-version row that fails current-version
+        // validation. It is NOT in the floor's live set, so the floor
+        // recovery ignores it; a full-history replay would die on it.
+        h2.db.prepare("UPDATE egress_flow SET payload = 'MALFORMED' WHERE session_id = ? AND op_seq = 2").run(sid);
+        // op 4: a healthy suffix insert (m3, after m1).
+        egressStateAppend(h2.db, sid, [{ type: "I", rid: 3, msgid: h("m3"), after: 1, tokens: 10, typeTag: "text", bytes: "bytes-3" }], Date.now());
         // Corrupt the state table (simulate state loss).
         h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
-        // Recovery: the latest checkpoint (op 5) is the floor. The prefix
-        // (ops 1-5) is NEVER replayed or judged — only the suffix (ops 6-10)
-        // is replayed with current-version validation. The floor's id list
-        // (rids 1-5) is the truth for the live set; bytes come from the flow
-        // I rows (table lookup, not replay).
+        // Recovery MUST succeed: the floor (op 3, live set {1}) is the truth;
+        // only the suffix (op 4) is replayed. The corrupt prefix row (op 2)
+        // is NEVER replayed or judged — a full-history replay would have
+        // thrown on its malformed payload.
         const view = egressStateRead(h2.db, sid);
-        assert.equal(view.length, 10, "recovered 10 rows (5 from floor + 5 from suffix replay)");
-        // All rows are intact (the flow I rows are not corrupted).
-        for (let i = 0; i < 10; i++) {
-            assert.equal(view[i].msgid, h(`m${i + 1}`), `row ${i} msgid`);
-            assert.equal(view[i].bytes, `bytes-${i + 1}`, `row ${i} bytes`);
-        }
-        // Prove the prefix was NOT replayed: the floor recovery uses the
-        // floor's id list (rids 1-5) to build the initial view, then replays
-        // only the suffix (ops 6-10). If the prefix were replayed, the
-        // recovery would have called applyRow on ops 1-5 (which would have
-        // failed if they were corrupted). The fact that the recovery
-        // succeeded with an intact flow proves the prefix was not replayed.
+        assert.equal(view.length, 2, "recovered 2 rows (m1 from the floor + m3 from the suffix)");
+        const msgids = view.map((r) => r.msgid).sort();
+        assert.deepEqual(msgids, [h("m1"), h("m3")].sort(), "m2 (deleted before the floor) is absent; the corrupt prefix was not judged");
+    } finally {
+        close(h2);
+    }
+});
+
+test("walk-back: a surviving floor bounds the scan to the suffix", () => {
+    const h2 = open();
+    try {
+        const sid = "s-ckpt-walkback";
+        // ops 1-5: insert m1..m5 → checkpoint at op 5 (floor, live {1..5}).
+        appendInserts(h2.db, sid, 5, 1, Date.now());
+        // op 6: a healthy suffix insert (m6).
+        egressStateAppend(h2.db, sid, [{ type: "I", rid: 6, msgid: h("m6"), after: 5, tokens: 10, typeTag: "text", bytes: "bytes-6" }], Date.now());
+        // Corrupt op 6 into a delete of a missing rid: applyRow throws on it.
+        h2.db.prepare("UPDATE egress_flow SET row_type = 'D', payload = ? WHERE session_id = ? AND op_seq = 6").run(JSON.stringify({ start: 99, end: 99 }), sid);
+        // Walk-back: the floor (op 5) is the starting point; the scan covers
+        // only the suffix (op > 5). The first suffix row (op 6) does not
+        // apply → the newest healthy prefix is the floor's prefix (op 5).
+        const wb = egressFlowWalkBack(h2.db, sid);
+        assert.ok(wb, "walk-back found a healthy prefix");
+        assert.equal(wb!.seq, 5, "healthy prefix ends at the floor boundary (the corrupt op 6 is excluded)");
+        assert.equal(wb!.view.length, 5, "the floor's live set (m1..m5) is the healthy view");
+        const msgids = wb!.view.map((r) => r.msgid).sort();
+        assert.deepEqual(msgids, [h("m1"), h("m2"), h("m3"), h("m4"), h("m5")].sort(), "m1..m5 alive, the corrupt m6 excluded");
     } finally {
         close(h2);
     }
