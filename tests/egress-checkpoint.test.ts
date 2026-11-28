@@ -208,6 +208,37 @@ test("rollback: materialize state + truncate flows to boundary", () => {
     }
 });
 
+test("rollback: invalidates checkpoints newer than the target (no silent undo)", () => {
+    const h2 = open();
+    try {
+        const sid = "s-ckpt-rollback-invalidate";
+        // ops 1,2: insert m1, m2 → live {1, 2}.
+        appendInserts(h2.db, sid, 2, 1, Date.now());
+        // ckpt 1 at op 2, live set {1, 2} — the LARGER set (rollback target).
+        egressWriteCheckpoint(h2.db, sid, 2, 0);
+        // op 3: delete m2 (rid 2) → live {1}. The D row lands AFTER ckpt 1.
+        egressStateAppend(h2.db, sid, [{ type: "D", start: 2, end: 2 }], Date.now());
+        // ckpt 2 at op 3, live set {1} — the SMALLER set (the newer ckpt).
+        egressWriteCheckpoint(h2.db, sid, 3, 0);
+        assert.equal(checkpointCount(h2.db, sid), 2, "two checkpoints before rollback");
+        // Rollback to ckpt 1 (op 2): the D row (op 3) is vacated. The newer
+        // checkpoint describes the post-rollback state and must be
+        // invalidated — otherwise a later state loss recovers from it and
+        // silently undoes the rollback (m2 lost).
+        egressRollback(h2.db, sid, 1);
+        assert.equal(checkpointCount(h2.db, sid), 1, "newer checkpoint invalidated by the rollback");
+        // A later state loss must recover the ROLLED-BACK live set {1, 2},
+        // not the newer checkpoint's {1}.
+        h2.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
+        const view = egressStateRead(h2.db, sid);
+        assert.equal(view.length, 2, "recovery after rollback restores the rolled-back live set (m2 alive)");
+        const msgids = view.map((r) => r.msgid).sort();
+        assert.deepEqual(msgids, [h("m1"), h("m2")].sort(), "m1 and m2 both alive after rollback+recovery");
+    } finally {
+        close(h2);
+    }
+});
+
 test("fork: whole-copy copies checkpoint tables", () => {
     const h2 = open();
     try {

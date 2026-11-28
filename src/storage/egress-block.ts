@@ -664,7 +664,13 @@ export function egressRollback(db: SqliteDatabase, sessionId: string, ckptSeq: n
         db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sessionId, opSeq);
         // 5. Truncate the block flow to the boundary.
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ? AND op_seq > ?").run(sessionId, blockOpSeq);
-        // 6. Truncate the usage stream in sync (at <= the max created_at in
+        // 6. Invalidate checkpoints NEWER than the target: they describe
+        //    states AFTER the boundary (now-vacated flow rows). Left in
+        //    place, a later state loss would recover from the newest
+        //    surviving checkpoint and silently undo the rollback.
+        db.prepare("DELETE FROM egress_checkpoint WHERE session_id = ? AND ckpt_seq > ?").run(sessionId, ckptSeq);
+        db.prepare("DELETE FROM egress_block_checkpoint WHERE session_id = ? AND ckpt_seq > ?").run(sessionId, ckptSeq);
+        // 7. Truncate the usage stream in sync (at <= the max created_at in
         //    the message flow at op_seq <= boundary.opSeq).
         const usageWm = (
             db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM egress_flow WHERE session_id = ? AND op_seq <= ?").get(sessionId, opSeq) as { m: number }
