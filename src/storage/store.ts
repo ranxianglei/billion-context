@@ -45,6 +45,7 @@ import {
     egressBlockReplay,
     egressBlockView,
     egressPointFork,
+    egressRollback,
     serializeKstateResidual,
     serializeKstateResidualFromKstateJson,
     type EgressBlockOp,
@@ -696,7 +697,7 @@ export class UnifiedStore {
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
+        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean; egressTables?: boolean },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
@@ -905,6 +906,10 @@ export class UnifiedStore {
                 // while egressPlane=1 simulate a pre-gate DB and set it.
                 // Direct UnifiedStore.open callers default to the full set.
                 legacyTables: opts?.legacyTables ?? true,
+                // #7912 discipline 4: the egress_* group follows the same
+                // gate (the caller passes egressPlaneGateOn || the test
+                // escape hatch; direct callers default to the full set).
+                egressTables: opts?.egressTables ?? true,
             });
         } catch (err) {
             // The handle we just opened must not leak when the file turns out
@@ -2883,6 +2888,14 @@ export class UnifiedStore {
             egressUsageDelete(this.db, sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
         });
+    }
+
+    /** #7912: rollback to a checkpoint floor — materialize both state
+     *  replicas from the checkpoint rings and truncate both flows + the
+     *  usage stream to the boundary, in ONE transaction. Throws when the
+     *  ckptSeq does not exist. */
+    egressRollback(sessionId: string, ckptSeq: number): { opSeq: number; blockOpSeq: number } {
+        return egressRollback(this.db, sessionId, ckptSeq);
     }
 
     /** Egress usage event stream (8th egress table, owner ruling 2026-11-27):

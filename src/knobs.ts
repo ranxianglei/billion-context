@@ -1032,6 +1032,35 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
     return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
 }
 
+// --- egress checkpoint ring (#7912) ---
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS > storage.egress.checkpointEveryOps
+ *  > 100. The write-ring period: a checkpoint is taken every N flow ops
+ *  (I/D/U rows). Bounds the recovery replay window to <= N rows. */
+export function egressCheckpointEveryOps(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS", loadConfigFile().storage?.egress?.checkpointEveryOps);
+    return Number.isInteger(v) && v >= 1 ? v : 100;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_KEEP > storage.egress.checkpointKeep > 10.
+ *  The ring depth: the newest K checkpoints are kept; the oldest is evicted
+ *  on every write. The rollback window = keep x everyOps ops. */
+export function egressCheckpointKeep(): number {
+    const v = tInt("BILI_STORAGE_EGRESS_CHECKPOINT_KEEP", loadConfigFile().storage?.egress?.checkpointKeep);
+    return Number.isInteger(v) && v >= 1 ? v : 10;
+}
+
+/** BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD > storage.egress.checkpointOnFold
+ *  > false. Second trigger: take a checkpoint at every fold (block I) in
+ *  addition to the periodic every-N-ops trigger. A fold reshapes the live
+ *  set (a D range), so pinning a floor right after it keeps the replay
+ *  window small across folds. */
+export function egressCheckpointOnFold(): boolean {
+    const envRaw = process.env.BILI_STORAGE_EGRESS_CHECKPOINT_ON_FOLD;
+    if (envRaw !== undefined) return envRaw === "1";
+    return loadConfigFile().storage?.egress?.checkpointOnFold === true;
+}
+
 
 /** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED

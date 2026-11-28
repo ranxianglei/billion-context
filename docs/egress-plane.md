@@ -191,3 +191,21 @@ The invariant that pays for all of it: **every read the serving path needs is as
 **Fork.** Fork-to-now copies the WHOLE stream (the child inherits the parent's ledger history — "a usage copy per session", owner ruling); a point fork at flow watermark W copies the `at <= W` prefix (W derived from the parent flow's `MAX(created_at)` at `op_seq <= W`). Re-fork is idempotent (the child's rows are deleted before the copy). Session deletion clears the stream + the stats row (`deleteEgressOps`).
 
 **Tests.** `tests/egress-usage.test.ts` — A: storage (DDL/table set, append ordering, fork whole/prefix/idempotency, delete); B: emission (exact-sample S, M-before-S on rs=1 only, zero-total quarantine S, bounded stats JSON); C: replay (byte-equal ledger, M re-arm, corrupt-stream degradation); D: load wiring (egressAuthority gate, non-egress skip, corrupt-degrade warn).
+
+## 13. Checkpoint ring — bounded replay, fast recovery, rollback (owner ruling 2026-11-29, #7912)
+
+**Problem.** The egress flows (`egress_flow`/`egress_block_flow`) are append-only logs; recovery is a full-history replay (`egressRebuildState`/`egressBlockReplay`) — the longer the session, the slower the recovery (100K rows ≈ 2 s). After a cross-version upgrade, old prefix rows may fail current-version validation (cross-version bad-debt); a full replay dies on the old prefix and the session is unrecoverable.
+
+**Design.** Two new tables: `egress_checkpoint` (message ring, PK(session_id, ckpt_seq, pos)) + `egress_block_checkpoint` (block ring, same shape, block_id TEXT). Only id lists are stored (rid/block_id + boundary cursors op_seq/block_op_seq) — no bytes/JSON. Message bytes come from the flow I row by rid (table lookup, not replay); block payloads come from the last I/U row of `egress_block_flow` by block_id.
+
+**Write ring.** A checkpoint is written every `checkpointEveryOps` (default 100) egress ops; the ring keeps the last `checkpointKeep` (default 10) and auto-evicts the oldest on write (both rings, same transaction). `checkpointOnFold` (default false) triggers an extra checkpoint on fold events. All three knobs: env > config > default (`BILI_STORAGE_EGRESS_CHECKPOINT_EVERY_OPS`/`_KEEP`/`_ON_FOLD` + `storage.egress.{checkpointEveryOps,checkpointKeep,checkpointOnFold}`).
+
+**Recovery.** The latest surviving checkpoint (max ckpt_seq) is the floor = the initial live-set. `buildViewAtFloor` reconstructs the floor's view by rid lookup (table lookup, not replay); `egressCheckpointRecover` replays ONLY the flow rows AFTER the boundary (≤ everyOps) with full current-version validation. The prefix before the floor is NEVER replayed or judged — cross-version bad-debt is structurally impossible. No surviving checkpoint → full-history replay self-repair (the 3.4 backstop, loud one-time warning, NEVER fallback to legacy).
+
+**Rollback.** `POST /__bili/admin/egress/rollback` body `{sessionId, ckptSeq}`, single transaction: validate ckptSeq exists → materialize `egress_state` + `egress_block_state` from the two checkpoints → truncate message flow to boundary op_seq + block flow to boundary block_op_seq → usage stream truncated in sync. Window = keep × everyOps (≈ 1000 ops by default).
+
+**Fork.** Both fork paths (whole-copy `egressFork` + point-fork `egressPointFork`) copy the checkpoint tables (`INSERT...SELECT`; point-fork copies only checkpoints with op_seq ≤ wm).
+
+**Five disciplines.** (0) No-fallback iron rule: the egress plane NEVER falls back to the legacy architecture. (1) Row alphabet locked {I,D,U}. (2) Replay input = latest checkpoint floor + suffix ONLY (full-history replay is the 3.4 backstop only). (3) No artificial big ledger rows (~2K dev discipline). (4) ALL egress_* tables created only when egressPlane is on (gate off = not created, empty droppable, non-empty frozen warn).
+
+**Tests.** `tests/egress-checkpoint.test.ts` — write ring (every N ops, keep K, auto-evict), recovery (floor + bounded replay, prefix never judged), no-checkpoint backstop (full-history replay), rollback (materialize + truncate), fork (whole-copy + point-fork checkpoint copy), cross-version fixture (old-prefix + floor + new-suffix, prefix not judged), block checkpoint (write ring + recovery), bounded replay with validation, buildViewAtFloor (id list + flow byte lookup).

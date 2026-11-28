@@ -601,6 +601,47 @@ CREATE TABLE IF NOT EXISTS egress_usage (
 CREATE INDEX IF NOT EXISTS idx_egress_usage_at ON egress_usage (session_id, at, op_seq);
 `;
 
+/** #7912 (owner design 2026-11-29): the EGRESS CHECKPOINT RING — the
+ *  bounded-replay recovery + rollback substrate. TWO tables, one per plane,
+ *  symmetric to the state pair:
+ *  egress_checkpoint snapshots the MESSAGE live-set id list (rid per pos) at
+ *  a flow boundary; egress_block_checkpoint snapshots the BLOCK live-set id
+ *  list (block_id per pos) at the same boundary. ONLY ids are stored — no
+ *  bytes, no JSON: the message bytes come from the flow's I row by rid
+ *  (idx_egress_flow_rid), the block payload from the last I/U row of
+ *  egress_block_flow by block_id (idx_egress_block_flow_block). Row count =
+ *  the live messages/blocks at the boundary (tens), so a checkpoint is a few
+ *  KB. ckpt_seq is dense per session (1, 2, 3, ...); pos is the live-set
+ *  position (0-based, matches egress_state.pos / egress_block_state.pos).
+ *  op_seq / block_op_seq are the boundary cursors pinned in the SAME
+ *  transaction (redundant constant columns per ckpt_seq — the replay floor
+ *  and the rollback truncation point). The ring keeps the newest
+ *  checkpointKeep checkpoints and evicts the oldest on every write.
+ *  Rows are ints / short ids — a version-neutral floor: a prefix written
+ *  under an older rule set is NEVER re-judged at recovery (it is covered by
+ *  the floor, not replayed). Never shipped: probe-first, no version bump
+ *  (same rule as the rest of the egress family). */
+const EGRESS_CHECKPOINT_DDL = `-- #7912: egress checkpoint ring (message + block live-set id snapshots at a flow boundary).
+CREATE TABLE IF NOT EXISTS egress_checkpoint (
+    session_id TEXT NOT NULL,
+    ckpt_seq INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    rid INTEGER NOT NULL,
+    op_seq INTEGER NOT NULL,
+    block_op_seq INTEGER NOT NULL,
+    PRIMARY KEY (session_id, ckpt_seq, pos)
+);
+CREATE TABLE IF NOT EXISTS egress_block_checkpoint (
+    session_id TEXT NOT NULL,
+    ckpt_seq INTEGER NOT NULL,
+    pos INTEGER NOT NULL,
+    block_id TEXT NOT NULL,
+    op_seq INTEGER NOT NULL,
+    block_op_seq INTEGER NOT NULL,
+    PRIMARY KEY (session_id, ckpt_seq, pos)
+);
+`;
+
 /** egress-mode table creation gate (KDD #25, discussions/7735).
  *  INTERNAL_ONLY — callers pass an object literal (structural typing);
  *  no other module imports the name. */
@@ -613,6 +654,16 @@ interface MigrateSchemaOptions {
      *  fresh eg DB that later turns egressPlane off converges on the next
      *  open (probe-first, #5874 discipline). */
     legacyTables?: boolean;
+    /** When false, the egress_* tables (state/flow, block, usage,
+     *  checkpoint ring — #7912) are NOT created on a fresh database.
+     *  Already-created tables are NEVER dropped: an open with the gate
+     *  false leaves an existing egress group untouched (empty = droppable
+     *  by the operator, non-empty = frozen, the #7912 discipline 4), and an
+     *  open with the gate true recreates any missing egress table — a
+     *  legacy-mode DB that later turns egressPlane on converges on the next
+     *  open (probe-first, #5874 discipline). Defaults to true so direct
+     *  migrateSchema callers (the egress unit suites) keep the full group. */
+    egressTables?: boolean;
 }
 
 /** Applied inside one transaction whenever user_version < STORAGE_SCHEMA_VERSION. */
@@ -622,6 +673,10 @@ export function migrateSchema(db: {
     transaction<T>(fn: () => T): T;
 }, opts: MigrateSchemaOptions = {}): { from: number; to: number } {
     const legacy = opts.legacyTables ?? true;
+    // #7912 discipline 4: the egress_* group is created only when the
+    // egress plane is on (the caller passes egressTables = egressPlaneGateOn
+    // || BILI_TEST_FORCE_FULL_DDL; direct callers default to true).
+    const egress = opts.egressTables ?? true;
     const row = db.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
     const from = row?.user_version ?? 0;
     // #6785 review fix (owner): DROP COLUMN needs SQLite ≥ 3.35. The host
@@ -687,7 +742,7 @@ export function migrateSchema(db: {
     const hasEgressFlow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
-    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
+    if (egress && (!hasEgressState || !hasEgressFlow)) db.transaction(() => db.exec(EGRESS_STATE_DDL));
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
@@ -723,7 +778,7 @@ export function migrateSchema(db: {
     // compatibility layer (owner ruling — no migration, no alias).
     const egressOldShape = (egressCols.length > 0 && (egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
-    if (egressOldShape) {
+    if (egress && egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_flow");
@@ -739,7 +794,7 @@ export function migrateSchema(db: {
     const hasEgressUsage = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_usage'")
         .get();
-    if (!hasEgressUsage) db.transaction(() => db.exec(EGRESS_USAGE_DDL));
+    if (egress && !hasEgressUsage) db.transaction(() => db.exec(EGRESS_USAGE_DDL));
     const hasEgressBlockFlow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
         .get();
@@ -756,13 +811,24 @@ export function migrateSchema(db: {
     // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
     // with any of them is dropped and recreated (one step, same #7574
     // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'")) {
+    if (egress && (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'"))) {
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");
             db.exec(EGRESS_BLOCK_DDL);
         });
     }
+    // #7912: the checkpoint ring — own probe (same never-shipped discipline,
+    // no version bump). Probed as a PAIR (a crash between the two CREATEs
+    // leaves one table behind; the pair probe converges on the next open,
+    // the #7574 item 10 rule).
+    const hasEgressCheckpoint = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_checkpoint'")
+        .get();
+    const hasEgressBlockCheckpoint = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_checkpoint'")
+        .get();
+    if (egress && (!hasEgressCheckpoint || !hasEgressBlockCheckpoint)) db.transaction(() => db.exec(EGRESS_CHECKPOINT_DDL));
     // 2×2 (#5874 brief, element-level world): the L1 world carries the
     // per-element msgid ENVELOPE ({id, pos} canon, §4.0) in addition to the
     // session-level witness_probe. Pure additive probe-first ALTER (a dev

@@ -437,6 +437,10 @@ export class UnifiedShadow {
                     // asserting the LEGACY table shape while egressPlane=1
                     // simulate a pre-gate DB and set it — production never does.
                     legacyTables: !egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
+                    // #7912 discipline 4: the egress_* group is created only
+                    // when the egress plane is on (the mirror image of the
+                    // legacy gate above; the test escape hatch forces both).
+                    egressTables: egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
                 });
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
