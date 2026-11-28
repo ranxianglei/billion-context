@@ -148,6 +148,12 @@ test("jsonWriter=off: only whitelisted .json files may be written in the session
         // The folded corpus case: a non-trivial folded session, so any stray
         // .json write regression shows up as bytes in the diff.
         const session = loadCorpusCase(seed, "folded", "corpus-folded", "responses");
+        // The corpus case's real protocol drives the materialized path — the
+        // "folded" case lives under anthropic/, so the restore envelope lands
+        // there, not under the load-time hint. Anchor the whitelist to the
+        // session's actual protocol, not a hardcoded guess.
+        const proto = session.meta.protocol;
+        assert.ok(proto, "corpus case must carry a protocol meta");
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jwgate-full-"));
         try {
             // Phase A: first save of a fresh store — the index-only landing.
@@ -166,7 +172,7 @@ test("jsonWriter=off: only whitelisted .json files may be written in the session
             {
                 const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
                 const before = jsonSnapshot(dir);
-                const adopted = store.loadSync(session.id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:8199" });
+                const adopted = store.loadSync(session.id, { protocol: proto, upstreamOrigin: "http://127.0.0.1:8199" });
                 assert.ok(adopted, "index-only session must adopt after restart");
                 await store.writeNow(adopted);
                 store.cancelAll();
@@ -179,7 +185,7 @@ test("jsonWriter=off: only whitelisted .json files may be written in the session
             {
                 const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
                 const before = jsonSnapshot(dir);
-                await store.loadSync(session.id, { protocol: "responses", upstreamOrigin: "http://127.0.0.1:8199" });
+                await store.loadSync(session.id, { protocol: proto, upstreamOrigin: "http://127.0.0.1:8199" });
                 const cp = await store.createReplica(session.id, { label: "json-writer-off-gate" });
                 // NO sessionId — the default `restore-<uuid8>` id.
                 const restored = await store.restoreReplica(cp.cp_id);
@@ -188,11 +194,11 @@ test("jsonWriter=off: only whitelisted .json files may be written in the session
                 store.cancelAll();
                 store.closeQuietly();
                 const diff = jsonDiff(before, jsonSnapshot(dir));
-                const allowed = materializedFilesFor(restored.sessionId, "responses", "http://127.0.0.1:8199");
+                const allowed = materializedFilesFor(restored.sessionId, proto, "http://127.0.0.1:8199");
                 assertWhitelistedJsonWrites("phase C (replica + restore)", diff, allowed);
                 // Portability is the reason the materialization is
                 // whitelisted — it must actually happen, not just be allowed.
-                assert.ok(diff.added.includes(relPathFor(restored.sessionId, "responses", "http://127.0.0.1:8199").split(path.sep).join("/")),
+                assert.ok(diff.added.includes(relPathFor(restored.sessionId, proto, "http://127.0.0.1:8199").split(path.sep).join("/")),
                     "restore must materialize a portable JSON envelope");
             }
 

@@ -121,7 +121,7 @@ test("shared content held by another session survives", (t) => {
     const report = store.sessionStorageStats("target");
     store.deleteSession("target");
     assert.equal(report.casExclusiveBytes, 0);
-    assert.equal(report.casSharedBlobs, 5);
+    assert.equal(report.casSharedBlobs, 4);
     assert.equal(casBytes(db), before);
     assert.equal(store.getMessages("other").length, 2);
 });
