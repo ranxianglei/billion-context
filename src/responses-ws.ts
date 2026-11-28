@@ -61,7 +61,7 @@ function releaseUpstreamWatchdog(response: Response, release: () => void): Respo
  *  exchange got, so callers can route by MECHANISM instead of parsing a generic
  *  message. close_code=1009 with receivedEvents=0 is the size-rejection signature
  *  (the gateway answered our frame); anything else keeps the legacy treatment. */
-export class ResponsesWsUpstreamError extends Error {
+class ResponsesWsUpstreamError extends Error {
     constructor(
         message: string,
         readonly closeCode: number | "none",

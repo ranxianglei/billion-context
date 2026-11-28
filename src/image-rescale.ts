@@ -297,7 +297,7 @@ function asPart(v: unknown): Part | undefined {
  *  {type:"input_text"}), untyped on the Google wire ({text}) — so the scan is
  *  shape-agnostic over string .text fields. Never search other messages or
  *  cache an exemption. */
-export function matchesOriginalImageReceipt(b64: string, parts: unknown[]): boolean {
+function matchesOriginalImageReceipt(b64: string, parts: unknown[]): boolean {
     const hashes = new Set<string>();
     for (const part of parts) {
         const p = asPart(part);
