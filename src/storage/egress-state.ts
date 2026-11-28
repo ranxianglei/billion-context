@@ -248,7 +248,7 @@ function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
     return { opSeq: head + 1 };
 }
 
-interface InsertOp {
+export interface InsertOp {
     type: "I";
     msgid: string;
     /** The row's self-issued id — allocated by diffEgressView (dense, above
