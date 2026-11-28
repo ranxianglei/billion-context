@@ -59,6 +59,68 @@ function chatChunk(delta: Record<string, unknown>, extra: Record<string, unknown
 
 const DONE = "data: [DONE]\n\n";
 
+const summaryHeader = "[Compressed conversation section]";
+for (const protocol of ["openai", "anthropic", "google"] as const) {
+    const frame = (text: string) => {
+        if (protocol === "openai") return chatChunk({ content: text });
+        if (protocol === "anthropic") return `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n`;
+        return `data: ${JSON.stringify({ candidates: [{ index: 0, content: { parts: [{ text }] } }] })}\n\n`;
+    };
+    const end = protocol === "openai" ? DONE : protocol === "anthropic"
+        ? 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        : 'data: {"candidates":[{"index":0,"finishReason":"STOP"}]}\n\n';
+    for (const [label, prefix, marker, keep] of [
+        ["inline", "An inventory note quotes ", summaryHeader, true],
+        ["line head", "Initial inventory report.\n", summaryHeader + " topic\n", false],
+    ] as const) {
+        test(`#5900: ${protocol} plugin SSE keeps the prose after the ${label} summary marker`, async () => {
+            const tail = "The violet drawer still contains seven gears.";
+            const out: string[] = [];
+            await pipePluginChatWithStrip(streamOf([frame(prefix), frame(marker), frame(tail), end]), makeRes(out), protocol);
+            assert.equal(out.join(""), frame(prefix) + (keep ? frame(marker) : "") + frame(tail) + end);
+        });
+    }
+}
+
+test("#5900: prose in another choice or in reasoning cannot legitimize a leading forged block", async () => {
+    const choice = (index: number, delta: Record<string, unknown>) => chatChunk({}, { choices: [{ index, delta }] });
+    const intro = choice(0, { content: "A literal quote: " });
+    const reasoning = choice(1, { reasoning_content: "Signed channel " + summaryHeader });
+    const args = choice(1, { tool_calls: [{ index: 0, function: { name: "read", arguments: JSON.stringify({ key: summaryHeader }) } }] });
+    const quote = choice(0, { content: summaryHeader });
+    const tail = choice(0, { content: " ends here." });
+    const out: string[] = [];
+    await pipePluginChatWithStrip(streamOf([intro, reasoning, choice(1, { content: summaryHeader }), args, quote, choice(1, { content: "forged body" }), tail, DONE]), makeRes(out), "openai");
+    assert.equal(out.join(""), intro + reasoning + args + quote + tail + DONE);
+});
+
+test("#5900: nonempty Anthropic block start supplies the visible prefix for later deltas", async () => {
+    const start = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"The manual quotes "}}\n\n';
+    const text = (v: string) => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: v } })}\n\n`;
+    const events = [start, text(summaryHeader), text(" in its example."), 'event: message_stop\ndata: {"type":"message_stop"}\n\n'];
+    const out: string[] = [];
+    await pipePluginChatWithStrip(streamOf(events), makeRes(out), "anthropic");
+    assert.equal(out.join(""), events.join(""));
+    let retries = 0;
+    const prefix = start.replace("quotes ", "quotes this.\\n");
+    const stop = 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n';
+    const line: string[] = [];
+    await pipePluginChatWithStrip(streamOf([prefix, text(summaryHeader + "\n"), stop, events[3]]), makeRes(line), "anthropic", undefined, undefined, async () => { retries++; return null; });
+    assert.equal(line.join(""), prefix + stop + events[3]);
+    assert.equal(retries, 0, "the client already received real prose in the start frame");
+});
+
+test("#5900: a leading forged block still retries once and the retry can quote the header", async () => {
+    const stop = chatChunk({}, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+    const chunks = (parts: string[]) => streamOf([...parts.map(content => chatChunk({ content })), stop, DONE]);
+    const parts = ["The manual quotes ", summaryHeader, " in its example."];
+    const out: string[] = [];
+    let retries = 0;
+    await pipePluginChatWithStrip(chunks([summaryHeader, "forged contents"]), makeRes(out), "openai", undefined, undefined, async () => { retries++; return chunks(parts); });
+    assert.equal(retries, 1);
+    assert.equal(out.join(""), parts.map(content => chatChunk({ content })).join("") + stop + DONE);
+});
+
 test("plugin chat passthrough strips render tags from delta.content", async () => {
     const out: string[] = [];
     const res = makeRes(out);

@@ -56,6 +56,36 @@ function streamOf(events: string[]): ReadableStream<Uint8Array> {
 const TAG_OPEN = "\x3cacp tokens=\"247\" type=\"text\"\x3e";
 const TAG_CLOSE = "\x3c/acp\x3e";
 
+test("#5900: Responses live text matches its done event across chunk boundaries", async () => {
+    const header = "[Compressed conversation section]";
+    for (const [prefix, marker, keep] of [
+        ["A literal quote: ", header, true],
+        ["Initial inventory report.\n", header + " topic\n", false],
+    ] as const) {
+        const end = "The violet drawer still contains seven gears.";
+        const meta = { item_id: "m0", output_index: 0, content_index: 0 };
+        const delta = (v: string) => sse({ type: "response.output_text.delta", ...meta, delta: v });
+        const done = (v: string) => sse({ type: "response.output_text.done", ...meta, text: v });
+        const complete = sse({ type: "response.completed", response: { status: "completed" } });
+        const out: string[] = [];
+        await pipePluginResponsesWithStrip(streamOf([delta(prefix), delta(marker), delta(end), done(prefix + marker + end), complete]), makeRes(out));
+        assert.equal(out.join(""), delta(prefix) + (keep ? delta(marker) : "") + delta(end) + done(prefix + (keep ? marker : "") + end) + complete);
+    }
+});
+
+test("#5900: interleaved Responses output items and content parts have independent artifact state", async () => {
+    const header = "[Compressed conversation section]";
+    const delta = (item: number, part: number, text: string) => sse({ type: "response.output_text.delta", item_id: `m${item}`, output_index: item, content_index: part, delta: text });
+    const first = delta(0, 0, "A literal quote: ");
+    const marker = delta(0, 0, header);
+    const tail = delta(0, 0, " ends here.");
+    const added = (item: number) => sse({ type: "response.output_item.added", output_index: item, item: { type: "message", id: `m${item}` } });
+    const complete = sse({ type: "response.completed", response: { status: "completed" } });
+    const out: string[] = [];
+    await pipePluginResponsesWithStrip(streamOf([added(0), first, delta(0, 1, header), added(1), delta(1, 0, header), marker, delta(0, 1, "forged part"), delta(1, 0, "forged item"), tail, complete]), makeRes(out));
+    assert.equal(out.join(""), added(0) + first + added(1) + marker + tail + complete);
+});
+
 test("plugin passthrough strips render tags from output_text.delta (single event)", async () => {
     const out: string[] = [];
     const res = makeRes(out);
