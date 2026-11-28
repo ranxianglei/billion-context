@@ -42,9 +42,8 @@
 // this module only DECLARES that the lane is owned, so a disabled or
 // kill-switched bili-native leaves the presets bootable with stock compaction
 // instead of pending on a service no one provides anymore (#3662).
-// dsh has no compaction event hook to observe a manual /compact, so its
-// boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
-// manual /compact is rare and auto mode is off).
+// The summarizer dispatch can carry the current compaction/start origin for
+// diagnostics. The compaction boundary still follows the normal ingest diff.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
@@ -73,6 +72,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { DSH_COMPACTION_ORIGIN_HEADER, type DshCompactionOrigin } from "../server/dsh-compaction-guard.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -185,7 +185,7 @@ export type PluginContext = {
     // snapshot seeds labels for sessions whose `session/title` events all
     // predate this process (resumes); the store lookup re-labels sids with
     // live traffic after a proxy respawn (fresh dedup key, nothing armed).
-    sessions?: { get?: (id: string) => { id?: unknown } | undefined; list?: () => Array<{ id?: unknown }> };
+    sessions?: { get?: (id: string) => DshSessionLike | undefined; list?: () => Array<{ id?: unknown }> };
     sessionTitle?: { get?: (session: unknown) => { title?: unknown } | undefined };
     // #1809: browser HTTP carrier (web/desktop profiles only) — hosts the live
     // /bili/origin route the settings entry polls. Optional like llm/
@@ -442,7 +442,11 @@ async function relayAdminRequest(req: unknown, res: RelayRes): Promise<void> {
 // respawned/rebound proxy re-learns every title on next traffic or event
 // instead of trusting a dead origin's memory.
 const lastReportedTitles = new Map<string, string>();
-type DshSessionLike = { id?: unknown };
+type DshSessionLike = {
+    id?: unknown;
+    seq?: number;
+    eventAt?: (seq: number) => { seq?: number; type?: unknown; data?: { turn?: unknown; sourceCommandId?: unknown } } | undefined;
+};
 const titleServices: { sessions?: PluginContext["sessions"]; sessionTitle?: PluginContext["sessionTitle"] } = {};
 
 function reportDshSessionName(base: string | undefined, sid: string | undefined, name: string): void {
@@ -1232,7 +1236,7 @@ type GateAttribution =
     // dsh contract: set ONLY on auxiliary calls — ordinary conversation leaves
     // it unset). Stamped as x-bili-plugin-purpose so the server classifies the
     // request BY DECLARATION instead of content-guessing (#6880).
-    | { state: "ok"; sid: string; purpose?: string }
+    | { state: "ok"; sid: string; purpose?: string; compactionOrigin?: DshCompactionOrigin }
     | { state: "none"; initiatorPresent: boolean }
     | { state: "threw"; message: string };
 
@@ -1266,8 +1270,25 @@ interface LlmDispatchScope {
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
+    compactionOrigin?: DshCompactionOrigin;
 }
 const dispatchScope = new AsyncLocalStorage<LlmDispatchScope>();
+
+// DSH uses the same instruction and purpose for pressure, overflow and
+// /compact. Read only the latest frame at dispatch. An intervening event
+// leaves the origin unknown rather than attributing an older start.
+function currentCompactionOrigin(sessions: PluginContext["sessions"], sid: string): DshCompactionOrigin | undefined {
+    try {
+        const session = sessions?.get?.(sid);
+        if (session?.id !== sid || typeof session.seq !== "number" || !Number.isSafeInteger(session.seq) || session.seq < 1) return;
+        const last = session.seq - 1;
+        const event = session.eventAt?.(last);
+        if (event?.seq !== last || event.type !== "compaction/start") return;
+        const { turn, sourceCommandId } = event.data ?? {};
+        if (typeof turn === "number" && Number.isSafeInteger(turn) && turn >= 0 && sourceCommandId === undefined) return "auto";
+        if (turn === null && typeof sourceCommandId === "string" && sourceCommandId.trim()) return "manual";
+    } catch { /* optional/disposed host service: leave this call unattributed */ }
+}
 
 let noticedScopedAttribution = false;
 // #6770: the #3962 coverage readout only ever rode the profile-bundle note,
@@ -1420,13 +1441,12 @@ export const _pfSlotIdsOfForTest = pfSlotIdsOf;
 /** Re-enter the dispatch scope on every iterator advance: generator bodies
  *  resume in the consumer's dynamic context, so each `next()` must run the
  *  adapter's continuation (its awaits, and any fetches it starts) inside the
- *  same scope the dispatch carried. Each boundary also clears the inherited
- *  fetch-chain re-entry state (#5614) via runLlmDispatch. */
-function wrapScopedIterable<T>(iter: AsyncIterable<T>, scope: LlmDispatchScope): AsyncIterable<T> {
+ *  same scope the dispatch carried. Eager adapter work runs there too. */
+function scopedStream<T>(next: () => AsyncIterable<T>, run: <R>(operation: () => R) => R): AsyncIterable<T> {
+    const iter = run(next);
     return {
         [Symbol.asyncIterator]: () => {
-            const it = runLlmDispatch(scope, () => iter[Symbol.asyncIterator]());
-            const run = <R>(op: () => Promise<R>): Promise<R> => runLlmDispatch(scope, op);
+            const it = run(() => iter[Symbol.asyncIterator]());
             return {
                 next: () => run(() => it.next()),
                 return: (value?: unknown) => run(() => it.return !== undefined ? it.return(value as never) : Promise.resolve({ done: true, value: value as T })),
@@ -1457,7 +1477,7 @@ function attributionOf(ctx: PluginContext): GateAttribution {
             noticedScopedAttribution = true;
             persistClientEvent("bili-native-dsh: llm/stream attribution active — session id rides the request object (#4082)");
         }
-        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose };
+        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose, compactionOrigin: scoped.compactionOrigin };
     }
     try {
         const init = ctx.agents?.currentInitiator?.();
@@ -2197,14 +2217,29 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // always call next() and faithfully pass the iterable through — a
     // listener that drops it would cut the stream (same discipline as the
     // first-party checkpoint-policy plugin). Dispatches WITHOUT a sessionId
-    // (auto-review's agentless lane) pass through untouched and keep riding
-    // the existing attribution ladder (ambient → negotiated recall).
+    // (auto-review's agentless lane) keep riding the existing attribution
+    // ladder (ambient → negotiated recall).
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
         const onEvent = ctx.on.bind(ctx);
+        let compactionSessions: PluginContext["sessions"];
+        ctx.inject(["sessions"], (sub) => {
+            const sessions = sub.sessions;
+            compactionSessions = sessions;
+            sub.effect?.(() => () => {
+                if (compactionSessions === sessions) compactionSessions = undefined;
+            }, "bili: compaction session lookup");
+        });
         ctx.inject(["llm"], () => {
             onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
-                if (sid === undefined) return next();
+                if (sid === undefined) {
+                    const parent = dispatchScope.getStore();
+                    if (parent?.compactionOrigin === undefined) return next();
+                    // A nested agentless dispatch keeps its existing routing
+                    // context, but cannot claim the parent's compaction/start.
+                    const scope = { ...parent, compactionOrigin: undefined };
+                    return scopedStream(next, op => dispatchScope.run(scope, op));
+                }
                 // #4491: capture the host message ids riding the same options
                 // — undefined (all-or-nothing) when any message lacks a usable
                 // id, so sidecar shapes degrade to id-less turns.
@@ -2213,6 +2248,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
                 const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                if (purpose === "compaction") scope.compactionOrigin = currentCompactionOrigin(compactionSessions, sid);
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2222,11 +2258,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
-                // runLlmDispatch covers the former, wrapScopedIterable the
-                // latter; each also clears inherited fetch-chain re-entry
+                // runLlmDispatch covers both and clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
-                return runLlmDispatch(scope, () => wrapScopedIterable(next(), scope));
+                return scopedStream(next, op => runLlmDispatch(scope, op));
             });
         });
     }
@@ -2739,6 +2774,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const declaredPurpose = attr.purpose ?? "conversation";
         const purposeHeader = asciiHeaderValue(declaredPurpose);
         if (purposeHeader !== undefined) headers["x-bili-plugin-purpose"] = purposeHeader;
+        if (attr.compactionOrigin !== undefined) headers[DSH_COMPACTION_ORIGIN_HEADER] = attr.compactionOrigin;
         // #3370: the incremental-turn marker (and, since #3329, the turn id)
         // is no longer stamped here — a closure-level armed flag shared by
         // every session raced concurrent requests across the awaited
