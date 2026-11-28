@@ -895,7 +895,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         systemNotes: sysNotes,
         protocol: "responses",
         stream,
-        compressInjected: injectTools && !isCompactionTrigger,
+        // #4019: only injectResponsesTool replaces toolsOut. If injection was
+        // suppressed, a same-name function on the JSON wire belongs to the client.
+        compressInjected: stream || responsesTextProtocol ? injectTools && !isCompactionTrigger : toolsOut !== parsed.tools,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         responsesTextProtocol,
