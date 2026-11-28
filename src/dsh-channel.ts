@@ -56,16 +56,19 @@ export interface DshPatchEntry {
     name?: string;
 }
 
-/** #7128: is this `disabled:` value a "row is off" declaration?
+/** #7128/#7932: is this patch-field value a YAML 1.1 "on" declaration?
  *
- *  The patch layer is YAML with one extension: dsh's loader also accepts
- *  `disabled: !!js <expr>`, and the dump of a stock web profile carries four
- *  such forms today. A text scan cannot evaluate an expression, so a declared
- *  `!!js` value is treated as "the user turned this row off". That is the
- *  safer error direction for both consumers: under-reporting a cost hint beats
- *  nagging someone who already disabled the plugin, and the host-plugin notice
- *  is suppressed exactly when the user acted. Plain booleans are still read
- *  exactly, including YAML 1.1's `yes`/`on` and quoted forms. */
+ *  Shared discipline for the two boolean patch fields dsh reads by truthiness:
+ *  `disabled:` (row off) and `group:` (entry indexes its `config` children).
+ *  The patch layer is YAML with one extension — dsh also accepts `!!js <expr>`
+ *  values, and the dump of a stock web profile carries four such forms today.
+ *  A text scan cannot evaluate an expression, so a declared `!!js` value is
+ *  treated as "on". That is the safer error direction for both consumers:
+ *  under-reporting a cost hint (missing a group) beats nagging someone who
+ *  already disabled the plugin. Plain booleans are read exactly, including
+ *  YAML 1.1's `yes`/`on` and quoted forms. (dsh itself accepts ANY truthy
+ *  value — `no`/`off`/`1`/arbitrary strings — so this deliberately
+ *  under-accepts those: a safe miss, never a false positive.) */
 function isDisabledValue(raw: string): boolean {
     let v = raw.trim();
     // A YAML comment needs whitespace before '#', so split there and keep the rest out.
@@ -121,7 +124,7 @@ export function parseDshPatchEntries(text: string): DshPatchEntry[] {
                     const disabled = fields.some((f) => f.key === "disabled" && isDisabledValue(f.value));
                     result.push({ id, disabled, ...(name ? { name } : {}) });
                 }
-                const group = scalar("group")?.toLowerCase() === "true";
+                const group = isDisabledValue(scalar("group") ?? "");
                 for (const field of fields) {
                     if (!(patches && field.key === "insert") && !(group && field.key === "config")) continue;
                     if (field.value && !field.value.startsWith("#")) continue;
