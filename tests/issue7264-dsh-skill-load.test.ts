@@ -18,9 +18,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
+import { openaiToCore, type OpenAIMessage } from "acp-kernel/wire";
+import { forwardTool } from "../src/agent/shared.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { dshSkillLoadPath, durableMessageToolPaths, oneShotCarrierPaths, dshCarrierRawMarkers } from "../src/durable-message-guards.ts";
+import * as guards from "../src/durable-message-guards.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -31,7 +33,9 @@ process.env.BILI_PERSIST = "0";
 
 const MODEL = "gpt-test";
 const MAIN_SYSTEM = "You are DeepSeek Harness, the main coding agent.";
+const RECENT_MESSAGES = 4;
 const SKILL_MARKER = "\x3cskill_content name=";
+const FOLD_SUMMARY = "The earlier notebook discussion was condensed after the review was complete.";
 // Production shape (reporter evidence 2026-11-19): the skill body is a
 // user-role text block carrying the \x3cskill_content name="…"\x3e wrapper with
 // the skill's full programmatic steps. The name attribute value varies per
@@ -39,7 +43,7 @@ const SKILL_MARKER = "\x3cskill_content name=";
 const SKILL_BODY = `\x3cskill_content name="prompt-refiner"\x3e\n# Prompt Refiner\n\n## Input classification rules\n1. If the input is a raw prompt, classify it by intent.\n2. If the input is a file, read it first.\n\n## Example strategy\n- Always produce three variants.\n- Never drop the original constraints.\n\n## Pre-delivery checklist (seven questions)\n1. Does it keep the user's intent?\n2. Does it add no new constraints?\n3. Is it shorter?\n4. Is it clearer?\n5. Is it testable?\n6. Is it reusable?\n7. Is it honest?\n\x3c/skill_content\x3e`;
 
 function filler(tag: string): string {
-    return `${tag}-` + "z".repeat(900);
+    return `${tag}-` + "Notes from an earlier turn. ".repeat(240);
 }
 
 type Rig = { proxyPort: number; upstreamPort: number; proxy: http.Server; upstream: http.Server; bodies: string[] };
@@ -75,9 +79,9 @@ async function startRig(): Promise<Rig> {
         routes: { [`http://127.0.0.1:${upstreamPort}`]: {} },
         modelContextLimit: 200_000,
         kernelConfig: defaultConfig(200_000, {
-            preserveRecentMessages: 3,
-            preserveRecentTokens: 0,
-            compress: { minCompressRange: 500, maxSummaryLength: 20_000, minSummaryLength: 50 },
+            preserveRecentMessages: RECENT_MESSAGES,
+            preserveRecentTokens: 6_000,
+            compress: { minCompressRange: 5_500, maxSummaryLength: 20_000, minSummaryLength: 50 },
         }),
         compress: { injectTool: true, injectNudge: false },
         promptCache: { routing: "auto" },
@@ -130,6 +134,7 @@ function parseRefIds(body: string): string[] {
 }
 
 test("dshSkillLoadPath: projects the skill-body marker to durable/skill-load on text messages only", () => {
+    const { dshSkillLoadPath, durableMessageToolPaths, oneShotCarrierPaths, dshCarrierRawMarkers } = guards;
     const msg = (contentType: string, text: unknown) => ({ id: "id-1", createdAt: 0, contentType, text }) as never;
     assert.equal(dshSkillLoadPath(msg("text", SKILL_BODY)), "durable/skill-load", "user text carrying the skill body projects to its identity");
     assert.equal(dshSkillLoadPath(msg("text", "plain prose about a skill without the marker")), undefined, "prose mentioning a skill is not a carrier");
@@ -152,56 +157,65 @@ test("dshSkillLoadPath: projects the skill-body marker to durable/skill-load on 
  *  skill body (it sits mid-history between two tagged fillers), execute a real
  *  compress through /__bili/plugin/tool, and return the next turn's upstream
  *  body. */
-async function runFoldScenario(agent: string, conv: string): Promise<{ postFoldBody: string; toolJson: Record<string, unknown> }> {
+async function runFoldScenario(agent: string, conv: string, load: OpenAIMessage["content"] = SKILL_BODY) {
     const rig = await startRig();
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
         const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": agent, "x-bili-plugin-conversation": conv };
-        const post = (messages: Array<{ role: string; content: string }>) =>
-            fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...messages] }) });
+        const post = async (messages: OpenAIMessage[]) => {
+            const count = rig.bodies.length;
+            const response = await fetch(url, {
+                method: "POST", headers,
+                body: JSON.stringify({
+                    model: MODEL, max_tokens: 64_000,
+                    tools: [{
+                        type: "function",
+                        function: {
+                            name: "run_code",
+                            parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+                        },
+                    }],
+                    messages: [{ role: "system", content: MAIN_SYSTEM }, ...messages],
+                }),
+            });
+            assert.equal(response.status, 200, await response.text());
+            assert.equal(rig.bodies.length, count + 1, "expected one fresh upstream request");
+            return rig.bodies.at(-1)!;
+        };
 
         // Turn 1: one tagged filler BEFORE the skill body…
-        const msgs: Array<{ role: string; content: string }> = [];
+        const msgs: OpenAIMessage[] = [];
         msgs.push({ role: "user", content: filler("F1") });
-        await (await post(msgs)).text();
+        await post(msgs);
         msgs.push({ role: "assistant", content: filler("A1") });
         // …turn 2 drops the skill body mid-history…
-        msgs.push({ role: "user", content: SKILL_BODY });
-        await (await post(msgs)).text();
+        msgs.push({ role: "user", content: load });
+        await post(msgs);
         msgs.push({ role: "assistant", content: filler("A2") });
         // …and turns 3–8 grow past it.
         for (let i = 3; i <= 8; i++) {
             msgs.push({ role: "user", content: filler(`F${i}`) });
-            await (await post(msgs)).text();
+            await post(msgs);
             msgs.push({ role: "assistant", content: filler(`A${i}`) });
         }
 
-        const refIds = parseRefIds(rig.bodies.at(-1)!);
+        const preFoldBody = rig.bodies.at(-1)!;
+        const refIds = parseRefIds(preFoldBody);
         assert.ok(refIds.length >= 10, `expected >= 10 tagged messages, got ${refIds.length}`);
-        // Fold from the FIRST tagged message (before the skill body) up to four
-        // back from the tail (clears preserveRecentMessages: 3): the range
-        // covers the skill body positionally — the old code folds it away.
+        // Turn 2 sits between the first ref and the recent window. The later
+        // filler turns also exceed the report's 6,000-token protection.
         const startId = refIds[0]!;
-        const endId = refIds[refIds.length - 4]!;
-        const toolRes = await fetch(`http://127.0.0.1:${rig.proxyPort}/__bili/plugin/tool`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-                conversationId: conv,
-                tool: "compress",
-                args: {
-                    topic: "issue7264 fold",
-                    content: [{ startId, endId, topic: "issue7264 fold", summary: "issue7264 fold summary: filler turns F1..F8 were discussed and consumed; nothing else survived this range." }],
-                },
-            }),
-        });
-        const toolJson = (await toolRes.json()) as Record<string, unknown>;
-        assert.ok(toolRes.status === 200 && toolJson.ok === true, `compress must succeed: HTTP ${toolRes.status} ${JSON.stringify(toolJson)}`);
+        const endId = refIds.at(-(RECENT_MESSAGES + 1))!;
+        const receipt = await forwardTool(`http://127.0.0.1:${rig.proxyPort}`, conv, "compress", {
+            topic: "issue7264 fold",
+            content: [{ startId, endId, topic: "issue7264 fold", summary: FOLD_SUMMARY }],
+        }, undefined, agent === "dsh");
+        assert.equal(receipt.outcome, "applied", receipt.text);
+        assert.equal(receipt.blocksCreated, 1, receipt.text);
 
         // Next turn: the rebuilt wire is the assertion surface.
         msgs.push({ role: "user", content: filler("F9") });
-        await (await post(msgs)).text();
-        return { postFoldBody: rig.bodies.at(-1)!, toolJson };
+        return { preFoldBody, postFoldBody: await post(msgs) };
     } finally {
         await closeRig(rig);
     }
@@ -219,6 +233,48 @@ test("dsh lane (#7264): the skill body survives a fold that positionally covers 
     // witness consumption.
     assert.ok(!postFoldBody.includes("A1-"), "folded filler before the skill body must be gone (the fold really consumed its range)");
     assert.ok(!postFoldBody.includes("F5-"), "folded filler after the skill body must be gone");
+});
+
+test("dsh lane (#7264): a multipart skill load keeps its steps while ordinary siblings fold", async () => {
+    const humanMarker = "copper-notebook-request-7264";
+    const catalog = "\x3csystem-reminder\x3e\n\x3cavailable_skills\x3e\nprompt-refiner: refine a draft prompt.\n\x3c/available_skills\x3e\n\x3c/system-reminder\x3e";
+    // Put the file-input rule near the end of a report-sized body so keeping
+    // just the title or the first page cannot satisfy the assertion.
+    const examples = Array.from({ length: 64 }, (_, i) =>
+        `Example ${i + 1}: Rewrite notebook entry ${i + 1} for three audiences while preserving its constraints and output format.`);
+    const heading = "## Input classification rules";
+    const skillBody = SKILL_BODY.replace(heading, `## Worked examples\n${examples.join("\n")}\n\n${heading}`);
+    const oldSummaryMarkers = Array.from({ length: 9 }, (_, i) => `retired-digest-7264-${i + 1}`);
+    const parts = [
+        `Archive the notes for ${humanMarker}.`,
+        "\x3csystem-reminder\x3e\nInstructions from: /workspace/AGENTS.md\nKeep the notes together.\n\x3c/system-reminder\x3e",
+        "\x3csystem-reminder\x3e\nCurrent runtime context: notebook workspace.\n\x3c/system-reminder\x3e",
+        "Plugin context: the notebook is open.",
+        catalog,
+        skillBody,
+        "Time sampled while preparing turn 2, step 1: 2026-11-19T12:00:00Z",
+        ...oldSummaryMarkers.map((marker) => `[Compressed conversation section]\n${marker}: Prompt Refiner checklist headings.`),
+    ].map((text) => ({ type: "text", text }));
+    const { preFoldBody, postFoldBody } = await runFoldScenario("dsh", "i7264-multipart", parts);
+
+    function observe(body: string) {
+        const userMessages = openaiToCore(JSON.parse(body)).msgs.filter((m) => m.role === "user");
+        const userHas = (text: string) => userMessages.some((m) => m.text?.includes(text));
+        return {
+            catalog: userHas(catalog),
+            fileInputStep: userHas("2. If the input is a file, read it first."),
+            verbatimSkill: userHas(skillBody),
+            ordinaryUser: body.includes(humanMarker),
+            previousSummaries: oldSummaryMarkers.filter((marker) => body.includes(marker)).length,
+            newSummary: userHas(FOLD_SUMMARY),
+        };
+    }
+    assert.deepEqual(observe(preFoldBody), {
+        catalog: true, fileInputStep: true, verbatimSkill: true, ordinaryUser: true, previousSummaries: 9, newSummary: false,
+    });
+    assert.deepEqual(observe(postFoldBody), {
+        catalog: true, fileInputStep: true, verbatimSkill: true, ordinaryUser: false, previousSummaries: 0, newSummary: true,
+    });
 });
 
 test("unregistered lane: without the guard the skill body folds away (pins lane scoping)", async () => {
