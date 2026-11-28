@@ -1,20 +1,17 @@
 /**
- * Load-path guard: the egress-on kstate rebuild overlay must NOT replace the
- * refs-ledger citation space with the op log's row numbering.
+ * Load-path guard: for egress-on sessions the cold load IS the rebuild —
+ * the kstate overlay (rebuildEgressKstateOverlay) re-derives messageRefs
+ * from the op log's rids, and that IS the citation space.
  *
- * Renumber (2026-11-25, docs/egress-plane.md §10): the op log's canonical
- * number IS the kernel citation number (mNNNNN = m + log_seq), stamped from
- * the session's refs ledger at record time; the constant system row is
- * number 0, outside the citation space. The overlay's `row.num <= 0` skip
- * therefore never mints a ref for the system row, and every number it does
- * mint is the kernel's own — so a cold egress-on load rebuilds a
- * messageRefs map that agrees with the refs table (and with the stored
- * tokenSnapshot, which is keyed by ref). Before the renumber the op log
- * numbered rows densely from 1 with the system row FIRST: the overlay minted
- * m00001 = egress-system, shifted every real citation by one, and after a
- * restart the wire tags misattributed token counts across messages (the
- * storage-engine-proofs "full-mode restart is invisible on the wire" reds
- * under the egress family default-on).
+ * Ruling (2026-11-28, discussions/7903): the row rid is the SOLE message
+ * number — one-shot, MAX(rid)+1 over the whole flow. The model-visible ref
+ * is derived at render/rebuild as "m" + rid; it is never stored and never
+ * stamped from the kernel's ledger at record time. The constant system row
+ * takes its own rid (1 in a fresh session) but stays OUTSIDE the citation
+ * space — the overlay skips it, so the first real message of a fresh
+ * session is m00002, not m00001. A pre-arm save's refs rows (kernel map,
+ * u1 = m00001) are history: once the plane records the session, the
+ * egress tables are the only authority and the rebuilt space wins.
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -73,7 +70,7 @@ function persistable(session: object, messages: BiliMessage[]): never {
     } as never;
 }
 
-test("load: the refs-ledger citation space wins over the op-log numbering (the system row takes no ref)", async () => {
+test("load: the egress-on kstate rebuild IS the rid citation space (system row takes no ref, first message is m00002)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-overlay-refs-"));
     let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
     _setStoreForTest(store);
@@ -88,8 +85,9 @@ test("load: the refs-ledger citation space wins over the op-log numbering (the s
         // own map (u1 = m00001).
         await store.writeNow(persistable(session, msgs));
 
-        // The plane now records this session — the constant system row enters
-        // the op log as log_seq 1, the five messages 2..6.
+        // The plane now records this session — the constant system row takes
+        // rid 1, the five messages rids 2..6. The pre-arm refs rows above are
+        // history: for an egress-on session the op log is the only authority.
         const u = store.egressOpLogStore();
         const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
         assert.equal(rows.length, 6, "system row + 5 messages");
@@ -110,8 +108,10 @@ test("load: the refs-ledger citation space wins over the op-log numbering (the s
         assert.ok(loaded !== null, "the sessions row from the pre-arm save makes the session loadable");
         const refs = (loaded as { state?: { messageRefs?: { byRaw?: Record<string, string>; byRef?: Record<string, string> } } }).state?.messageRefs;
         assert.ok(refs, "the loaded state carries its message refs");
-        assert.equal(refs!.byRef?.["m00001"], "u1", "the FIRST real message keeps m00001 — the op-log's system row (log_seq 1) must not claim it");
-        assert.equal(refs!.byRaw?.["u1"], "m00001");
+        assert.equal(refs!.byRef?.["m00002"], "u1", "u1 owns m00002 — rid 2 (the system row takes rid 1 and no ref)");
+        assert.equal(refs!.byRef?.["m00006"], "u5", "u5 owns m00006 — the rebuilt space is dense over rids 2..6");
+        assert.equal(refs!.byRaw?.["u1"], "m00002");
+        assert.equal(refs!.byRef?.["m00001"], undefined, "m00001 is the system row's rid slot — minted for NO message");
         assert.ok(!Object.values(refs!.byRef ?? {}).includes("egress-system"), "the synthetic system row takes no citation number");
     } finally {
         _resetStoreForTest();
