@@ -11,11 +11,11 @@
  *     endpoints / update target missing / duplicate row id) throw, never
  *     degrade fuzzy — and addressing is by row id (2026-11-27): a msgid may
  *     collide or churn, the log's anchors never do;
- *   - egress_state is the MATERIALIZED live view: its row count == the
- *     live row count (ORDER BY pos serving read, no replay); egress_flow
+ *   - eg_state is the MATERIALIZED live view: its row count == the
+ *     live row count (ORDER BY pos serving read, no replay); eg_flow
  *     keeps every row forever (append-only, physically never deleted —
  *     growth optimization is the separate #7475 family);
- *   - rollback: ANY point (from 0) stays reconstructible from egress_flow;
+ *   - rollback: ANY point (from 0) stays reconstructible from eg_flow;
  *   - a batch that would not replay is refused at append time (#7574);
  *   - a manually planted corrupt FLOW row does not break serving while the
  *     state view is intact (the read is a consistent snapshot) — it is
@@ -87,21 +87,21 @@ const stamped = (rows: EgressViewRow[]): EgressViewRow[] => rows.map((r, i) => (
 /** Total rows of a session in BOTH tables. */
 function rows(h: Harness, S: string): number {
     const n = (table: string) => (h.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE session_id = ?`).get(S) as { n: number }).n;
-    return n("egress_state") + n("egress_flow");
+    return n("eg_state") + n("eg_flow");
 }
 
 /** Live rows (materialized view) of a session. */
 function stateRows(h: Harness, S: string): number {
-    return (h.db.prepare(`SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?`).get(S) as { n: number }).n;
+    return (h.db.prepare(`SELECT COUNT(*) AS n FROM eg_state WHERE session_id = ?`).get(S) as { n: number }).n;
 }
 
 /** Flow rows (append-only record) of a session. */
 function flowRows(h: Harness, S: string): number {
-    return (h.db.prepare(`SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?`).get(S) as { n: number }).n;
+    return (h.db.prepare(`SELECT COUNT(*) AS n FROM eg_flow WHERE session_id = ?`).get(S) as { n: number }).n;
 }
 
 /** Write one op row straight into the FLOW only, bypassing the append
- *  check (7773: egress_state is the materialized live view — a hand edit
+ *  check (7773: eg_state is the materialized live view — a hand edit
  *  targets the record, and the read path must survive it while the view is
  *  intact). */
 function plant(h: Harness, S: string, op: EgressOp, opSeq: number, nowMs: number): void {
@@ -112,7 +112,7 @@ function plant(h: Harness, S: string, op: EgressOp, opSeq: number, nowMs: number
                 ? ["D", null, null, JSON.stringify({ start: op.start, end: op.end }), null]
                 : ["U", op.rid, op.msgid, JSON.stringify({ role: op.role }), op.bytes];
     const [rowType, rid, msgid, payload, bytes] = written as [string, number | null, string | null, string, string | null];
-    h.db.prepare(`INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(S, opSeq, rowType, rid, msgid, payload, bytes, nowMs);
+    h.db.prepare(`INSERT INTO eg_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(S, opSeq, rowType, rid, msgid, payload, bytes, nowMs);
 }
 
 test("replay determinism: the five-op example from the proposal", () => {
@@ -238,7 +238,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         seed("healthy");
         assert.deepEqual(egressStateView(H.db, "healthy").map((r) => r.msgid), ["a", "b"]);
         // a GOOD op after a BAD op must not be masked: drop the bad row, replay OK
-        H.db.prepare("DELETE FROM egress_flow WHERE session_id = 'planted-anchor' AND op_seq = 3").run();
+        H.db.prepare("DELETE FROM eg_flow WHERE session_id = 'planted-anchor' AND op_seq = 3").run();
         assert.deepEqual(egressStateView(H.db, "planted-anchor").map((r) => r.msgid), ["a", "b"]);
         assert.deepEqual(egressStateAt(H.db, "planted-anchor", Number.MAX_SAFE_INTEGER).map((r) => r.msgid), ["a", "b"], "the full replay is healthy again once the bad row is gone");
     } finally {
@@ -269,13 +269,13 @@ test("materialized view: state row count == live row count, flow keeps its full 
         assert.equal(flowRows(H, S), 12);
         // the row alphabet is I/D/U — the B base letter never exists in this
         // form (not written, not read, not in the CHECK)
-        const types = (H.db.prepare("SELECT DISTINCT row_type AS t FROM egress_flow WHERE session_id = ? ORDER BY t").all(S) as { t: string }[]).map((r) => r.t);
+        const types = (H.db.prepare("SELECT DISTINCT row_type AS t FROM eg_flow WHERE session_id = ? ORDER BY t").all(S) as { t: string }[]).map((r) => r.t);
         assert.deepEqual(types, ["D", "I"]);
 
         assert.deepEqual(before.map((r) => r.rid), [11, 7, 8, 9, 10], "I rows numbered (by rid) in append order (fold=11);");
         // the state row's rid == its flow I twin's rid (same rid identifies
         // the row in both tables — 2026-11-28: there is no second number)
-        const twin = H.db.prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ?").get(S, "fold") as { rid: number };
+        const twin = H.db.prepare("SELECT rid FROM eg_state WHERE session_id = ? AND msgid = ?").get(S, "fold") as { rid: number };
         assert.equal(twin.rid, 11);
 
         // ops after the fold still apply on the live view, numbers continue
@@ -295,7 +295,7 @@ test("materialized view: state row count == live row count, flow keeps its full 
     }
 });
 
-test("rollback: every point — from 0 up — stays reconstructible from egress_flow (no base concept, 7773)", () => {
+test("rollback: every point — from 0 up — stays reconstructible from eg_flow (no base concept, 7773)", () => {
     const H = open();
     try {
         const S = "sess-5";
@@ -504,6 +504,7 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
         egressStateAppend(H.db, S, [
             { type: "I", rid: 4, msgid: "d", after: 3, tokens: 1, typeTag: "text", bytes: "h_d" },
         ], 3_000);
+
         const view = egressStateView(H.db, S);
         assert.deepEqual(view.map((r) => r.rid), [2, 3, 4], "numbering continues past the retired rid, never into it");
         // a +U never renumbers: editing the row keeps its rid (= number)
