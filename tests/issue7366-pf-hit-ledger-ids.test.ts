@@ -37,7 +37,7 @@ function close(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async () => {
+test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "pf-hit-ledger-ids-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -53,7 +53,9 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
         setRegistryForTest({});
         const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
+        const upstreamTimeHeaders: unknown[] = [];
         const upstream = http.createServer((req, res) => {
+            upstreamTimeHeaders.push(req.headers["x-bili-dsh-message-times"]);
             req.resume();
             req.on("end", () => {
                 res.writeHead(200, { "content-type": "application/json" });
@@ -97,16 +99,16 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
                 await resp.text();
                 return new Map([...resp.headers].map(([k, v]) => [k.toLowerCase(), v]));
             };
-            const settle = async () => {
-                const ok = await store.afterNextFlush(sessionId);
+            const settle = async (sid = sessionId) => {
+                const ok = await store.afterNextFlush(sid);
                 assert.ok(ok, "first debounced flush landed");
-                assert.ok(await store.afterNextFlush(sessionId), "second flush settled");
+                assert.ok(await store.afterNextFlush(sid), "second flush settled");
             };
-            const idRows = () => {
+            const idRows = (sid = sessionId) => {
                 const db = new DatabaseSync(join(dir, "sessions", "index.db"), { readOnly: true });
                 try {
-                    const stmt = db.prepare("SELECT seq, msg_id, retired_at FROM messages WHERE session_id = ? ORDER BY seq");
-                    return (stmt.all(sessionId) as unknown as { seq: number; msg_id: string; retired_at: number | null }[]);
+                    const stmt = db.prepare("SELECT seq, msg_id, retired_at, ts FROM messages WHERE session_id = ? ORDER BY seq");
+                    return (stmt.all(sid) as unknown as { seq: number; msg_id: string; retired_at: number | null; ts: number }[]);
                 } finally {
                     db.close();
                 }
@@ -196,6 +198,33 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async ()
                 unrows[3].msg_id.startsWith("h_"),
                 `unpinned sessions keep the legacy content-hash ids (got ${unrows[3].msg_id})`,
             );
+
+            await t.test("DSH event times survive a full seed and a tail-only watermark HIT (#6070)", async () => {
+                const sid = "conv-dsh-time";
+                const evening = Date.UTC(2026, 10, 9, 22, 39, 17, 160);
+                const morning = evening + 8 * 60 * 60 * 1000;
+                const headers = (pairs: [string, number][]) => ({
+                    "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "conversation", "x-bili-plugin-conversation": sid,
+                    "x-bili-dsh-message-times": encodeURIComponent(JSON.stringify(pairs)),
+                });
+                upstreamTimeHeaders.length = 0;
+                await post(seed, headers([[hostId(5), evening]]), { biliMsgIds: seed.map((_, i) => hostId(i)) });
+                await settle(sid);
+                assert.equal(idRows(sid)[5].ts, evening, "the full seed stores the event millisecond");
+                logs.length = 0;
+                await post([...seed, msg("user", 6)], {
+                    ...headers([[hostId(5), morning], [hostId(6), morning + 321]]),
+                    "x-bili-pf-count": "6", "x-bili-pf-tail-ids": `${hostId(5)},${hostId(6)}`,
+                });
+                await settle(sid);
+                assert.ok(logs.some((l) => l.includes("fastpath HIT") && l.includes(sid)));
+                const rows = idRows(sid);
+                assert.equal(rows.length, 7);
+                assert.ok(rows.every((r) => r.retired_at === null), "carried times must not retire the live prefix");
+                assert.equal(rows[5].ts, evening, "an already minted time survives conflicting input");
+                assert.deepEqual([rows[6].msg_id, rows[6].ts], [hostId(6), morning + 321]);
+                assert.deepEqual(upstreamTimeHeaders, [undefined, undefined]);
+            });
         } finally {
             srv.closeAllConnections?.();
             await close(srv);

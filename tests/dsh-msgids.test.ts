@@ -34,6 +34,8 @@ import {
     _resetRegisterForTest,
     _settleNativeForTest,
     _stateBeforeSendForTest,
+    _stateHeadersForTest,
+    _nativeStateForTest,
     _stateOnResponseForTest,
     _stateToolsReadyForTest,
     type PluginContext,
@@ -54,16 +56,14 @@ interface CtxHandle {
     registered: RegisteredToolLike[];
 }
 
-function makeCtx(): CtxHandle {
+function makeCtx(sessions?: PluginContext["sessions"]): CtxHandle {
     const events = new Map<string, Array<(payload: unknown, next: () => unknown) => unknown>>();
     const registered: RegisteredToolLike[] = [];
     let currentSid: string | undefined;
     const ctx = {
         inject: (deps: readonly string[], cb: (sub: unknown) => void) => {
-            // Only the llm service matters here; other inject targets
-            // (webServer, credentials, sessions…) stay cold like the sibling
-            // harnesses.
             if (deps.includes("llm")) cb({});
+            if (deps.length === 1 && deps[0] === "sessions" && sessions) cb({ sessions });
         },
         on: (name: string, listener: (payload: unknown, next: () => unknown) => unknown) => {
             const list = events.get(name) ?? [];
@@ -102,13 +102,14 @@ function runWaterfall(
 
 /** Mock proxy: manifest + session-name + the incremental-turn probe (GET),
  *  advertised enabled so the conversion seam actually plans turns. */
-function startMockProxy(): Promise<{ origin: string; server: http.Server }> {
+function startMockProxy(advertiseTimes = false): Promise<{ origin: string; server: http.Server }> {
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
         if (url === "/__bili/plugin/manifest") {
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({
                 version: "0.1.119",
+                ...(advertiseTimes ? { headers: { dshMessageTimes: "x-bili-dsh-message-times" } } : {}),
                 tools: { anthropic: [{ name: "compress", description: "Compress a range of messages", input_schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] } }] },
             }));
             return;
@@ -142,10 +143,10 @@ async function waitFor(predicate: () => boolean, what: string): Promise<void> {
     }
 }
 
-async function withSetup(fn: (handle: CtxHandle) => Promise<void>): Promise<void> {
+async function withSetup(fn: (handle: CtxHandle) => Promise<void>, sessions?: PluginContext["sessions"], advertiseTimes = false): Promise<void> {
     __resetConversationRecallForTests();
     __resetIncrementalClientForTests();
-    const proxy = await startMockProxy();
+    const proxy = await startMockProxy(advertiseTimes);
     const home = mkdtempSync(join(tmpdir(), "dsh-msgids-"));
     const stateHome = mkdtempSync(join(tmpdir(), "dsh-msgids-state-"));
     const saved: Record<string, string | undefined> = {};
@@ -159,7 +160,7 @@ async function withSetup(fn: (handle: CtxHandle) => Promise<void>): Promise<void
     delete process.env.BILI_NATIVE_DSH;
     delete process.env.BILI_PROVIDER_REWRITES;
     _resetRegisterForTest(proxy.origin);
-    const handle = makeCtx();
+    const handle = makeCtx(sessions);
     try {
         apply(handle.ctx);
         await waitFor(() => handle.registered.length === 1, "manifest tool registration");
@@ -184,13 +185,19 @@ async function dispatchTurn(
     handle: CtxHandle,
     options: Record<string, unknown>,
     wireMessages: Array<{ role: string; content: string }>,
-): Promise<{ init: RequestInit; marker: string | null }> {
+): Promise<{ init: RequestInit; marker: string | null; eventTimes?: string }> {
     const beforeSend = _stateBeforeSendForTest();
     assert.ok(beforeSend, "beforeSend seam armed");
     let init: RequestInit | undefined;
+    let eventTimes: string | undefined;
     const base = async function* (): AsyncIterable<number> {
         init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-test", max_tokens: 64, system: "be brief", messages: wireMessages }) };
         await beforeSend(MODEL_URL, init);
+        const identity = _stateHeadersForTest()?.(MODEL_URL) ?? {};
+        assert.equal(identity["x-bili-dsh-message-times"], undefined, "connection identity is stable across turns");
+        const privateHeaders = _nativeStateForTest().httpRequestHeaders;
+        assert.equal(privateHeaders?.("http://replacement.invalid/__bili/plugin/turn", identity), undefined);
+        eventTimes = privateHeaders?.(`${process.env.BILLION_CONTEXT_PROXY}/__bili/plugin/turn`, identity)?.["x-bili-dsh-message-times"];
         yield 1;
     };
     const stream = runWaterfall(handle.events, options, base);
@@ -200,10 +207,58 @@ async function dispatchTurn(
     const done = await it.return?.(undefined as never);
     assert.ok(done?.done, "adapter stream closed");
     assert.ok(init !== undefined, "beforeSend ran with the wire body");
-    return { init, marker: new Headers(init.headers).get("x-bili-plugin-turn") };
+    return { init, marker: new Headers(init.headers).get("x-bili-plugin-turn"), eventTimes };
 }
 
 type TurnBody = { conversationId?: string; sinceSeq?: number; resync?: boolean; messages?: unknown[]; msgIds?: string[] };
+
+test("DSH projects only recent events owned by this conversation's host ids (#6070)", async () => {
+    const sid = "time-session";
+    const host = [
+        { id: "previous", role: "assistant", content: "same text" },
+        { id: "current", role: "user", content: "same text" },
+        { id: "ambiguous", role: "user", content: "same text" },
+    ];
+    const wire = host.map(({ role, content }) => ({ role, content }));
+    const visited: number[] = [];
+    const session = {
+        id: sid,
+        surface: { nodes: Array.from({ length: 50 }, (_, i) => i) },
+        eventAt(seq: number) { visited.push(seq); return { time: 1700000000000 + seq }; },
+        deriveEventMessage(event: { time?: unknown }) {
+            switch (Number(event.time) - 1700000000000) {
+                case 47: return host[0];
+                case 48: return host[1];
+                case 44: case 45: return host[2];
+                case 49: return { id: "current", role: "assistant" };
+                default: return { id: "foreign", role: "user" };
+            }
+        },
+    };
+    const dispatch = (handle: CtxHandle, sessionId = sid, purpose = "conversation") =>
+        dispatchTurn(handle, { sessionId, purpose, messages: host }, wire);
+    await withSetup(async (handle) => {
+        const sent = await dispatch(handle);
+        assert.equal(sent.marker, "1");
+        assert.deepEqual(JSON.parse(decodeURIComponent(sent.eventTimes!)), [["previous", 1700000000047], ["current", 1700000000048]]);
+        assert.deepEqual(visited, Array.from({ length: 16 }, (_, i) => i + 34));
+        assert.equal((await dispatch(handle, "different-session")).eventTimes, undefined);
+        assert.equal((await dispatch(handle, sid, "title")).eventTimes, undefined);
+        assert.equal(visited.length, 16);
+    }, { get: () => session }, true);
+    for (const [advertised, service] of [
+        [false, { get: () => session }], // older proxy cannot scrub the private header
+        [true, undefined],
+        [true, { get: () => ({ id: sid }) }],
+        [true, { get: () => { throw new Error("disposed"); } }],
+    ] as const) {
+        await withSetup(async (handle) => {
+            const sent = await dispatch(handle);
+            assert.equal(sent.marker, "1", "missing timing capability leaves the normal turn usable");
+            assert.equal(sent.eventTimes, undefined);
+        }, service, advertised);
+    }
+});
 
 /** Ack one converted turn so the next dispatch on the same URL passes the
  *  single-flight guard (each case plans exactly one pending turn). */

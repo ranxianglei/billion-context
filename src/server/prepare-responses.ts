@@ -54,7 +54,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { applyDshEventTimes, pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -305,6 +305,7 @@ export async function prepareResponses(
         });
         if (s0.pinned !== null) {
             msgs = s0.pinned;
+            applyDshEventTimes(msgs, session, req.headers);
             originalMessages = msgs;
         }
         // #7064 D3 (尾锚常活): the stage-0 cursor may have advanced BEFORE

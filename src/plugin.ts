@@ -2,6 +2,8 @@ import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLO
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
+import { DSH_EVENT_TAIL, DSH_MESSAGE_TIMES_HEADER, readDshEventTimes } from "./dsh-message-times.js";
+import { elementOfCore } from "./msgid-pin.js";
 import type { ServerResponse } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -234,6 +236,26 @@ function headerValue(headers: Record<string, string | string[] | undefined>, nam
     const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
     const t = s?.trim();
     return t && t.length > 0 ? t : undefined;
+}
+
+/** Attach a DSH event time only after the lane proved the host identity.
+ *  Visit the bounded element tail, including siblings of a split wire message.
+ *  Existing refs and stamps retain their original render across replays. */
+export function applyDshEventTimes(pinned: CoreMessage[], session: Session, headers: import("node:http").IncomingHttpHeaders): void {
+    const raw = headers[DSH_MESSAGE_TIMES_HEADER];
+    if (typeof raw !== "string" || pluginAgentHeader(headers) !== "dsh" ||
+        pluginConversationHeader(headers) !== session.id || pluginPurposeHeader(headers) !== PLUGIN_PURPOSE_CONVERSATION) return;
+    const times = readDshEventTimes(raw);
+    if (!times) return;
+    let elements = 0;
+    for (let i = pinned.length - 1; i >= 0 && elements < DSH_EVENT_TAIL; i--) {
+        const m = pinned[i]!;
+        const { element, ordinal } = elementOfCore(m.id);
+        if (ordinal === 0) elements++;
+        const ts = times.get(element);
+        if (ts !== undefined && m.ts === undefined && !Object.hasOwn(session.state.messageRefs.byRaw, m.id)
+            && !Object.hasOwn(session.state.tsStamps ?? {}, m.id)) m.ts = ts;
+    }
 }
 
 export function pluginPurposeHeader(headers: Record<string, string | string[] | undefined>): string | undefined {
@@ -1194,7 +1216,7 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
             openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(ccrTools ? [ccrTools.openai] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
             responses: [...acpResponses, ...(absorbTools ? [absorbTools.responses] : []), ...(rulesOn ? [RULE_TOOL_RESPONSES] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOps ? blockOps.responses : [])],
         },
-        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER },
+        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER, dshMessageTimes: DSH_MESSAGE_TIMES_HEADER },
         toolEndpoint: "/__bili/plugin/tool",
         statusEndpoint: "/__bili/plugin/status",
         runtimeInfoEndpoint: "/__bili/plugin/runtime-info",

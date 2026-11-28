@@ -29,12 +29,13 @@ interface Turn {
     messages: unknown[];
     msgIds?: string[];
     resync?: boolean;
+    eventTimes?: [string, number][];
 }
 
 interface Harness {
     turn: (t: Turn) => Promise<{ status: number; body: unknown; appliedSeq?: number }>;
     forwarded: Record<string, unknown>[];
-    rows: () => { seq: number; msgId: string; content: string }[];
+    rows: () => { seq: number; msgId: string; content: string; ts: number }[];
     settle: () => Promise<void>;
     close: () => Promise<void>;
 }
@@ -80,7 +81,8 @@ async function harness(pin: boolean): Promise<Harness> {
     const turn = async (t: Turn) => {
         const response = await fetch(`${proxyUrl}/__bili/plugin/turn`, {
             method: "POST",
-            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-msgid-1" },
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-msgid-1",
+                ...(t.eventTimes ? { "x-bili-plugin-purpose": "conversation", "x-bili-dsh-message-times": encodeURIComponent(JSON.stringify(t.eventTimes)) } : {}) },
             body: JSON.stringify({ conversationId: "conv-msgid-1", sinceSeq: t.sinceSeq, ...(t.resync ? { resync: true } : {}), ...(t.msgIds !== undefined ? { msgIds: t.msgIds } : {}), path: "/v1/messages", request: { model: "claude-test", max_tokens: 1024 }, messages: t.messages }),
         });
         const body: unknown = await response.json().catch(() => null);
@@ -91,12 +93,12 @@ async function harness(pin: boolean): Promise<Harness> {
     // on disk once it settles; message bytes live in the CAS (content
     // table) keyed by messages.content_hash — the messages table has no
     // content column (#4390 schema shape).
-    const rows = (): { seq: number; msgId: string; content: string }[] => {
+    const rows: Harness["rows"] = () => {
         const db = new DatabaseSync(join(dir, "sessions", "index.db"), { readOnly: true });
         try {
-            const stmt = db.prepare("SELECT m.seq AS seq, m.msg_id AS msg_id, c.bytes AS bytes FROM messages m JOIN content c ON c.hash = m.content_hash WHERE m.session_id = ? ORDER BY m.seq");
-            const raw = stmt.all("conv-msgid-1") as unknown as { seq: number; msg_id: string; bytes: Uint8Array }[];
-            return raw.map((r) => ({ seq: r.seq, msgId: r.msg_id, content: Buffer.from(r.bytes).toString("utf8") }));
+            const stmt = db.prepare("SELECT m.seq AS seq, m.msg_id AS msg_id, m.ts, c.bytes AS bytes FROM messages m JOIN content c ON c.hash = m.content_hash WHERE m.session_id = ? ORDER BY m.seq");
+            const raw = stmt.all("conv-msgid-1") as unknown as { seq: number; msg_id: string; ts: number; bytes: Uint8Array }[];
+            return raw.map((r) => ({ seq: r.seq, msgId: r.msg_id, content: Buffer.from(r.bytes).toString("utf8"), ts: r.ts }));
         } finally {
             db.close();
         }
@@ -125,6 +127,25 @@ async function harness(pin: boolean): Promise<Harness> {
 const wmsg = (text: string) => ({ role: "user", content: [{ type: "text", text: text.repeat(200) }] });
 const umsg = (text: string) => ({ role: "user", content: [{ type: "text", text: text }] });
 const amsg = (text: string) => ({ role: "assistant", content: [{ type: "text", text: text }] });
+
+test("DSH incremental turn preserves the prior reply's frame time across assembly (#6070)", async () => {
+    const h = await harness(true);
+    try {
+        const evening = Date.UTC(2026, 10, 9, 22, 39, 17, 160);
+        const morning = evening + 8 * 60 * 60 * 1000;
+        const first = await h.turn({ sinceSeq: 0, resync: true, messages: [umsg("first")],
+            msgIds: ["u1"], eventTimes: [["u1", evening]] });
+        assert.equal(first.appliedSeq, 1);
+        const next = await h.turn({ sinceSeq: 1, messages: [amsg("previous reply"), umsg("next")],
+            msgIds: ["a1", "u2"], eventTimes: [["u1", morning], ["a1", evening + 123], ["u2", morning]] });
+        assert.equal(next.appliedSeq, 3);
+        await h.settle();
+        assert.deepEqual(h.rows().map(({ msgId, ts }) => [msgId, ts]), [["u1", evening], ["a1", evening + 123], ["u2", morning]]);
+        assert.doesNotMatch(JSON.stringify(h.forwarded), /x-bili-dsh-message-times|biliMsgIds/);
+    } finally {
+        await h.close();
+    }
+});
 
 test("msgid lane flow: pin carries client ids into rows; edits append fresh rows (no swap, no 409)", async () => {
     const h = await harness(true);

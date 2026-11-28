@@ -9,7 +9,7 @@ import { effectivePromptCacheRouting } from "../config.js";
 import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { applyDshEventTimes, pluginAgentHeader } from "../plugin.js";
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -331,6 +331,7 @@ export async function prepareOpenai(
         s0PinMode = s0.pinMode;
         if (s0.pinned !== null) {
             msgs = s0.pinned;
+            applyDshEventTimes(msgs, session, req.headers);
             originalMessages = msgs;
         }
         // #7064 D3 (尾锚常活): the stage-0 cursor may have advanced BEFORE
