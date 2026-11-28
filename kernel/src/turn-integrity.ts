@@ -7,6 +7,52 @@ function isAssistantAct(msg: CoreMessage): boolean {
   );
 }
 
+/** Wire-sidecar fields carrying a Gemini thought signature outside
+ *  msg.contentType (the `googleThoughtSignature` sidecar, or a
+ *  rawGoogleParts part with a non-empty `thoughtSignature`). Typed
+ *  structurally rather than as BiliMessage because core modules must not
+ *  import from src/wire/. */
+interface GoogleSignatureSidecar {
+  googleThoughtSignature?: string;
+  rawGoogleParts?: unknown[];
+}
+
+function asObj(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === "object" && v !== null
+    ? (v as Record<string, unknown>)
+    : undefined;
+}
+
+/** True when an assistant core carries a Gemini thought signature. Gemini
+ *  attaches the turn's signature to ONE part of a parallel-functionCall
+ *  burst (the first functionCall, or the preceding assistant text part);
+ *  the unsigned sibling parts are only replayable while that signed anchor
+ *  stays visible — folding the anchor while a sibling call survives 400s
+ *  the rebuilt request (#7913), so the anchor rides the integrity gate
+ *  like a reasoning run. */
+function hasGoogleThoughtSignature(msg: CoreMessage): boolean {
+  const m = msg as CoreMessage & GoogleSignatureSidecar;
+  if (
+    typeof m.googleThoughtSignature === "string" &&
+    m.googleThoughtSignature.length > 0
+  ) {
+    return true;
+  }
+  if (Array.isArray(m.rawGoogleParts)) {
+    for (const p of m.rawGoogleParts) {
+      const part = asObj(p);
+      if (
+        part &&
+        typeof part.thoughtSignature === "string" &&
+        part.thoughtSignature.length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Atomic turn groups for compression integrity (#684).
  *
@@ -122,6 +168,10 @@ export interface IntegrityWithdrawals {
  *  Build via {@link buildIntegrityPre}; omit the parameter to compute inline
  *  (single-call paths keep the legacy behavior). */
 export interface IntegrityPre {
+  /** Ids that must not fold while a tool-call of the same turn stays
+   *  visible: the turn's reasoning run(s), plus any assistant core carrying
+   *  a Gemini thought signature — the signed anchor of a
+   *  parallel-functionCall burst (#7913). */
   reasoningIds: Set<string>;
   callIds: Set<string>;
   /** The tool-call messages themselves (id present) — the fixed-point pair
@@ -142,6 +192,8 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   for (const m of messages) {
     if (!m.id) continue;
     if (m.contentType === "reasoning") reasoningIds.add(m.id);
+    else if (m.role === "assistant" && hasGoogleThoughtSignature(m))
+      reasoningIds.add(m.id);
     if (m.role === "assistant" && m.contentType === "tool-call") {
       callIds.add(m.id);
       callMessages.push(m);
@@ -169,9 +221,11 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
  * Fold-integrity gate (#684): given the ids a fold removes from the visible
  * stream, return the ids that must stay visible instead.
  *
- *   - INV1 — a kept assistant tool-call must keep its reasoning run, so a turn
- *     whose reasoning folds while a call of the same turn stays visible is
- *     withdrawn wholesale (all members stay visible).
+ *   - INV1 — a kept assistant tool-call must keep its reasoning run — and,
+ *     on the Gemini wire, the turn's thought-signature anchor (the one
+ *     signed part of a parallel-functionCall burst, #7913), so a turn whose
+ *     anchor folds while a call of the same turn stays visible is withdrawn
+ *     wholesale (all members stay visible).
  *   - INV2 — a tool-call and its tool-result are one exchange: a pair the fold
  *     would split is withdrawn together.
  *
