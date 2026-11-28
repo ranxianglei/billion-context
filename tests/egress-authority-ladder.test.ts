@@ -58,11 +58,11 @@ test("recoverEgressBase: an unreplayable tail walks back to the newest healthy p
         view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
         // damage the newest point so the serving read notices AND the
         // full-history replay fails: the newest flow row (op_seq 3 = m2's
-        // I op — log_seq is the kernel citation number 2, op_seq is the
-        // dense row order) gets a payload that does not parse, and a stray
+        // I op — op_seq is the dense op page; the message number is the rid
+        // column) gets a payload that does not parse, and a stray
         // state row without an I twin forces the read onto the rebuild path
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = 3`).run('{"x":1}', S);
-        H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, log_seq, num, ref, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 7, 7, '', 0, 'text', 'user', 0, 0, 'x', 9)`).run(S);
+        H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)`).run(S);
         const got = recoverEgressBase(H.store, S);
         assert.ok(got !== null);
         assert.equal(got.degraded, true);
