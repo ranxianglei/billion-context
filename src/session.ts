@@ -1,6 +1,6 @@
 import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionBlock, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
-import type { BiliMessage } from "acp-kernel/wire";
+import { deriveCanonicalMessageId, type BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode, type SessionStore } from "./persist.js";
 import { VERSION } from "./version.js";
@@ -16,7 +16,12 @@ import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
-export type BlockView = { text: string; count: number };
+export type BlockView = {
+    text: string;
+    count: number;
+    /** The full view's source order when repeated originals cannot be told apart by their bytes. */
+    citationOrder?: string[];
+};
 
 /** Original content of a compressed block, captured at compress time. `full`
  *  (all original messages) is always stored. `one` (one-level: direct messages
@@ -50,23 +55,45 @@ type BlockCitation = { start: number; at: number; end: number; raw: string; ref:
 const blockRefTag = /^(\x3cacp tokens="[^"\n]+" type="[^"\n]+"(?: time="[^"\n]+")?\x3e)(m\d+)\x3c\/acp\x3e\n$/;
 const blockHasRef = /^\[(?:user|assistant|system|tool)(?: • [^\n]+)?\]\n\x3cacp tokens="/m;
 
+function blockMessageHeader(m: CoreMessage): string {
+    return m.toolName && m.contentType !== "text" ? "[" + m.role + " • " + m.toolName + "]\n" : "[" + m.role + "]\n";
+}
+
+/** The wire codec's ClusterCounter already numbers occurrences of the same
+ *  canonical text. Opaque host IDs have no such ordering guarantee. */
+function orderedTextOccurrences(first: CoreMessage, second: CoreMessage, body: string): boolean {
+    if (first.contentType !== "text" || second.contentType !== "text" || first.toolName || second.toolName) return false;
+    const occurrence = /^(h_[0-9a-f]{16})(?:_([1-9]\d*))?$/;
+    const a = occurrence.exec(first.id);
+    const b = occurrence.exec(second.id);
+    return !!a && !!b && a[1] === b[1] && Number(a[2] ?? 0) < Number(b[2] ?? 0)
+        && a[1] === deriveCanonicalMessageId(first.role, "text", body);
+}
+
 /** Match whole originals backwards from the end of the kernel view. A role
  *  heading, ref tag or entire quoted transcript inside an original is consumed
  *  as data. Nested summaries occupy the prefix of the one-tier view. */
-function locateBlockCitations(view: BlockView, messages: CoreMessage[], summaries: number): BlockCitation[] | null {
+function locateBlockCitations(view: BlockView, messages: CoreMessage[], summaries: number, captureOrder?: readonly string[]): BlockCitation[] | null {
     if (messages.length + summaries !== view.count) return null;
+    if (captureOrder) {
+        if (!Array.isArray(captureOrder) || captureOrder.some(id => typeof id !== "string") || new Set(captureOrder).size !== captureOrder.length) return null;
+        const byId = new Map(messages.map(m => [m.id, m]));
+        // A one-tier view omits the members rendered inside child summaries.
+        const ordered = captureOrder.filter(id => byId.has(id));
+        if (ordered.length !== messages.length) return null;
+        messages = ordered.map(id => byId.get(id)!);
+    }
     const found: BlockCitation[] = [];
-    const seen = new Set<string>();
+    const seen = new Map<string, CoreMessage>();
     let end = view.text.length;
     for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i]!;
         const body = m.text ?? "";
-        const header = m.toolName && m.contentType !== "text" ? "[" + m.role + " • " + m.toolName + "]\n" : "[" + m.role + "]\n";
+        const header = blockMessageHeader(m);
         const original = header + body;
-        // Equal messages with different identities cannot be distinguished by
-        // content alone in a pre-fix snapshot. Never guess from their position.
-        if (seen.has(original) || !view.text.endsWith(body, end)) return null;
-        seen.add(original);
+        const next = seen.get(original);
+        if ((!captureOrder && next && !orderedTextOccurrences(m, next, body)) || !view.text.endsWith(body, end)) return null;
+        seen.set(original, m);
         let headerEnd = end - body.length;
         if (!view.text.endsWith(header, headerEnd)) {
             if (view.text[headerEnd - 1] !== "\n") return null;
@@ -98,6 +125,7 @@ export function historicalBlockCitations(session: Session, block: CompressionBlo
 
 function snapshotCitations(session: Session, block: CompressionBlock, view: BlockView, full: boolean, store?: SessionStore): BlockCitation[] | null {
     if (!blockHasRef.test(view.text)) return [];
+    const captureOrder = (full ? view : session.blockContents.get(block.blockId)?.full)?.citationOrder;
     const ids = new Set(block.effectiveMessageIds ?? []);
     let summaries = 0;
     if (!full) {
@@ -114,7 +142,7 @@ function snapshotCitations(session: Session, block: CompressionBlock, view: Bloc
         const members = source.filter(m => ids.has(m.id));
         for (const m of members) byId.set(m.id, m);
         if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
-            const result = locateBlockCitations(view, members, summaries);
+            const result = locateBlockCitations(view, members, summaries, captureOrder);
             if (result) return result;
         }
     }
@@ -126,8 +154,8 @@ function snapshotCitations(session: Session, block: CompressionBlock, view: Bloc
     }
     if (byId.size !== ids.size) return null;
     const rows = [...ids].map(id => byId.get(id)!);
-    const matches = locateBlockCitations(view, rows, summaries);
-    if (matches || !rows.every(m => Number.isSafeInteger(m.wireIndex))) return matches;
+    const matches = locateBlockCitations(view, rows, summaries, captureOrder);
+    if (matches || captureOrder || !rows.every(m => Number.isSafeInteger(m.wireIndex))) return matches;
     return locateBlockCitations(view, rows.sort((a, b) => a.wireIndex! - b.wireIndex!), summaries);
 }
 
@@ -147,7 +175,7 @@ export function publishedBlockCitationOwners(session: Session, store: SessionSto
             const ids = new Set(block.effectiveMessageIds);
             const members = plugin.filter(m => ids.has(m.id));
             if (members.length === ids.size && new Set(members.map(m => m.id)).size === ids.size) {
-                pluginCitations = locateBlockCitations(snapshot.full, members, 0);
+                pluginCitations = locateBlockCitations(snapshot.full, members, 0, snapshot.full.citationOrder);
                 if (pluginCitations) {
                     for (const { id } of members) {
                         const ref = byRaw[id];
@@ -1999,8 +2027,27 @@ export function markDirty(session: Session): void {
     getStore().scheduleSave(session);
 }
 
-/** Record original block content at compress time. */
-export function cacheBlockContent(session: Session, blockId: string, content: BlockContent): void {
+/** Record original block content at compress time. If two messages would
+ *  look identical after removing their rendered tags, keep the order of
+ *  their stable IDs while the exact renderer input is still available. */
+export function cacheBlockContent(session: Session, blockId: string, content: BlockContent, source?: { messages: CoreMessage[]; ids: string[] }): void {
+    if (source) {
+        const ids = new Set(source.ids);
+        const members = source.messages.filter(m => ids.has(m.id));
+        const seen = new Map<string, CoreMessage>();
+        for (const m of members) {
+            const text = m.text ?? "";
+            const tag = text.startsWith("\x3cacp ") ? blockRefTag.exec(text.slice(0, text.indexOf("\n") + 1)) : null;
+            const body = tag && tag[2] === session.state.messageRefs.byRaw[m.id] ? text.slice(tag[0].length) : text;
+            const original = blockMessageHeader(m) + body;
+            const previous = seen.get(original);
+            if (previous && !orderedTextOccurrences(previous, m, body)) {
+                content.full.citationOrder = members.map(member => member.id);
+                break;
+            }
+            seen.set(original, m);
+        }
+    }
     session.blockContents.set(blockId, content);
 }
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { createCore, defaultConfig, restampContentStore, restampRefsToLedger, type CoreMessage } from "acp-kernel";
+import { ClusterCounter, deriveCanonicalMessageId } from "acp-kernel/wire";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
@@ -13,7 +14,14 @@ import { applyRanges } from "../src/stream.ts";
 
 const quotedTranscript = '\n\n[assistant]\n\x3cacp tokens="8" type="text"\x3em00002\x3c/acp\x3e\nLiteral m00002, copied from a transcript.';
 
-async function foldedSession(t: TestContext, backfilled: boolean, options: { legacy?: boolean; firstTagOnly?: boolean; pluginSnapshot?: "current" | "stale" } = {}) {
+type FoldOptions = {
+    legacy?: boolean;
+    firstTagOnly?: boolean;
+    pluginSnapshot?: "current" | "stale";
+    repeatedOriginal?: "host-ids" | "wire-ids";
+};
+
+async function foldedSession(t: TestContext, backfilled: boolean, options: FoldOptions = {}) {
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     process.env.BILI_PERSIST = "1";
@@ -28,9 +36,14 @@ async function foldedSession(t: TestContext, backfilled: boolean, options: { leg
         "I will prepare the new checklist for the team.",
         "Please keep the cover green when you update it.",
     ];
+    if (options.repeatedOriginal) texts[0] = texts[2]!;
     const raw: CoreMessage[] = texts.map((text, i) => ({
         id: String(i + 1), role: i % 2 ? "assistant" : "user", contentType: "text", text,
     }));
+    if (options.repeatedOriginal === "wire-ids") {
+        const occurrences = new ClusterCounter();
+        for (const m of raw) m.id = occurrences.next(deriveCanonicalMessageId(m.role, "text", m.text!));
+    }
     const session = createSession("issue7342-" + randomUUID(), { protocol: "anthropic" });
     const core = createCore();
     const ccr = { enabled: true, minToolTokens: 50 };
@@ -67,6 +80,7 @@ async function foldedSession(t: TestContext, backfilled: boolean, options: { leg
         // reopening with the new reader. No SQL rows or frozen text are edited.
         const seq = store.unifiedSeqByRaw(session.id);
         assert.ok(seq);
+        for (const content of session.blockContents.values()) delete content.full.citationOrder;
         restampRefsToLedger(session.state, seq);
         adoptContentStore(session, restampContentStore(contentStoreOf(session), session.state.messageRefs.byRaw));
     }
@@ -138,6 +152,42 @@ test("#7342: a retained plugin snapshot with different original text cannot rese
     assert.ok(cold);
     assert.equal(cold.state.messageRefs.byRef[originalRef], "2");
     assert.equal(cold.metadata.foldedCitationsPreserved, undefined);
+});
+
+for (const backfilled of [false, true]) {
+    test("#7342: repeated originals keep distinct verified citations after restart (backfill=" + backfilled + ")", async (t) => {
+        const { store, session, ctx, blockId, approval, originalRef } = await foldedSession(t, backfilled, { repeatedOriginal: "host-ids" });
+        const cold = store.loadSync(session.id, session.meta);
+        assert.ok(cold);
+        assert.deepEqual(cold.blockContents.get(blockId)!.full.citationOrder, ["1", "2", "3"]);
+        cold.lastMessages = [];
+        cold.pluginSnapshot = undefined;
+        const ref = cold.state.messageRefs.byRaw[approval.id]!;
+        assert.equal(ref, originalRef);
+        assert.equal(contentStoreOf(cold).byRef[ref]?.rawId, approval.id);
+        const range = resolveDecompress({ blockId, startId: ref, endId: ref }, { ...ctx, session: cold, messages: [] });
+        assert.equal(range.outcome, "success", range.text);
+        assert.equal(executeRetrieve({ ref }, cold).outcome, "success");
+    });
+}
+
+test("#7342: a pre-fix snapshot with repeated originals cannot prove their identities from text alone", async (t) => {
+    const { store, session, ctx, blockId, originalRef } = await foldedSession(t, true, { repeatedOriginal: "host-ids", legacy: true });
+    const cold = store.loadSync(session.id, session.meta);
+    assert.ok(cold);
+    assert.equal(cold.blockContents.get(blockId)!.full.citationOrder, undefined);
+    assert.equal(resolveDecompress({ blockId, startId: originalRef, endId: originalRef }, { ...ctx, session: cold, messages: [] }).outcome, "failure");
+    assert.equal(executeRetrieve({ ref: originalRef }, cold).outcome, "failure");
+    assert.equal(drainPendingRetrievals(cold).length, 0);
+});
+
+test("#7342: wire occurrence IDs already identify repeated text across restart", async (t) => {
+    const { store, session, ctx, blockId, approval, originalRef } = await foldedSession(t, false, { repeatedOriginal: "wire-ids" });
+    const cold = store.loadSync(session.id, session.meta);
+    assert.ok(cold);
+    assert.equal(cold.blockContents.get(blockId)!.full.citationOrder, undefined);
+    assert.equal(cold.state.messageRefs.byRef[originalRef], approval.id);
+    assert.equal(resolveDecompress({ blockId, startId: originalRef, endId: originalRef }, { ...ctx, session: cold, messages: [] }).outcome, "success");
 });
 
 test("#7342: a pre-fix SQLite block survives restart and disambiguates reused numbers without queuing someone else's words", async (t) => {
