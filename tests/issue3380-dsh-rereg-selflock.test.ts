@@ -342,7 +342,7 @@ test("#3380 P2 notice: exactly one loud restart hint across a long failure strea
     }
 });
 
-test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () => {
+test("#3380 P3 /acp reports wire mode and both commands distinguish a lost proxy from a missing install (#7757)", async () => {
     const proxy = await startMockProxy(["compress"]);
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-3380-acp-"));
     const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-3380-acp-state-"));
@@ -360,6 +360,8 @@ test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () =
             apply(ctx);
             const acp = raw.registeredCommands.find((c) => c.name === "acp");
             assert.ok(acp !== undefined, "acp command registered");
+            const cache = raw.registeredCommands.find((c) => c.name === "acp-cache");
+            assert.ok(cache, "acp-cache command registered");
             const invocation = { agent: { session: { id: "i3380-acp" } } };
 
             // (a) proxy answers but tools are down → wire-mode warning.
@@ -378,10 +380,19 @@ test("#3380 P3 /acp: wire-mode identity loss is exposed, not silent", async () =
             assert.ok(giveUp !== undefined);
             giveUp!();
             await _settleNativeForTest();
+            assert.equal(_registerStateForTest().base, undefined);
+            assert.equal(_registerStateForTest().toolsReady, true);
             const out = await acp!.handler(invocation);
             assert.equal(out.kind, "error");
             assert.ok(out.text.includes("proxy temporarily unreachable"), "a previously-serving proxy reads as an outage with recovery running");
             assert.ok(!out.text.includes("no proxy detected — install"), "not misread as a missing install");
+            assert.deepEqual(await cache.handler(invocation), out);
+
+            _resetRegisterForTest(undefined);
+            const cold = await cache.handler(invocation);
+            assert.equal(cold.kind, "error");
+            assert.match(cold.text, /install via `bili plugin install dsh`/);
+            assert.deepEqual(await acp.handler(invocation), cold);
         });
     } finally {
         for (const [k, v] of [["BILI_DSH_RECOVERY_INTERVAL_MS", savedInterval], ["BILI_DSH_RETRY_INTERVAL_MS", savedRetry]] as const) {

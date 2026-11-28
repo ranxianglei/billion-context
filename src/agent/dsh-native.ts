@@ -1808,6 +1808,16 @@ function latestSessionNote(status: Record<string, unknown>, requestedSid: string
 const DSH_TRANSIENT_UNREACHABLE_TEXT =
     "bili: proxy temporarily unreachable — it was serving this session before and recovery is running in the background; compression resumes automatically when it answers.";
 
+// The host keeps its tool registrations when a previously serving proxy loses its origin (#3380).
+function missingProxyOutcome(): CommandOutcome {
+    return {
+        kind: "error",
+        text: register.toolsReady
+            ? DSH_TRANSIENT_UNREACHABLE_TEXT
+            : "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
+    };
+}
+
 async function readStatusPanel(base: string, sid: string | undefined, wireNote: string): Promise<CommandOutcome> {
     // #1677: the command executor hands us the invoking session via the invocation —
     // DSH never establishes the AsyncLocalStorage boundary on the command path, so
@@ -1856,17 +1866,7 @@ async function readStatusPanel(base: string, sid: string | undefined, wireNote: 
 
 async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
     const base = register.base;
-    if (!base) {
-        // #3380 P3: toolsReady implies a proxy WAS serving this session — a
-        // missing origin is then a transient outage with recovery running,
-        // not a missing install.
-        return {
-            kind: "error",
-            text: register.toolsReady
-                ? DSH_TRANSIENT_UNREACHABLE_TEXT
-                : "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
-        };
-    }
+    if (!base) return missingProxyOutcome();
     maybeRetry(ctx);
     // #3380 P3: wire-mode exposure — the proxy answers but the local tools are
     // down, so every model request rides bili WITHOUT identity headers
@@ -1947,12 +1947,7 @@ async function readCacheReport(base: string, sid: string | undefined): Promise<C
 
 async function cacheOutcome(ctx: PluginContext, invocation?: CommandInvocation): Promise<CommandOutcome> {
     const base = register.base;
-    if (!base) {
-        return {
-            kind: "error",
-            text: "bili: no proxy detected — install via `bili plugin install dsh` or launch through `bili dsh`.",
-        };
-    }
+    if (!base) return missingProxyOutcome();
     maybeRetry(ctx);
     // #1677: same session-resolution fix as /acp — the command path carries no ALS
     // attribution, so prefer the invocation's agent session id over currentInitiator().
