@@ -329,15 +329,15 @@ export interface CheckpointRow {
      /** #3928: 'active' or 'archived' — archived rows are tombstones kept for
       *  restore (see archiveSession); the CLI surfaces both. */
      status: string;
-      /** #7595: raw stored fields for the display-title fallback (the export
-       *  list + handoff need hostTitle separately from the merged `title`, and
-       *  the first block's topic/summary to fall back to when `title` is the
-       *  subagent dispatch boilerplate). `title` stays the merged
-       *  `hostTitle ?? title` for existing consumers. */
-      hostTitle?: string | null;
-      firstTopic?: string | null;
-      firstSummary?: string | null;
-  }
+     /** #7595: raw stored fields for the display-title fallback (the export
+      *  list + handoff need hostTitle separately from the merged `title`, and
+      *  the first block's topic/summary to fall back to when `title` is the
+      *  subagent dispatch boilerplate). `title` stays the merged
+      *  `hostTitle ?? title` for existing consumers. */
+     hostTitle?: string | null;
+     firstTopic?: string | null;
+     firstSummary?: string | null;
+ }
 
 /** Boot aliases need identity fields only, without web-list aggregates. */
 export type SessionAliasRow = Pick<SessionSummaryRow, "sessionId" | "label" | "protocol" | "origin" | "updatedAt">;
