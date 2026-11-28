@@ -28,9 +28,8 @@ import {
     archivedBlockView,
     archivedMessageHits,
     archivedOriginalTexts,
-    archivedRefText,
+    archivedStoredText,
     findArchivedBlock,
-    findArchivedRef,
     refIndex,
     type FoundArchivedBlock,
     type HistoryGeneration,
@@ -193,9 +192,8 @@ function restoreArchivedBlock(
     return deliverArchived(ctx, args, header, view.body, `${found.block.blockId}-g${found.generation.generation}`);
 }
 
-/** Ref-range restore inside a closed generation: per-ref originals from the
- *  frozen CCR slice, falling back to the archived raw messages. Read-only, so
- *  nothing is queued for injection. */
+/** Read a closed generation's mapped messages and fill gaps in its ref span
+ *  from the frozen CCR slice. Nothing is queued for injection. */
 function restoreArchivedRange(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
@@ -221,9 +219,8 @@ function restoreArchivedRange(
         for (let idx = sb.numericId; idx <= eb.numericId; idx += 1) {
             const ref = `m${String(idx).padStart(5, "0")}`;
             if (byRef.has(ref)) continue;
-            const found = findArchivedRef([gen], ref);
-            if (!found) continue;
-            const text = archivedRefText(found);
+            if (idx > gen.maxRefIndex && !gen.messageRefs.byRef[ref]) continue;
+            const text = archivedStoredText(gen, ref);
             if (text === null) continue;
             byRef.set(ref, { text, role: "stored", generation: gen.generation });
         }

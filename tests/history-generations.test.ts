@@ -114,7 +114,9 @@ function closeByCodexCheckpoint(session: Session, messages: CoreMessage[], check
 test("codex checkpoint boundary closes a read-only generation and keeps old refs restorable", () => {
     const { session, blockId, messages } = sessionWithBlock();
     const maxBlockBefore = Number(blockId.slice(1));
-    assert.equal(closeByCodexCheckpoint(session, messages, "cp-gen-1"), true);
+    const archivedView = [...messages];
+    archivedView[0] = { ...messages[0], text: "Shortened view of the stored message." };
+    assert.equal(closeByCodexCheckpoint(session, archivedView, "cp-gen-1"), true);
 
     const generations = historyGenerationsOf(session);
     assert.equal(generations.length, 1);
@@ -143,7 +145,7 @@ test("codex checkpoint boundary closes a read-only generation and keeps old refs
     const retrieved = executeRetrieve({ ref: "m00001" }, session);
     assert.equal(retrieved.outcome, "success");
     assert.match(retrieved.text, /history generation 1/);
-    assert.match(retrieved.text, /history message 0/);
+    assert.equal(retrieved.text.slice(retrieved.text.indexOf("\n") + 1), messages[0].text, "the frozen CCR original wins over its shortened view");
 
     // Cross-generation search sees the archived block without touching live state.
     const search = executeSearchContext({ query: "compressed early history" }, ctx.core, session.state, undefined, undefined, undefined, generations);
@@ -199,6 +201,32 @@ test("consecutive remote compactions archive each generation and keep every bloc
     assert.match(resolveDecompress({ blockId: firstBlock }, ctx).text, /generation 1/);
     assert.match(resolveDecompress({ blockId: second.blockId }, ctx).text, /generation 2/);
     assert.match(historyNavNote(session) ?? "", /Closed history generations — 2 generation\(s\)/);
+});
+
+test("#6215: a newer ref ceiling or a binding without a message cannot supply an archived original", () => {
+    const { session, messages } = sessionWithBlock();
+    const oldRef = session.state.messageRefs.byRaw[messages[2].id];
+    assert.equal(closeByCodexCheckpoint(session, messages, "cp-old"), true);
+
+    const second = sessionWithBlock(session);
+    const newRef = session.state.messageRefs.byRaw[second.messages[2].id];
+    const missingRef = session.state.messageRefs.byRaw[second.messages[3].id];
+    second.messages[2] = { ...second.messages[2], text: "A different original in the new generation." };
+    assert.notEqual(newRef, oldRef);
+    assert.equal(closeByCodexCheckpoint(session, second.messages.filter(m => m.id !== second.messages[3].id), "cp-new"), true);
+
+    const [, newer] = historyGenerationsOf(session);
+    assert.ok(newer.maxRefIndex > Number(oldRef.slice(1)));
+    assert.equal(newer.messageRefs.byRef[oldRef], undefined);
+    for (const [ref, original, generation] of [[oldRef, messages[2].text, 1], [newRef, second.messages[2].text, 2]] as const) {
+        const result = executeRetrieve({ ref }, session);
+        assert.equal(result.outcome, "success", result.text);
+        const [header, ...body] = result.text.split("\n");
+        assert.match(header, new RegExp(`history generation ${generation}\\b`));
+        assert.equal(body.join("\n"), original);
+    }
+    assert.equal(executeRetrieve({ ref: missingRef }, session).outcome, "failure", "the raw id also exists in generation 1 under a different ref");
+    assert.equal(executeRetrieve({ ref: oldRef }, makeSession()).outcome, "failure", "the ref belongs to another session");
 });
 
 test("generations survive a restart: old refs and blocks restore from the sidecar alone", () => {

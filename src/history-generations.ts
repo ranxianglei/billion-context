@@ -198,7 +198,7 @@ export function generationContentStore(
 }
 
 export type FoundArchivedBlock = { generation: HistoryGeneration; block: CompressionBlock };
-type FoundArchivedRef = { generation: HistoryGeneration; ref: string; rawId: string };
+type FoundArchivedRef = { generation: HistoryGeneration; text: string };
 
 export function findArchivedBlock(generations: readonly HistoryGeneration[], blockId: string): FoundArchivedBlock | null {
     for (let i = generations.length - 1; i >= 0; i -= 1) {
@@ -213,9 +213,18 @@ export function findArchivedRef(generations: readonly HistoryGeneration[], ref: 
     if (idx === 0) return null;
     for (let i = generations.length - 1; i >= 0; i -= 1) {
         const gen = generations[i];
-        const rawId = gen.messageRefs.byRef[ref];
-        if (rawId) return { generation: gen, ref, rawId };
-        if (idx <= gen.maxRefIndex) return { generation: gen, ref, rawId: "" };
+        const text = archivedStoredText(gen, ref);
+        if (text !== null) return { generation: gen, text };
+    }
+    // The archived message can be a shortened view. Prefer a frozen CCR original
+    // from any generation before using the same ref-to-message association as search.
+    for (let i = generations.length - 1; i >= 0; i -= 1) {
+        const gen = generations[i];
+        if (idx > gen.maxRefIndex) continue;
+        for (const message of gen.messages) {
+            const hit = archivedMessageHit(gen, message, ref);
+            if (hit) return { generation: gen, text: hit.text };
+        }
     }
     return null;
 }
@@ -233,10 +242,10 @@ export function archivedBlockHeader(found: FoundArchivedBlock): string {
     return `[Block ${found.block.blockId} content — read-only from history generation ${gen.generation} (${gen.cause}, closed ${when})]`;
 }
 
-export function archivedRefText(found: FoundArchivedRef): string | null {
-    const entry = found.generation.contentStore?.byRef[found.ref];
+export function archivedStoredText(gen: HistoryGeneration, ref: string): string | null {
+    const entry = gen.contentStore?.byRef[ref];
     if (!entry) return null;
-    const text = found.generation.contentStore?.byHash[entry.hash];
+    const text = gen.contentStore?.byHash[entry.hash];
     return typeof text === "string" ? text : null;
 }
 
@@ -289,20 +298,24 @@ export function messageText(message: unknown): string {
 
 type ArchivedMessageHit = { generation: number; ref: string; role: string; text: string; blockId?: string };
 
+function archivedMessageHit(gen: HistoryGeneration, message: unknown, wantedRef?: string): ArchivedMessageHit | null {
+    const record = message as Record<string, unknown> | null;
+    if (!record || typeof record.id !== "string" || !record.id || record.id === REF_FLOOR_RAW) return null;
+    const ref = gen.messageRefs.byRaw[record.id];
+    if (!ref || (wantedRef !== undefined && wantedRef !== ref)) return null;
+    const text = messageText(record);
+    if (!text) return null;
+    const role = typeof record.role === "string" ? record.role : "unknown";
+    const blockId = typeof record.summaryOfBlockId === "string" ? record.summaryOfBlockId : undefined;
+    return { generation: gen.generation, ref, role, text, blockId };
+}
+
 export function archivedMessageHits(generations: readonly HistoryGeneration[]): ArchivedMessageHit[] {
     const out: ArchivedMessageHit[] = [];
     for (const gen of generations) {
         for (const message of gen.messages) {
-            const record = message as Record<string, unknown> | null;
-            if (!record || typeof record !== "object") continue;
-            const text = messageText(record);
-            if (!text) continue;
-            const rawId = typeof record.id === "string" ? record.id : "";
-            const ref = rawId ? gen.messageRefs.byRaw[rawId] ?? "" : "";
-            if (!ref) continue;
-            const role = typeof record.role === "string" ? record.role : "unknown";
-            const blockId = typeof record.summaryOfBlockId === "string" ? record.summaryOfBlockId : undefined;
-            out.push({ generation: gen.generation, ref, role, text, blockId });
+            const hit = archivedMessageHit(gen, message);
+            if (hit) out.push(hit);
         }
     }
     return out;

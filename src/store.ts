@@ -20,7 +20,7 @@ import { getStore } from "./persist.js";
 import type { CompressSettings } from "./config.js";
 import { ccrRetrievalTtlMs as knobCcrRetrievalTtlMs } from "./knobs.js";
 import { historyGenerationsOf, type PendingRetrieval, type Session } from "./session.js";
-import { archivedRefText, findArchivedRef } from "./history-generations.js";
+import { findArchivedRef } from "./history-generations.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 
 export type CcrSettings = NonNullable<CompressSettings["ccr"]>;
@@ -211,13 +211,13 @@ export function executeRetrieve(args: Record<string, unknown>, session: Session)
         // reset; the closed generation still holds the verbatim original, so
         // retrieval across generations is a plain read-only fallback.
         const found = findArchivedRef(historyGenerationsOf(session), ref);
-        const archivedText = found ? archivedRefText(found) : null;
-        if (found && archivedText !== null) {
+        if (found) {
+            const archivedText = found.text;
             session.stats.retrieveHits = (session.stats.retrieveHits ?? 0) + 1;
             loggerLog("info", `[ccr] retrieve ${ref}: hit in history generation ${found.generation.generation} (read-only)`);
             const header = `[${retrieveToolName(session)} ${ref} — original from history generation ${found.generation.generation} (${found.generation.cause || "client compaction"}), read-only]`;
             if (archivedText.length > 10000) {
-                const outPath = join(retrievalExportDir(), `${found.ref.replace(/[^a-zA-Z0-9_-]/g, "-")}.txt`);
+                const outPath = join(retrievalExportDir(), `${ref.replace(/[^a-zA-Z0-9_-]/g, "-")}.txt`);
                 try {
                     mkdirSync(dirname(outPath), { recursive: true });
                     writeFileSync(outPath, archivedText, { encoding: "utf8", mode: 0o600 });
