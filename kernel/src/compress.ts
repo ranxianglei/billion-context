@@ -16,7 +16,6 @@ import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyCrushToMessages } from "./crush.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { EmergencyTruncateLatchEntry } from "./types.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
@@ -1015,8 +1014,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state.renderDeferredRefs = undefined;
       // #3939 ⑤: the latch refresh rides the fold's own history rewrite —
       // the next pass re-latches every visible message's transform output
-      // fresh (absorb hides apply, crush re-evaluates under the new pressure,
-      // keep-last-only demotions land).
+      // fresh (absorb hides apply, keep-last-only demotions land).
       state.viewLatches = undefined;
     }
 
@@ -1152,7 +1150,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       pruneNode,
       preTransformSnapshotNode,
       absorbHideNode,
-      crushNode,
       absorbPromptNode,
       filterNode,
       hideCompressCallsNode,
@@ -1394,33 +1391,6 @@ const absorbPromptNode: PipelineNode = {
       ...io,
       messages: applied.messages,
       effects: { ...io.effects, absorbPromptedCount: applied.promptedCount },
-    };
-  },
-};
-
-// Tier 1 of the two-tier absorb gate: deterministic compression of eligible
-// oversized tool results. Runs after absorb-hide (already-absorbed pairs are
-// gone) and before absorb-prompt, which then re-decides on post-crush sizes —
-// results crushed below minToolTokens stop triggering model round-trips.
-const crushNode: PipelineNode = {
-  name: "crush",
-  enabled: (_io, ctx) =>
-    ctx.config.crush?.enabled === true && ctx.config.absorb?.enabled === true,
-  run(io, ctx) {
-    const applied = applyCrushToMessages(
-      io.messages,
-      ctx.config,
-      ctx.tokenCount,
-      ctx.countTokens,
-    );
-    return {
-      ...io,
-      messages: applied.messages,
-      effects: {
-        ...io.effects,
-        crushCount: applied.crushedCount,
-        crushDistilledCount: applied.distilledCount,
-      },
     };
   },
 };
@@ -1873,6 +1843,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   const {
     filteredIds,
     consumedBlockIds,
+    boundaryKeptBlockIds,
     effectiveMessageIds,
     outputTier,
     isBlockBoundary,
@@ -1963,8 +1934,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     // The wording must NOT claim same-batch involvement: the pre-existing
     // straddling case lands here too, with no block created in this batch.
     const allCovered =
-      effectiveMessageIds.size > 0 &&
-      [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id));
+      (effectiveMessageIds.size > 0 &&
+        [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id))) ||
+      // #7770: the auto-split may have emptied effectiveMessageIds by stripping
+      // the kept higher-tier block's coverage — that range IS the "already
+      // covered by active block(s)" class, not "protected or filtered".
+      (effectiveMessageIds.size === 0 && boundaryKeptBlockIds.length > 0);
     return {
       tokens: 0,
       warnings: [

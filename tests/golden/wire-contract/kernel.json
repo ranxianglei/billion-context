@@ -1138,10 +1138,6 @@
         "minToolTokens": 4000,
         "contextThresholdPct": 0,
         "excludeTools": []
-      },
-      "crush": {
-        "enabled": false,
-        "minReduction": 0.1
       }
     },
     "defaultPrompts": {

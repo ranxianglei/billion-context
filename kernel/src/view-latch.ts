@@ -1,6 +1,5 @@
 import { BLOCKED_REF } from "./refs.js";
 import { resolveAbsorbConfig } from "./absorb.js";
-import { resolveCrushConfig } from "./crush.js";
 import type { CompressionState, CoreMessage, ViewLatchEntry } from "./types.js";
 import type { NodeIO, PipelineNode, PipelineContext } from "./pipeline.js";
 
@@ -20,7 +19,7 @@ export const preTransformSnapshotNode: PipelineNode = {
 
 /** Fold-gated view latch (#3939 ⑤/#3805): replay post-transform bytes
  *  verbatim on quiet turns; refresh latches only at fold boundaries. Runs
- *  after every opt-in transform node (absorb-hide, crush,
+ *  after every opt-in transform node (absorb-hide,
  *  absorb-prompt, filter) and after hide-compress-calls (its own #3784 fold
  *  gate stays authoritative — the latch only records its output), before
  *  recommend/nudge/emergency-truncate/render so downstream nodes judge the
@@ -52,7 +51,6 @@ function latchKeyEqual(
 export function viewLatchConfigDigest(ctx: PipelineContext): string {
   return JSON.stringify({
     absorb: resolveAbsorbConfig(ctx.config),
-    crush: resolveCrushConfig(ctx.config),
     filters: {
       enabled: ctx.config.messageFilters?.enabled ?? false,
       filters: ctx.config.messageFilters?.filters ?? null,

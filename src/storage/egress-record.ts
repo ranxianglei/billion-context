@@ -129,8 +129,16 @@ export function buildEgressViewRows(
         // addressing is by rid and the diff is occurrence-aware (#7849/#7851).
         // 2026-11-28: no num/ref stamping — every part row gets its own rid
         // (its own message number) exactly like the head part.
+        // 2026-11-29 (owner ruling — "clearly flagged p1 p2"): the wire id is
+        // stored EXPLICITLY in the part_id column when it differs from the
+        // element id (no implicit parsing of the bytes). The kernel looks its
+        // ref map up by the wire id; the cold-load overlay keys BOTH the
+        // element and the part id, or a part-suffixed message re-mints its
+        // number on every restart (every restart became a byte-changing U).
+        const elementId = elementOfCore(m.id).element;
         rows.push({
-            msgid: elementOfCore(m.id).element,
+            msgid: elementId,
+            ...(m.id !== elementId ? { partId: m.id } : {}),
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
             role: m.role,

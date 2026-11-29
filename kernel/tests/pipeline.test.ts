@@ -32,7 +32,6 @@ test("defaultNodes exposes the canonical ordered pipeline", () => {
     "prune",
     "pre-transform-snapshot",
     "absorb-hide",
-    "crush",
     "absorb-prompt",
     "filter",
     "hide-compress-calls",
