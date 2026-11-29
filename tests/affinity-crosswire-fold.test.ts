@@ -41,7 +41,7 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CON
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
-const { getSession } = await import("../src/session.ts");
+const { getSession, _resetSessionsForTest } = await import("../src/session.ts");
 const { prefixAffinity } = await import("../src/prefix-affinity.ts");
 const { defaultConfig } = await import("acp-kernel");
 
@@ -111,6 +111,8 @@ test("cross-wire switch keeps the anonymous session AND its fold attached end-to
 
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
+    _resetSessionsForTest();
+    prefixAffinity._resetForTest();
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "probe-model": { context: 200_000 } } } },
@@ -260,6 +262,8 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
 
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
+    _resetSessionsForTest();
+    prefixAffinity._resetForTest();
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "probe-model": { context: 200_000 } } } },
