@@ -467,30 +467,36 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  ruling: not written, not read, no letter in this CHECK); growth
  *  optimization is a separate, deferred project (#7475 family), nothing
  *  here ever prunes it. egress_state is the MATERIALIZED live view — one
- *  row per LIVE message (PK (session_id, msgid), pos = its position in the
+ *  row per LIVE message (PK (session_id, rid), pos = its position in the
  *  current view); I inserts (suffix shifts), U edits in place, D physically
  *  deletes the range. Serving reads are `ORDER BY pos` DIRECT reads — no
  *  replay, no compaction, no base concept. SELF-CONTAINED BYTES (ruling
  *  7439-1): the `bytes` column holds the message's final core JSON; replay
- *  needs only the flow table. TWO NUMBER COLUMNS on the state row (7773
- *  dual clocks of citation): log_seq = the number the I op assigned,
- *  IMMUTABLE (the row's anchor to its I twin in the flow — same msgid AND
- *  same I-time log_seq); num = the row's CURRENT canonical number (a U with
- *  an explicit num changes it; 0 = demoted/uncited — the system row is 0 by
- *  construction, outside the citation space). The number frontier is the
- *  flow's MAX(log_seq) — the ONLY source (the flow is never pruned). The
- *  state PK covers (session_id, msgid), so no separate state index. The
- *  flow index serves +U targeting and -D endpoint resolution.
+ *  needs only the flow table.
+ *  RID IS THE NUMBER (owner ruling 2026-11-28, proposal discussions/7903):
+ *  the state row carries NO number columns — its PK rid IS the message
+ *  number (dense per session, one-shot, issued at I from the flow's
+ *  MAX(rid)+1); the model-visible tag is "m" + rid, DERIVED at render time
+ *  and never stored; the I-time anchor ("after") lives in the flow's
+ *  payload, where the replay reads it from. `op_seq` is the flow's page
+ *  cursor (op ordering + the concurrent-write CAS) — it numbers
+ *  operations, never messages. The old dual number columns (state.log_seq
+ *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
+ *  ref) are GONE with no compatibility layer (owner ruling): the tables
+ *  never shipped, a dev DB in the old shape is dropped and recreated below
+ *  (the same one-step never-shipped rule), and the state rebuilds from the
+ *  flow on demand. The state PK covers (session_id, rid); the msgid index
+ *  stays (the pin channel keys on it). The flow index serves +U targeting
+ *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes, canonical per-message numbers.
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS egress_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
+    part_id TEXT,
     pos INTEGER NOT NULL,
-    log_seq INTEGER NOT NULL,
-    num INTEGER NOT NULL,
-    ref TEXT NOT NULL,
+    op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
     role TEXT,
@@ -503,10 +509,10 @@ CREATE TABLE IF NOT EXISTS egress_state (
 CREATE TABLE IF NOT EXISTS egress_flow (
     session_id TEXT NOT NULL,
     op_seq INTEGER NOT NULL,
-    log_seq INTEGER,
     row_type TEXT NOT NULL CHECK (row_type IN ('I','D','U')),
     rid INTEGER,
     msgid TEXT,
+    part_id TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -713,7 +719,20 @@ export function migrateSchema(db: {
     // the state PK and no longer an op anchor). A state table without the
     // rid column is an old-shape dev DB — same never-shipped rule, one-step
     // drop + recreate (the owner's live DBs are rebuilt by the operator).
-    const egressOldShape = (egressCols.length > 0 && (egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid")))
+    // 2026-11-28 (owner ruling, discussions/7903): the rid became THE
+    // message number — the dual number columns (state.log_seq/num/ref,
+    // flow.log_seq) are gone. A state table that still carries log_seq/
+    // num/ref is an old-shape dev DB: same one-step drop + recreate, no
+    // compatibility layer (owner ruling — no migration, no alias).
+    // 2026-11-29 (owner ruling): state gained op_seq — the pointer to the
+    // flow op that produced each row's current content (its I, or the
+    // latest U applied to it). A state table WITHOUT op_seq is old shape
+    // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
+    // is retired with this reversal.
+    // 2026-11-29 (owner ruling): both tables gained part_id — the explicit
+    // wire (kernel) id for #pN-part messages, distinct from the element
+    // msgid. Missing = old shape, same one-step drop + recreate.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
