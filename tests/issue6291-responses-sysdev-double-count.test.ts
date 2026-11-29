@@ -133,6 +133,16 @@ test("#6291: openai structured-content leading system now counted (was silently 
     assert.equal(oh, defaultCountTokens(P) + NO_TOOLS, `projected stringContent covers parts (got ${oh})`);
 });
 
+test("#6291: openai projection failure → legacy all-system walk (fail-closed, no crash)", () => {
+    const M = "fallback system note ".repeat(800);
+    // A null message makes openaiToCore throw (it reads m.role); the legacy
+    // walk must still bill the system message. Pre-fix code crashed here
+    // outright (null.role in the filter).
+    const body = JSON.stringify({ messages: [null, { role: "system", content: M }] });
+    const oh = estimateWireOverhead("openai", body);
+    assert.equal(oh, defaultCountTokens(M) + NO_TOOLS, `fallback walk bills the system message (got ${oh})`);
+});
+
 // ---------------------------------------------------------------------------
 // End-to-end: the user-visible symptom — a cold-start Responses request whose
 // TRUE size fits the window must not trip preflight compression because the
