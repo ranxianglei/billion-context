@@ -1901,6 +1901,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   const {
     filteredIds,
     consumedBlockIds,
+    boundaryKeptBlockIds,
     effectiveMessageIds,
     outputTier,
     isBlockBoundary,
@@ -1991,8 +1992,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     // The wording must NOT claim same-batch involvement: the pre-existing
     // straddling case lands here too, with no block created in this batch.
     const allCovered =
-      effectiveMessageIds.size > 0 &&
-      [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id));
+      (effectiveMessageIds.size > 0 &&
+        [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id))) ||
+      // #7770: the auto-split may have emptied effectiveMessageIds by stripping
+      // the kept higher-tier block's coverage — that range IS the "already
+      // covered by active block(s)" class, not "protected or filtered".
+      (effectiveMessageIds.size === 0 && boundaryKeptBlockIds.length > 0);
     return {
       tokens: 0,
       warnings: [
