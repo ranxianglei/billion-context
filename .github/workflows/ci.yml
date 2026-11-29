@@ -473,6 +473,54 @@ jobs:
           fi
           echo "✓ version field untouched on non-release branch ($BRANCH)"
 
+  # #7973: every PR must name at least one close/fix object — a GitHub closing
+  # reference (Close/Fix/Resolve + issue-or-PR number, or a full issue/PR URL)
+  # in the PR BODY (the only place GitHub's auto-close reliably reads).
+  # Owner ruling 2026-11-29: 一律失败 — a PR without a linked object cannot be
+  # traced back to a complaint or request, so it cannot merge. Two documented
+  # carve-outs (AGENTS.md 'Close/fix object rule'): release-family branches
+  # (same list as version-guard) and an explicit `no-close-object: <reason>`
+  # line in the body for PRs that genuinely have no issue to close (infra,
+  # docs sync) — the flag stays visible for human review. Runs before the
+  # expensive jobs on purpose: this is the cheapest gate in the workflow.
+  close-object-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && github.event_name == 'pull_request' }}
+    steps:
+      - name: Verify the PR carries a close/fix object (#7973)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          # Carve-out 1: release-family branches (same exemption list as version-guard).
+          if [[ "$BRANCH" == *_release-v* || "$BRANCH" == *_release-kernel-v* || "$BRANCH" == bugfix-release/* || "$BRANCH" == bugfix-v* || "$BRANCH" == bugfix || "$BRANCH" == backport/carry-* ]]; then
+            echo "✓ release carve-out branch ($BRANCH) — close/fix object not required"
+            exit 0
+          fi
+          # Carve-out 2: the documented flag line (AGENTS.md 'Close/fix object rule').
+          if printf '%s' "${PR_BODY:-}" | grep -Eq '^[[:space:]]*no-close-object:[[:space:]]*\S'; then
+            echo "✓ no-close-object flag present in the body (documented in AGENTS.md)"
+            exit 0
+          fi
+          # GitHub's closing-keyword grammar: close/closes/closed/fix/fixes/fixed/
+          # resolve/resolves/resolved, then a reference — a bare #NNN (same repo),
+          # OWNER/REPO#NNN (cross-repo), or a full issue/PR URL (any repo).
+          KEYWORD_RE='[Cc][Ll][Oo][Ss][Ee][Dd]?|[Ff][Ii][Xx][Ee][Dd]?|[Rr][Ee][Ss][Oo][Ll][Vv][Ee][Dd]'
+          REF_RE='(#?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#?[0-9]+|#[0-9]+|github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(issues|pull)/[0-9]+)'
+          if printf '%s' "${PR_BODY:-}" | grep -Eq "${KEYWORD_RE}[[:space:]]+${REF_RE}"; then
+            echo "✓ close/fix object present in the PR body"
+          else
+            echo "::error::This PR has no close/fix object in its body — CI fails by owner ruling (#7973)."
+            echo "Add one of 'Closes #NNN' / 'Fixes #NNN' / 'Resolves #NNN' (bare number = this repo,
+            OWNER/REPO#NNN = cross-repo), or a full issue/PR URL, to the PR description. Every PR must
+            trace back to an issue or request it closes. Only two carve-outs exist (AGENTS.md
+            'Close/fix object rule'): release-family branches, or a 'no-close-object: <reason>' line
+            in the body for PRs that genuinely have no issue to close."
+            exit 1
+          fi
+
   kernel-guard:
     runs-on: ubuntu-latest
     timeout-minutes: 20
