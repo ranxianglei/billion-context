@@ -408,7 +408,8 @@ export function coreToGoogle(messages: BiliMessage[], opts?: { model?: string })
         const rp = reasoningPart(m);
         if (rp) model.reasoning.push(rp);
       }
-      else if (m.contentType === "tool-call") model.calls.push(toolCallPart(m));
+      else if (m.contentType === "tool-call")
+        model.calls.push(toolCallPart(m, model.calls.length === 0));
       else model.text.push(...contentParts(m));
     } else {
       flushModel();
@@ -486,16 +487,35 @@ function reasoningPart(m: BiliMessage): GooglePart | undefined {
   return text ? { text } : undefined;
 }
 
-function toolCallPart(m: BiliMessage): GooglePart {
+function toolCallPart(m: BiliMessage, first: boolean): GooglePart {
   const head = rawParts(m)[0];
-  if (head && head.functionCall) return head;
+  if (head && head.functionCall) {
+    if (
+      typeof head.thoughtSignature === "string" &&
+      head.thoughtSignature.length > 0
+    )
+      return head;
+    if (!first) return head;
+    return {
+      ...head,
+      thoughtSignature: "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5IHRvIGdv",
+    };
+  }
   return {
     functionCall: {
       name: m.toolName ?? "unknown",
       args: jsonValue(m.text),
       ...(m.toolCallId ? { id: m.toolCallId } : {}),
     },
-    ...signatureField("thoughtSignature", m.googleThoughtSignature),
+    ...(typeof m.googleThoughtSignature === "string" &&
+    m.googleThoughtSignature.length > 0
+      ? { thoughtSignature: m.googleThoughtSignature }
+      : first
+        ? {
+            thoughtSignature:
+              "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5IHRvIGdv",
+          }
+        : {}),
   };
 }
 
