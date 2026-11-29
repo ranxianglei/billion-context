@@ -22,6 +22,7 @@ billion-context/
 │   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
+│   │   ├── id-reconcile.ts       #   Stamped-session identity gate (P1, id-envelope rewrite, KDD #26 / PR #7955): runs at the egress authority seam before the kernel; a stamped session arriving without reconcilable ids is REJECTED 400 (id_envelope_fault) — the silent content-hash (h_) fallback is the churn incident; escape = storage.msgidPolicy="fallback-hash" (env BILI_ID_ENVELOPE_STRICT=0)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
@@ -226,6 +227,7 @@ billion-context/
 │   │   ├── native-bootstrap.ts   #   dist/agent/<entry>.js → dist/index.js resolution
 │   │   ├── native-intercept.ts   #   Model-API fetch routing, attribution and proxy recovery
 │   │   ├── prompt-mass.ts   #   Protocol-shaped prompt-mass pricing for the client-local doom gate (#7106)
+│   │   ├── branch-collect.ts #   Branch-id COLLECTION (P2, id-envelope rewrite, KDD #26 / PR #7955): pure reader collecting the stable wire-visible message ids of a host branch in order; a malformed entry skips itself, never the whole list (the #7884-class all-or-nothing churn incident)
 │   │   ├── fetch-chain/
 │   │   │   └── index.ts          #   Fetch guard, re-entry cutoff and pi-web-access coexistence
 │   │   ├── native-ws-intercept.ts #  WebSocket-companion intercept: Codex Responses upgrades → /bili/ lane (#2111)

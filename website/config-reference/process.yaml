@@ -490,6 +490,14 @@ entries:
     desc_ja: "統合 SQLite ストレージサイドカーの設定 (#2671)。"
     site_en: "<code>storage</code> — unified storage sidecar: <span class='mech'>unified legacy</span> — file tier selects the lane-wide storage mode; env BILI_STORAGE_UNIFIED wins when set."
     site_zh: "<code>storage</code> —— 统一存储边车：<span class='mech'>unified legacy</span> —— 文件层选定全 lane 存储模式；设置了 BILI_STORAGE_UNIFIED 时环境变量优先。"
+  - key: storage.msgidPolicy
+    type: "strict|fallback-hash"
+    default: "unset (strict)"
+    env: BILI_ID_ENVELOPE_STRICT
+    group: process
+    desc_en: "Stamped-session id policy (id-envelope rewrite, KDD #26 / PR #7955, P1). A 'stamped' session is one whose egress ledger already carries a client-native id, or which has ever sent a branch-id list. strict (default): such a session that arrives WITHOUT ids the ledger can reconcile is REJECTED (400, type id_envelope_fault) — the silent content-hash (h_) fallback is the churn incident (unstable key -> renumber -> re-tag -> the permanent U storm). fallback-hash (the operator escape hatch): proceed with derived ids plus a LOUD warn; the identity is at risk of churning. Env BILI_ID_ENVELOPE_STRICT wins ('0'/'false' = fallback-hash). Unstamped sessions (MITM-only hosts, ledger all h_ and never a branch list) keep the pre-rewrite h_ baseline — this key does not change them."
+    desc_zh: "stamped 会话的 id 策略（id-envelope 重写，KDD #26 / PR #7955，P1）。「stamped」会话 = egress 账本已带客户端原生 id，或曾发过 branch-id 清单的会话。strict（默认）：这类会话若带不回可对账的 id，该轮被拒（400，type id_envelope_fault）—— 静默内容哈希（h_）回退正是 churn 事故（不稳定键 → 重编号 → 重打标 → 永久 U 风暴）。fallback-hash（运维逃生口）：用派生 id 放行 + 大声 warn；身份有 churn 风险。环境变量 BILI_ID_ENVELOPE_STRICT 优先（'0'/'false' = fallback-hash）。未 stamped 会话（MITM-only 宿主，账本全 h_ 且从未发过 branch 清单）保持重写前的 h_ 基线 —— 本键不改变它们。"
+    desc_ja: "stamped セッションの id ポリシー (id-envelope 書き直し, KDD #26 / PR #7955, P1)。'stamped' セッション = egress 台帳にクライアントネイティブ id が既に載っている、または branch-id リストを一度でも送信したセッション。strict (デフォルト): 台帳が照合できる id を持たずに到着したかかるセッションは拒否される (400, type id_envelope_fault) — 静かな内容ハッシュ (h_) フォールバックこそが churn 事故 (不安定キー -> 再採番 -> 再タグ付け -> 恒久的 U ストーム) である。fallback-hash (オペレータのエスケープハッチ): 派生 id で進行 + 大きな警告; アイデンティティは churn のリスクがある。環境変数 BILI_ID_ENVELOPE_STRICT が優先 ('0'/'false' = fallback-hash)。未 stamped セッション (MITM のみホスト、台帳が全て h_ かつ branch リスト未送信) は書き直し前の h_ ベースラインを維持 — このキーはそれらを変わらない。"
   - key: storage.unified
     type: "legacy|shadow|full|sqlite"
     default: "unset (sqlite)"
