@@ -824,9 +824,20 @@ type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
 // left in, every query containing "token" or "type" would false-positive
 // against every block. The inner message ref (mNNNNN) is kept: it is the
 // anchor the model needs to plan a range decompress.
-const ACP_TAG_RE = /\x3cacp\s[^\x3e]*\x3e([^\x3c]*)\x3c\/acp\x3e/g;
-function stripAcpTags(text: string): string {
-    return text.replace(ACP_TAG_RE, "$1");
+// Only a generated ref header is stripped: line-anchored, carrying exactly
+// the tokens/type attributes around an mNNNNN ref. Anything else wearing
+// acp-shaped markup is user content (a quoted XML example or trace) whose
+// attributes decompress returns verbatim, so it stays searchable (#7971).
+const ACP_TAG_RE = /(^|\n)\x3cacp\s([^\x3e]*)\x3e(m\d+)\x3c\/acp\x3e/g;
+const ACP_ATTR_RE = /([A-Za-z-]+)="([^"]*)"/g;
+function isGeneratedRefHeader(attrs: string): boolean {
+    const seen = new Map<string, string>();
+    for (const m of attrs.matchAll(ACP_ATTR_RE)) seen.set(m[1]!, m[2]!);
+    if (seen.size !== 2 || !seen.has("tokens") || !seen.has("type")) return false;
+    return /^\d+(\.\d+)?K?$/.test(seen.get("tokens")!);
+}
+export function stripAcpTags(text: string): string {
+    return text.replace(ACP_TAG_RE, (whole, lead: string, attrs: string, ref: string) => (isGeneratedRefHeader(attrs) ? `${lead}${ref}` : whole));
 }
 
 function originalTextsOf(session: Session): OriginalTextProvider {

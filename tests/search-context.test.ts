@@ -4,7 +4,7 @@ import { createCore, createInitialState, defaultConfig, type CompressionState } 
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
-import { executeSearchContext } from "../src/decompress-shared.ts";
+import { executeSearchContext, stripAcpTags } from "../src/decompress-shared.ts";
 
 function makeSession(): Session {
     return {
@@ -124,6 +124,27 @@ test("executeSearchContext: original folded text matches when no summary does (#
     assert.ok(out.includes("Original-text hit(s)"), "original-text section present");
     assert.ok(out.includes("(original text, not in any summary)"), "hit line typed as original text");
     assert.ok(out.includes(needle), "query echoed inside the original preview");
+});
+
+test("stripAcpTags: user-quoted acp markup keeps its attributes searchable (#7971)", () => {
+    const LT = "\x3c";
+    const GT = "\x3e";
+    // A user quoting XML/trace markup: the attribute value is user content
+    // that decompress returns verbatim, so indexing must not strip it.
+    const quoted = `see ${LT}acp unit="MICAUNIT784"${GT}QUARTZBODY527${LT}/acp${GT} here`;
+    assert.equal(stripAcpTags(quoted), quoted);
+    // A real-format trace quoted inline in a sentence is user text too.
+    const trace = `the trace ${LT}acp tokens="73143857" type="text"${GT}m00002${LT}/acp${GT} was odd`;
+    assert.equal(stripAcpTags(trace), trace);
+});
+
+test("stripAcpTags: generated ref headers still lose their chrome (#7971)", () => {
+    const LT = "\x3c";
+    const GT = "\x3e";
+    const header = `${LT}acp tokens="506" type="text"${GT}m00001${LT}/acp${GT}\nhello`;
+    assert.equal(stripAcpTags(header), "m00001\nhello");
+    const second = `first\n${LT}acp tokens="1.2K" type="bash"${GT}m00002${LT}/acp${GT}\nsecond`;
+    assert.equal(stripAcpTags(second), "first\nm00002\nsecond");
 });
 
 test("executeSearchContext: no-match + originals provider → note that folded originals were searched (#4154)", () => {
