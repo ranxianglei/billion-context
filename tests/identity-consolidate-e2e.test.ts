@@ -21,7 +21,7 @@
  *      length — after a REAL kernel fold the live view is 50 rows while
  *      the frontier is 82. The fold's D ops shrink the STATE view (7773),
  *      but the flow is append-only and keeps every row it ever wrote, so
- *      raw MAX(log_seq) IS the frontier: the stateless branch must read it
+ *      raw MAX(rid) IS the frontier: the stateless branch must read it
  *      through egressMessageHighWater (the review-critical fix this test
  *      pins);
  *   D. the R3 latch lands on the SESSIONS row (no l1 row for the sid),
@@ -210,7 +210,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         const r2 = runStage0({ sessionId: sid, msgs, incomingMsgIds: [...ids], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d2.decision.mode, "echo", "the egress verdict is replay math, not ledger math");
         assert.equal(d2.decision.replay, true);
-        assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(log_seq): the system row is 0 (outside the citation space), the 5 messages 1..5");
+        assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(rid): the system row is sentinel 0, the 5 messages rids 1..5");
         assert.ok(r2.pinned !== null && r2.pinned.length === 5, "the full-form pin re-stamps every turn (#6785) — the ECHO is the decision, not the pin");
 
         // turn 3: grown array — the new id lands AT the frontier, past it
@@ -218,7 +218,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         const d3 = ustore()!.snapStage0(sid, [...ids, "m6"]);
         const r3 = runStage0({ sessionId: sid, msgs: msgs3, incomingMsgIds: [...ids, "m6"], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d3.decision.mode, "anchor");
-        assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(log_seq)");
+        assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(rid)");
         assert.equal(d3.decision.window.maxPos, 6);
         assert.ok(r3.cohortRan && r3.pinned !== null);
         const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 });
@@ -248,7 +248,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
     }
 });
 
-test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the live-view length", async () => {
+test("C: after a REAL kernel fold the position frontier is MAX(rid), not the live-view length", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-identity-e2e-"));
     let store = openStore(dir);
     let db: Db | null = null;
@@ -284,7 +284,7 @@ test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the
         // the split this test pins: the live view SHRANK, the frontier did not.
         // The flow is append-only (#7439/7773): the fold's D ops trim the
         // STATE rows of the covered messages, but the flow keeps every row it
-        // ever wrote, so raw MAX(log_seq) IS the frontier.
+        // ever wrote, so raw MAX(rid) IS the frontier.
         const view = egressStateView(vd(), sid);
         assert.equal(view.length, 51, "system row + the folded 50 — the live view SHRANK");
         const flowTypes = (vd().prepare("SELECT row_type FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { row_type: string }[]).map((r) => r.row_type);
@@ -296,18 +296,18 @@ test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the
         assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 49 U re-renders of the survivors, 1 I summary) — the state plane is materialized, no base row");
         const stateRows = (vd().prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?").get(sid) as { n: number }).n;
         assert.equal(stateRows, 51, "the state table is the materialized live view (7773) — 51 live rows, no op copies, no base row");
-        const highWater = (vd().prepare("SELECT COALESCE(MAX(log_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number }).m;
-        assert.equal(highWater, 81, "the system row is 0, the 80 originals 1..80, the fold's summary I-row 81 — the flow's MAX(log_seq) IS the frontier");
+        const highWater = (vd().prepare("SELECT COALESCE(MAX(rid), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number }).m;
+        assert.equal(highWater, 81, "the system row is sentinel 0, the 80 originals rids 1..80, the fold's summary I-row 81 — the flow's MAX(rid) IS the frontier");
 
         // a steady-state turn echoing three LIVE ids: the verdict carries the
         // FRONTIER as maxPos. This computed 0 the turn right after every fold
-        // under the pruned-flow build (raw MAX(log_seq) with nothing left
-        // above the floor) — under the append-only flow it is the max log_seq
+        // under the pruned-flow build (raw MAX(rid) with nothing left
+        // above the floor) — under the append-only flow it is the max rid
         // of the retained rows, and under the live-length math it would say 50.
         const tail = view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).slice(-3).map((r) => r.msgid);
         const d = store.egressOpLogStore()!.snapStage0(sid, tail);
         assert.equal(d.decision.mode, "echo", "the live tail is all in the flow — echo");
-        assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(log_seq) post-compaction) and NOT 50 (the live count)");
+        assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(rid) post-compaction) and NOT 50 (the live count)");
         runStage0({ sessionId: sid, msgs: tail.map(bm), incomingMsgIds: tail, pluginMode: true, convBound: true, ...STAGE0_BASE });
     } finally {
         closeStore(store, dir, db);
