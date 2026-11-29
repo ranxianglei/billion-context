@@ -1,5 +1,5 @@
 // Nudge-injection debug surface: a tiny in-process pub/sub carrying the nudge
-// a prepare stage just injected as the ephemeral trailing user message (final
+// a prepare stage just injected as the ephemeral trailing message (final
 // wrapped wire text, post renderNudgeText + withFirstSightDrain/
 // withSummaryBudgetNote/withMarkerIntegrityNote — the exact string on the
 // wire, not the pre-wrapper template).
