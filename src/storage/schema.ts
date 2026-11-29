@@ -489,12 +489,13 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes; the rid IS the message number (2026-11-28 owner ruling, discussions/7903).
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq).
 CREATE TABLE IF NOT EXISTS egress_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
     pos INTEGER NOT NULL,
+    op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
     role TEXT,
@@ -721,7 +722,12 @@ export function migrateSchema(db: {
     // flow.log_seq) are gone. A state table that still carries log_seq/
     // num/ref is an old-shape dev DB: same one-step drop + recreate, no
     // compatibility layer (owner ruling — no migration, no alias).
-    const egressOldShape = (egressCols.length > 0 && (egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-11-29 (owner ruling): state gained op_seq — the pointer to the
+    // flow op that produced each row's current content (its I, or the
+    // latest U applied to it). A state table WITHOUT op_seq is old shape
+    // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
+    // is retired with this reversal.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
