@@ -35,6 +35,12 @@
 //   --snapbase-full  run the egress op-log plane (ruling 7439, successor of
 //                  the retired #5874 snapBase v2 plane) fully ON for this
 //                  invocation (rollout.features.egressPlane); default = plane off.
+//   --envelope     also run Lane E: the plugin envelope (discussions/7978)
+//                  against the real model, with DATABASE assertions (client
+//                  ids in the egress ledger, no silent h_, steady-state zero
+//                  U, fold + proxy-restart survival, rid numbering that
+//                  never stops and never re-issues). Implies egressPlane +
+//                  pluginEnvelope for the whole invocation.
 //   --keep         keep the scratch dir (default: remove on success, keep on
 //                  failure for post-mortem).
 //   --reuse-base-dir  accept a NON-EMPTY --base-dir (default: refuse — a
@@ -190,6 +196,12 @@ const G = {
   // run only. Without the flag the gate runs the plane fully OFF (its shipped
   // default).
   snapbaseFull: process.argv.includes("--snapbase-full"),
+  // Plugin envelope (discussions/7978, PR 2026-11-30_plugin-envelope): run
+  // Lane E — the single id protocol against the real model, with DATABASE
+  // assertions (rid numbering, twin tables, no silent h_, fold + restart
+  // survival). Implies rollout.features.egressPlane AND pluginEnvelope for
+  // the whole invocation (the envelope only exists under the egress plane).
+  envelope: process.argv.includes("--envelope"),
 };
 
 const results = [];
@@ -198,6 +210,17 @@ let proxyChild = null;
 function record(lane, name, pass, evidence) {
   results.push({ lane, name, pass });
   log(`  ${pass ? "✅" : "❌"} [${lane}] ${name}${evidence ? ` — ${evidence}"` : ""}`);
+}
+
+// Database assertion helper (Lane E): one scalar sqlite query against the
+// proxy's index.db. The gate owns the whole scratch tree (BILI_SESSIONS_DIR
+// = baseDir/sessions) and queries run READ-ONLY while the proxy is up —
+// SQLite WAL supports concurrent readers; 'immutable' is NOT set because the
+// writer is live (WAL checkpoints race it), so failures surface loudly.
+function dbQuery(dbPath, sql) {
+  const out = spawnSync("sqlite3", ["-readonly", dbPath, sql], { encoding: "utf8", timeout: 15_000 });
+  if (out.status !== 0) return null;
+  return (out.stdout || "").trim();
 }
 
 // One tiny REAL completion against the (first component of the) upstream
@@ -386,9 +409,11 @@ async function main() {
           // gate invocation (rollout.features.egressPlane — the retired
           // snapBase v2 key would be a silent no-op now). Absent flag = plane
           // off (the shipped default), so a normal gate run is byte-identical
-          // to pre-plane.
-          ...(G.snapbaseFull
-            ? { rollout: { features: { egressPlane: true } } }
+          // to pre-plane. --envelope runs Lane E: the egress plane AND the
+          // plugin envelope rollout are ON for the whole invocation (the
+          // envelope is gated under egressPlane by design).
+          ...((G.snapbaseFull || G.envelope)
+            ? { rollout: { features: { egressPlane: true, ...(G.envelope ? { pluginEnvelope: true } : {}) } } }
             : {}),
         },
         null,
@@ -686,6 +711,77 @@ async function main() {
       log("\n-- Lane B: SKIPPED (relay unavailable)");
     }
 
+    // ================= Lane E: plugin envelope (7978) ======================
+    // The single id protocol on the REAL model, with database assertions.
+    // Client lifetime note: dsh spawns a FRESH agent process per gate turn,
+    // so the client's in-memory ack state is lost between turns — every
+    // turn starts in create mode (which converges the ledger in one turn by
+    // design), while WITHIN a multi-round turn the client appends after the
+    // first 200 + x-bili-ack. Both legs are asserted below.
+    if (G.envelope && !G.skip.includes("e")) {
+      log(`\n-- Lane E: plugin envelope (discussions/7978) — real model + DB assertions`);
+      const dbPath = path.join(baseDir, "sessions", "index.db");
+      const db = (sql) => dbQuery(dbPath, sql);
+      const savedSid = ctx.sessionId; // Lane A's session must stay untouched
+      ctx.sessionId = null; // e1 = a FRESH session (its ledger starts empty)
+      const mE1 = mark();
+      const e1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.`, "e1");
+      const sid = e1.sessionId;
+      ctx.sessionId = sid;
+      record("E", "E1 turn completes (13 rounds: create + in-turn appends)", e1.ok, e1.ok ? "" : e1.why.slice(0, 160));
+      record("E", "S40 marker answered (the turn did real work)", has(e1.final, CODEWORDS[39]), `final="${e1.final.trim().slice(0, 80)}"`);
+      const sE1 = slice(mE1);
+      record("E", "envelope create seen server-side", /envelope: create entries=/.test(sE1), "");
+      // In-turn appends are the ack proof: the client only ever appends
+      // after a 200 + well-formed x-bili-ack, so an append line means the
+      // ack flowed end-to-end through the real model path.
+      record("E", "in-turn appends seen (ack flows client<-200+x-bili-ack->client)", /envelope: append anchor=/.test(sE1), "");
+      if (typeof sid !== "string" || !/^[0-9a-zA-Z-]+$/.test(sid)) {
+        record("E", "DB assertions skipped (no usable session id)", false, `sid=${String(sid)}`);
+      } else {
+        const ic1 = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
+        record("E", "DB: ledger recorded the client's rows (I ops)", ic1 !== null && ic1 !== "0", ic1 === null ? "db unreadable" : `I ops=${ic1}`);
+        record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}' AND substr(msgid,1,2)='h_'`) === "0", "");
+        const twin1a = db(`SELECT COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
+        const twin1b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}'`);
+        record("E", "DB: state/flow twin (one I per live rid)", twin1a !== null && twin1a === twin1b, `I-distinct-rids=${twin1a} state-rows=${twin1b}`);
+        const dup1 = db(`SELECT COUNT(*) - COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
+        record("E", "DB: rid issued exactly once (no re-issue)", dup1 === "0", dup1 === null ? "db unreadable" : `dup=${dup1}`);
+        record("E", "DB: zero U ops pre-fold (steady state appends only, no byte drift)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='U'`) === "0", "");
+        const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
+
+        // Shrink the window + RESTART the proxy (server-side restart leg): the
+        // ledger persists in the DB, so the next turn's anchor stays live and
+        // the numbering continues; the now-oversized corpus must fold.
+        biliConfigFor(G.smallWindow);
+        await killProxy();
+        if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
+        const mE2 = mark();
+        const e2 = await turn("Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with ONLY the TITLE line of section S07.", "e2");
+        const sE2 = slice(mE2);
+        record("E", "E2 turn completes after window shrink + proxy restart", e2.ok, e2.ok ? "" : e2.why.slice(0, 160));
+        record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
+        record("E", "S07 recalled from FOLDED context", has(e2.final, CODEWORDS[6]), `final="${e2.final.trim().slice(0, 80)}"`);
+        record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D'`) !== "0", "");
+
+        // E3: a fresh-process turn AFTER the fold — create must converge over
+        // the FOLDED ledger (retired rows gone, summary row live) without
+        // dying; this is the #7884-class guarantee: restart + compression can
+        // never wedge the numbering.
+        const e3 = await turn("Reply with exactly: OK", "e3");
+        record("E", "E3 turn completes post-fold (create converges over folded ledger)", e3.ok, e3.ok ? "" : e3.why.slice(0, 160));
+        const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
+        record("E", "DB: numbering continued after restart + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
+        record("E", "DB: still no h_ after fold (no silent degrade)", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}' AND substr(msgid,1,2)='h_'`) === "0", "");
+        const twin3a = db(`SELECT COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
+        const twin3b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}'`);
+        record("E", "DB: state/flow twin intact after fold", twin3a !== null && twin3a === twin3b, `I-distinct-rids=${twin3a} state-rows=${twin3b}`);
+      }
+      ctx.sessionId = savedSid; // restore Lane A's session for anything after
+    } else if (!G.envelope) {
+      log("\n-- Lane E: not requested (pass --envelope to run the plugin-envelope lane)");
+    }
+
     // ================= Lane U: update-lane probe ============================
     if (G.withUpdate && !G.skip.includes("u")) {
       if (!verdaccioOk) {
@@ -742,7 +838,7 @@ async function main() {
 
   // ---- report ----------------------------------------------------------------
   log("\n== gate summary ==");
-  for (const lane of ["A", "B", "U"]) {
+  for (const lane of ["A", "B", "E", "U"]) {
     const rs = results.filter((r) => r.lane === lane);
     if (rs.length) log(`${lane}: ${rs.filter((r) => r.pass).length}/${rs.length} green`);
   }
