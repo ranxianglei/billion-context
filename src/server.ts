@@ -86,7 +86,7 @@ import { AUTO_FOLD_TARGET_MIN, AUTO_FOLD_MIN_BENEFIT_TOKENS } from "./external-s
 import { auditStartupSummaryCredentials } from "./external-summary-credentials.js";
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
-import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, settleUsageReport } from "./cache-ledger.js";
+import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
@@ -100,6 +100,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
 import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
@@ -545,7 +546,13 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     }
     // #4313 toggle (PR #5236): resolved ONCE per instance — stamping/rendering
     // are baked into the pipeline nodes, so changing the flag needs a restart.
-    const core = createCore(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : undefined);
+    // #7791: the kernel's own diagnostics must not reach a terminal through a raw
+    // console call — the sink decides per lane (inline lanes are embedded in a
+    // host TUI; this lane's stderr legs are the logger's business).
+    const core = createCore({
+        ...(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : {}),
+        ...kernelWarnSink(opts.inlineLane === true ? "inline" : "server"),
+    });
     const config: Config = opts.kernelConfig;
     const log = (level: string, msg: string) => logMsg(opts, level, msg);
     // #300: per-server identity stamped into the x-bili-hop marker on outbound
@@ -601,6 +608,18 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // any file-only routes one time (needs initSessions' store to be live).
     void hydratePluginConversationsUnified();
     log("info", `[persist] ${getStore().enabled ? "enabled" : "disabled"}`);
+    // Egress usage plane (8th egress table): the cache ledger is in-memory;
+    // these sinks append its event stream to egress_usage (null store =
+    // legacy backend → the ledger simply never survives a restart, same as
+    // before this plane existed). Sink failures are swallowed inside the
+    // emitter (warn-once) — the stream degrades, the request never does.
+    setEgressUsageSink((sessionId, events) => {
+        getStore().egressOpLogStore()?.egressUsageAppend(sessionId, events);
+    });
+    setEgressUsageStatsSink((sessionId, json) => {
+        const st = getStore().egressOpLogStore();
+        st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
+    });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local
     // state (prefixAffinity.trackedChains for the byte-prefix path, the plugin
@@ -698,6 +717,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         mitmDomains: opts.mitm.enabled ? [...opts.mitm.domains] : [],
         modelWindows: { ...LAUNCHER_MODEL_WINDOWS },
         modelMaxOutputs: { ...LAUNCHER_MODEL_MAX_OUTPUTS },
+        // #7878: store identity joins the shape — a same-build same-lane holder
+        // serving a DIFFERENT sessions dir is a drift (ladder off, coexist),
+        // not a twin (yield/adopt would write our sessions into its store).
+        sessionsDir: sessionsDir(),
     };
     // #4762: arm the event-loop wedge detector as EARLY as startServer runs —
     // startup phases (twin probes, engine/storage init, hydrate) carry their
