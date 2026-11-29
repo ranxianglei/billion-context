@@ -2012,11 +2012,11 @@ export class UnifiedStore {
             const flowBoundsForCovered = (payloadJson: string): [number, number] => {
                 if (egressNum === null) {
                     try {
-                        egressNum = new Map(
-                            egressStateView(this.db, s.sessionId)
-                                .filter((r) => r.num > 0 && r.msgid !== EGRESS_SYSTEM_MSGID)
-                                .map((r) => [r.msgid, r.num] as const),
-                        );
+                        const m = new Map<string, number>();
+                        for (const r of egressStateView(this.db, s.sessionId)) {
+                            if (typeof r.rid === "number" && r.rid > 0 && r.msgid !== EGRESS_SYSTEM_MSGID) m.set(r.msgid, r.rid);
+                        }
+                        egressNum = m;
                     } catch {
                         egressNum = new Map(); // corrupt/absent flow: no claim, never fail the save
                     }
@@ -2430,16 +2430,15 @@ export class UnifiedStore {
             const live = this.snapPinLiveIds(sid);
             const known = new Set(live);
             const seqs = opts?.seqs ?? null;
-            // Two cursors (egress-state.nextSeqs semantics): op_seq orders
-            // EVERY row (B/I/D/U) and is the seqs-carrier guard; log_seq
-            // numbers I rows only and is never reused across folds (D rows
-            // keep their log_seq gone). The message frontier is the highest
-            // number EVER ISSUED — MAX(log_seq) over the rows, falling back
-            // to the newest base's highWater once a compaction physically
-            // removed the I rows it subsumes (#7574 leaves only the B row —
-            // the exact rule nextSeqs applies, egressMessageHighWater).
-            // live.length understates it after any fold, so derive positions
-            // from it, not the live view (discussions/7591 review L1:
+            // Single cursor (egress-state.nextSeqs semantics): op_seq orders
+            // EVERY row (I/D/U) as a dense op page and is the seqs-carrier
+            // guard; it is NOT a message number. The message number is the
+            // row's rid, issued once (MAX(rid) over the WHOLE flow, retired
+            // rows included) and never re-issued across folds. The message
+            // frontier is that highest number EVER ISSUED — the exact rule
+            // nextSeqs applies (egressMessageHighWater). live.length
+            // understates it after any fold, so derive positions from it,
+            // not the live view (discussions/7591 review L1:
             // bookkeeping-only, but the persisted witness must stay truthful).
             // NOTE (review L2): the arm turn itself — runStage0 runs in the
             // lane BEFORE the egress flag is latched to the sessions row —
@@ -2833,8 +2832,8 @@ export class UnifiedStore {
     }
 
     egressStateMaxSeq(sessionId: string): number {
-        // op_seq is the row-ordering high-water (log_seq is the per-message
-        // number and only I rows carry it — it is not the row cursor).
+        // op_seq is the dense op-page cursor; the per-message number is the
+        // row's rid (I rows only, never re-issued) and is not a row cursor.
         const row = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
         return Number(row.mx) || 0;
     }
