@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
+import { filterDeadRanges } from "./dead-ranges.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
@@ -788,7 +789,8 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
         // #1387 (pi #521) fixed. shouldInject=false ⇒ nothing actionable ⇒ fall
         // through to the stop-signal logic below (never list the ranges).
         if (nudge.shouldInject) {
-            base = excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+            // #7852: same remember-dead parity as every other advertised surface.
+            base = filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(nudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs));
         } else {
             base = [];
         }
