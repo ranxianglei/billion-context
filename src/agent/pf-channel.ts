@@ -31,6 +31,16 @@
 // ever dropped from or re-ordered inside the captured span.
 const COUNT_HEADER = "x-bili-pf-count";
 const TAIL_IDS_HEADER = "x-bili-pf-tail-ids";
+// 2026-11-29 (id-envelope rewrite, P2): the COLLECTED branch-id list — no
+// proof, no position claim. The server aligns it against the egress ledger
+// by bytes (P3). Emitted on EVERY stamped-capable request (unlike the
+// watermark handshake below, it does NOT wait for a learned pf-seq):
+// the P1 gate (a stamped session must arrive with ids) needs it from turn 1.
+const BRANCH_IDS_HEADER = "x-bili-branch-ids";
+// Node's default maxHeaderSize covers the WHOLE header block (16 KB) — the
+// list is tail-windowed (MAX_IDS, at capture) and head-trimmed here so the
+// FRESH ids (always at the tail of the branch) survive any budget cut.
+const BRANCH_MAX_BYTES = 8 * 1024;
 const CONVERSATION_HEADER = "x-bili-plugin-conversation";
 const SEQ_HEADER = "x-bili-pf-seq";
 // #7064 §8: the pin-mode signal (server stamps it WITH the pf-seq header;
@@ -79,6 +89,10 @@ type Tracked = {
      *  client-side (pfIdTailForm) because these lanes get no x-bili-pf-seq
      *  (the watermark plane is openai-lane only). Cleared alongside mode. */
     prevIds?: string[];
+    /** 2026-11-29 (id-envelope rewrite, P2): the collected branch message ids
+     *  (no proof). Emitted as x-bili-branch-ids on every request; cleared on
+     *  a failed collection (honest absence beats a stale list). */
+    branchIds?: string[];
 };
 
 const tracked = new Map<string, Tracked>();
@@ -177,6 +191,38 @@ export function pfCaptureIds(sid: string, ids: unknown): void {
     else delete slot.baseOffset;
 }
 
+/** 2026-11-29 (id-envelope rewrite, P2): collect-adapter contract — store
+ *  the branch's stable message ids (order = branch order, NO position
+ *  claim). Called once per outbound model request from the same site as
+ *  pfCaptureIds. A failed collection (undefined/empty) CLEARS the stored
+ *  list: the next turn recollects, and a cleared list is the honest state
+ *  (the server's P1 gate sees "no branch list" and falls back to the body
+ *  / tail-ids carriers). */
+export function pfCaptureBranchIds(sid: string, ids: unknown): void {
+    if (sid.length === 0) return;
+    const slot = takeSlot(sid);
+    if (!Array.isArray(ids) || ids.length === 0) {
+        delete slot.branchIds;
+        return;
+    }
+    let span: unknown[] = ids;
+    if (ids.length > MAX_IDS) span = ids.slice(ids.length - MAX_IDS);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const v of span) {
+        if (
+            typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN ||
+            v.startsWith(RESERVED_PREFIX) || BAD_ID_CHARS.test(v) || seen.has(v)
+        ) {
+            continue; // a bad/unknown id is DROPPED, not placeholdered — this
+                      // list is a pool the server filters, never positional
+        }
+        seen.add(v);
+        out.push(v);
+    }
+    slot.branchIds = out.length > 0 ? out : undefined;
+}
+
 /** Chokepoint emit (native-intercept routed-send site): the handshake headers
  *  this request should carry, given its outgoing header record (source of the
  *  conversation id). {} whenever the session never saw a stamp yet. */
@@ -187,13 +233,39 @@ export function pfRequestHeaders(incoming: Record<string, string>): Record<strin
     if (slot === undefined) return {};
     tracked.delete(sid);
     tracked.set(sid, slot);
-    if (slot.t === undefined) return {};
     const k = slot.t;
-    if (k < 1) return {};
-    const out: Record<string, string> = { [COUNT_HEADER]: String(k) };
+    // 2026-11-29 (P2): the branch-ids list rides EVERY request once captured
+    // — independent of the watermark handshake (a pre-stamp session has
+    // slot.t undefined but still needs its ids to flow: the server's P1
+    // gate and the fresh-row re-identification both read it).
+    const out: Record<string, string> = {};
+    const branch = branchPayloadFor(slot);
+    if (branch !== undefined) out[BRANCH_IDS_HEADER] = branch;
+    if (k === undefined || k < 1) return out;
+    out[COUNT_HEADER] = String(k);
     const tail = tailPayloadFor(slot);
     if (tail !== undefined) out[TAIL_IDS_HEADER] = tail;
     return out;
+}
+
+/** The x-bili-branch-ids value this turn, or undefined when the carrier
+ *  stays off: nothing captured, or even the last id alone exceeds the
+ *  budget (impossible under the capture screening — MAX_ID_LEN ≤ 512). */
+function branchPayloadFor(slot: Tracked): string | undefined {
+    const ids = slot.branchIds;
+    if (ids === undefined || ids.length === 0) return undefined;
+    // Head-trim under budget: the FRESH ids live at the END of the branch
+    // (append-mostly), so a cut always drops the OLDEST — exactly the ids
+    // the ledger already knows.
+    let bytes = 0;
+    let start = ids.length;
+    for (let i = ids.length - 1; i >= 0; i--) {
+        bytes += ids[i]!.length + 1; // + its comma
+        if (bytes > BRANCH_MAX_BYTES) break;
+        start = i;
+    }
+    if (start >= ids.length) return undefined;
+    return ids.slice(start).join(",");
 }
 
 /** #6785 review fix: the encoded tail-ids payload this turn, or undefined

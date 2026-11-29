@@ -179,7 +179,7 @@ function wireFingerprint(msg: unknown): FpPart[] | undefined {
 /** Fingerprint of one branch entry's context contribution. undefined =
  *  unprovable (unsupported entry/message shape); [] = provably produces no
  *  wire message. */
-function entryFingerprint(entry: Record<string, unknown>): FpPart[] | undefined {
+export function entryFingerprint(entry: Record<string, unknown>): FpPart[] | undefined {
     if (entry.type === "message") {
         const raw = entry.message;
         if (raw === null || typeof raw !== "object") return undefined;

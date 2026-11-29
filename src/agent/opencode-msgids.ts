@@ -205,6 +205,17 @@ function wireContentToks(content: unknown): string[] | null {
  *  undefined when alignment cannot be proven (no harvest for the session,
  *  count mismatch, unalignable/divergent entries, duplicate ids). The
  *  planner slices the result in lockstep with the delta messages. */
+/** id-envelope P2 (2026-11-29): the COLLECTED whole-branch id list — the
+ * harvested entry ids in order, per-entry tolerant (an entry without a
+ * usable id is skipped, not fatal). Unlike alignedMsgIdsForWire this never
+ * all-or-nothing's: the SERVER is the alignment authority (P3). */
+export function harvestedMsgIds(sid: string): string[] | undefined {
+    const stored = harvests.get(sid);
+    if (stored === undefined || stored.entries.length === 0) return undefined;
+    const ids = stored.entries.map((e) => e.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+    return ids.length > 0 ? ids : undefined;
+}
+
 export function alignedMsgIdsForWire(sid: string, wire: unknown): string[] | undefined {
     const stored = harvests.get(sid);
     if (stored === undefined || !Array.isArray(wire) || stored.entries.length !== wire.length) return undefined;

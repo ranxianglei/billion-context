@@ -2219,6 +2219,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (no usable message list at all) CLEARS like every other
                 // adapter — never ride a stale one.
                 pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                // 2026-11-29 (id-envelope rewrite, P2): dsh stamps a stable
+                // UUID on EVERY message (#4491) — the per-message list IS the
+                // branch list, so the collected carrier rides the same ids
+                // (zero proof needed: the server aligns by bytes).
+                pfChannel.pfCaptureBranchIds(sid, scope.msgIds);
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the

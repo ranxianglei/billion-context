@@ -357,6 +357,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // permanently on long sessions.
             const msgIdList = opencodeV2MsgIdList(e.messages);
             pfChannel.pfCaptureIds(sid, msgIdList);
+            // id-envelope P2 (2026-11-29): the host mints a stable id per
+            // message — the whole-branch list is exactly this capture, so
+            // the branch header reuses it (no separate collector needed).
+            if (msgIdList) pfChannel.pfCaptureBranchIds(sid, msgIdList);
             const pfTail = msgIdList !== undefined && msgIdList.length > 0 ? pfChannel.pfIdTailForm(sid, msgIdList) : undefined;
             const msgIdsHeader = stampedMsgIdsHeaderFromList(pfTail ?? msgIdList);
             if (msgIdsHeader !== undefined) headers.set("x-bili-msg-ids", msgIdsHeader);

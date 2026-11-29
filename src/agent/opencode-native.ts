@@ -81,7 +81,7 @@ import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouchEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
-import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWire, harvestOpencodeMsgIds, harvestedMsgIds } from "./opencode-msgids.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
 import { logHostEvent } from "./host-log.js";
@@ -325,6 +325,10 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         // (This replaces the dead host-shaped pfCaptureIds call that sat in
         // harvestMsgIdsTransform and could only ever clear the slot.)
         pfChannel.pfCaptureIds(sid.trim(), ids);
+        // id-envelope P2 (2026-11-29): the PROOF can fail (wire shape drift),
+        // the COLLECTION cannot — the harvested entry ids are the branch
+        // list; per-entry tolerant, the server aligns (P3).
+        pfChannel.pfCaptureBranchIds(sid.trim(), harvestedMsgIds(sid.trim()));
         // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns ride the
         // TAIL form on this same header (anchor + new cores from the
         // previous full list) — the server's two-form rule accepts it and

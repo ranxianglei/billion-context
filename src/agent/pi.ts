@@ -19,6 +19,7 @@ import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
 import { wireToolGuardrails } from "./tool-guardrails.js";
 import { clearIncrementalProbe, createPrepareDirectSend, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire, lanePinnableContent } from "./pi-msgids.js";
+import { collectBranchMsgIds } from "./branch-collect.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
@@ -1842,6 +1843,12 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                                 : laneMsgIdsForOpenAiWire(msgs, branch)
                             : undefined,
                     );
+                    // 2026-11-29 (id-envelope rewrite, P2): the COLLECTED
+                    // branch list (zero proof) rides alongside whatever the
+                    // proof walker managed above — a failed proof no longer
+                    // strands the session id-less (the churn incident): the
+                    // server aligns this list against its ledger by bytes.
+                    pfChannel.pfCaptureBranchIds(pfSid, collectBranchMsgIds(branch));
                 }
             }
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE
