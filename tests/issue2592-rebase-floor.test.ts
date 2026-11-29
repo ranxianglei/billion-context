@@ -60,10 +60,14 @@ test("#2592 F5 (guard): reserveRefsThrough never lowers an existing floor", () =
  *  that resolve to nothing, the receipt names the rebase as the deterministic
  *  cause instead of letting the model hunt for typos. */
 test("#2592 F3: rebaseNote fires for stale refs on a rebased session", () => {
-    const errs = "m00008–m00010: every ref is unknown to this session";
-    const note = rebaseNote({ metadata: { nativeCompactionAt: 123 } } as unknown as Session, errs, "");
-    assert.ok(note.includes("rebased (host-native compaction)"), "names the cause");
-    assert.ok(note.includes("no retry can revive them"), "shuts down the retry instinct");
+    for (const errs of [
+        "None of the 1 requested range(s) resolved — every ref is unknown to this session, failing endpoints: endId=b94.", // published kernel
+        "None of the 1 requested range(s) resolved — at least one endpoint is unknown to this session, failing endpoints: endId=b94.",
+    ]) {
+        const note = rebaseNote({ metadata: { nativeCompactionAt: 123 } } as unknown as Session, errs, "");
+        assert.ok(note.includes("rebased (host-native compaction)"), "names the cause");
+        assert.ok(note.includes("no retry can revive them"), "shuts down the retry instinct");
+    }
 });
 
 test("#2592 F3: rebaseNote stays silent when #2146 already covers it", () => {
