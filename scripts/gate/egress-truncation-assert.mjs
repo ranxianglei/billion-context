@@ -180,7 +180,13 @@ function placeholder(msgid) {
 
 
 function isStampedId(msgid) {
-  return typeof msgid === "string" && !placeholder(msgid) && msgid !== "egress-system";
+  return typeof msgid === "string" && !placeholder(msgid)
+    && msgid !== "egress-system"
+    // SERVER-MINTED, never client-stamped: the fold-summary reserved prefix
+    // (an unstamped session that folded once would otherwise misclassify as
+    // stamped and trip P1 on its own h_ rows — observed in the 2026-11-29
+    // verification run: rid35 acp_summary_b1).
+    && !msgid.startsWith("acp_summary_");
 }
 
 function opsSince(dbFile, sessionId, afterSeq) {

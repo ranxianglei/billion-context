@@ -75,7 +75,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { findEgressDb, snapshot, assertTruncation } from "./gate/egress-truncation-assert.mjs";
+import { snapshot, assertTruncation } from "./gate/egress-truncation-assert.mjs";
 
 // ---------------------------------------------------------------- helpers ---
 
@@ -509,6 +509,8 @@ async function main() {
   if (!fs.existsSync(biliLog)) warn("bili.log missing after proxy boot — evidence falls back to proxy.log; post-boot assertions may red because the stderr tee mutes itself (#5012)");
 
   let parentActiveBlocks = null; // number | null — set by Lane A's fold line
+  const egSessionsDir = path.join(baseDir, "sessions"); // per-truncation egress db assertions (id-envelope, 2026-11-29)
+  let egA1 = null; // Lane A t2 watermark — read by Lane B's steady assertion (null when A skipped)
 
   try {
     // ================= Lane A: compression =================================
@@ -530,7 +532,6 @@ async function main() {
       // id-envelope (2026-11-29): per-truncation DATABASE assertions —
       // watermark captured NOW (pre-restart, pre-fold); the fold turn's
       // op-log delta is asserted right after t2/t2b.
-      const egSessionsDir = path.join(baseDir, "sessions");
       const egA0 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       // Environment-degradation tell (#5904 forensics): t1 does 13 rounds
       // over a stable prefix, so a healthy upstream shows cache reports by
@@ -575,7 +576,6 @@ async function main() {
       // t2's turn crossed a PROXY RESTART and the FOLD: assert the op-log
       // delta (retired rows pre-existing, numbering climbing, no
       // placeholders, gapless log).
-      const egDb2 = findEgressDb(egSessionsDir);
       const egA2 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       if (!G.snapbaseFull) {
         record("A", "egress: t2 restart+fold truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
@@ -586,9 +586,8 @@ async function main() {
         record("A", "egress: t2 restart+fold truncation DB assertions", r.pass, r.evidence);
       }
       // steady-state watermark for Lane B's restart assertion
-      const egA1 = egA2;
+      egA1 = egA2;
     }
-
     // ================= Lane B: model switch =================================
     if (relayOk && !G.skip.includes("b")) {
       log(`\n-- Lane B: same-session switch ${G.sglangModel} -> ${G.relayModel} (different upstream)`);
@@ -612,7 +611,6 @@ async function main() {
       // auto-incrementing, zero placeholders — in the (possibly forked)
       // session's own db (a fork copy inherits the parent's max rid, so the
       // before-watermark compares correctly).
-      const egDb3 = findEgressDb(egSessionsDir);
       const egA3 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       if (!G.snapbaseFull) {
         record("B", "egress: t3 restart truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
