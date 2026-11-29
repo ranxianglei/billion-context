@@ -1023,8 +1023,9 @@ export type ProxyOptions = {
     upstream: string;
     /** #4571: set by the inline lane at boot (startInlineEngine) — true when
      *  these options belong to the in-process engine instead of a spawned
-     *  proxy server. Display-only downstream (the status panel appends
-     *  " · inline"), never read for control flow. */
+     *  proxy server. Downstream: the status panel appends " · inline", and
+     *  #7791 picks the kernel's diagnostic sink (inline → bili.log only,
+     *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
     /** #1295: declared custom-wire model endpoints — the single source of
@@ -2773,6 +2774,7 @@ export function loadConfigFile(): FileConfig {
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
             warnInertRemovedCompressKeys(obj);
+            warnInertRemovedCrushKey(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2972,6 +2974,35 @@ function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
         return INERT_REMOVED_COMPRESS_KEY_REASON[key as keyof typeof INERT_REMOVED_COMPRESS_KEY_REASON] ?? `${h} was removed and is ignored`;
     }))];
     loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — ${reasons.join("; ")}. Remove it from your config to silence this.`);
+}
+
+let seenInertRemovedCrushKey = false;
+/** The kernel crush tool-result rewriter (json-fold / code-trim / log-select,
+ *  default OFF since #354) was removed wholesale — `crush` in the config is
+ *  inert at every level and is ignored, with this one-time warning. */
+function warnInertRemovedCrushKey(obj: Record<string, unknown>): void {
+    if (seenInertRemovedCrushKey) return;
+    const hits: string[] = [];
+    if (obj.crush !== undefined) hits.push("top-level crush");
+    const providers = obj.providers;
+    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+            const p = entry as Record<string, unknown>;
+            if (p.crush !== undefined) hits.push(`providers["${url}"].crush`);
+            const models = p.models;
+            if (models && typeof models === "object" && !Array.isArray(models)) {
+                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
+                    if (mEntry && typeof mEntry === "object" && !Array.isArray(mEntry) && (mEntry as Record<string, unknown>).crush !== undefined) {
+                        hits.push(`providers["${url}"].models["${model}"].crush`);
+                    }
+                }
+            }
+        }
+    }
+    if (hits.length === 0) return;
+    seenInertRemovedCrushKey = true;
+    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — the kernel crush tool-result rewriter was removed (owner decision, model-facing byte churn) and no longer does anything. Remove it from your config to silence this.`);
 }
 
 function warnInertResignPassthrough(obj: Record<string, unknown>): void {
