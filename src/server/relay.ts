@@ -42,6 +42,7 @@ import { log as loggerLog } from "../logger.js";
 import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, limitsWsOutboundBytes, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
+import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
 import { pickAdapter, runCompressLoop } from "../loop/index.js";
@@ -898,6 +899,40 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             gcDumpDirIfConfigured(path.dirname(rawBase));
         } catch (err) { logDumpFailure("REQ dump", err); }
     }
+    // eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+    // forwarded request — inc_headers = client→bili as received, out_headers
+    // = bili→upstream actually forwarded (the `headers` about to be sent),
+    // resp_headers + status filled in when the upstream reply arrives. `ids`
+    // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
+    // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
+    // ids are HEADERS. Never folded into the header JSON. Evidence table:
+    // never pruned, and this must NEVER break the request path.
+    let egDebugRowId = 0;
+    try {
+        const store = getStore();
+        if (store) {
+            const sid = prepared?.session?.id ?? "";
+            const incHdrs = maskHeadersForLog(req.headers as Record<string, string>);
+            const outHdrs = maskHeadersForLog(headers);
+            const idsObj: Record<string, unknown> = {};
+            const bodyStr = typeof wireBody === "string" ? wireBody : "";
+            const m = bodyStr.match(/"x-bili-msg-ids"\s*:\s*\[([^\]]*)\]/);
+            if (m) idsObj["body.x-bili-msg-ids"] = m[1].split(",").filter((s) => s.trim() !== "").length;
+            else if (bodyStr.includes("\"x-bili-msg-ids\"")) idsObj["body.x-bili-msg-ids"] = "present-unparsed";
+            const tail = req.headers["x-bili-pf-tail-ids"];
+            if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
+            const branch = req.headers["x-bili-branch-ids"];
+            if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
+            egDebugRowId = store.egressOpLogStore()?.egDebugInsert({
+                sessionId: sid,
+                ts: Date.now(),
+                url: upstreamUrl,
+                incHeaders: JSON.stringify(incHdrs),
+                outHeaders: JSON.stringify(outHdrs),
+                ids: JSON.stringify(idsObj),
+            }) ?? 0;
+        }
+    } catch { /* evidence table — never throw into the request path */ }
     const dispatcher = proxyDispatcher(proxyUrl);
     // #3701/#3909: lane-keyed soft byte budget — shed older images from the OUTBOUND COPY
     // before signing, so an oversized body never reaches the upstream (the WS gateway
@@ -2077,6 +2112,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             respLog[k] = masked.length > 300 ? masked.slice(0, 300) + "..." : masked;
         });
         log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${JSON.stringify(respLog)}`);
+        if (egDebugRowId > 0) {
+            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, JSON.stringify(respLog)); } catch { /* evidence table */ }
+        }
     }
     if (rawBase) {
         try {
