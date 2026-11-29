@@ -489,11 +489,12 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq).
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS egress_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
+    part_id TEXT,
     pos INTEGER NOT NULL,
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
@@ -511,6 +512,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     row_type TEXT NOT NULL CHECK (row_type IN ('I','D','U')),
     rid INTEGER,
     msgid TEXT,
+    part_id TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -727,7 +729,10 @@ export function migrateSchema(db: {
     // latest U applied to it). A state table WITHOUT op_seq is old shape
     // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
     // is retired with this reversal.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-11-29 (owner ruling): both tables gained part_id — the explicit
+    // wire (kernel) id for #pN-part messages, distinct from the element
+    // msgid. Missing = old shape, same one-step drop + recreate.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
