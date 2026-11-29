@@ -44,8 +44,8 @@ function openStore(): { store: UnifiedStore; adapter: EgressOpLogStore; db: Retu
         egressStateView: (sid) => egressStateRead(db, sid),
         egressStateViewAt: (sid, seq) => {
             const rows = db
-                .prepare("SELECT op_seq, log_seq, row_type, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC")
-                .all(sid, seq) as unknown as { op_seq: number; log_seq: number | null; row_type: "B" | "I" | "D" | "U"; msgid: string | null; payload: string; bytes: string | null }[];
+                .prepare("SELECT op_seq, rid, row_type, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC")
+                .all(sid, seq) as unknown as { op_seq: number; rid: number | null; row_type: "I" | "D" | "U"; msgid: string | null; payload: string; bytes: string | null }[];
             void rows;
             throw new Error("unused in this suite");
         },
@@ -70,7 +70,7 @@ function cleanup(H: { store: UnifiedStore; db: ReturnType<typeof openSqliteDatab
     fs.rmSync(H.dir, { recursive: true, force: true });
 }
 
-test("snapPinLiveIds: op-log authority, system row excluded, order = log_seq", () => {
+test("snapPinLiveIds: op-log authority, system row excluded, order = rid", () => {
     const H = openStore();
     try {
         let view = recordEgressTurn({ store: H.adapter, sessionId: "s1", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
@@ -122,7 +122,7 @@ test("snapPinLiveIds: a damaged serving copy is copied again from the log; a cor
         // A ghost state row: pos density breaks, the serving read notices.
         const plantStateGhost = () =>
             H.db
-                .prepare(`INSERT INTO egress_state (session_id, msgid, pos, log_seq, num, ref, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 'ghost', 99, 0, 0, '', 0, 'text', 'user', 0, 0, 'x', 3)`)
+                .prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 3)`)
                 .run("s3");
         // 1. only the SERVING COPY is damaged, the log itself is intact: the
         //    copy is rebuilt from the log and the session keeps its ids

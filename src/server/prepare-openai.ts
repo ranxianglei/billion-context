@@ -63,7 +63,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, stampEgressSeqs } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -398,10 +398,14 @@ export async function prepareOpenai(
         // No-op returns `msgs` when the lane is inactive/degraded.
         // reconcileFoldCoverage below still observes the CLIENT view.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        // #7439 follow-up (C6): egress-on sequence authority — canonical 1-based
-        // flow message numbers on the kernel-visible cores (same reference when
-        // the plane does not record this session; the id path stays authoritative).
-        renderMsgs = stampEgressSeqs(getStore()?.egressOpLogStore(), sessionId, renderMsgs);
+        // #7439 follow-up (C6), re-cut 2026-11-29 (discussions/7903 follow-up):
+        // LIVE RID STAMP — the outbound messages carry the exact message
+        // numbers the egress log will give their rows (the system row takes
+        // sentinel rid 0, so live minted numbers and the cold rebuild's
+        // m + rid are one space from the very first turn — no restart
+        // re-tagging, no foreign-tag drift). Same reference when the plane
+        // is off or nothing changes.
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -603,6 +607,20 @@ export async function prepareOpenai(
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
+        // #B3: resolveEgressAuthority (above) upserted the egress identity row
+        // BEFORE this derived-title block, so a fresh session's turn-1 title
+        // was stored as null and only landed on the next turn (the upsert runs
+        // per turn; a single-turn egress-on session then listed with a NULL
+        // title). Re-upsert now that session.meta.title is set. egressArmed
+        // excludes title-gen side requests, so this is a no-op there.
+        if (egressArmed && session.meta.title) {
+            try {
+                const st = getStore().egressOpLogStore();
+                st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
+            } catch (err) {
+                log("warn", `[${sessionId}] egress: turn-1 title re-upsert failed (best-effort): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
+            }
+        }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
         // #3004: a tier-1 arm that would route through the model-decided gate.
         // Two post-gate facts hang off it: the label (PENDING until the gate
@@ -719,7 +737,6 @@ export async function prepareOpenai(
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
-                        refMap: session.state.messageRefs,
                     });
                     const reb = rebuildOutboundFromLog(view);
                     if (reb !== null) {
@@ -981,14 +998,18 @@ export async function prepareOpenai(
                     systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
-                    refMap: session.state.messageRefs,
                 });
             }
         } catch (err) {
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {
-                log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — self-heals next turn): ${String(err)}`);
+                // Honest wording (2026-11-28, incident #7884 follow-up): a
+                // corrupt log point does NOT self-heal by itself — the same
+                // batch is re-derived every turn and refuses every turn,
+                // so the log simply stops advancing until the point is
+                // repaired (rebuild from the flow, or a fresh session).
+                log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — the log will NOT advance until the corruption is repaired; this turn serves the last healthy base): ${String(err)}`);
             }
         }
     }
