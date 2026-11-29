@@ -59,11 +59,15 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // stamped by the previous response) the server stops re-parsing and
     // re-materializing the identical prefix and decodes only head + new tail.
     // Every verification miss degrades to the legacy full-parse path
-    // byte-identically. GA: default ON (owner ruling 2026-11-22, PR #6785:
-    // ran the 5% grey since 2026-11-02 with no issues); opt out per install
-    // with `rollout.features.pluginFullResendWatermark: false` (or a percent)
-    // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=0`.
-    pluginFullResendWatermark: { percent: 100 },
+    // byte-identically. Default OFF again (owner ruling 2026-11-29, #7960:
+    // after the 2026-11-22 GA, one-shot host injections left a stale seed the
+    // 8-element head check cannot see -> orphaned tool 400s; PR #7962 fixes
+    // that shape only, and the count-preserving prefix-drift trust boundary
+    // stays unverified). Opt in per install with
+    // `rollout.features.pluginFullResendWatermark: true` (or a percent)
+    // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1`; pinned in
+    // tests/wm-fastpath-intro-notice.test.ts.
+    pluginFullResendWatermark: { percent: 0 },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
     // turn — the session augments the delta with the server-committed previous
@@ -115,19 +119,24 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL=0`. Requires
     // pluginLaneServerHistory.
     pluginMsgIdIncremental: { percent: 100 },
-    // #5403 family, delta arm: the client sends body.messages as the TAIL
-    // SLICE [T-L .. T-1] (anchor included) plus x-bili-pf-count = T and
-    // x-bili-pf-tail-ids (width L) — the server rebuilds the view from the
-    // stashed prefix cores + the small re-parsed slice. Inbound bytes drop
+    // #5403 family, delta arm: the client sends body.messages as the NEW
+    // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
+    // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
+    // L new ids) — the server rebuilds the view from the stashed prefix
+    // cores + the small re-parsed slice. Inbound bytes drop
     // from O(history) to O(delta). Every unsatisfiable claim is a 400
     // re-anchor the client answers with a full-form resend (one-round
     // convergence); flipping the key back to 0 400s every delta turn, which
     // is the rollback path (clients converge to the full form within one
-    // turn). Default OFF until the shim send-sides ship — a delta body is
-    // unprocessable by older servers, so both ends must roll together.
-    // Force with `rollout.features.pluginDeltaResend: true` or
-    // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=1`.
-    pluginDeltaResend: { percent: 0 },
+    // turn). ON under eg-on (owner ruling 2026-11-28, regression-conservative): the
+    // delta arm is SCOPED to the egress plane - active only when the global
+    // egress gate is on; an eg-off instance 400-reanchors a delta claim so the
+    // client resends this turn in full form (no new code path touches a legacy
+    // deployment). The server handles the delta arm (direct-append) ALONGSIDE
+    // the full / incremental / tail / non-intersecting shapes; it is inert
+    // until a shim actually claims delta (x-bili-pf-delta: 1). Roll back with
+    // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0`.
+    pluginDeltaResend: { percent: 100 },
     // #7398/#7439: the egress plane — ONE switch for the whole new path.
     // ON: every lane (OpenAI/Anthropic/Responses/Google) records its
     // outbound conversation view as sparse ops (I/D/U) into the
