@@ -24,6 +24,11 @@ function rawKvValueJson(dbPath: string, namespace: string, key: string): string 
 }
 
 test("SQLite extension values over the 4 MiB inline cap route to the content CAS", () => {
+    // KDD #25: the 256-char cap is eg-plane discipline only — pin legacy mode
+    // (egressPlane OFF) so the 4 MiB CAS routing (not the 256-char throw) is
+    // what's under test.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(tmpdir(), "extension-bytes-"));
     const dbPath = join(dir, "index.db");
     const store = UnifiedStore.open(dbPath);
@@ -45,6 +50,7 @@ test("SQLite extension values over the 4 MiB inline cap route to the content CAS
     } finally {
         store.close();
         rmSync(dir, { recursive: true, force: true });
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 
@@ -78,34 +84,43 @@ for (const invalid of ["", "x".repeat(257), "bad\u0000key", "bad\u007fkey"]) {
 }
 
 test("MySQL extension writes reject non-serializable values; setKv routes over-budget to the CAS", async () => {
-    const { backend, queries } = mysqlFixture();
-    // Non-serializable values are rejected by BOTH setKv and setSessionExt,
-    // before any SQL is issued.
-    for (const value of [undefined, () => 1]) {
-        await assert.rejects(() => backend.setKv("ns", "key", value), /JSON-serializable/);
-        await assert.rejects(() => backend.setSessionExt("session", "key", value), /JSON-serializable/);
+    // KDD #25: the 256-char cap is eg-plane discipline only — pin legacy mode
+    // (egressPlane OFF) so the 4 MiB CAS routing (not the 256-char throw) is
+    // what's under test.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
+        const { backend, queries } = mysqlFixture();
+        // Non-serializable values are rejected by BOTH setKv and setSessionExt,
+        // before any SQL is issued.
+        for (const value of [undefined, () => 1]) {
+            await assert.rejects(() => backend.setKv("ns", "key", value), /JSON-serializable/);
+            await assert.rejects(() => backend.setSessionExt("session", "key", value), /JSON-serializable/);
+        }
+        assert.equal(queries.length, 0, "no SQL issued for rejected values");
+
+        // #7378: an over-budget value is routed to the content CAS by setKv (no
+        // throw — it issues the CAS + kv SQL), while setSessionExt still rejects it
+        // (session_ext values stay inline by design).
+        const over = "界".repeat(Math.ceil(LIMIT / 3));
+        await backend.setKv("ns", "key", over); // resolves (routes to the CAS)
+        assert.ok(queries.length > 0, "setKv issued SQL for the over-budget value (CAS routing)");
+        const casQueries = queries.length;
+        await assert.rejects(() => backend.setSessionExt("session", "key", over), /exceeds.*bytes/);
+        assert.equal(queries.length, casQueries, "setSessionExt rejected before any SQL");
+
+        // A small value is stored inline (the kv row holds the full payload).
+        // setKv now issues a SELECT (read the old row's CAS ref) before the INSERT,
+        // so the value_json lands on the second query.
+        queries.length = 0;
+        await backend.setKv("ns", "key", { valid: "界" });
+        await backend.setSessionExt("session", "key", null);
+        assert.equal(queries[1][3], '{"valid":"界"}');
+        assert.equal(queries[2][3], "null");
+        await backend.listKv("ns", "");
+        await backend.deleteKv("ns");
+        await backend.deleteSessionExt("session");
+    } finally {
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
-    assert.equal(queries.length, 0, "no SQL issued for rejected values");
-
-    // #7378: an over-budget value is routed to the content CAS by setKv (no
-    // throw — it issues the CAS + kv SQL), while setSessionExt still rejects it
-    // (session_ext values stay inline by design).
-    const over = "界".repeat(Math.ceil(LIMIT / 3));
-    await backend.setKv("ns", "key", over); // resolves (routes to the CAS)
-    assert.ok(queries.length > 0, "setKv issued SQL for the over-budget value (CAS routing)");
-    const casQueries = queries.length;
-    await assert.rejects(() => backend.setSessionExt("session", "key", over), /exceeds.*bytes/);
-    assert.equal(queries.length, casQueries, "setSessionExt rejected before any SQL");
-
-    // A small value is stored inline (the kv row holds the full payload).
-    // setKv now issues a SELECT (read the old row's CAS ref) before the INSERT,
-    // so the value_json lands on the second query.
-    queries.length = 0;
-    await backend.setKv("ns", "key", { valid: "界" });
-    await backend.setSessionExt("session", "key", null);
-    assert.equal(queries[1][3], '{"valid":"界"}');
-    assert.equal(queries[2][3], "null");
-    await backend.listKv("ns", "");
-    await backend.deleteKv("ns");
-    await backend.deleteSessionExt("session");
 });
