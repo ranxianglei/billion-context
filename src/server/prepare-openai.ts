@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, EnvelopeRejectError, ENV_ACK_HEADER, ENV_BODY_FIELD, parseEnvelope } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, EnvelopeRejectError, ENV_ACK_HEADER, ENV_BODY_FIELD, envelopeGateOn, parseEnvelope } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -143,7 +143,9 @@ export async function prepareOpenai(
     // envelope carries the canonical history, so a deferred-parse turn
     // materializes the body now (the wire messages are ignored downstream,
     // but the converter below must not run on the null marker).
-    const envRaw: unknown = (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
+    const envRaw: unknown = envelopeGateOn(sessionId)
+        ? (parsed as Record<string, unknown>)[ENV_BODY_FIELD]
+        : undefined;
     delete (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
     // #7064 §8: the INCREMENTAL pin reuses the watermark's bounded tail-ids
     // header — the same bytes that ride the wire for the hit verdict pin the
