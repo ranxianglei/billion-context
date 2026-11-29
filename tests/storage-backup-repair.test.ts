@@ -200,6 +200,55 @@ test("repair --from: verifies the backup, quarantines in place, copies (never mo
     }
 });
 
+test("repair --from: committed WAL rows in the source survive the restore (#7979)", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const srcDir = tmpDir();
+    let src: ReturnType<typeof openSqliteDatabase>["db"] | null = null;
+    try {
+        // Source: WAL mode, one checkpointed session, one committed session
+        // still living only in the -wal file (connection kept open).
+        const srcPath = join(srcDir, "source.db");
+        src = openSqliteDatabase(srcPath).db;
+        migrateSchema(src);
+        src.prepare("PRAGMA journal_mode = WAL").get();
+        const now = Date.now();
+        const ins = src.prepare(
+            "INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, 'openai', 'active', ?, ?, '{}', '{}')",
+        );
+        ins.run("checkpointed", now, now);
+        src.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+        ins.run("committed-in-wal", now, now);
+        assert.ok(statSync(`${srcPath}-wal`).size > 0, "precondition: the second session lives in the WAL");
+
+        const dbPath = join(dir, "index.db");
+        writeFileSync(dbPath, Buffer.from("corrupt destination placeholder bytes, not a database"));
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the destination index must be corrupt");
+
+        const r = await runStorageRepairCommand({ dir, from: srcPath, json: true });
+        assert.equal(r.code, 0, r.text);
+        const data = JSON.parse(r.text) as { sessionsRestored: number };
+        assert.equal(data.sessionsRestored, 2);
+        const restored = openSqliteDatabase(dbPath);
+        try {
+            const ids = (restored.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as Array<{ session_id: string }>).map((x) => x.session_id);
+            assert.deepEqual(ids, ["checkpointed", "committed-in-wal"], "the restored index must contain the WAL-committed session, not just the main-file rows");
+        } finally {
+            restored.db.close();
+        }
+        // The source stays intact: both rows still readable through it.
+        const n = (src.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number }).n;
+        assert.equal(n, 2, "repair must not consume or alter the source database");
+    } finally {
+        try {
+            src?.close();
+        } catch {
+            /* already closed */
+        }
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(srcDir, { recursive: true, force: true });
+    }
+});
+
 test("repair refuses to swap a HEALTHY index for a backup (rollback-by-typo guard)", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();
     try {
