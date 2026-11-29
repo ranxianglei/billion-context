@@ -75,6 +75,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { findEgressDb, egressFacts, assertTruncation } from "./gate/egress-truncation-assert.mjs";
 
 // ---------------------------------------------------------------- helpers ---
 
@@ -526,6 +527,12 @@ async function main() {
       const s1 = slice(m1);
       record("A", "no fold while corpus is fresh (protected)", !/acp-compress-obs\] shrink/.test(s1), "");
       record("A", "S40 marker answered from corpus", has(t1.final, CODEWORDS[39]), `final="${t1.final.trim().slice(0, 80)}"`);
+      // id-envelope (2026-11-29): per-truncation DATABASE assertions —
+      // watermark captured NOW (pre-restart, pre-fold); the fold turn's
+      // op-log delta is asserted right after t2/t2b.
+      const egSessionsDir = path.join(baseDir, "sessions");
+      const egDb = findEgressDb(egSessionsDir);
+      const egA0 = G.snapbaseFull ? (egDb ? egressFacts(egDb.dbFile) : null) : null;
       // Environment-degradation tell (#5904 forensics): t1 does 13 rounds
       // over a stable prefix, so a healthy upstream shows cache reports by
       // round 2; a degraded one (GPU restarted / scheduler drowning) shows
@@ -566,6 +573,20 @@ async function main() {
       record("A", "S07 marker recalled from FOLDED context", has(t2.final, CODEWORDS[6]), `final="${t2.final.trim().slice(0, 80)}"`);
       const hitsA = [...s2.matchAll(/cache hit (\d+)%/g)].map((m) => Number(m[1]));
       record("A", "cache recovered after fold", hitsA.length > 0 && Math.max(...hitsA) >= 50, hitsA.length ? `hits=${hitsA.join(",")}%` : "no cache report at all");
+      // t2's turn crossed a PROXY RESTART and the FOLD: assert the op-log
+      // delta (retired rows pre-existing, numbering climbing, no
+      // placeholders, gapless log).
+      const egDb2 = findEgressDb(egSessionsDir);
+      if (!G.snapbaseFull) {
+        record("A", "egress: t2 restart+fold truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
+      } else if (!egA0 || !egDb2) {
+        record("A", "egress: t2 restart+fold truncation DB assertions", false, `plane on but watermark=${!!egA0}, db=${!!egDb2} — nothing to assert against`);
+      } else {
+        const r = assertTruncation({ kind: "restartFold", before: egA0, after: egressFacts(egDb2.dbFile), dbAfter: egDb2.dbFile });
+        record("A", "egress: t2 restart+fold truncation DB assertions", r.pass, r.evidence);
+      }
+      // steady-state watermark for Lane B's restart assertion
+      const egA1 = G.snapbaseFull && egDb2 ? egressFacts(egDb2.dbFile) : null;
     }
 
     // ================= Lane B: model switch =================================
@@ -586,6 +607,20 @@ async function main() {
       const m3 = mark();
       const t3 = await turn("Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with the TITLE lines of section S07 and section S40, one per line, then the word DONE.", "t3");
       const s3 = slice(m3);
+      // id-envelope (2026-11-29): the model-switch turn crossed a PROXY
+      // RESTART (kill+respawn above): zero D ops, numbering continues
+      // auto-incrementing, zero placeholders — in the (possibly forked)
+      // session's own db (a fork copy inherits the parent's max rid, so the
+      // before-watermark compares correctly).
+      const egDb3 = findEgressDb(egSessionsDir);
+      if (!G.snapbaseFull) {
+        record("B", "egress: t3 restart truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
+      } else if (!egA1 || !egDb3) {
+        record("B", "egress: t3 restart truncation DB assertions", false, `plane on but watermark=${!!egA1}, db=${!!egDb3} — nothing to assert against`);
+      } else {
+        const r = assertTruncation({ kind: "restart", before: egA1, after: egressFacts(egDb3.dbFile), dbAfter: egDb3.dbFile });
+        record("B", "egress: t3 restart truncation DB assertions", r.pass, r.evidence);
+      }
       const pfa3 = /\[sess=(pfa-[0-9a-f]+)\]/.exec(s3)?.[1];
       const forked = pfa3 && pfa3 !== pfaPre && s3.includes(`lineage=forked of ${pfaPre}`);
       // Either the fork adopts the parent's blocks, or it takes the designed
