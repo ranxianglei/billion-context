@@ -2812,6 +2812,43 @@ export class UnifiedStore {
         return egressStateAt(this.db, sessionId, logSeq);
     }
 
+    // ── eg_debug (wire evidence table, 2026-11-29 owner ruling) ──────────────
+    // ONE row per forwarded request: inc_headers = client→bili as received,
+    // out_headers = bili→upstream actually forwarded, resp_headers + status =
+    // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
+    // the header JSON — body x-bili-msg-ids is a body field, the pf-tail-ids /
+    // branch-ids headers are headers; never folded into the header columns).
+    // Evidence table: NEVER pruned. Every method is fire-and-forget guarded —
+    // debug logging must never break the request path.
+
+    /** Insert the request row (IN + OUT known); returns the row id (0 on any
+     *  failure — the caller then skips the response update). */
+    egDebugInsert(args: {
+        sessionId: string;
+        ts: number;
+        url: string | null;
+        incHeaders: string | null;
+        outHeaders: string | null;
+        ids: string | null;
+    }): number {
+        try {
+            const r = this.db.prepare(
+                "INSERT INTO eg_debug (session_id, ts, url, inc_headers, out_headers, ids) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(args.sessionId, args.ts, args.url, args.incHeaders, args.outHeaders, args.ids);
+            return typeof r.lastInsertRowid === "number" ? r.lastInsertRowid : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /** Fill in the upstream response (status + headers) for a live row. */
+    egDebugSetResponse(rowId: number, status: number, respHeaders: string | null): void {
+        if (rowId <= 0) return;
+        try {
+            this.db.prepare("UPDATE eg_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
+        } catch { /* evidence table — never throw into the request path */ }
+    }
+
     /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists. */

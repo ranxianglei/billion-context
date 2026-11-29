@@ -488,21 +488,22 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  flow on demand. The state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
-  *  GENERATION (discussions/7896, pre-GA ledger discipline): `gen` stamps the
-  *  ledger generation of the writer (LEDGER_GENERATION in egress-state.ts).
-  *  Row-SEMANTICS changes (numbering law, replay invariants, addressing) bump
-  *  the constant — they NEVER rewrite history: the first turn under a new
-  *  generation writes a 'G' boundary row (payload = the full materialized
-  *  view at the boundary) and every replay starts from the latest G at or
-  *  below its target — the pre-G prefix is never judged by the new law.
-  *  Rows copied from the pre-rename egress_flow table carry gen=0 (their
-  *  writer's law is gone with the old code; same boundary semantics). Probe-
-  *  first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq).
+ *  GENERATION (discussions/7896, pre-GA ledger discipline): `gen` stamps the
+ *  ledger generation of the writer (LEDGER_GENERATION in egress-state.ts).
+ *  Row-SEMANTICS changes (numbering law, replay invariants, addressing) bump
+ *  the constant — they NEVER rewrite history: the first turn under a new
+ *  generation writes a 'G' boundary row (payload = the full materialized
+ *  view at the boundary) and every replay starts from the latest G at or
+ *  below its target — the pre-G prefix is never judged by the new law.
+ *  Rows copied from the pre-rename egress_flow table carry gen=0 (their
+ *  writer's law is gone with the old code; same boundary semantics). Probe-
+ *  first, no version bump (the tables never shipped). */
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS eg_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
+    part_id TEXT,
     pos INTEGER NOT NULL,
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
@@ -520,6 +521,7 @@ CREATE TABLE IF NOT EXISTS eg_flow (
     row_type TEXT NOT NULL CHECK (row_type IN ('G','I','D','U')),
     rid INTEGER,
     msgid TEXT,
+    part_id TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     gen INTEGER NOT NULL DEFAULT 1,
@@ -530,6 +532,27 @@ CREATE INDEX IF NOT EXISTS idx_eg_state_msgid ON eg_state (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_eg_flow_rid ON eg_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_eg_flow_msgid ON eg_flow (session_id, msgid);
 `;
+
+// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+// forwarded request — inc_headers = client→bili as received, out_headers =
+// bili→upstream actually forwarded, resp_headers + status = upstream reply.
+// `ids` records the id channels observed (body x-bili-msg-ids count, header
+// x-bili-pf-tail-ids, header x-bili-branch-ids) — a SEPARATE plane from the
+// header JSON (a body field is not a header); never folded into headers.
+// Evidence table: NEVER pruned ("大了就大了").
+const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    url TEXT,
+    status INTEGER,
+    inc_headers TEXT,
+    out_headers TEXT,
+    resp_headers TEXT,
+    ids TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_eg_debug_session_ts ON eg_debug(session_id, ts);`
+
 
 /** #7577 (follow-up to #7439, owner design 2026-11-23): the BLOCK LIFECYCLE
  *  log — the op-log of the fold blocks, symmetric to the message egress log.
@@ -748,16 +771,31 @@ export function migrateSchema(db: {
             db.transaction(() => {
                 db.exec(EGRESS_STATE_DDL);
                 if (oldStCnt > 0) {
-                    if (stCols.includes("op_seq")) db.exec(
-                        "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) " +
-                        "SELECT session_id, rid, msgid, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state");
-                    else db.exec(
-                        "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) " +
-                        "SELECT session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state");
+                    // op_seq (#7943) and part_id (#7944) are ADDITIVE columns:
+                    // present in newer dev tables, absent in older ones. The
+                    // copy branches on each column's presence independently (a
+                    // version axis, not a shape axis) — a missing column lands
+                    // at the DDL default (op_seq 0, part_id NULL), the right
+                    // value for rows whose writer never stamped it.
+                    const stCopy = ["session_id", "rid", "msgid"];
+                    if (stCols.includes("part_id")) stCopy.push("part_id");
+                    stCopy.push("pos");
+                    if (stCols.includes("op_seq")) stCopy.push("op_seq");
+                    stCopy.push("tokens", "type", "role", "ts", "sys_in", "bytes", "created_at");
+                    const stColList = stCopy.join(", ");
+                    db.exec(`INSERT OR IGNORE INTO eg_state (${stColList}) SELECT ${stColList} FROM egress_state`);
                 }
-                if (oldFlCnt > 0) db.exec(
-                    "INSERT OR IGNORE INTO eg_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at, gen) " +
-                    "SELECT session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at, 0 FROM egress_flow");
+                if (oldFlCnt > 0) {
+                    // part_id (#7944) is additive on the flow too: branch on
+                    // presence (missing => NULL), gen is always stamped 0 for
+                    // copied rows (their writer's law is gone — same boundary
+                    // semantics as the G row).
+                    const flCopy = ["session_id", "op_seq", "row_type", "rid", "msgid"];
+                    if (tableCols("egress_flow").includes("part_id")) flCopy.push("part_id");
+                    flCopy.push("payload", "bytes", "created_at");
+                    const flColList = flCopy.join(", ");
+                    db.exec(`INSERT OR IGNORE INTO eg_flow (${flColList}, gen) SELECT ${flColList}, 0 FROM egress_flow`);
+                }
                 db.exec("DROP TABLE IF EXISTS egress_state");
                 db.exec("DROP TABLE IF EXISTS egress_flow");
                 db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
@@ -826,22 +864,23 @@ export function migrateSchema(db: {
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'eg_flow'")
             .get();
         if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
+        db.exec(EG_DEBUG_DDL);
         // 7439/7773/rid rulings: the OLD shapes are (a) the pre-7773
         // op-copy state shape (it carried the retired number columns
-        // log_seq/num/ref, or lacked pos/rid — note op_seq is now a
-        // LEGITIMATE column since #7943, so its presence alone no longer
-        // marks the old shape), (b) an interrupted state table without pos,
-        // (c) any flow whose row_type CHECK still names the retired 'B', and
-        // (d) since 7896: a flow without the `gen` column (dev DBs from the
-        // pre-generation DDL window). The tables NEVER shipped in a release —
-        // one-step drop + recreate for every variant (dev-data loss is the
-        // accepted cost; the operator rebuilds their live DBs).
+        // log_seq/num/ref), (b) a state table lacking a REQUIRED identity
+        // column — pos, rid, op_seq (#7943), or part_id (#7944) (an
+        // interrupted or pre-that-build dev table), (c) any flow whose
+        // row_type CHECK still names the retired 'B', and (d) since 7896:
+        // a flow without the `gen` column (dev DBs from the pre-generation
+        // DDL window). The tables NEVER shipped in a release — one-step drop
+        // + recreate for every variant (dev-data loss is the accepted cost;
+        // the operator rebuilds their live DBs).
         const egressCols = (db.prepare("PRAGMA table_info(eg_state)").all() as unknown as { name?: unknown }[])
             .map((c) => c.name);
         const egressFlowCols = (db.prepare("PRAGMA table_info(eg_flow)").all() as unknown as { name?: unknown }[])
             .map((c) => c.name);
         const egressFlowSql = tableSqlOf("eg_flow");
-        const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("pos") || !egressCols.includes("rid")
+        const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id")
             || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
             || egressFlowSql.includes("('B','I','D','U')")
             || (egressFlowCols.length > 0 && !egressFlowCols.includes("gen"));
@@ -899,6 +938,7 @@ export function migrateSchema(db: {
         freezeOrDrop("eg_usage", ["idx_eg_usage_at"]);
         freezeOrDrop("eg_block_flow", ["idx_eg_block_flow_block"]);
         freezeOrDrop("eg_block_state", []);
+        freezeOrDrop("eg_debug", ["idx_eg_debug_session_ts"]);
     }
     // 2×2 (#5874 brief, element-level world): the L1 world carries the
     // per-element msgid ENVELOPE ({id, pos} canon, §4.0) in addition to the
