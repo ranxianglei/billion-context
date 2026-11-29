@@ -56,6 +56,7 @@ billion-context/
 │   ├── event-loop-watchdog.ts    # Worker-thread event-loop wedge detector: self-exit after 5 min of continuous main-loop silence (#4762)
 │   ├── paths.ts                  # XDG paths (config/cache/state) + relocation env vars
 │   ├── logger.ts                 # Tee logger: state-dir file + stderr
+│   ├── kernel-warn-channel.ts    # Kernel diagnostic sink per lane: inline → bili.log, server → tee logger (#7791)
 │   ├── log-retention.ts          # Private-log generations: 48h target under a hard byte budget, 0600, honest coverage
 │   ├── log-retention-coverage.ts # Retention coverage reader: measured span from the oldest retained line, continuity always unknown
 │   ├── log-file-lines.ts         # Streaming line reader over the retained generations (bounded memory, per-file error reporting)
@@ -298,6 +299,7 @@ billion-context/
 │   ├── inline-engine.ts          # In-process compression engine behind the pseudo-origin (#3278)
 │   ├── inline-ws.ts              # Loopback-only WS bridge for the inline engine (#3278)
 │   ├── integrity-label.ts        # NTFS mandatory integrity label check for EPERM startup failures (#5154)
+│   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)
 │   ├── lane-credentials.ts       # Per-lane upstream credential override (apiKeyEnv/credentialRef) (#2336)
 │   ├── listen-policy.ts          # EADDRINUSE decision table: same-port wait, twin exit, newer adoption (#3044)
@@ -334,6 +336,7 @@ billion-context/
 │   ├── turn-separator.ts         # Responses turn-separator id helpers, zero-dependency leaf (#2627)
 │   ├── uncovered.ts              # Uncovered-history audit: runs no active block can reach (#4331)
 │   ├── unprompted-gate.ts        # Gates refusing unprompted model-initiated compress (#5683)
+│   ├── update-pin.ts             # Local version pin + tag-channel auto-upgrade guard (#6804)
 │   ├── update-policy.ts          # Staggered upgrade draw + remote update-policy file (#3619)
 │   ├── upstream-ca.ts            # Merges network.caFile into bili's own outbound TLS trust (#3776)
 │   ├── upstream-throttle.ts      # Egress-side 429 governor: local hold, backoff, terminal 424 (#4204)
