@@ -46,6 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, EnvelopeRejectError, ENV_ACK_HEADER, ENV_BODY_FIELD, parseEnvelope } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -125,7 +126,7 @@ export async function prepareOpenai(
     // the real upstream must never see a field it does not know. Sources:
     // host body stamps (pi incremental lane) or the #5825 handle-seam
     // re-stamp of stamped-header/harvested ids.
-    const incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    let incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     // #5874 2×2: the seqs carrier (biliLedgerSeqs) — the M2 incremental
     // join evidence. An optimization channel, not an identity channel:
     // malformed/absent → the M2 fast path is disabled (the full-resend
@@ -134,6 +135,16 @@ export async function prepareOpenai(
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete parsed[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    // Plugin envelope (discussions/7978): the single id protocol. The field
+    // is stripped UNCONDITIONALLY (the real upstream never sees a
+    // bili-owned key); it is ACTED on only under the egress-plane gate
+    // (envelopeGateOn) — a gate-off server runs the legacy path and the
+    // client simply never receives an ack (stays in create mode). The
+    // envelope carries the canonical history, so a deferred-parse turn
+    // materializes the body now (the wire messages are ignored downstream,
+    // but the converter below must not run on the null marker).
+    const envRaw: unknown = (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
+    delete (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
     // #7064 §8: the INCREMENTAL pin reuses the watermark's bounded tail-ids
     // header — the same bytes that ride the wire for the hit verdict pin the
     // prefix when the full list is absent. Three-state handoff to stage 0
@@ -146,13 +157,18 @@ export async function prepareOpenai(
     // is derived from it (stage 0's tail-ids branch). Gating the parse
     // behind the flag would strand upgraded clients after a rollback.
     const rawTailIdsHeader = req.headers[PF_TAIL_IDS_HEADER];
-    const incomingTailIds: string[] | null | undefined =
+    let incomingTailIds: string[] | null | undefined =
         rawTailIdsHeader === undefined ? undefined
         : typeof rawTailIdsHeader === "string" ? parseTailIdsForPin(rawTailIdsHeader)
         : null;
     // Real wire element count; a watermark hit overrides it with the measured
     // total T (see the #5403/#5418 block below).
     let inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    if (envRaw !== undefined && bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
+        const full = JSON.parse(bodyText) as OpenAIRequestBody;
+        parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
+        inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    }
     ++session.stats.requests;
     let openaiSystemText = "";
     let sysNotes: string[] = [];
@@ -281,6 +297,45 @@ export async function prepareOpenai(
         // otherwise the proxy would forward payloads without any system.
         const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed);
         let msgs = converted.msgs;
+        // Plugin envelope (discussions/7978): the single id protocol.
+        //   create — entries = the FULL branch: the envelope's core entries
+        //     REPLACE the wire messages for the kernel and the ledger (the
+        //     authoritative copy — it carries the source ids), and the ids
+        //     become the positional pin list for every row.
+        //   append — anchorId (id of the last-acked entry — an id, NOT a
+        //     re-sent row: the server owns that row in its ledger, owner
+        //     ruling 2026-11-30) + entries = ONLY the new tail: the wire
+        //     `messages` stay the conversation (the client always sends
+        //     the full context in the body) and the ids ride stage 0's
+        //     anchored algebra as a tail-ids declaration — the older rows
+        //     keep their ledger ids, the new tail takes the envelope ids
+        //     (one-round convergence). Anchor missing from the live
+        //     ledger → 400 envelope_reanchor → the client re-creates.
+        // Either way: P1 (malformed is a 400 fault, never a degrade) and
+        // the replay fence (a fully-replayed append re-anchors).
+        if (envRaw !== undefined) {
+            const env = parseEnvelope(envRaw, sessionId); // P1: malformed -> 400, never degrade
+            checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
+            checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
+            if (env.cmd === "create") {
+                if (env.ids.length !== msgs.length) {
+                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${msgs.length} wire message(s)`);
+                }
+                msgs = env.cores as unknown as typeof msgs;
+                incomingMsgIds = env.ids;
+                log("info", `[${sessionId}] envelope: create entries=${env.ids.length} — ids pinned positionally`);
+            } else {
+                if (env.ids.length > msgs.length) {
+                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${msgs.length} wire message(s)`);
+                }
+                // The tail-ids declaration is [anchor, ...new tail]: the 2×2
+                // algebra pins the anchor id at its ledger position (the
+                // prefix proof — the anchor's BYTES are not re-sent, only
+                // its id) and the new tail takes the envelope ids.
+                incomingTailIds = [env.anchorId!, ...env.ids];
+                log("info", `[${sessionId}] envelope: append anchor=${env.anchorId} tail=${env.ids.length} — ids anchored at the tail`);
+            }
+        }
         // #5874 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to messages; malformed/absent → null → M2 fast path
         // disabled, the full-resend path still works).
@@ -869,6 +924,11 @@ export async function prepareOpenai(
         // BEFORE the generic 503; zero kernel side effects by construction
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
+        // Envelope fault (malformed / re-anchor): hard 400 with the
+        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // the generic forward (the envelope turn has no usable legacy
+        // fallback: its authority IS the envelope).
+        if (err instanceof EnvelopeRejectError) throw err;
         // Ruling 7439-5: an unreadable op-log on a pinned session is a hard
         // fail (500 + x-bili-egress: unreadable) — the generic forward
         // below would send the CLIENT'S bytes, which the ruling forbids.
@@ -1036,6 +1096,14 @@ export async function prepareOpenai(
         } catch (err) {
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
+    }
+    // Envelope ack (discussions/7978): `<op_seq>,<branch count>` — the
+    // fence + slice offset for the client's next append. Stamped only when
+    // the gate acted on the field; the watermark headers (if any) ride
+    // alongside.
+    if (envRaw !== undefined) {
+        const ack = buildAck(sessionId);
+        if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }

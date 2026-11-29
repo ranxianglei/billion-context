@@ -169,6 +169,7 @@ import { droppedOpenaiParts } from "./wire-drop-warn.js";
 import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
+import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
@@ -827,6 +828,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "snapshot_identity_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // Plugin envelope fault (discussions/7978): malformed envelope
+            // or a stale append seq -> hard 400 + x-bili-env-fault. The
+            // client's recovery is to re-send cmd=create (full branch).
+            if (err instanceof EnvelopeRejectError) {
+                if (!res.headersSent) {
+                    res.writeHead(400, { "content-type": "application/json", [ENV_FAULT_HEADER]: err.fault });
+                    res.end(JSON.stringify({ error: { message: err.message, type: err.fault } }));
                 } else {
                     res.end();
                 }
