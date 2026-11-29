@@ -74,7 +74,7 @@ const h = (m: string) => `h_${m}`;
 // The rid IS the message number (2026-11-28): db-backed tests assert the
 // stamped rids explicitly; pure diff/replay fixtures stamp rids 1..n in
 // view order (the `stamped` helper) and comparisons ignore rids (norm).
-const norm = (rows: EgressViewRow[]) => rows.map(({ rid, ...rest }) => rest);
+const norm = (rows: EgressViewRow[]) => rows.map(({ rid, opSeq, ...rest }) => rest);
 
 // Pure diff/replay fixtures build views without rids — diff assigns them
 // defensively from its counter, but a REPLAY resolves rid anchors against

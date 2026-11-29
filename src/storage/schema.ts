@@ -488,22 +488,23 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  flow on demand. The state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
- *  GENERATION (discussions/7896, pre-GA ledger discipline): `gen` stamps the
- *  ledger generation of the writer (LEDGER_GENERATION in egress-state.ts).
- *  Row-SEMANTICS changes (numbering law, replay invariants, addressing) bump
- *  the constant — they NEVER rewrite history: the first turn under a new
- *  generation writes a 'G' boundary row (payload = the full materialized
- *  view at the boundary) and every replay starts from the latest G at or
- *  below its target — the pre-G prefix is never judged by the new law.
- *  Rows copied from the pre-rename egress_flow table carry gen=0 (their
- *  writer's law is gone with the old code; same boundary semantics). Probe-
- *  first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes; the rid IS the message number (2026-11-28 owner ruling, discussions/7903).
+  *  GENERATION (discussions/7896, pre-GA ledger discipline): `gen` stamps the
+  *  ledger generation of the writer (LEDGER_GENERATION in egress-state.ts).
+  *  Row-SEMANTICS changes (numbering law, replay invariants, addressing) bump
+  *  the constant — they NEVER rewrite history: the first turn under a new
+  *  generation writes a 'G' boundary row (payload = the full materialized
+  *  view at the boundary) and every replay starts from the latest G at or
+  *  below its target — the pre-G prefix is never judged by the new law.
+  *  Rows copied from the pre-rename egress_flow table carry gen=0 (their
+  *  writer's law is gone with the old code; same boundary semantics). Probe-
+  *  first, no version bump (the tables never shipped). */
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq).
 CREATE TABLE IF NOT EXISTS eg_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
     pos INTEGER NOT NULL,
+    op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
     role TEXT,
@@ -733,18 +734,27 @@ export function migrateSchema(db: {
         // as current-shape just because the state table is missing.
         // 2026-11-28 (discussions/7903): the dual number columns
         // (log_seq/num/ref) are gone — a state table still carrying them is
-        // an old-shape dev DB, frozen (not copied).
+        // an old-shape dev DB, frozen (not copied). op_seq is OPTIONAL in the
+        // shape test: a pre-#7943 build's state table has no op_seq column, a
+        // #7943+ one does — both are current-shape and get copied (the copy
+        // below picks the column list to match), so the check only requires
+        // pos + rid and the absence of the retired number columns.
         const stCurrent = stCols.length === 0
-            || (stCols.includes("pos") && stCols.includes("rid") && !stCols.includes("op_seq")
+            || (stCols.includes("pos") && stCols.includes("rid")
                 && !stCols.includes("log_seq") && !stCols.includes("num") && !stCols.includes("ref"));
         const flCurrent = oldFlCnt < 0 || !tableSqlOf("egress_flow").includes("('B','I','D','U')");
         const currentShape = stCurrent && flCurrent;
         if (egress && currentShape) {
             db.transaction(() => {
                 db.exec(EGRESS_STATE_DDL);
-                if (oldStCnt > 0) db.exec(
-                    "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) " +
-                    "SELECT session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state");
+                if (oldStCnt > 0) {
+                    if (stCols.includes("op_seq")) db.exec(
+                        "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) " +
+                        "SELECT session_id, rid, msgid, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state");
+                    else db.exec(
+                        "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) " +
+                        "SELECT session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state");
+                }
                 if (oldFlCnt > 0) db.exec(
                     "INSERT OR IGNORE INTO eg_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at, gen) " +
                     "SELECT session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at, 0 FROM egress_flow");
@@ -817,20 +827,21 @@ export function migrateSchema(db: {
             .get();
         if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
         // 7439/7773/rid rulings: the OLD shapes are (a) the pre-7773
-        // op-copy state shape (eg_state with an op_seq column — it was an op
-        // mirror, now the materialized live view), (b) an interrupted state
-        // table without pos, (c) any flow whose row_type CHECK still names
-        // the retired 'B', and (d) since 7896: a flow without the `gen`
-        // column (dev DBs from the pre-generation DDL window). The tables
-        // NEVER shipped in a release — one-step drop + recreate for every
-        // variant (dev-data loss is the accepted cost; the operator rebuilds
-        // their live DBs).
+        // op-copy state shape (it carried the retired number columns
+        // log_seq/num/ref, or lacked pos/rid — note op_seq is now a
+        // LEGITIMATE column since #7943, so its presence alone no longer
+        // marks the old shape), (b) an interrupted state table without pos,
+        // (c) any flow whose row_type CHECK still names the retired 'B', and
+        // (d) since 7896: a flow without the `gen` column (dev DBs from the
+        // pre-generation DDL window). The tables NEVER shipped in a release —
+        // one-step drop + recreate for every variant (dev-data loss is the
+        // accepted cost; the operator rebuilds their live DBs).
         const egressCols = (db.prepare("PRAGMA table_info(eg_state)").all() as unknown as { name?: unknown }[])
             .map((c) => c.name);
         const egressFlowCols = (db.prepare("PRAGMA table_info(eg_flow)").all() as unknown as { name?: unknown }[])
             .map((c) => c.name);
         const egressFlowSql = tableSqlOf("eg_flow");
-        const egressOldShape = (egressCols.length > 0 && (egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid")
+        const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("pos") || !egressCols.includes("rid")
             || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
             || egressFlowSql.includes("('B','I','D','U')")
             || (egressFlowCols.length > 0 && !egressFlowCols.includes("gen"));
