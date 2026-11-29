@@ -65,6 +65,18 @@ export function launcherContextWindow(model: string): number | undefined {
 
 export const windowSourceLogged = new Set<string>();
 
+// One-shot "source applied" log guard. The ratchet site stamps
+// `${sessionId}@${model}@${window}` keys — unbounded across a long-lived
+// process, so cap the set: a re-logged line after the cap resets is a
+// duplicate info line, never a behavior change.
+const WINDOW_SOURCE_LOGGED_CAP = 10_000;
+export function noteWindowSource(key: string): boolean {
+    if (windowSourceLogged.has(key)) return false;
+    if (windowSourceLogged.size >= WINDOW_SOURCE_LOGGED_CAP) windowSourceLogged.clear();
+    windowSourceLogged.add(key);
+    return true;
+}
+
 // #5490: a model that resolves to NOTHING — no tier evidence, plugin/launcher
 // report, operator declaration, registry entry, or built-in-table match — rides
 // the anonymous default window (base.modelContextLimit) in every session until
@@ -127,6 +139,17 @@ export function anthropicBetaContextWindow(headers: Record<string, string | stri
         if (best === undefined || w > best) best = w;
     }
     return best;
+}
+
+/** #6088: true when an `anthropic-beta` header negotiates Anthropic message
+ *  threads (e.g. `message-threads-2026-08-12`). Such requests carry only the
+ *  newest message(s) — the upstream holds the history — so bili cannot see or
+ *  compress the conversation. */
+export function anthropicBetaMessageThreads(headers: Record<string, string | string[] | undefined>): boolean {
+    const raw = headers["anthropic-beta"];
+    if (raw === undefined) return false;
+    const list = Array.isArray(raw) ? raw.join(",") : raw;
+    return list.split(",").some((part) => part.trim().toLowerCase().startsWith("message-threads"));
 }
 
 // #1321: an [Nm]-suffixed model name (e.g. "claude-opus-5-5[1m]") is the
