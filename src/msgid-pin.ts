@@ -123,7 +123,7 @@ export function validateMsgIds(raw: unknown, expectedLen: number): MsgIdValidati
  * clean ids, or null when ANY entry fails validation (P1: a bad id in the
  * list poisons the list — we reject the whole thing, never a filtered
  * subset). */
-export function sanitizeMsgIds(raw: unknown): string[] | null {
+function sanitizeMsgIds(raw: unknown): string[] | null {
     if (!Array.isArray(raw)) return null;
     const seen = new Set<string>();
     for (const v of raw) {

@@ -73,6 +73,10 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // id-envelope rewrite (KDD #26): the reconcile seam's input/result shapes
+    // are part of the exported reconcileEgressIdentity signature (d.ts needs
+    // them); callers use them structurally — no nominal import needed.
+    ["src/storage/egress-record.ts", new Set(["ReconcileIdentityInput", "ReconcileIdentityResult"])],
     // #7806: PinSource is the machine-level pin's git provenance shape;
     // consumers read it off PinRecord.source structurally (update-actions.ts
     // status payload, web badge) — no nominal import needed.
