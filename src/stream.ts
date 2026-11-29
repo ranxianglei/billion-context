@@ -772,6 +772,15 @@ function makeResidual(orig: CompressibleRangeItem, lo: number, hi: number, aLo: 
         tokens: Math.max(1, Math.round(orig.tokens * frac)),
         chars: orig.chars !== undefined ? Math.max(1, Math.round(orig.chars * frac)) : undefined,
         userMsgs: orig.userMsgs !== undefined ? Math.max(0, Math.round(orig.userMsgs * frac)) : undefined,
+        // orig's startIndex/endIndex are the FULL offer range's array positions
+        // — stale for this sub-slice. formatRanges orders/merges by position, so
+        // leaving them would merge a head+tail residual pair back into the full
+        // range and re-advertise the just-folded middle. Clear them (and the
+        // position-relative noMergeBefore) so formatRanges falls back to
+        // ref-number ordering, which is exact for a contiguous ref sub-slice.
+        startIndex: undefined,
+        endIndex: undefined,
+        noMergeBefore: undefined,
     };
 }
 

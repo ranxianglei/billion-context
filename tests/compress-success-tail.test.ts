@@ -347,3 +347,31 @@ test("#6809: a no-offer (plugin-style) ctx must not claim 'all offered ranges ar
         assert.ok(out.includes("no ranges were offered in this call"), "the uncovered branch must state no offer existed:\n" + out);
     }
 });
+
+test("#6809: folding the MIDDLE of a position-carrying offer advertises both residuals (no merge-back)", () => {
+    // Defect B (position variant): makeResidual spreads ...orig, which kept the
+    // FULL offer range's startIndex/endIndex on each residual. formatRanges
+    // orders/merges by POSITION, so a head+tail residual pair (same stale
+    // startPos/endPos) merged back into the full range — re-advertising the
+    // just-folded middle. Production offers carry startIndex/endIndex
+    // (buildCompressibleRanges), so this is the realistic shape. Offer
+    // m00001–m00012 WITH positions, fold the middle m00004–m00009 → the two
+    // residuals m00001–m00003 and m00010–m00012 must be advertised SEPARATELY;
+    // a regression to the stale-position spread merges them back into m00001–m00012.
+    const msgs = Array.from({ length: 12 }, (_, i) => textMsg(`raw_${i + 1}`, i % 2 === 0 ? "user" : "assistant", "x".repeat(5000)));
+    const ctx = withRefs(makeCtx(msgs, { preserveRecentMessages: 0, preserveRecentTokens: 0 }));
+    ctx.session.stats.lastInputTokens = 100000;
+    const offer: CompressibleRange = {
+        startRef: "m00001", endRef: "m00012", count: 12, tokens: 24000,
+        chars: 96000, toolPct: 0, textPct: 100, startIndex: 0, endIndex: 11,
+    };
+    ctx.lastNudge = { compressibleRanges: [offer], tier: null } as unknown as NudgeDecision;
+    const out = runApply(ctx, { content: [{ startId: "m00004", endId: "m00009", summary: "MIDDLE-FOLD-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] });
+    assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
+    assert.ok(out.includes(RANGES_HEADER), "both residuals must be advertised:\n" + out);
+    assert.ok(out.includes("m00001–m00003"), "the head residual must be listed:\n" + out);
+    assert.ok(out.includes("m00010–m00012"), "the tail residual must be listed:\n" + out);
+    // THE regression: the folded middle must not be merged back into the full range.
+    assert.ok(!out.includes("m00001–m00012"), "the folded middle must not be re-advertised as the full range:\n" + out);
+    assert.ok(!out.includes(NO_RANGES_REMAIN_TEXT), "stop signal must not fire while residuals remain:\n" + out);
+});
