@@ -147,6 +147,21 @@ test("stripAcpTags: generated ref headers still lose their chrome (#7971)", () =
     assert.equal(stripAcpTags(second), "first\nm00002\nsecond");
 });
 
+test("stripAcpTags: default-config (messageTimestamps ON) 3-attr headers still lose their chrome (#7971/#4313)", () => {
+    const LT = "\x3c";
+    const GT = "\x3e";
+    // The DEFAULT config (messageTimestamps ON, #4313) renders a third
+    // time="..." attribute into every generated header. The test suite pins
+    // the display gate OFF (preload-test-env.mjs), so this case must be
+    // constructed explicitly — it is the shape most live sessions actually
+    // carry, and leaving it unstripped re-leaks "time"/"token"/"type" into
+    // every block's index.
+    const stamped = `${LT}acp tokens="507" type="text" time="2026-11-29 22:22:41"${GT}m00001${LT}/acp${GT}\nhello`;
+    assert.equal(stripAcpTags(stamped), "m00001\nhello");
+    const stampedK = `first\n${LT}acp tokens="2.4K" type="tool:bash" time="2026-11-29 22:22:41"${GT}m00002${LT}/acp${GT}\nsecond`;
+    assert.equal(stripAcpTags(stampedK), "first\nm00002\nsecond");
+});
+
 test("executeSearchContext: no-match + originals provider → note that folded originals were searched (#4154)", () => {
     const { core, state } = makeSessionWithBlock();
     const out = executeSearchContext(
