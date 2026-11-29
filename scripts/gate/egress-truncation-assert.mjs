@@ -130,7 +130,7 @@ export function activeSession(dbFile) {
  * to the active session. Null when the plane is off or the session is
  * unknown. `byRid` maps rid -> {msgid, bytes} for cross-fork byte
  * comparison. */
-export function egressFacts(dbFile, sessionId) {
+function egressFacts(dbFile, sessionId) {
   let db;
   try {
     db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
