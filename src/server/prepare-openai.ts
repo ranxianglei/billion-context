@@ -63,7 +63,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressSeqs } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -398,10 +398,14 @@ export async function prepareOpenai(
         // No-op returns `msgs` when the lane is inactive/degraded.
         // reconcileFoldCoverage below still observes the CLIENT view.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        // #7439 follow-up (C6): egress-on sequence authority — canonical 1-based
-        // flow message numbers on the kernel-visible cores (same reference when
-        // the plane does not record this session; the id path stays authoritative).
-        renderMsgs = stampEgressSeqs(getStore()?.egressOpLogStore(), sessionId, renderMsgs);
+        // #7439 follow-up (C6), re-cut 2026-11-29 (discussions/7903 follow-up):
+        // LIVE RID STAMP — the outbound messages carry the exact message
+        // numbers the egress log will give their rows (the system row takes
+        // sentinel rid 0, so live minted numbers and the cold rebuild's
+        // m + rid are one space from the very first turn — no restart
+        // re-tagging, no foreign-tag drift). Same reference when the plane
+        // is off or nothing changes.
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),

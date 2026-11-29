@@ -44,9 +44,9 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -369,7 +369,7 @@ export function recordAuthorityTurn(
  * keeps working — a sequence stamp is an optimization, not an authority).
  */
 export function stampEgressSeqs(
-    st: EgressOpLogStore | null | undefined,
+    st: EgressOpLogStore | undefined | null,
     sessionId: string,
     msgs: readonly BiliMessage[],
 ): BiliMessage[] {
@@ -396,5 +396,64 @@ export function stampEgressSeqs(
     // The SAME reference is returned whenever nothing was stamped, so the
     // lanes' reference-inequality discriminators (snapshot-view replacement)
     // keep their exact meaning; a stamped view is a genuine replacement.
+    return touched ? out : (msgs as BiliMessage[]);
+}
+
+/** Live-rid stamping (2026-11-29 owner ruling; supersedes the msgid→rid
+ * lookup in stampEgressSeqs for the prepare lanes — that one stays for the
+ * kernel compress face, which stamps from the existing view only).
+ *
+ * WHY: the kernel mints `mNNNNN` from a per-process in-memory counter for
+ * messages that arrive UNstamped, and a message that already has a ref is
+ * never corrected (kernel/src/refs.ts: assignRefs `continue`s past it).
+ * So the numbers a LIVE session hands the model were "first-come" counter
+ * space — while the egress log allocates rids in its own space. The two
+ * spaces differ by the system row's number: the live counter never numbers
+ * the system message (it is not client-visible), the allocator once did —
+ * so after any proxy restart, cold loading (m + rid) re-tagged every
+ * message with a shifted number and the model's saved citations pointed at
+ * the wrong messages. The stamp below removes the divergence at the root:
+ * every outgoing message carries the EXACT number the log will give its
+ * row, minted live, so the log can never correct a number after the fact.
+ *
+ * MECHANISM: build the prospective view of THIS turn's conversation and run
+ * the real diff against the materialized view — the same function and the
+ * same inputs (same view, same ridHighWater = the flow frontier) that
+ * recordEgressTurn runs a moment later, so the rids the diff allocates to
+ * NEW rows are the ones their I ops will claim. Existing rows keep the
+ * rids the diff reads from the materialized view. No second source of
+ * truth, no guesswork: the number minted here IS the number recorded.
+ *
+ * Same reference returned whenever nothing changed (reference-inequality
+ * discriminators, like stampEgressSeqs). Returns the input untouched when
+ * the plane is off / the store is unavailable / the view cannot be read.
+ */
+export function stampEgressRids(
+    st: EgressOpLogStore | undefined | null,
+    sessionId: string,
+    msgs: readonly BiliMessage[],
+    systemText: string | undefined,
+): BiliMessage[] {
+    if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
+    let view: EgressViewRow[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch {
+        return msgs as BiliMessage[];
+    }
+    // Prospective allocation (see WHY above). The diff mutates rid fields
+    // on the FRESH `next` rows only — never on `view` (which holds the
+    // stored rows' rids) — so this read path writes nothing.
+    const next = buildEgressViewRows(msgs, systemText);
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
+    const sysOffset = next.length - msgs.length;
+    let touched = false;
+    const out = msgs.map((m, i) => {
+        const row = next[i + sysOffset];
+        const n = row?.rid;
+        if (typeof n !== "number" || n < 1 || m.ledgerSeq === n) return m;
+        touched = true;
+        return { ...m, ledgerSeq: n };
+    });
     return touched ? out : (msgs as BiliMessage[]);
 }

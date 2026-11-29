@@ -14,8 +14,8 @@
  *  Pinned here (harness pattern: tests/identity-consolidate-e2e.test.ts):
  *   A. live egress-on (plane ON): the kernel-input cores carry
  *      ledgerSeq = flow rid (the 2026-11-28 ruling citation space — the
- *      system row takes rid 1, the first real message rid 2), so a REAL
- *      kernel fold ATTESTS its interval [11,41] in flow number space; the
+ *      system row is sentinel 0, the first real message rid 1), so a REAL
+ *      kernel fold ATTESTS its interval [10,40] in flow number space; the
  *      stamped cores are per-turn views only — the bytes recorded into the
  *      flow carry no ledgerSeq (the identity hash already stripped it).
  *   B. rollback re-ingest (plane OFF, arm marker still saved): unified
@@ -143,7 +143,7 @@ const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[
 const bm = (id: string, extra: Record<string, unknown> = {}): BiliMessage =>
     ({ id, role: "user", content: [{ type: "text", text: id }], ...extra }) as unknown as BiliMessage;
 
-test("A: live egress-on — kernel input carries flow numbers and a REAL fold attests [11,41] in that space", async () => {
+test("A: live egress-on — kernel input carries flow numbers and a REAL fold attests [10,40] in that space", async () => {
     const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -158,11 +158,11 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
-        // --- (1) the stamp: ledgerSeq = flow rid (the system row takes rid 1)
+        // --- (1) the stamp: ledgerSeq = flow rid (the system row is sentinel 0)
         const stamped = stampEgressSeqs(ustore()!, sid, ctx.messages) as BiliMessage[];
-        assert.equal(stamped[0]!.ledgerSeq, 2, "raw0 is flow rid 2 (the system row takes rid 1)");
-        assert.equal(stamped[9]!.ledgerSeq, 11, "raw9 (ref m00010) is flow rid 11");
-        assert.equal(stamped[39]!.ledgerSeq, 41);
+        assert.equal(stamped[0]!.ledgerSeq, 1, "raw0 is flow rid 1 (the system row is sentinel 0)");
+        assert.equal(stamped[9]!.ledgerSeq, 10, "raw9 (ref m00009) is flow rid 10");
+        assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
         const twice = stampEgressSeqs(ustore()!, sid, stamped) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
@@ -181,8 +181,8 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
         const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 11, "block startSeq = flow rid of raw9 (m00010)");
-        assert.equal(blk.endSeq, 41, "block endSeq = flow rid of raw39 (m00040)");
+        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of raw9 (m00009)");
+        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
 
         // --- (3) the flow bytes never carry a stamp
         const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
@@ -226,7 +226,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
-        assert.deepEqual([pre.start_seq, pre.end_seq], [2, 3], "arm marker present: coordinates rebind to the FLOW numbers b1=2, b2=3 (pre-fix: frozen-table 0..1)");
+        assert.deepEqual([pre.start_seq, pre.end_seq], [1, 2], "arm marker present: coordinates rebind to the FLOW numbers b1=1, b2=2 (pre-fix: frozen-table 0..1)");
 
         // a kernel-attested block whose covered ids are GONE from the live
         // view and from the projection: only the attestation knows.
@@ -236,7 +236,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         await store.writeNow(persistable(ctx2, ctx2.messages));
         const fRow = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-folded") as { start_seq: number; end_seq: number } | undefined;
         if (!fRow) throw new Error("b-folded not ingested");
-        assert.deepEqual([fRow.start_seq, fRow.end_seq], [11, 41], "the kernel attested interval wins over a vanished-id look-up (pre-fix: [-1,-1] no-claim)");
+        assert.deepEqual([fRow.start_seq, fRow.end_seq], [11, 41], "the kernel attested interval (arbitrary synthetic numbers) wins over a vanished-id look-up (pre-fix: [-1,-1] no-claim)");
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = prevFlag ?? "1";
         closeStore(store, dir, db);

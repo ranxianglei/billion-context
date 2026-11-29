@@ -132,12 +132,12 @@ test("recording: turn1 = full +I batch; turn2 tail append = exactly one +I", () 
         assert.equal(view.length, 3);
         let rows = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(S) as { c: number };
         assert.equal(rows.c, 3, "flow has one +I row per view row");
-        assert.equal(view.every((r) => typeof r.rid === "number" && r.rid > 0), true, "every row carries its rid (the sole number)");
+        assert.equal(view.every((r) => typeof r.rid === "number" && r.rid >= 0), true, "every row carries its rid (the sole number; the system row is sentinel 0)");
 
         const t2 = [t1[0], t1[1], M("c", "three")];
         view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000 });
-        // Renumber (2026-11-25): turn1's rows are system=0, a=1, b=2 (the
-        // system row no longer consumes number 1) — the new tail row is 3.
+        // 2026-11-29 re-cut: the system row is sentinel rid 0; turn1's rows
+        // are system=0, a=1, b=2 — the new tail row is 3.
         const added = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 3").get(S) as { c: number };
         assert.equal(added.c, 1, "tail append records exactly ONE new op row");
         const last = H.db.prepare("SELECT row_type, msgid FROM egress_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1").get(S) as { row_type: string; msgid: string };
@@ -227,16 +227,16 @@ test("recording: rids are dense, one-shot, and never re-issued — kernel citati
     const H = open();
     try {
         const S = "sess-rcite";
-        // turn 1: three messages → the system row and the messages each take
-        // the next fresh rid (1,2,3,4). A refs ledger may still be passed by
-        // callers (the argument survives as a no-op marker), but it has NO
-        // effect: rows are allocated densely, never onto citations.
+        // turn 1: three messages → the system row takes sentinel rid 0 and
+        // the messages the fresh rids (1,2,3). A refs ledger may still be
+        // passed by callers (the argument survives as a no-op marker), but it
+        // has NO effect: rows are allocated densely, never onto citations.
         const t1 = [M("a", "one"), M("p1", "two", "assistant"), M("p2", "three")];
         let view = recordEgressTurn({
             store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000,
             refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED" } },
         });
-        assert.deepEqual(view.map((r) => r.rid), [1, 2, 3, 4], "system + three messages = rids 1..4, dense, no citations");
+        assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "system sentinel 0 + three messages = rids 1..3, dense, no citations");
         // turn 2: a fresh reply is appended — it takes the next rid (5),
         // regardless of what the kernel ledger calls it
         const t2 = [M("a", "one"), M("p1", "two", "assistant"), M("p2", "three"), M("r", "four", "assistant")];
@@ -245,15 +245,15 @@ test("recording: rids are dense, one-shot, and never re-issued — kernel citati
             refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED", r: "m00003" } },
         });
         const byMsg = new Map(view.map((r) => [r.msgid, r.rid]));
-        assert.equal(byMsg.get("r"), 5, "the fresh row takes the next fresh rid — no citation, no re-homing");
-        assert.equal(byMsg.get("a"), 2, "existing rows keep their rids");
+        assert.equal(byMsg.get("r"), 4, "the fresh row takes the next fresh rid — no citation, no re-homing");
+        assert.equal(byMsg.get("a"), 1, "existing rows keep their rids");
         // turn 3: no view change → zero ops, no rid churn
         view = recordEgressTurn({
             store: H.store, sessionId: S, prev: view, conversation: t2.map((m) => m), systemText: "SYS", nowMs: 3000,
             refMap: { byRaw: { a: "m00005", p1: "m00006", p2: "m00007", r: "m00008" } },
         });
         const byMsg3 = new Map(view.map((r) => [r.msgid, r.rid]));
-        assert.equal(byMsg3.get("a"), 2, "a changed citation never moves a row's rid");
+        assert.equal(byMsg3.get("a"), 1, "a changed citation never moves a row's rid");
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(S) as { c: number }).c, 5, "turn 1's 4 +I rows + turn 2's one +I; turn 3 wrote nothing");
     } finally {
         close(H);

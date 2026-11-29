@@ -133,7 +133,7 @@ test("a turn that deletes removes the state rows in the same write; the flow kee
         assert.deepEqual(s.flow, ["I", "I", "I", "I", "I", "I", "D", "I"], "flow: append-only — turn 1's six +I rows (system + a..e), then the fold's D + I; no base row (7773)");
         // the next message gets the next number, none is issued twice
         const high = Math.max(...view.map((r) => r.rid!));
-        assert.equal(high, 7, "system row + five messages (rids 1..6) + the summary row (rid 7) = seven rids issued (2026-11-28: the system row takes its own rid like any row)");
+        assert.equal(high, 6, "five messages (rids 1..5) + the summary row (rid 6) = six rids issued (2026-11-29 re-cut: the system row is sentinel rid 0, not an issued number)");
         const grown = recordEgressTurn({ store: H.ops, sessionId: S, prev: view, conversation: [M("a", "1"), M("sum", "…", "assistant"), M("e", "5"), M("f", "6")], systemText: "sys", nowMs: 3 });
         assert.equal(grown.find((r) => r.msgid === "f")!.rid, high + 1, "numbering continues after the fold — none is issued twice");
         assert.deepEqual(shape(H, S).flow, ["I", "I", "I", "I", "I", "I", "D", "I", "I"], "the flow never loses rows; only the state plane is materialized");
@@ -198,7 +198,8 @@ test("the rebuild replays the flow row for row and leaves nothing of the old sta
         H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)")
             .run(S);
         const rebuilt = egressRebuildState(H.db, S);
-        assert.deepEqual(rebuilt, view, "the view comes back from the flow");
+        const stripOp = (xs: Array<Record<string, unknown>>) => xs.map(({ opSeq: _o, ...r }) => r);
+        assert.deepEqual(stripOp(rebuilt as unknown as Array<Record<string, unknown>>), stripOp(view as unknown as Array<Record<string, unknown>>), "the view comes back from the flow");
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?").get(S) as { c: number }).c, view.length, "the state is the replay, row for row");
         assert.deepEqual(ids(H.store.egressStateView(S)), ids(view), "and the read serves it");
     } finally {
