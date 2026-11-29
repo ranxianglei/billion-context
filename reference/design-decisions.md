@@ -117,3 +117,23 @@ Full text: discussion #7064 §8；实现：本 PR（#6785）。
 **纪律产物**：docs/egress-plane.md §11（+zh，准文档）；docs/deprecations.md 五行登记（+zh：kv 大 blob 三键、kv 256 上限+白名单、legacy 表创建门、l1 死行自动清理、flag 默认值修正）；退役登记表自此覆盖 kv 面。
 
 **后续（不在本条）**：匿名客户端在 eg 模式下的连续性来源（flow 内容寻址反查或宿主显式 uuid）；egress-on 冷加载 seed 载荷落 flow（fastpath 首轮直接命中而非 legacy 全解析 reseed——现状 reseed 是固有代价，与 pf:state 无关）；`egressBlockCompact` 生产调用方；归档格式承载 op log；12 表物理 DROP 批次（仍按 l1_world 行门槛）。
+
+### KDD #26 — id envelope 重写：客户端只采集、服务端唯一对齐、stamped 会话永不静默 h_（owner 裁定 2026-11-29，id-envelope 重写 PR）
+
+**起因是两起同源的线上事故。** (1) #7941 类：pi 序列化器丢纯 thinking 条目（`openai-completions.js` 的 `if (!hasContent ...) continue`），bili 扩展的 667 行「证明 walker」把上下文形状推不出来 → **整轮不发明细清单** → 服务端退回内容哈希 id（`h_…`）→ egress 账本里该消息以 h_ 落行 → 下一轮 tag 重铸 → 永久 U 风暴/编号漂移。(2) 同型：压缩后上下文形状（compaction/branch_summary 条目）walker 必 bail → 同样整表退 h_。两起的共同根因：**客户端在做只有服务端能做的判定**——用「证明对得上」决定发不发 id，证明失败 = 身份整体丢失。
+
+**owner 裁定（P1–P4 原则）**：
+- **P1 stamped 过的会话永不静默退 h_**：身份对不上 = 硬 400（`id_envelope_fault`，响应带 `x-bili-msgid-mode: full` 信号让客户端下轮全量重锚）；逃生口必须**显式写配置**：`storage.msgidPolicy: "fallback-hash"`（env `BILI_ID_ENVELOPE_STRICT=0`），逃生路径大声 warn。默认 = strict。未 stamped 的会话（MITM-only host，天生无 id）h_ 基线不变，无回归可能。
+- **P2 客户端只采集+发送，零证明**：新头 `x-bili-branch-ids`（逗号分隔的分支消息 id 顺序列表，8KiB 预算从尾部裁剪）。各 host 采集源：pi/omp = `getBranch()` 的 message 条目 id（`collectBranchMsgIds`，逐条目容错——单条坏不拖全表，正是事故根因的反面）；dsh = host 原生 UUID 列表（#4491）；opencode v2 = 宿主 msgIdList；opencode v1 =  harvested 条目 id（`harvestedMsgIds`）。既有 biliMsgIds/tail-ids 证明通道**保留**（rollout 期双轨，证明成功 = 位置 pin 更省），证明失败不再意味着「无 id」。
+- **P3 服务端唯一对齐/授权方**：`reconcileEgressIdentity`（egress-record.ts）拿 egress 账本按**字节**配对（`pairRawOf`：core 元素 JSON 解出内层 text + 剥全部 `<acp …>mNNNNN</acp>` tag，含无属性形态）；配对三分支：spine(msgid+bytes occurrence，原样) → ADOPT/INHERIT swap（双向：账本占位行↔客户端原生行 = U 换号 op，**rid/tag 不动**；事故形状的 next 占位+prev 原生 = 继承账本 id，bytes 未变时零 op）→ BRANCH 池发号（branch-ids 扣除账本已用/pinned/?/重复后按序发给新占位行，耗尽停、余下留 h_——strict 门在 reconcile 层先拦）。异常扫描：同 raw 的占位行被 next 宣称**另一个**原生 id = identity-anomaly（400）。
+- **P4 服务端回合末记录自己的回话**：`recordEgressTurn` 增 `ownResponse { raw, tempId }` 参（存储侧完成；handle.ts 接线 = follow-up）。temp_ 前缀与 h_ 同属占位类（`isPlaceholderMsgid`），下轮 ingest 字节匹配后 adopt 换号。
+
+**U op 增 `swapFrom` 字段**（egress-state.ts）：换号 = 追加 U{rid, msgid: 新, swapFrom: 旧}，回放时 cross-check `swapFrom ?? msgid`，state 行 msgid 更新、rid/pos 不动 —— tag 稳定、编号不动、身份静默升格（h_/temp_ → 客户端原生 id）。
+
+**配置面**：`storage.msgidPolicy`（"strict" 默认 | "fallback-hash"）+ `BILI_ID_ENVELOPE_STRICT`；knobs `idEnvelopeStrict()`。四车道（openai/anthropic/google/responses）在 resolveEgressAuthority 缝上接 `enforceIdEnvelope`（server.ts 漏斗把 `IdReconcileRejectError` 翻成 400 identity-fault 形态）；branch-ids 透传进 recordEgressTurn → diffEgressView 的池发号。
+
+**gate 验证（owner 要求「每个截断做数据库断言」）**：`scripts/gate/egress-truncation-assert.mjs` + 本地真模型 gate（release-gate-local.mjs，`--snapbase-full` 开 egress 面）在 Lane A 每个 fold 点（kind=restartFold：D 只退 fold 前已有行 / U 不碰存活行 / 新 I rid > fold 前 max）与 Lane B 重启后（kind=restart：零 D / 编号继续自增）断言 egress 流水与活视图；断言器自身 8 个单测覆盖全分支（tests/egress-truncation-assert.test.ts）。断言四类：P1 占位 id 零容忍（h_/temp_ 出现在活视图 = 红）；fold 区外零 U（tag 重铸 = 红）；流水无洞（row count == MAX(op_seq)，撕裂写 = 红）；编号只增（新 I 的 rid 必须越过截断前 max）。
+
+**测试矩阵**：tests/id-envelope-reconcile.test.ts（reconcile 决策矩阵 / adopt-swap 保 rid / branch 池 / strict-400 与逃生 / 事故形状零 op / tag 重渲单 U / record 落账）、tests/id-envelope-restart-e2e.test.ts（真内核双端重启：客户端换 id + 服务端重启 → 身份继承零 D / 编号无疤 / 静默轮零 op / 事故轮收敛）、tests/id-envelope-branch-collect.test.ts（采集器逐条目容错）。
+
+**不在本条**：P4 的 handle.ts turn-end 接线（follow-up）；pi 包内序列化器对纯 thinking 条目的可见性对齐（上游 @earendil-works/pi-coding-agent，本 PR 不依赖它——服务端 adopt/池发号使其不再必要）；egressPlane 翻 100（KDD #24 待 owner）。

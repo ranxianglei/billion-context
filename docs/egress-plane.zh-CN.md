@@ -187,3 +187,16 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）；点位 W 的 fork 拷 `at <= W` 前缀（W = 父 flow 在 `op_seq <= W` 处 `MAX(created_at)` 推出）。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
 
 **测试。** `tests/egress-usage.test.ts` — A：存储（DDL/表集、append 序号、fork 整拷/前缀/幂等、删除）；B：发射（精确样本 S、仅 rs=1 的 M 先于 S、零 total 隔离样本 S、有界 stats JSON）；C：重放（字节相等 ledger、M 重武装、坏流降级）；D：载入门（egressAuthority 门、非 egress 跳过、坏流 warn 降级）。
+
+## 13. ID envelope——客户端只采集、服务端唯一对齐（owner 裁定 2026-11-29，KDD #26）
+
+两起同源线上事故（#7941 类）同一个根因：**客户端自己判定 id 是否可用**——约 670 行的「证明 walker」从会话上下文推导 wire 形状，推不出来（序列化器丢掉的纯 thinking 条目、它建模不了的 compaction 条目）就**整轮不发明细清单**；服务端退回内容哈希 id（`h_…`），egress 账本记下哈希、tag 重铸、会话永久 churn。裁定（P1–P4，全文见 `reference/design-decisions.md` #26）：
+
+- **P1 —— stamped 过的会话永不静默退 `h_`。** 身份对不上 = 硬 **400**（`id_envelope_fault`，响应带 `x-bili-msgid-mode: full` 让客户端下轮重锚）。逃生口是**显式配置** `storage.msgidPolicy: "fallback-hash"`（env `BILI_ID_ENVELOPE_STRICT=0`），带派生 id 放行并大声 warn。从未 stamped 的会话（MITM-only host）保持 `h_` 基线——对它们无回归可能。
+- **P2 —— 客户端只采集+发送，零证明。** 新头 `x-bili-branch-ids`：分支消息 id 顺序列表（逗号分隔，8 KiB 预算从尾部裁剪）。来源：pi/omp = `getBranch()` 的 message 条目（逐条容错——单条坏跳过、不致命）；dsh = host 每消息 UUID（#4491）；opencode v2 = 宿主 `msgIdList`；v1 = harvested 条目 id。既有 `biliMsgIds`/`tail-ids` 证明通道**保留**（证明成功 = 更省的位置 pin）；证明失败不再等于「无 id」。
+- **P3 —— 服务端是唯一对齐/授权方。** `reconcileEgressIdentity`（egress-record.ts）按 tag-normalized 字节把入站视图与 egress 账本配对（`pairRawOf`：core 元素 JSON 的内层 text，剥掉全部 `<acp …>mNNNNN</acp>`）。diff 的 pass 序：spine（msgid+bytes occurrence）→ **ADOPT/INHERIT swap**（同字节下占位↔原生 = 换 `msgid` 的 U op，带 `swapFrom`，**rid/tag 不动**——事故形状在只动了 tag 属性时收敛为**零 op**）→ **branch 池**（客户端采集 id 扣除账本已用/pinned/`?`/重复后按序发给新占位行；池可耗尽，余下留 `h_` 由 P1 门裁决）。同 raw 的占位行被**另一个**原生 id 宣称 = `identity-anomaly`（400）。
+- **P4 —— 服务端回合末记录自己的回话**（`recordEgressTurn` `ownResponse { raw, tempId }`：`temp_` 前缀行，下轮 ingest 字节匹配后 adopt；handle.ts 接线 = follow-up）。
+
+**表变化：无**（无 DDL 改动）。U op payload 增 `swapFrom`（旧占位 id，回放 cross-check 用）；branch id 走头、经池 pass 落进新行 `msgid`。
+
+**gate。** 每个截断都对数据库断言、不只是日志行：`scripts/gate/egress-truncation-assert.mjs`（自带 8 个单测）挂在本地真模型 gate 的 `--snapbase-full` 上，Lane A 每个 fold 点（kind `restartFold`）与 Lane B 重启后（kind `restart`）——P1 活视图零占位、fold 区外零 U（tag 重铸）、流水无洞（`count == MAX(op_seq)`）、编号跨截断严格自增。
