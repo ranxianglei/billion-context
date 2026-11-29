@@ -1029,7 +1029,7 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, part_id, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
         )
         .all(sessionId) as unknown as FlowRow[];
     let view: EgressViewRow[] = [];
