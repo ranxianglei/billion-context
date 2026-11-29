@@ -627,16 +627,21 @@ export async function prepareAnthropic(
                 // 2026-11-29 (id-envelope rewrite, P2): the gate returns the
                 // parsed x-bili-branch-ids list — recordAuthorityTurn threads
                 // it into the diff so fresh rows the pin left as h_ take the
-                // branch's fresh ids instead of churning.
+                // branch's fresh ids instead of churning. The gate runs AFTER
+                // resolveEgressAuthority and on its RECOVERED base: a damaged
+                // log must hard-fail the turn (500, the authority decision)
+                // before the identity gate sees it — a fresh self-heal state
+                // read here would throw EgressStateCorruptError into the lane's
+                // generic catch and forward client bytes (ruling 7439-5).
+                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
                 const branchIds = enforceIdEnvelope({
                     req,
-                    prev: st.egressStateView(sessionId),
+                    prev: auth.base,
                     conversation: laneCoreForRecord,
                     clientSentIds: Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0,
                     sessionId,
                     log,
                 });
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
                 const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log, egressBlockLedgerFor(session), branchIds);
                 if (served !== null) {
                     rebuiltMessages = coreToAnthropic(served, anthropicCacheMarks ?? clientCacheControls);
