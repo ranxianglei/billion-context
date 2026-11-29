@@ -25,7 +25,8 @@
  *   - exactly 3 [lane-switch] lines, correct directions, 0 for the
  *     model-only turn
  *   - the blocks table AND the egress block table hold EXACTLY two rows:
- *     [5,19] and [1,4] — the two folds, nothing else
+ *     [1,4] and [5,19] — the two folds, nothing else (2026-11-29: the system
+ *     row is sentinel rid 0, so c0..c3 = rids 1..4 and d0..d14 = rids 5..19)
  */
 import assert from "node:assert/strict";
 import http from "node:http";
