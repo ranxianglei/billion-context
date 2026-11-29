@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -35,20 +35,16 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
-import { affinityToken, anthropicFirstUserFrag, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
+import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
 
-/** #5686: fork/migration visibility on the server side. personaConversation
- *  used to throw away every outcome but the key, so a production fork
- *  (derived-*) or migration (reanchor) left NO durable line — the entire
- *  dsh |sub:-drift cluster had to be reconstructed from user screenshots.
- *  Log the state-changing outcomes; claim/continue stay silent (they are the
- *  steady state and would flood the log). derived lanes are the incident
+/** #5686: fork visibility on the server side. The raw stamped id is the
+ *  steady state (silent); a #5095 lane-token derived lane is the incident
  *  class → warn level. */
 function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
-    if (r.action !== "reanchor" && !r.action.startsWith("derived-")) return;
-    loggerLog(r.action.startsWith("derived-") ? "warn" : "info", `[session-resolve] ${r.action}: ${rawId} -> ${r.key}${r.reason !== undefined ? ` (${r.reason})` : ""}`);
+    if (!r.action.startsWith("derived-")) return;
+    loggerLog("warn", `[session-resolve] ${r.action}: ${rawId} -> ${r.key}${r.reason !== undefined ? ` (${r.reason})` : ""}`);
 }
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
@@ -67,10 +63,10 @@ import { unwrapCommandcodeBody, type CommandcodeEnvelopeMeta } from "../commandc
 import { ZED_PROVIDER_PROTOCOL, ZED_PROVIDERS, unwrapZedEnvelope, type ZedEnvelopeMeta, type ZedProvider } from "../zed-wire.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
 import { matchModelEndpoint } from "../model-endpoints.js";
-import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
-import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, UNRESOLVED_MODEL_SESSION_THRESHOLD, windowSourceLogged } from "./context-window.js";
+import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
@@ -79,11 +75,18 @@ import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { prepareAnthropic } from "./prepare-anthropic.js";
-import { MSG_IDS_BODY_FIELD, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
+import { recordAuthorityTurn, resolveEgressAuthority, egressBlockLedgerFor, egressTinyBudget } from "./egress-lane-io.js";
+import { recoverEgressBase } from "../storage/egress-record.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
+import { DeltaReanchorError } from "./fastpath.js";
+import { synthesizeTopLevel } from "./fastpath-scan.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
+import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
@@ -94,7 +97,7 @@ import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
@@ -680,7 +683,7 @@ async function handleRequest(
             return;
         }
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     // #5795: pre-ingest 429-hold fast path — while the egress governor holds
@@ -750,7 +753,7 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
@@ -761,12 +764,48 @@ async function handleRequest(
     // Parse body once and reuse everywhere (fixes duplicate JSON.parse).
     let parsed: unknown = null;
     let bodyText: string | undefined;
+    let bodyParseDeferred = false;
+    let deferredMsgCount = 0;
     if (protocol && bodyBuffer.length > 0) {
         bodyText = bodyBuffer.toString("utf8");
-        try {
-            parsed = JSON.parse(bodyText);
-        } catch {
-            parsed = null;
+        // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
+        // plugin-lane resend whose conversation array the fastpath/delta lane
+        // never needs whole (byte span scan + window-only parse). The full
+        // JSON.parse costs 150-600ms here for nothing on a hit, so synthesize
+        // `parsed` from the span scan (top-level fields only; messages stays
+        // the null marker). prepareOpenai re-parses the full body exactly once
+        // if — and only if — the lanes miss. No pf header / small body /
+        // unscannable shape / any field-span parse failure = legacy parse,
+        // byte-for-byte the old behavior. materializeDeferredBody
+        // (prepare-openai) puts the array back with every OTHER field exactly
+        // as handle.ts left it. The rollout flag is part of the condition:
+        // with it off the fastpath gate in prepareOpenai can never open, so
+        // deferring would only move the same parse later.
+        const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
+        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
+            const scanCounts = { total: 0 };
+            const synth = synthesizeTopLevel(bodyText, scanCounts);
+            // #7857 review: deferral must not break conversation identity. With
+            // NO client conversation header, conversationSignalOpenai falls to a
+            // first-user-message fingerprint — which the synthesized body
+            // (messages = null marker) cannot produce: it would yield
+            // hashId("default"), one shared key for every such client =
+            // cross-conversation compression state. A prompt_cache_key (scanned
+            // top-level) keeps identity safe via the pck promotion below; a
+            // header or a pck is required, otherwise fall back to the legacy
+            // full parse (byte-for-byte the pre-#7398 behavior).
+            const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
+                ? (synth as { prompt_cache_key: string }).prompt_cache_key
+                : "";
+            const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
+            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+        }
+        if (!bodyParseDeferred) {
+            try {
+                parsed = JSON.parse(bodyText);
+            } catch {
+                parsed = null;
+            }
         }
     }
     // #7168/#7439: intercept DSH client extensions (default) — strip top-level
@@ -805,7 +844,7 @@ async function handleRequest(
         v1ConvId = extractConversationId(unwrapped.inner) ?? undefined;
         if (isV1BackgroundSideRequest(unwrapped.meta, unwrapped.inner)) {
             log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-            await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
         log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"})`);
@@ -832,7 +871,7 @@ async function handleRequest(
                 }
                 log("warn", `[commandcode] declared endpoint body is not a convertible streaming CLI conversation — relaying verbatim to ${maskUrlsInText(upstreamOrigin)} (#1295) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, bodyBuffer, null, core, config, log, route, instanceId, undefined);
+            await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), null, core, config, log, route, instanceId, undefined);
             return;
         }
         parsed = unwrapped.body;
@@ -879,11 +918,15 @@ async function handleRequest(
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
     // only on the wire+flag slice where the fastpath can fire; the strict gate in
-    // prepare-openai (pluginMode + !titleGen) remains authoritative.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark"))) bodyText = undefined;
+    // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
+    // parse keeps the text regardless: the conversation array exists nowhere
+    // else, and the gate in prepare-openai may still be closed for this request.
+    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred) bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
+    // A deferred body carries the count the span scan measured.
     const inboundMsgs: number | null = (() => {
+        if (bodyParseDeferred) return deferredMsgCount;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
         const p = parsed as Record<string, unknown>;
         if (Array.isArray(p.messages)) return p.messages.length;
@@ -955,7 +998,7 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        if (!p || !Array.isArray(p.messages)) {
+        if (!p || (p.messages !== null && !Array.isArray(p.messages))) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -964,7 +1007,7 @@ async function handleRequest(
                 }
                 log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
             return;
         }
     }
@@ -1010,6 +1053,10 @@ async function handleRequest(
     // FALLBACK_EFFECTIVE_WINDOW_FLOOR). Cleared when an async registry hit
     // replaces the value.
     let nativeFromFallback = false;
+    // C4 (PR #7684): model judged on the anonymous default window THIS request
+    // (set inside the window block; read again where the session is bound, to
+    // apply / record the session-local ratchet).
+    let ratchetableWindowModel: string | undefined;
     // Effective compression prompts for this request: resolved from the same
     // three-level cascade (global → provider → model) as the limit above, then
     // threaded into every prepare* path so the system prompt, the nudge text,
@@ -1128,11 +1175,15 @@ async function handleRequest(
             // #2336: agent-registry recipes are the FALLBACK layer — bili's
             // own named providers (file) win per provider name.
             reqConfig = resolveRequestConfig(config, opts.routes, embeddedUrl, model, native, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+        // C4 (PR #7684): remember that THIS request judged the model on the
+        // anonymous default window (no declaration of any kind, and an
+        // operator-tuned window never counts as the default). The session-local
+        // ratchet is applied / recorded where the session is bound (below).
+        if (native === undefined && !operatorWindowTuned) ratchetableWindowModel = model;
             {
                 const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
                 wsSourceForLog = wsSource;
-                if (!windowSourceLogged.has(model)) {
-                    windowSourceLogged.add(model);
+                if (noteWindowSource(model)) {
                     // #2096: label what this value IS — the pre-reservation base.
                     // The output-headroom reservation below shrinks
                     // reqConfig.modelContextLimit per request; its result gets
@@ -1169,7 +1220,7 @@ async function handleRequest(
             // low-confidence fallback flag.
             const aligned = operatorWindowTuned
                 ? { limit: reqConfig.modelContextLimit, clamped: false }
-                : codexAlignedWindow(reqConfig.modelContextLimit, model, req.headers, pluginWindow ?? runtimeWindow ?? launcherWindow);
+                : codexAlignedWindow(reqConfig.modelContextLimit, model, req.headers, pluginWindow ?? runtimeWindow ?? launcherWindow, nativeFromFallback);
             if (!operatorWindowTuned && aligned.source === "codex-config-window" && !codexConfigWindowWarned.has(model)) {
                 codexConfigWindowWarned.add(model);
                 log("warn", `[codex] model=${model}: no live model table readable under ${process.env.CODEX_HOME || "~/.codex"} (model_catalog_json / models_cache.json missing or invalid) — aligning against config.toml model_context_window; copy your catalog into $CODEX_HOME/models_cache.json for exact sizing`);
@@ -1178,9 +1229,20 @@ async function handleRequest(
                 const before = reqConfig.modelContextLimit;
                 reqConfig = { ...reqConfig, modelContextLimit: aligned.limit };
                 nativeFromFallback = false;
+                ratchetableWindowModel = undefined; // the client's declared window now owns this model — the ratchet must never re-parse it back (see :3064)
                 windowShrinkReason = "codex";
                 codexWindowNetsOutput = codexWindowNetsOutputHeadroom(aligned.source);
                 log("info", `[codex] effective window clamped ${before} → ${aligned.limit} (window source=${aligned.source} for model=${model}) upstream=${embeddedUrl ? hostIdForLog(embeddedUrl) : "none"} route=${routeLabel}`);
+            } else if (aligned.raised === true) {
+                // #7205: bili's own codex model knowledge sizes the session
+                // LARGER than the anonymous fallback did — adopt it. No shrink
+                // reason: the nudge band widens with the window.
+                const before = reqConfig.modelContextLimit;
+                reqConfig = { ...reqConfig, modelContextLimit: aligned.limit };
+                nativeFromFallback = false;
+                ratchetableWindowModel = undefined; // bili's own codex table sized this model — declared knowledge, not the anonymous fallback the ratchet may touch
+                codexWindowNetsOutput = codexWindowNetsOutputHeadroom(aligned.source);
+                log("info", `[codex] effective window raised ${before} → ${aligned.limit} (window source=${aligned.source} for model=${model}; bili's anonymous fallback undersized the session — #7205) upstream=${embeddedUrl ? hostIdForLog(embeddedUrl) : "none"} route=${routeLabel}`);
             } else if (operatorWindowTuned && native !== undefined && reqConfig.modelContextLimit < native) {
                 windowShrinkReason = "operator";
             }
@@ -1538,13 +1600,13 @@ async function handleRequest(
                 ? googleSystemText(parsed as GoogleRequestBody)
                 : "";
         const zcodeParentIdentity = responsesIdentity ?? openaiIdentity ?? anthropicIdentity ?? googleIdentity;
-        // #5719: host-stamped message ids riding this request (`biliMsgIds`,
-        // #4491 pipeline). Fed to every persona-order lane as the LAST-RESORT
-        // identity rung: when byte-level evidence was destroyed in the same
-        // turn the system text changed (full compaction ∩ volatile-field
-        // drift), an id overlap proves same-conversation and re-anchors the
-        // raw lane instead of forking a zero-state |sub: child.
-        // undefined = absent → exactly the pre-change path.
+        // Host-stamped message ids riding this request (`biliMsgIds`,
+        // #4491 pipeline) — the PIN side of the #4491/#5719 identity channel:
+        // prepare-anthropic/prepare-openai pin them onto canonical message
+        // rows (messages.msg_id) behind the rollout gate, and foreign-block
+        // sweep reads them back. (The resolver's msgid-rescue RUNG retired
+        // with the #7525 GA fork ladder — the stamped id rides verbatim now,
+        // nothing to rescue onto.) undefined = absent → nothing to pin.
         const stampedInboundMsgIds = incomingMsgIdsOf(parsed);
         // #5825 identity-channel sources fill only the absent case. Precedence:
         // (1) body-field stamps (dsh/opencode/pi host rewrites) — always win;
@@ -1576,27 +1638,16 @@ async function handleRequest(
                 }
             }
         }
-        // The pin-consumers are prepare-anthropic AND prepare-openai (#5825
-        // parity): both read + strip MSG_IDS_BODY_FIELD unconditionally before
-        // it can reach the real upstream, then pin behind the rollout gate.
-        // So a non-body source (header / harvest) stamps the parsed body on
-        // BOTH wires now — nothing extra is ever forwarded either way;
-        // response-ish protocols keep feeding the resolve rung below via this
-        // local alone.
-        if (stampedInboundMsgIds === undefined && inboundMsgIds !== undefined &&
-            (protocol === "openai" || protocol === "anthropic")) {
+        // The pin-consumers are prepare-openai, prepare-anthropic AND
+        // prepare-google/prepare-responses (#6525): all four read + strip
+        // MSG_IDS_BODY_FIELD unconditionally before it can reach the real
+        // upstream, then pin behind the rollout gate. So a non-body source
+        // (header / harvest) stamps the parsed body on EVERY wire now —
+        // nothing extra is ever forwarded either way, and a length/shape
+        // mismatch is rejected (bail) at the pin, never leaked or mis-pinned.
+        if (stampedInboundMsgIds === undefined && inboundMsgIds !== undefined) {
             (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD] = [...inboundMsgIds];
         }
-        // #5719: the RECORDED side of the msgid identity rung lives in the
-        // UNIFIED STORE — stamped requests pin these very ids onto canonical
-        // message rows (messages.msg_id, #4491), so no parallel JSON ledger
-        // is kept. #5312's view returns the FULL historical id set (live AND
-        // retired rows — retire-don't-delete, #4390), identity-only, no
-        // content hydration. Lazy by contract: resolveSessionOrder invokes
-        // it at most once, and only at a fork exit with non-empty inbound
-        // ids; null = store unavailable → byte-evidence-only path.
-        const storedMsgIdsOf = (rawKey: string): readonly string[] | null =>
-            getStore().unifiedAllMessageIds(rawKey);
         const zcodeMemory = zcodeParentIdentity?.clientProvided
             ? zcodeMemoryConversation(zcodeParentIdentity.value, req.headers)
             : undefined;
@@ -1618,25 +1669,20 @@ async function handleRequest(
             // conversation id on every wire including gemini (`x-bili-plugin: dsh`
             // is wire-agnostic, dsh-native.ts; MODEL_API_SUFFIX routes google
             // paths), so a review persona would otherwise merge into the main
-            // session exactly like #1916/#2203 did on the other wires. #3134:
-            // the same v2 order resolver as the other lanes since #3060 (fork
-            // keys are byte-compatible, so persisted fork lanes survive). An
-            // empty systemInstruction is non-anchoring (kernel anchor
-            // semantics): ride the verbatim id — never route empty-tag
-            // traffic through the order resolver.
+            // session exactly like #1916/#2203 did on the other wires. The
+            // same order resolver as the other lanes; #7525 GA: the stamped
+            // id rides verbatim (no fork lanes left to route into). An empty
+            // systemInstruction is non-anchoring (kernel anchor semantics):
+            // ride the verbatim id — never route empty-tag traffic through
+            // the order resolver.
             ? (!dshDeclaredPersona && dshPersona && !sideRequestLike
                 ? (personaSystemText === ""
                       ? (googleIdentity?.value ?? googleSignal)
                       : personaConversationOrder(
                           googleIdentity?.value ?? googleSignal,
-                          (parsed as GoogleRequestBody).contents,
                           personaSystemText,
-                          pluginReportedModel(req.headers),
-                          undefined,
                           undefined,
                           onSessionResolveEvent,
-                          inboundMsgIds,
-                          storedMsgIdsOf,
                       ))
                   : (googleIdentity?.value ?? googleSignal))
             : protocol === "anthropic"
@@ -1650,11 +1696,10 @@ async function handleRequest(
               (claudeSub !== undefined && opts.subagentSplit !== false
                   ? claudeSubagentSplit(anthropicIdentity?.value ?? anthropicSignal, req.headers, systemTextsForSplit)
                   : !dshDeclaredPersona && dshPersona && !sideRequestLike
-                    // #2241: continuity-aware anchor — a system change whose
-                    // history continues the raw key's prefix-affinity chain
-                    // (model switch) MIGRATES the anchor instead of forking
-                    // the main lane off the raw key; only history-discontinuous
-                    // requests (review blobs) still fork onto `|sub:<fp>`.
+                    // #2241: continuity-aware anchor (pre-GA name) — #7525 GA:
+                    // the stamped id rides verbatim; the resolver is consulted
+                    // only so a lane token could carve its own lane (none on
+                    // this wire).
                     ? (personaSystemText === ""
                           // An empty system is non-anchoring (kernel anchor
                           // semantics): ride the verbatim id — never route
@@ -1663,61 +1708,37 @@ async function handleRequest(
                            ? (anthropicIdentity?.value ?? anthropicSignal)
                            : personaConversationOrder(
                                anthropicIdentity?.value ?? anthropicSignal,
-                               (parsed as AnthropicRequestBody).messages,
                                personaSystemText,
-                               pluginReportedModel(req.headers),
-                               undefined,
                                undefined,
                                onSessionResolveEvent,
-                               inboundMsgIds,
-                               storedMsgIdsOf,
                            ))
                      : claudeAnthropicPersonaOrderApplies(req.headers) && opts.subagentSplit !== false
                        && !sideRequestLike && personaSystemText !== ""
                        // #4352: header-less claude code subagents (VS Code
-                       // build) ride the raw parent id; route them through the
-                       // continuity-aware order resolver so a history-disjoint
-                       // ride forks onto its own |sub:<fp> lane while a
-                       // continuing main conversation keeps the raw key on
-                       // order+content evidence (#2944).
+                       // build) ride the raw parent id; the resolver is
+                       // consulted only so a #5095 lane token can carve the
+                       // dispatch onto its own lane (#2944; the |sub:<fp>
+                       // fork retired with the #7525 GA content ladder).
                        // #5095 D1-C: when the bili SubagentStart hook's token
                        // rides the first user message, the resolver keys the
                        // dispatch per-TOKEN — parallel same-type dispatches
                        // stop merging on the persona fingerprint (token wins:
                        // uniqueness by construction, no prompt-collision bet).
-                       // #5095 D1-B fallback: when NO valid token rides the
-                       // wire (un-upgraded installs, disabled hook, post-fold
-                       // head loss), fall back to the dispatch task prompt
-                       // (first user message fragment) as the per-run
-                       // discriminator so the fork key widens to
-                       // |sub:<fp>:<userFp> — a self-lane isolation strictly
-                       // better than the two-segment shared key; empty
-                       // fragment degrades to it. NO other call site passes
-                       // either.
+                       // Without a token the stamped id rides verbatim.
                        ? personaConversationOrder(
                            anthropicIdentity?.value ?? anthropicSignal,
-                           (parsed as AnthropicRequestBody).messages,
                            personaSystemText,
-                           pluginReportedModel(req.headers),
                            claudeSubagentLaneTokenOf((parsed as AnthropicRequestBody).messages),
-                           anthropicFirstUserFrag((parsed as AnthropicRequestBody).messages),
                            onSessionResolveEvent,
-                           inboundMsgIds,
-                           storedMsgIdsOf,
                          )
                        : anthropicIdentity?.value ?? anthropicSignal)
              : protocol === "openai"
               ? (!dshDeclaredPersona && dshPersona && !sideRequestLike && personaSystemText !== ""
                     ? personaConversationOrder(
                           openaiIdentity?.value ?? openaiSignal,
-                          (parsed as OpenAIRequestBody).messages,
                           personaSystemText,
-                          pluginReportedModel(req.headers),
-                          undefined,
                           undefined,
                           onSessionResolveEvent,
-                          inboundMsgIds,
-                          storedMsgIdsOf,
                       )
                     : openaiIdentity?.value ?? openaiSignal)
               : codexTurn
@@ -1727,24 +1748,18 @@ async function handleRequest(
                 // untouched for metadata-less clients).
                 ? codexTurn.value
                  : !dshDeclaredPersona && dshPersona && !sideRequestLike && ((parsed as ResponsesRequestBody).instructions ?? "") !== ""
-                   // #2203/#2241: parity with the anthropic/openai lanes —
-                   // dsh-over-Responses rides the same continuity-aware persona
-                   // anchor: a model switch (history continues the raw key's
-                   // chain) migrates the anchor on the raw key; a history-
-                   // discontinuous auto-review blob forks onto `|sub:<fp>`.
-                   // Must sit BEFORE the stableSystemAnchor branch below so a
-                   // plugin request never takes the plain-proxy verbatim anchor.
+                   // #2203: parity with the anthropic/openai lanes —
+                   // dsh-over-Responses consults the same resolver; #7525 GA:
+                   // the stamped id rides verbatim (the |sub:<fp> auto-review
+                   // fork retired with the content ladder). Must sit BEFORE the
+                   // stableSystemAnchor branch below so a plugin request never
+                   // takes the plain-proxy verbatim anchor.
                    // Empty instructions = non-anchoring (verbatim id).
                     ? personaConversationOrder(
                           responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
-                          (parsed as ResponsesRequestBody).input,
                           (parsed as ResponsesRequestBody).instructions ?? "",
-                          pluginReportedModel(req.headers),
-                          undefined,
                           undefined,
                           onSessionResolveEvent,
-                          inboundMsgIds,
-                          storedMsgIdsOf,
                       )
                  : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
                    // #1085: with anchoring on (plain-proxy mode only — see the
@@ -1769,27 +1784,19 @@ async function handleRequest(
                      // not a new persona. See instructionsFingerprintApplies
                      // in src/session-id.ts.
                       ? (!sideRequestLike
-                          ? // #2250: same continuity resolver as the dsh lanes
-                            // — an instructions drift whose history continues
-                            // the raw key's chain (model switch / AGENTS.md
-                            // edit / -c override / upgrade reassembly) MIGRATES
-                            // the anchor instead of forking the main lane off
-                            // its compression state; a genuinely fresh task
-                            // reusing the id (#150) still forks `|sub:<fp>`.
-                            // Empty instructions = non-anchoring: ride the
-                            // verbatim id (codex turn-1 / metadata-less roots).
+                          ? // #2250: same resolver as the dsh lanes — #7525 GA:
+                            // the stamped id rides verbatim regardless of
+                            // instructions drift (the |sub:<fp> fork retired
+                            // with the content ladder). Empty instructions =
+                            // non-anchoring: ride the verbatim id (codex
+                            // turn-1 / metadata-less roots).
                             ((parsed as ResponsesRequestBody).instructions ?? "") === ""
                               ? (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader))
                               : personaConversationOrder(
                                 responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
-                                (parsed as ResponsesRequestBody).input,
                                 (parsed as ResponsesRequestBody).instructions ?? "",
-                                pluginReportedModel(req.headers),
-                                undefined,
                                 undefined,
                                 onSessionResolveEvent,
-                                inboundMsgIds,
-                                storedMsgIdsOf,
                           )
                           : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)))
                       : (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader));
@@ -1889,7 +1896,7 @@ async function handleRequest(
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
-                    await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+                    await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
                 }
                 log("warn", `400: no stable conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing to create a content-fingerprint session (#286)`);
@@ -2098,7 +2105,14 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined) {
+        } else if (clientProvided && zcodeMemory === undefined &&
+            // KDD #25 (discussions/7735): an egress-on session resolves identity
+            // from the op log + its sessions identity row, not from the
+            // content-chain map — skip the #1486 identified-client tracking for
+            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
+            // database). Anonymous clients keep writing: they have no other
+            // identity source and availability outranks retirement.
+            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2896,7 +2910,7 @@ async function handleRequest(
                     autoModeForge: { variant, body: forgeBody, contentType },
                 };
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
-                await forward(req, res, opts, bodyBuffer, amPrepared, core, reqConfig, log, route, instanceId, affinity);
+                await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), amPrepared, core, reqConfig, log, route, instanceId, affinity);
                 return;
             }
         }
@@ -3000,6 +3014,7 @@ async function handleRequest(
                 }
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
+            sideBody = scrubMsgIdFields(sideBody, log);
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3062,7 +3077,34 @@ async function handleRequest(
         // otherwise the request is degenerate (output >= whole window) and the
         // self-heal above handles the resulting overflow. Feeds reqConfig (→
         // processTurn `config`), so diagNudge shows the reserved window (no extra log).
-        const nativeWindow = reqConfig.modelContextLimit;
+        let nativeWindow = reqConfig.modelContextLimit;
+        // C4 (PR #7684): window ratchet — a model with no declared window rides
+        // the anonymous default until this session's own billing proves the
+        // upstream window bigger: settleUsageReport raises
+        // session.metadata.windowRatchet[model] to 2× the observation
+        // (monotonic) when a turn BILLS beyond the window the request was
+        // judged on. Re-resolve the request config with the raised number so
+        // preflight/nudge judge against it (declared windows are never in the
+        // ratchet map; an operator-tuned window outranks it by construction).
+        if (ratchetableWindowModel !== undefined) {
+            const ratchetedRaw = ((session.metadata.windowRatchet ?? {}) as Record<string, unknown>)[ratchetableWindowModel];
+            if (typeof ratchetedRaw === "number" && Number.isFinite(ratchetedRaw) && ratchetedRaw > nativeWindow) {
+                reqConfig = resolveRequestConfig(config, opts.routes, providerDestUrl, ratchetableWindowModel, ratchetedRaw, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+                nativeWindow = reqConfig.modelContextLimit;
+                wsSourceForLog = "ratchet";
+                // Session-scoped key: noteWindowSource's set is process-global, so
+                // without the session id the "applied" line would fire once for
+                // the first session and stay silent for every other session
+                // with the same model@window pair.
+                const ratchetLogKey = `${sessionId}@${ratchetableWindowModel}@${ratchetedRaw}`;
+                if (noteWindowSource(ratchetLogKey)) {
+                    log("info", `[window-ratchet-applied] model=${ratchetableWindowModel} session=${sessionId}: billing proved the anonymous default small — judging this request against the session-raised window ${nativeWindow} (source=ratchet; monotonic, session-local)`);
+                }
+            }
+            // Record what window THIS request judged the model on: the billing
+            // funnel compares the next successful report against this number.
+            session.metadata.windowFallbackModels = { ...((session.metadata.windowFallbackModels ?? {}) as Record<string, number>), [ratchetableWindowModel]: nativeWindow };
+        }
         const headroomOrigin = normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin);
         // #3450 follow-up (#3973): a 400 that stated a completion share disproves
         // any separate-wall evidence for this origin+model — judging input against
@@ -3390,11 +3432,93 @@ async function handleRequest(
                         // a real model (the loop's synthetic frames read it back).
                         return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
                     }
+                    // #6181 B3: a PLUGIN-lane chained round whose input
+                    // carries no ARRAY content (absent or empty — a
+                    // bare-string input is admitted too: the provider
+                    // concatenates it to its retained chain, the same
+                    // outcome the kernel path would produce, with none of
+                    // its side effects) is a pure chain continuation — the
+                    // provider
+                    // already has the full world via its retained chain. The
+                    // kernel path for such a round is HARMFUL: it injects the
+                    // standing dev message into an otherwise-empty input and
+                    // (on the no-delta egress path) strips the chain id, so
+                    // the provider answers from nothing and the host then
+                    // chains from that BLIND response → permanent context
+                    // loss. Forward the client's bytes verbatim instead (the
+                    // same passthrough the /responses/compact endpoint
+                    // already owns: no kernel, no dev injection, no plane
+                    // side effects — the response-side ingest still updates
+                    // the session from the answer).
+                    const pureChainContinuation =
+                        protocol === "responses" &&
+                        !responsesCompact &&
+                        !wsLaneEnvelope &&
+                        pluginMode &&
+                        typeof (work as ResponsesRequestBody).previous_response_id === "string" &&
+                        (work as ResponsesRequestBody).previous_response_id!.length > 0 &&
+                        (!Array.isArray((work as ResponsesRequestBody).input) || (work as ResponsesRequestBody).input!.length === 0);
+                    // #6181 B3 + egress plane (PR #7857 review F2 → fix): the
+                    // fast path skips prepareResponses — and with it the egress
+                    // record/authority seam (ruling 7439-4's single shared
+                    // implementation). B3 rounds never carry wire msgids, so
+                    // they are never ARMED (no pin) — but a RECORD-ONLY turn
+                    // must still land: a bare-string input is NEW user content
+                    // the provider keeps in its retained chain and the client
+                    // may never resend — without this it is missing from the
+                    // op log (the egress transcript, ruling 7439-5) forever.
+                    // The seam's core must be the lane's FULL view (the diff
+                    // truncates anything it loses), so compose it append-only:
+                    // the flow view + this turn's fresh cores. The kernel id
+                    // is deterministic (content-derived), so the preflight
+                    // re-prepare — and any identical resend — finds the row in
+                    // the flow and records nothing new. Empty-continuation
+                    // turns carry no new content → skipped (a zero-op record
+                    // would only burn a flow read). The fast path itself is
+                    // untouched: no probe, no swap, no hard-fail — the
+                    // client's continuation bytes still go out verbatim
+                    // (#6181's whole point).
+                    // Only a NON-EMPTY string input carries new content: a
+                    // missing/empty input is a pure continuation (the
+                    // provider's chain already holds everything) and the
+                    // kernel's responsesToCore does not parse absent input
+                    // at all — nothing to record, skip the flow read.
+                    const b3Input = (work as ResponsesRequestBody).input;
+                    if (
+                        pureChainContinuation
+                        && typeof b3Input === "string" && b3Input.length > 0
+                        && !egressTinyBudget(work)
+                        && egressPlaneGateOn()
+                    ) {
+                        const b3Fresh = responsesToCore(work as ResponsesRequestBody);
+                        if (b3Fresh.msgs.length > 0) {
+                            const st = getStore().egressOpLogStore();
+                            if (st) {
+                                const base0 = recoverEgressBase(st, session.id, { walk: false });
+                                if (base0 !== null) {
+                                    const flowCore = rebuildCoreFromLog(base0.view);
+                                    if (flowCore !== null) {
+                                        const seen = new Set(base0.view.map((r) => r.msgid));
+                                        const core = [
+                                            ...flowCore,
+                                            ...b3Fresh.msgs.filter((m) => !seen.has(m.id) && !seen.has(elementOfCore(m.id).element)),
+                                        ];
+                                        const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
+                                        const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
+                                        const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
+                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), session.state.messageRefs);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const preparedOut = protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText)
-                          : responsesCompact
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
+                          : pureChainContinuation
+                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
+                            : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
@@ -3404,12 +3528,28 @@ async function handleRequest(
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
+                    // #6181 B3: the compact-passthrough base hard-codes
+                    // resetAfterSuccess — which schedules a native-compaction
+                    // REBASE for the next Responses turn (reconcileNative-
+                    // CompactionBoundary → resetSessionCompression). A pure
+                    // chain-continuation round compacts nothing: honoring the
+                    // marker would wipe this session's compression state on
+                    // the next turn with no compaction ever having happened.
+                    // Drop it for the B3 route (the next turn's stage-0
+                    // resync already converges the plane when the host
+                    // resends a genuinely-compact world).
+                    if (pureChainContinuation) preparedOut.resetAfterSuccess = false;
                     return preparedOut;
                 };
                 // #1295: stamp the envelope meta onto every Prepared for this
                 // request (initial AND preflight re-prepares both flow through).
                 const runPrepare = async (): Promise<Prepared> => {
                     const p = await runPrepareInner();
+                    // C5 (PR #7684): a wire-lane change for this session is an
+                    // EVENT — one loud line with the explicit cross-wire loss
+                    // list (the stored history re-renders on the new lane from
+                    // here on). Same-lane re-prepares (preflight) re-log nothing.
+                    noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
                     if (ccMeta !== undefined) p.commandcode = { meta: ccMeta };
                     if (wireFamily === "zed" && zedMeta !== undefined) p.zed = { meta: zedMeta };
                     return p;
@@ -3730,6 +3870,13 @@ async function handleRequest(
                     clearSignedRefusal(guardScheme);
                     log("warn", `[signed-passthrough] built-in-scheme request without a working re-sign arm forwarded byte-untouched, no compression (#1884 escape hatch via resign["sdk-hmac-sha256"].passthrough / BILI_RESIGN_PASSTHROUGH — the user has acknowledged this link runs uncompressed)`);
                     forwarded = true;
+                    // #6539: no msgid-field scrub here on purpose — this is the #1884
+                    // signed-passthrough escape hatch with a body-covering signature
+                    // (sdk-hmac-sha256); mutating the body would break the signature
+                    // the client already shipped. The byte-untouched contract wins;
+                    // a stamped body on this lane rides as-is (bounded: the lane is an
+                    // explicit user opt-in, and the kernel is bypassed on this lane,
+                    // so no bili pin ever consumes the field).
                     await forward(req, res, opts, bodyBuffer, null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
                     return;
                 }
@@ -3744,7 +3891,23 @@ async function handleRequest(
             if (guardScheme !== undefined && !resignArmable && !guardResign.enabled) {
                 clearSignedRefusal(guardScheme);
             }
-            const pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
+            // #5403 family delta arm: a prefix-less tail-slice body cannot be
+            // processed by the legacy path — the re-anchor is a 400 the client
+            // answers by resending THIS turn in full form (one-round
+            // convergence, the same contract as every pf miss). No pf-seq
+            // stamp; mode relearned as "full" via the header.
+            let pendingForward;
+            try {
+                pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
+            } catch (err) {
+                if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
+                    log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
+                    res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
+                    res.end(JSON.stringify({ error: { type: "pf_delta_reanchor", message: err.reason } }));
+                    return;
+                }
+                throw err;
+            }
             if (pendingForward) {
                 forwarded = true;
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
@@ -3818,6 +3981,6 @@ async function handleRequest(
                 logUnrecognizedPath(log, req.url ?? "");
             }
         }
-        await forward(req, res, opts, scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }
