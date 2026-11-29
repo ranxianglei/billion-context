@@ -1957,7 +1957,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "pckoff.hint": "스위치: 설정 페이지 → 빠른 설정 (promptCache.routing: disabled/auto/enabled), 또는 billion-context.json을 직접 편집하세요. 공식 API를 직접 쓰는 사용자는 이 알림을 무시해도 됩니다.",
         "pckoff.dismiss_btn": "확인",
         "wmfast.on": "새 기능: 대용량 컨텍스트 증분 파싱 (증분 압축 브리지 기능, 실험적)",
-        "wmfast.desc": "긴 대화는 예전에 매 턴마다 전체 히스토리를 다시 보내 파싱했습니다. 이제 각 턴의 새 부분만 파싱하므로 긴 세션에서 파싱이 빨라집니다 (모델로 보내는 요청은 변하지 않으며, 조금이라도 의심스러우면 그 턴은 이전 경로로 대체하고 다시 맞춥니다). 이번 릴리스에서는 약 5%의 설치에 배포되며 실험적 기능으로 표시됩니다. 현재 기본값은 꺼짐입니다(예전 기본 켜짐 버전에서 빠른 경로 오명중 사고 #7960 발생, 수정이 반영될 때까지 꺼짐 유지). 사용하려면 빠른 설정에서 켜기를 선택하세요.",
+        "wmfast.desc": "긴 대화는 예전에 매 턴마다 전체 히스토리를 다시 보내 파싱했습니다. 이제 각 턴의 새 부분만 파싱하므로 긴 세션에서 파싱이 빨라집니다 (모델로 보내는 요청은 변하지 않으며, 조금이라도 의심스러우면 그 턴은 이전 경로로 대체하고 다시 맞춥니다). 현재 기본값은 꺼짐입니다(예전 기본 켜짐 버전에서 빠른 경로 오명중 사고 #7960 발생, 수정이 반영될 때까지 꺼짐 유지). 사용하려면 빠른 설정에서 켜기를 선택하세요.",
         "wmfast.hint": "스위치: 설정 페이지 → 빠른 설정 (대용량 컨텍스트 증분 파싱), 또는 billion-context.json에 rollout.features.pluginFullResendWatermark: true/false를 쓰거나, BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1/0을 설정하세요.",
         "wmfast.dismiss_btn": "확인",
         "iotcompat.on": "호환되지 않는 플러그인 감지됨: dsh의 iot-thinking (추가 대기 발생)",
