@@ -116,23 +116,24 @@ async function post(
     upstreamPort: number,
     sessionId: string,
     messages: Array<{ role: string; content: string }>,
+    model = "claude-small",
 ): Promise<{ status: number; body: string }> {
     const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": sessionId },
-        body: JSON.stringify({ model: "claude-small", max_tokens: 1_024, stream: true, messages }),
+        body: JSON.stringify({ model, max_tokens: 1_024, stream: true, messages }),
     });
     const body = await r.text();
     return { status: r.status, body };
 }
 
-async function startPair(): Promise<{ proxy: http.Server; upstream: http.Server; proxyPort: number; upstreamPort: number; calls: Call[]; close: () => Promise<void> }> {
+async function startPair(models: Record<string, { context: number }> = { "claude-small": { context: 10_000 } }): Promise<{ proxy: http.Server; upstream: http.Server; proxyPort: number; upstreamPort: number; calls: Call[]; close: () => Promise<void> }> {
     const calls: Call[] = [];
     const upstream = makeUpstreamOk(calls);
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startProxy(upstreamPort, { "claude-small": { context: 10_000 } });
+    const proxy = await startProxy(upstreamPort, models);
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
     return {
@@ -144,6 +145,40 @@ async function startPair(): Promise<{ proxy: http.Server; upstream: http.Server;
         },
     };
 }
+
+test("#6440: an identified resume can fold its remaining history after inheriting the parent's blocks", async () => {
+    const env = await startPair({
+        "claude-parent": { context: 20_000 }, "claude-wide": { context: 400_000 }, "claude-small": { context: 10_000 },
+    });
+    try {
+        const send = (id: string, messages: Array<{ role: string; content: string }>, model: string) =>
+            post(env.proxyPort, env.upstreamPort, id, messages, model);
+        const opener = { role: "user", content: "Review the completed northern catalogue." };
+        // The client replays more than 19.2 small windows of original text.
+        const history = [opener, ...wireHistory("north", 32, 1_700)];
+        const parent = "inherited-folds-parent";
+        const child = "inherited-folds-child";
+        assert.equal((await send(parent, [opener], "claude-parent")).status, 200);
+        assert.equal((await send(parent, history, "claude-parent")).status, 200);
+        assert.ok(getSession(parent).state.blocks.some((b) => b.active), "parent committed a real preflight fold");
+
+        const resumed = [...history, ...wireHistory("shelves", 10, 180), { role: "user", content: "Continue checking the catalogue." }];
+        assert.equal((await send(child, resumed, "claude-wide")).status, 200);
+        const session = getSession(child);
+        assert.equal(session.metadata.derivedFromSessionId, parent);
+        assert.ok(session.state.blocks.some((b) => b.active));
+        assert.equal(session.state.stats.compressionCount, 0, "the child has not spent its own fold");
+        const before = env.calls.length;
+        const question = { role: "user", content: "Confirm the final shelf." };
+        const response = await send(child, [...resumed, { role: "assistant", content: "The catalogue is ready." }, question], "claude-small");
+        assert.equal(response.status, 200, response.body.slice(0, 300));
+        const calls = env.calls.slice(before);
+        assert.ok(calls.some((call) => !call.stream), "the child must actually summarize the over-window remainder");
+        assert.ok(calls.some((call) => call.stream && call.body.includes(question.content)), "the final model request carries the current question");
+    } finally {
+        await env.close();
+    }
+});
 
 // A (POSITIVE): a fresh session's first over-window payload triggers preflight,
 // spends the summary call, folds, forwards the folded payload — and marks the

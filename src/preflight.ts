@@ -2,6 +2,8 @@ import {
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
+    prune,
+    syncBlocks,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -2074,7 +2076,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // note atop the file). A raised budget is only a ceiling — well-behaved
     // payloads exit early exactly as before; only genuinely huge payloads burn
     // toward it before the fail-fast reports how far it ran out.
-    const entryLocal = (baselineKnown ? estimateCoreMessages(messages) : estimateCoreMessagesUpper(messages)) + imageReserve + wireOverhead;
+    // A resumed session can inherit folds before its first preflight (#6440).
+    // Price their visible summaries and the uncovered input. Use only the
+    // kernel's fold projection here: emergency truncation would hide real overflow.
+    const entryView = deps.session.state.blocks.length > 0
+        ? prune(messages, syncBlocks(messages, deps.session.state).state, { isCompressTool: deps.config.isCompressTool })
+        : messages;
+    const entryLocal = (baselineKnown ? estimateCoreMessages(entryView) : estimateCoreMessagesUpper(entryView)) + imageReserve + wireOverhead;
     const entryTokens = Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal);
     const overshootRatio = limit > 0 && entryTokens > 0 ? entryTokens / limit : 1;
     const summaryBudget = Math.min(MAX_SUMMARY_CALLS_PER_PREFLIGHT * 2, Math.max(MAX_SUMMARY_CALLS_PER_PREFLIGHT, Math.ceil(MAX_SUMMARY_CALLS_PER_PREFLIGHT * overshootRatio)));
