@@ -43,7 +43,7 @@ import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickChe
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow, type MessageIdReadMode } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
@@ -2660,10 +2660,11 @@ export class SessionStore {
      *  ref drifted off its index-time number; msg_id is invariant across restamps.
      *  Null when the unified store is unavailable — callers keep their legacy
      *  "missing" posture and never guess. */
-    unifiedMessageContentByIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] | null {
+    unifiedMessageContentByIds(sessionId: string, msgIds: readonly string[], mode?: MessageIdReadMode): MessageIdContentRow[] | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
+        if (mode === "fold-original" && !this.shadow.readsUnified) return null;
         try {
-            return this.shadow.messageContentByMsgIds(sessionId, msgIds);
+            return this.shadow.messageContentByMsgIds(sessionId, msgIds, mode);
         } catch {
             return null; // sidecar degraded mid-call: treat as unavailable
         }
