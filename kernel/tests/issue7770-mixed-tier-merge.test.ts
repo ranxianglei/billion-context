@@ -201,3 +201,32 @@ test("#7770: the same merge with reversed refs (b4–b3) auto-splits identically
     `expected the auto-split warning, got: ${JSON.stringify(res.result.warnings)}`,
   );
 });
+
+test("#7770: a plain range fully inside a kept higher-tier block span keeps the covered wording", () => {
+  // b3 (tier 2) covers m-0..m-9. A plain m-ref range over its span now
+  // strips b3's coverage out of the unit (auto-split) — the no-op receipt
+  // must still name the "already covered by active block(s)" class, not
+  // fall back to "protected or filtered".
+  const state = foldUpTo(9);
+  const core = createCore();
+  const ref = (id: string) => state.messageRefs.byRaw[id]!;
+  const res = core.applyCompression({
+    ranges: [
+      {
+        startRef: ref("m-0"),
+        endRef: ref("m-9"),
+        summary: "plain " + "s".repeat(40),
+      },
+    ],
+    messages,
+    state,
+    config,
+  });
+  assert.deepEqual(res.result.errors, []);
+  assert.equal(res.result.noop, true);
+  const folded = res.result.warnings.find((w) => w.includes("folded nothing"));
+  assert.ok(
+    folded?.includes("already covered by active block"),
+    `expected the covered-by-blocks wording, got: ${JSON.stringify(res.result.warnings)}`,
+  );
+});

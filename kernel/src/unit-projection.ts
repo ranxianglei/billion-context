@@ -111,6 +111,9 @@ export interface UnitProjection {
   skippedCarrierIds: string[];
   nestedBlockIds: string[];
   consumedBlockIds: string[];
+  /** #7770: nested active blocks at a HIGHER tier than the fold target that
+   *  the auto-split kept active and uncovered (see the strip above). */
+  boundaryKeptBlockIds: string[];
   effectiveMessageIds: Set<string>;
   directMessageIds: string[];
   filteredIds: string[];
@@ -866,6 +869,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       skippedCarrierIds,
       nestedBlockIds: [...resolved.nestedBlockIds],
       consumedBlockIds,
+      boundaryKeptBlockIds,
       effectiveMessageIds,
       directMessageIds,
       filteredIds,
