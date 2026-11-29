@@ -271,6 +271,42 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     }
   }
 
+  // #7770: mixed-tier ranges auto-split at tier boundaries. Nested blocks
+  // HIGHER than targetTier are not consumed (distillation needs same-tier
+  // siblings) and must not be RE-COVERED either: their raw span is still in
+  // the host's message array (full-log hosts re-send it), so the raw range
+  // union above re-registered every one of their ids into the new block.
+  // Result on master: two active blocks owning the same ids, two adjacent
+  // summaries for one stretch of history, the no-overlapping-active-siblings
+  // invariant broken with no self-heal. Strip their coverage instead — the
+  // kept block stays active and its summary stays resident (its ids are in
+  // preExistingCoverage, so nothing is lost), and the new block covers only
+  // the target-tier portion of the range. The soft-withdrawal style (warn,
+  // never error) matches the integrity gate's "Withdrew ..." receipts; hard
+  // refusals stay reserved for protected-zone splits.
+  const boundaryKeptBlockIds = resolved.nestedBlockIds.filter((id) => {
+    if (input.excludeNestedBlockIds?.has(id)) return false;
+    const block = blockById(input.state, id);
+    return block?.active === true && block.tier > targetTier;
+  });
+  if (boundaryKeptBlockIds.length > 0) {
+    for (const keptId of boundaryKeptBlockIds) {
+      const kept = blockById(input.state, keptId);
+      if (!kept) continue;
+      for (const id of kept.effectiveMessageIds)
+        effectiveMessageIds.delete(id);
+    }
+    const keptDesc = boundaryKeptBlockIds
+      .map(
+        (id) => `${id} (tier ${blockById(input.state, id)?.tier ?? "?"})`,
+      )
+      .join(", ");
+    const singular = boundaryKeptBlockIds.length === 1;
+    warnings.push(
+      `Auto-split at tier boundary: ${keptDesc} ${singular ? "sits" : "sit"} inside ${input.startRef}..${input.endRef} at a higher tier than the fold target (tier ${targetTier}) — ${singular ? "it stays" : "they stay"} active and ${singular ? "is" : "are"} NOT re-covered; the new block covers only the range's tier-${targetTier} content. To distill ${singular ? "it" : "them"} further, merge ${singular ? "it" : "each"} with same-tier block(s).`,
+    );
+  }
+
   const directMessageIds = [...effectiveMessageIds].filter(
     (id) => !input.preExistingCoverage.has(id),
   );
