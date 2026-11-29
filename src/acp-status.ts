@@ -374,7 +374,12 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     const deadRefs = ctx.session.state.deadRefs;
     if (deadRefs !== undefined && deadRefs.length > 0) {
         extra.push("");
-        extra.push(`DEAD REFS — ${deadRefs.length} ref(s) no longer back any visible or folded message (the client history no longer carries them — host-native compaction or a bulk rewrite). Ranges citing them can NEVER compress; target only the live refs listed above: ${formatDeadRefSpans(deadRefs)}`);
+        extra.push(
+            `DEAD REFS — ${deadRefs.length} ref(s) no longer back any visible or folded message (the client history no longer carries them — host-native compaction or a bulk rewrite). ` +
+            "The missing messages cannot be folded. A range may still fold eligible neighbors. " +
+            "Choose live endpoints from the current compressible ranges. Replace any endpoint that cannot be anchored with a live one. " +
+            `Dead refs to avoid — ${formatDeadRefSpans(deadRefs)}`,
+        );
     }
     // #4458: host-native compaction landed under this session — an explicit per-session
     // marker so an operator/agent can tell "the host compacted this conversation" from
