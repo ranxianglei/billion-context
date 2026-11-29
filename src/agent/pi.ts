@@ -689,6 +689,10 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): void {
         payload["x_bili_env"] = { v: 1, cmd: "create", entries };
         envLastSent.set(sid, entries[entries.length - 1].id);
     }
+    if (envLastSent.size > ENV_ACKS_MAX) {
+        const oldest = envLastSent.keys().next().value;
+        if (oldest !== undefined) envLastSent.delete(oldest);
+    }
     envSent.add(sid);
 }
 
