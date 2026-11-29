@@ -75,7 +75,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { findEgressDb, egressFacts, assertTruncation } from "./gate/egress-truncation-assert.mjs";
+import { findEgressDb, snapshot, assertTruncation } from "./gate/egress-truncation-assert.mjs";
 
 // ---------------------------------------------------------------- helpers ---
 
@@ -531,8 +531,7 @@ async function main() {
       // watermark captured NOW (pre-restart, pre-fold); the fold turn's
       // op-log delta is asserted right after t2/t2b.
       const egSessionsDir = path.join(baseDir, "sessions");
-      const egDb = findEgressDb(egSessionsDir);
-      const egA0 = G.snapbaseFull ? (egDb ? egressFacts(egDb.dbFile) : null) : null;
+      const egA0 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       // Environment-degradation tell (#5904 forensics): t1 does 13 rounds
       // over a stable prefix, so a healthy upstream shows cache reports by
       // round 2; a degraded one (GPU restarted / scheduler drowning) shows
@@ -577,16 +576,17 @@ async function main() {
       // delta (retired rows pre-existing, numbering climbing, no
       // placeholders, gapless log).
       const egDb2 = findEgressDb(egSessionsDir);
+      const egA2 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       if (!G.snapbaseFull) {
         record("A", "egress: t2 restart+fold truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
-      } else if (!egA0 || !egDb2) {
-        record("A", "egress: t2 restart+fold truncation DB assertions", false, `plane on but watermark=${!!egA0}, db=${!!egDb2} — nothing to assert against`);
+      } else if (!egA0 || !egA2) {
+        record("A", "egress: t2 restart+fold truncation DB assertions", false, `plane on but watermark=${!!egA0}, snapshot=${!!egA2} — nothing to assert against`);
       } else {
-        const r = assertTruncation({ kind: "restartFold", before: egA0, after: egressFacts(egDb2.dbFile), dbAfter: egDb2.dbFile });
+        const r = assertTruncation({ kind: "restartFold", before: egA0, after: egA2 });
         record("A", "egress: t2 restart+fold truncation DB assertions", r.pass, r.evidence);
       }
       // steady-state watermark for Lane B's restart assertion
-      const egA1 = G.snapbaseFull && egDb2 ? egressFacts(egDb2.dbFile) : null;
+      const egA1 = egA2;
     }
 
     // ================= Lane B: model switch =================================
@@ -613,12 +613,13 @@ async function main() {
       // session's own db (a fork copy inherits the parent's max rid, so the
       // before-watermark compares correctly).
       const egDb3 = findEgressDb(egSessionsDir);
+      const egA3 = G.snapbaseFull ? snapshot(egSessionsDir) : null;
       if (!G.snapbaseFull) {
         record("B", "egress: t3 restart truncation DB assertions", true, "skipped — egress plane off (no --snapbase-full)");
-      } else if (!egA1 || !egDb3) {
-        record("B", "egress: t3 restart truncation DB assertions", false, `plane on but watermark=${!!egA1}, db=${!!egDb3} — nothing to assert against`);
+      } else if (!egA1 || !egA3) {
+        record("B", "egress: t3 restart truncation DB assertions", false, `plane on but watermark=${!!egA1}, snapshot=${!!egA3} — nothing to assert against`);
       } else {
-        const r = assertTruncation({ kind: "restart", before: egA1, after: egressFacts(egDb3.dbFile), dbAfter: egDb3.dbFile });
+        const r = assertTruncation({ kind: "restart", before: egA1, after: egA3 });
         record("B", "egress: t3 restart truncation DB assertions", r.pass, r.evidence);
       }
       const pfa3 = /\[sess=(pfa-[0-9a-f]+)\]/.exec(s3)?.[1];
