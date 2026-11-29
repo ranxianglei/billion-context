@@ -7,11 +7,11 @@
  * number — one-shot, MAX(rid)+1 over the whole flow. The model-visible ref
  * is derived at render/rebuild as "m" + rid; it is never stored and never
  * stamped from the kernel's ledger at record time. The constant system row
- * takes its own rid (1 in a fresh session) but stays OUTSIDE the citation
- * space — the overlay skips it, so the first real message of a fresh
- * session is m00002, not m00001. A pre-arm save's refs rows (kernel map,
- * u1 = m00001) are history: once the plane records the session, the
- * egress tables are the only authority and the rebuilt space wins.
+ * is sentinel rid 0 — OUTSIDE the citation space, the overlay skips it —
+ * so the first real message of a fresh session is m00001, exactly what the
+ * kernel's live counter minted. A pre-arm save's refs rows are therefore
+ * not "superseded": for a fresh session the rebuilt space and the kernel
+ * map coincide; the egress tables remain the only authority on reload.
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -70,7 +70,7 @@ function persistable(session: object, messages: BiliMessage[]): never {
     } as never;
 }
 
-test("load: the egress-on kstate rebuild IS the rid citation space (system row takes no ref, first message is m00002)", async () => {
+test("load: the egress-on kstate rebuild IS the rid citation space (system row is sentinel 0, first message is m00001)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-overlay-refs-"));
     let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
     _setStoreForTest(store);
@@ -86,11 +86,12 @@ test("load: the egress-on kstate rebuild IS the rid citation space (system row t
         await store.writeNow(persistable(session, msgs));
 
         // The plane now records this session — the constant system row takes
-        // rid 1, the five messages rids 2..6. The pre-arm refs rows above are
-        // history: for an egress-on session the op log is the only authority.
+        // sentinel rid 0, the five messages rids 1..5 (the same numbers the
+        // kernel's live counter already minted).
         const u = store.egressOpLogStore();
         const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
         assert.equal(rows.length, 6, "system row + 5 messages");
+        assert.deepEqual(rows.map((r) => r.rid), [0, 1, 2, 3, 4, 5], "system sentinel 0, messages dense 1..5");
         await store.writeNow(persistable(session, msgs));
 
         const refRows = vd().prepare("SELECT raw_id, ref FROM refs WHERE session_id = ? ORDER BY ord").all(sid) as { raw_id: string; ref: string }[];
@@ -108,10 +109,9 @@ test("load: the egress-on kstate rebuild IS the rid citation space (system row t
         assert.ok(loaded !== null, "the sessions row from the pre-arm save makes the session loadable");
         const refs = (loaded as { state?: { messageRefs?: { byRaw?: Record<string, string>; byRef?: Record<string, string> } } }).state?.messageRefs;
         assert.ok(refs, "the loaded state carries its message refs");
-        assert.equal(refs!.byRef?.["m00002"], "u1", "u1 owns m00002 — rid 2 (the system row takes rid 1 and no ref)");
-        assert.equal(refs!.byRef?.["m00006"], "u5", "u5 owns m00006 — the rebuilt space is dense over rids 2..6");
-        assert.equal(refs!.byRaw?.["u1"], "m00002");
-        assert.equal(refs!.byRef?.["m00001"], undefined, "m00001 is the system row's rid slot — minted for NO message");
+        assert.equal(refs!.byRef?.["m00001"], "u1", "u1 owns m00001 — rid 1 (the system row is sentinel 0 and takes no ref)");
+        assert.equal(refs!.byRef?.["m00005"], "u5", "u5 owns m00005 — the rebuilt space is dense over rids 1..5");
+        assert.equal(refs!.byRaw?.["u1"], "m00001");
         assert.ok(!Object.values(refs!.byRef ?? {}).includes("egress-system"), "the synthetic system row takes no citation number");
     } finally {
         _resetStoreForTest();
