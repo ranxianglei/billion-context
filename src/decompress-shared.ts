@@ -15,7 +15,6 @@ import {
     type CoreMessage,
     type InlineRestoreResult,
     type SearchDoc,
-    type SearchResult,
 } from "acp-kernel";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -991,7 +990,8 @@ function searchArchivedHistory(generations: readonly HistoryGeneration[], query:
         if (!owner) continue;
         const span = coveredRefSpanFromRefs(owner.gen.messageRefs.byRaw, owner.block);
         const spanNote = span ? ` [${span.text} · ${span.count} msgs]` : "";
-        blockLines.push(`${owner.block.blockId} (T${owner.tier}, generation ${owner.gen.generation}) "${owner.block.topic ?? "(no topic)"}"${spanNote}${owner.block.active ? "" : " [archived — read-only]"}\n  ${hit.preview}`);
+        const captureNote = owner.gen.blockContents[owner.block.blockId] ? "" : " [summary only — original content was not captured]";
+        blockLines.push(`${owner.block.blockId} (T${owner.tier}, generation ${owner.gen.generation}) "${owner.block.topic ?? "(no topic)"}"${spanNote}${owner.block.active ? "" : " [archived — read-only]"}${captureNote}\n  ${hit.preview}`);
         covered.add(`${owner.gen.generation}:${owner.block.blockId}`);
         if (blockLines.length >= limit) break;
     }
@@ -1053,6 +1053,7 @@ export function executeSearchContext(
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
     archives?: readonly HistoryGeneration[],
+    preCompactionArchive?: ReturnType<typeof preCompactionArchiveOf>,
 ): ProxyToolResult {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
@@ -1063,8 +1064,8 @@ export function executeSearchContext(
     // #4154: the pool is EVERY block (active + inactive/consumed), ranked by
     // the kernel's public search surface (blockDocs + searchBlocks) instead
     // of the active-only core.search wrapper. A consumed block's summary is
-    // real history the model can still act on — it must stay findable, with
-    // the render marking it inactive so decompress is the obvious next step.
+    // real history and must stay findable, even when native compaction
+    // left a searchable copy without a restorable block.
     // Algorithm = "substring" with a ~zero floor: the default "hybrid"
     // algorithm's fuzzy n-gram component surfaces blocks for garbage queries
     // (non-matches become weak matches), which would regress the #2751
@@ -1093,7 +1094,7 @@ export function executeSearchContext(
     // host still holds. Capped at `limit` extra lines; blocks already ranked
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
-    const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
+    const origHits: Array<{ blockId: string; preview: string; spanText: string | null; count: number }> = [];
     if (originals) {
         try {
             const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
@@ -1114,7 +1115,7 @@ export function executeSearchContext(
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
                     const span = coveredRefSpan(state, block);
-                    origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0 });
+                    origHits.push({ blockId: r.blockId, preview: r.preview, spanText: span?.text ?? null, count: span?.count ?? 0 });
                     if (origHits.length >= limit) break;
                 }
             }
@@ -1127,7 +1128,7 @@ export function executeSearchContext(
         : null;
     const archivedSection = archivedHits && archivedHits.total > 0
         ? [
-            `\n\nClosed history generation(s) — ${archivedHits.generations} read-only generation(s), newest generation ${archivedHits.newest}; decompress by block id and the retrieve tool resolve them:`,
+            `\n\nClosed history generation(s) — ${archivedHits.generations} read-only generation(s), newest generation ${archivedHits.newest}. Use decompress for captured block contents and the retrieve tool for stored refs:`,
             ...archivedHits.blockLines,
             ...archivedHits.messageLines,
             ...archivedHits.originalLines,
@@ -1142,6 +1143,20 @@ export function executeSearchContext(
         const origNote = originals ? " + the folded original text" : "";
         return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
     }
+    // A pre-compaction ledger entry can still have a searchable snapshot even
+    // when decompress can only read that block from a closed generation.
+    const restoreWarnings = new Map<string, string>();
+    if (preCompactionArchive) {
+        for (const id of [...blocks.map((b) => b.blockId), ...origHits.map((h) => h.blockId)]) {
+            if (preCompactionArchive[id] === undefined) continue;
+            const found = findArchivedBlock(archives ?? [], id);
+            if (!found) {
+                restoreWarnings.set(id, " [pre-compaction archive with no history generation — decompress cannot restore this block]");
+            } else if (!archivedBlockView(found, true)) {
+                restoreWarnings.set(id, ` [history generation ${found.generation.generation}, summary only — original content was not captured]`);
+            }
+        }
+    }
     const lines = blocks.map((b) => {
         const topic = b.topic ?? "(no topic)";
         const preview = evidenceSnippet(b.summary, terms, freq);
@@ -1150,18 +1165,17 @@ export function executeSearchContext(
         // at individual messages instead of whole blocks.
         const span = coveredRefSpan(state, b);
         const spanNote = span ? ` [${span.text} · ${span.count} msgs]` : "";
-        // #4154: inactive = folded away by a later fold; still findable, and
-        // decompress is the documented way back to its full summary.
-        const inactiveNote = b.active ? "" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
-        return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
+        const inactiveNote = b.active ? "" : foreignSessionId ? " [inactive]" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
+        return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${restoreWarnings.get(b.blockId) ?? inactiveNote}\n  ${preview}`;
     });
-    const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
-    );
+    const origLines = origHits.map(({ blockId, preview, spanText, count }) => {
+        const action = restoreWarnings.get(blockId) ?? (foreignSessionId ? "" : ` [decompress ${blockId} with full:true for the full record]`);
+        return `${blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}${action}\n  ${preview}`;
+    });
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
         const returned = new Set(blocks);
-        steering = buildSteering(scored.filter((s) => returned.has(s.block)), state, plan.session);
+        steering = buildSteering(scored.filter((s) => returned.has(s.block) && !restoreWarnings.has(s.block.blockId)), state, plan.session);
     }
     const truncNote = ranked.length > blocks.length
         ? `\n\n[truncated: showing ${blocks.length} of ${ranked.length} candidates by relevance — pass limit:${ranked.length} to see the rest]`
@@ -1169,7 +1183,10 @@ export function executeSearchContext(
     const tip = narrowingHint(terms, blocks, ranked);
     const tipNote = tip ? `\n\n${tip}` : "";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
+        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions:\n${origLines.join("\n")}`
+        : "";
+    const exportHint = restoreWarnings.size > 0 && getStore().unifiedReads()
+        ? "\n\n[If the original messages were retained locally, the user can check `bili export <session> --jsonl --full`.]"
         : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
@@ -1180,7 +1197,7 @@ export function executeSearchContext(
         : blocks.length === 0
             ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
             : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
-    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${archivedSection}${note}`);
+    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${archivedSection}${exportHint}${note}`);
 }
 
 // #841: resolve a requested session id to its compression state without
@@ -1209,10 +1226,14 @@ export function executeSearchContextTarget(
     // blockContents (resident or lazy-reloaded from the store) feeds the
     // folded-original-text corpus.
     const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
+    const searchOwn = (session?: Session) => executeSearchContext(
+        args, core, state, undefined, plan, ownOriginals,
+        session && historyGenerationsOf(session), session && preCompactionArchiveOf(session),
+    );
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals, ctx ? historyGenerationsOf(ctx.session) : undefined);
+        const local = searchOwn(ctx?.session);
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".
@@ -1230,7 +1251,7 @@ export function executeSearchContextTarget(
     // A self-reference under an alias form (canonical pfa-* id) keeps plain
     // current-session semantics — no "historical session" framing.
     const self = peekSession(requested) ?? findSessionByCanonicalId(requested);
-    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals, historyGenerationsOf(self));
+    if (self?.id === sessionId) return searchOwn(self);
     const resident = self ?? undefined;
     const foreign = resolveForeignSessionState(requested);
     if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);
