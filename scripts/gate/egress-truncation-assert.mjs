@@ -41,11 +41,18 @@ const require = createRequire(import.meta.url);
  * the egress plane is off (no tables) or no session exists yet. */
 export function findEgressDb(sessionsDir) {
   if (!fs.existsSync(sessionsDir)) return null;
-  // Newest-first: the ACTIVE session's db is the newest; a newer sibling
-  // without egress tables (plane off, or a session created after the last
-  // egress write) must not shadow it — fall through.
+  // Two layouts are real: the LOCAL gate sets BILI_SESSIONS_DIR to one
+  // directory holding a SINGLE <sessionsDir>/index.db (flat); the nested
+  // per-session layout keeps <sessionsDir>/<sid>/index.db. Check flat first
+  // (it is the active db of the layout it belongs to), then newest-first
+  // over the nested siblings — a newer sibling without egress tables (plane
+  // off, or a session created after the last egress write) must not shadow
+  // it, so we fall through.
   const cands = [];
+  const flat = `${sessionsDir}/index.db`;
+  if (fs.existsSync(flat)) cands.push({ sessionId: "flat", dbFile: flat, mtime: fs.statSync(flat).mtimeMs });
   for (const entry of fs.readdirSync(sessionsDir)) {
+    if (entry === "index.db") continue;
     const dbFile = `${sessionsDir}/${entry}/index.db`;
     if (!fs.existsSync(dbFile)) continue;
     cands.push({ sessionId: entry, dbFile, mtime: fs.statSync(dbFile).mtimeMs });
