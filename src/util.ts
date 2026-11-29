@@ -751,6 +751,54 @@ export function hardenOpenaiAssistantContent<T extends { role: string }>(message
     });
 }
 
+/** #7960 egress safety net: drop OpenAI wire `role:"tool"` results whose
+ * tool_call_id matches NO preceding assistant's tool_calls[].id. A stale
+ * fastpath seed (or any other view bug) can render a tool result whose
+ * corresponding tool call was evicted from the prefix — upstream rejects the
+ * orphan with 400 ("Messages with role 'tool' must be a response to a
+ * preceding message with 'tool_calls'"). Dropping the orphan (rather than the
+ * call) keeps the model's own tool call visible and degrades the turn to "the
+ * tool result is missing" instead of a hard 400. Operates on the FINAL
+ * outbound OpenAI messages (after coreToOpenai + all injections), so it
+ * catches orphans regardless of which lane/view produced them. No-op when the
+ * view is legal (plugin mode's agent-owned history, a correct proxy view).
+ * Deterministic across turns → prefix-cache stable when the view is stable.
+ */
+export function dropOrphanedOpenaiToolResults<T extends { role: string }>(
+    messages: T[],
+    log?: (level: string, msg: string) => void,
+    sessionId?: string,
+): T[] {
+    const seenCallIds = new Set<string>();
+    const out: T[] = [];
+    for (const m of messages) {
+        if (m.role === "assistant") {
+            const tcs = (m as { tool_calls?: unknown }).tool_calls;
+            if (Array.isArray(tcs)) {
+                for (const tc of tcs) {
+                    if (tc && typeof tc === "object" && typeof (tc as { id?: unknown }).id === "string") {
+                        seenCallIds.add((tc as { id: string }).id);
+                    }
+                }
+            }
+            out.push(m);
+            continue;
+        }
+        if (m.role === "tool") {
+            const tid = (m as { tool_call_id?: unknown }).tool_call_id;
+            const id = typeof tid === "string" ? tid : "";
+            if (id.length > 0 && seenCallIds.has(id)) {
+                out.push(m);
+            } else if (log && sessionId) {
+                log("warn", `[${sessionId}] egress guard: dropped orphaned role:"tool" result (tool_call_id=${JSON.stringify(id)}) — no preceding assistant tool_calls match (#7960)`);
+            }
+            continue;
+        }
+        out.push(m);
+    }
+    return out;
+}
+
 // #1876: rebuild the outbound Anthropic `system` by APPENDING bili's added
 // text (the compress prompt) instead of merging it into one block. The kernel's
 // buildSystem(flattenedText, original) collapses a client's N-block system into

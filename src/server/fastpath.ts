@@ -267,6 +267,42 @@ function breakerArmed(saved: PFSavedState | null): boolean {
     return saved?.disabledAt !== undefined && Date.now() - saved.disabledAt < PF_DISABLED_TTL_MS;
 }
 
+/** #7960: the fastpath reuses the seed's prefix cores on the assertion that
+ * the re-sent prefix is UNCHANGED. A host one-shot context injection (a
+ * `user` message that rides exactly one request, then the host stops
+ * resending it) is pinned into that prefix at its wire slot; the next turn the
+ * host swaps the slot for a fresh `assistant`+`tool-call` message. The head
+ * check only covers the first HEAD_CHECK_ELEMENTS elements, so a middle-prefix
+ * slot swap (user→assistant) is invisible and the rendered view carries the
+ * stale injection where the tool call should be — the following `role:"tool"`
+ * result is orphaned → upstream 400 (DeepSeek: "Messages with role 'tool'
+ * must be a response to a preceding message with 'tool_calls'"). Catch the
+ * specific shape: a window tool-result whose toolCallId matches NO tool-call
+ * core in (seed prefix + window) means the call was evicted from the prefix
+ * by the swap → the seed is stale for this turn → legacy full-parse (re-parses
+ * the true prefix, restores the pair). Uncredited: a genuine host swap is not
+ * a lying stamp, so the breaker must not arm; finalizeWatermarkTurn reseeds
+ * from the legacy parse of THIS turn, so the next turn hits fresh. */
+function windowToolResultsMatchCalls(
+    windowCores: readonly CoreMessage[],
+    seedCores: readonly CoreMessage[],
+): boolean {
+    const callIds = new Set<string>();
+    for (const c of seedCores) {
+        if (c.contentType === "tool-call" && typeof c.toolCallId === "string" && c.toolCallId.length > 0) callIds.add(c.toolCallId);
+    }
+    for (const c of windowCores) {
+        if (c.contentType === "tool-call" && typeof c.toolCallId === "string" && c.toolCallId.length > 0) callIds.add(c.toolCallId);
+    }
+    for (const c of windowCores) {
+        if (c.contentType !== "tool-result") continue;
+        const tid = c.toolCallId;
+        if (typeof tid !== "string" || tid.length === 0) continue;
+        if (!callIds.has(tid)) return false;
+    }
+    return true;
+}
+
 /**
  * Evaluate the watermark fastpath for one chat-completions request. Pure w.r.t.
  * the legacy pipeline: on ANY miss the caller proceeds exactly as before; only
@@ -420,6 +456,11 @@ export function evaluateWatermarkFastpath(
         }
         const windowRaw = openaiToCore(windowFragment as OpenAIRequestBody);
         if (windowRaw.systemText.trim() !== "") return miss("window-system-head", true, tailIds);
+        // #7960: stale-seed tool-pair detection. A window tool-result whose
+        // toolCallId matches no tool-call core in (seed prefix + window) means
+        // the host swapped a middle-prefix slot (one-shot injection → assistant
+        // tool-call) and the seed no longer reproduces the true prefix → legacy.
+        if (!windowToolResultsMatchCalls(windowRaw.msgs, seed.cores)) return miss("seed-prefix-tool-drift", false, tailIds);
         const rekeyedWindow = rekeyWindowCores(windowRaw.msgs, K, seed.cores);
         // v4 diagnostics ride the decision string (the debug/panel surfaces
         // already print it): pure count mode stays byte-identical "hit" —
