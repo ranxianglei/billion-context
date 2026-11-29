@@ -38,7 +38,7 @@ import { peekSession } from "../src/session.ts";
 const MODEL = "fold-coords-model";
 const SID = "fold-coords-sess";
 const WINDOW = 100_000;
-const FOLD_N = 15; // d0..d14 get folded (flow numbers 5..19); d15..d29 stay as the recency buffer
+const FOLD_N = 15; // d0..d14 get folded (rids 5..19); d15..d29 stay as the recency buffer
 
 function listen(server: http.Server): Promise<void> {
     if (server.listening) return Promise.resolve();
@@ -139,8 +139,8 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         const v1 = live().filter((v) => v.msgid !== "egress-system");
         assert.deepEqual(v1.map((v) => v.msgid), ["c0", "c1", "c2", "c3"], `the pinned ids are the flow (${v1.map((v) => v.msgid).join(",")})`);
         const sys = live().find((v) => v.msgid === "egress-system");
-        assert.equal(sys?.num, 0, `the system row holds num 0 (got ${sys?.num})`);
-        assert.deepEqual(v1.map((v) => v.num), [1, 2, 3, 4], `messages are numbered in the citation space right after the system row (got ${v1.map((v) => v.num).join(",")})`);
+        assert.equal(sys?.rid, 0, `the system row is sentinel rid 0 (2026-11-29 re-cut: live and cold rebuild share one space) (got ${sys?.rid})`);
+        assert.deepEqual(v1.map((v) => v.rid), [1, 2, 3, 4], `messages take rids dense from 1 (the system row is sentinel 0) (got ${v1.map((v) => v.rid).join(",")})`);
 
         // ---- turn 2: the full history arrives; the MODEL asks for a fold --
         // (a real switching/compacting host relays the model's compress
@@ -172,15 +172,15 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         assert.equal(fold.status, 200, `plugin tool channel fold -> ${fold.status}: ${foldText.slice(0, 300)}`);
         await settle();
 
-        // The fold covered d0..d14 — whose FLOW numbers are 5..19
-        // (system=0, c0..c3 = 1..4, d0 = m00005 = 5). The kernel attested exactly
+        // The fold covered d0..d14 — whose rids are 5..19
+        // (system=1, c0..c3 = 2..5, d0 = m00006 = 6). The kernel attested exactly
         // that interval onto the block when it executed the call on the
         // stamped cores. Pre-fix the same fold landed [-1,-1] because
         // those ids never existed in the frozen unified-index table.
         const v3 = live().filter((v) => v.msgid !== "egress-system");
-        const numOf = new Map(v3.map((v) => [v.msgid, v.num]));
-        assert.equal(numOf.get("d0"), 5, `d0 holds flow number 5 (got ${numOf.get("d0")})`);
-        assert.equal(numOf.get("d14"), 19, `d14 holds flow number 19 (got ${numOf.get("d14")})`);
+        const numOf = new Map(v3.map((v) => [v.msgid, v.rid]));
+        assert.equal(numOf.get("d0"), 5, `d0 holds rid 5 (got ${numOf.get("d0")})`);
+        assert.equal(numOf.get("d14"), 19, `d14 holds rid 19 (got ${numOf.get("d14")})`);
 
         // While the plane is ON the session's live authority is the kernel
         // state itself (the unified-index projection is FROZEN — #7474 P2):
