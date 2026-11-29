@@ -148,21 +148,21 @@ async function startPair(models: Record<string, { context: number }> = { "claude
 
 test("#6440: an identified resume can fold its remaining history after inheriting the parent's blocks", async () => {
     const env = await startPair({
-        "claude-parent": { context: 20_000 }, "claude-wide": { context: 400_000 }, "claude-small": { context: 10_000 },
+        "claude-parent": { context: 40_000 }, "claude-wide": { context: 400_000 }, "claude-small": { context: 10_000 },
     });
     try {
         const send = (id: string, messages: Array<{ role: string; content: string }>, model: string) =>
             post(env.proxyPort, env.upstreamPort, id, messages, model);
         const opener = { role: "user", content: "Review the completed northern catalogue." };
         // The client replays more than 19.2 small windows of original text.
-        const history = [opener, ...wireHistory("north", 32, 1_700)];
+        const history = [opener, ...wireHistory("north", 40, 1_650)];
         const parent = "inherited-folds-parent";
         const child = "inherited-folds-child";
         assert.equal((await send(parent, [opener], "claude-parent")).status, 200);
         assert.equal((await send(parent, history, "claude-parent")).status, 200);
         assert.ok(getSession(parent).state.blocks.some((b) => b.active), "parent committed a real preflight fold");
 
-        const resumed = [...history, ...wireHistory("shelves", 10, 180), { role: "user", content: "Continue checking the catalogue." }];
+        const resumed = [...history, { role: "user", content: "Continue checking the catalogue." }];
         assert.equal((await send(child, resumed, "claude-wide")).status, 200);
         const session = getSession(child);
         assert.equal(session.metadata.derivedFromSessionId, parent);
@@ -174,7 +174,15 @@ test("#6440: an identified resume can fold its remaining history after inheritin
         assert.equal(response.status, 200, response.body.slice(0, 300));
         const calls = env.calls.slice(before);
         assert.ok(calls.some((call) => !call.stream), "the child must actually summarize the over-window remainder");
-        assert.ok(calls.some((call) => call.stream && call.body.includes(question.content)), "the final model request carries the current question");
+        const business = calls.filter((call) => call.stream);
+        assert.equal(business.length, 1, "the folded request reached the model");
+        const wire = JSON.parse(business[0]!.body);
+        const chars = [wire.messages, wire.system, wire.tools].reduce((sum, value) => sum + JSON.stringify(value ?? "").length, 0);
+        assert.ok(Math.ceil(chars / 4) <= 10_000 - wire.max_tokens, "the ASCII payload leaves room for the requested output");
+        const last = wire.messages.at(-1);
+        assert.equal(last.role, "user");
+        assert.ok(last.content.some((part: { type: string; text?: string }) =>
+            part.type === "text" && part.text?.endsWith(question.content)), "the final user turn carries the verbatim question");
     } finally {
         await env.close();
     }

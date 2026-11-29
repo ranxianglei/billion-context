@@ -108,15 +108,18 @@ test("#6440: the coverage bound counts the visible folds and keeps charging unco
     server.on("request", () => calls++);
     t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-    for (const scenario of ["distill", "already fits", "lost coverage", "large pinned opener"] as const) {
+    for (const scenario of ["distill", "already fits", "oversized current turn", "lost coverage", "large pinned opener"] as const) {
         await t.test(scenario, async () => {
             const limit = 12_000;
             const { core, config, messages, session, activeBlocks } = buildFixture({
                 limit, blockCount: 6, sourceChars: scenario === "large pinned opener" ? 1_200_000 : 200_000,
-                blockChars: scenario === "distill" ? 18_000 : 600, tailChars: 200,
+                blockChars: scenario === "distill" ? 18_000 : 600,
+                tailChars: scenario === "oversized current turn" ? 56_000 : 200,
             });
             assert.equal(activeBlocks.length, 6);
-            if (scenario === "lost coverage") {
+            if (scenario === "oversized current turn") {
+                config.preserveRecentMessages = 5;
+            } else if (scenario === "lost coverage") {
                 // Same amount of incoming text, but none of it belongs to the saved blocks.
                 for (const m of messages) m.id = `replacement-${m.id}`;
             } else if (scenario === "large pinned opener") {
@@ -134,6 +137,12 @@ test("#6440: the coverage bound counts the visible folds and keeps charging unco
                 assert.equal(result.fitsWindow, true);
                 assert.ok(session.state.blocks.some((b) => b.active && b.tier >= 2));
                 assert.ok(calls > before && calls - before <= CAP);
+            } else if (scenario === "oversized current turn") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.ok(calls > before);
+                assert.ok(session.state.blocks.some((block) => block.active && block.effectiveMessageIds.includes("tail")),
+                    "a current turn that alone exceeds the window remains foldable under overflow (#330)");
             } else if (scenario === "already fits") {
                 assert.equal(result.failure, undefined, result.failure?.detail);
                 assert.equal(result.fitsWindow, true);
