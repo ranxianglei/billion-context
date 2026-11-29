@@ -621,6 +621,96 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
 // visible). Gated by bodyProxyVisible so a blind-tunneled request is never
 // stamped (#1403).
 export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForTest, stampMsgIdEnvelope as _stampMsgIdEnvelopeForTest };
+// ── Plugin envelope (discussions/7978) — the single id protocol ──────────
+// The client sends its canonical branch (core entries + stable source ids)
+// in the body under `x_bili_env`; the server aligns against the egress
+// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<branch count>").
+// Pure collection: the branch entries ARE the ids — no proof walker, no
+// all-or-nothing. A missing/unstable id simply keeps this session on the
+// legacy path (the envelope is a transport, never the only identity).
+const ENV_ACKS_MAX = 4096;
+/** sid -> the envelope tail the server last ACKED: the seq (server
+ *  observation, log/dbg only — the client never echoes it) and the id of
+ *  the last entry covered by the ack (the next append's ANCHOR). */
+const envAcks = new Map<string, { seq: number; lastId: string }>();
+const envSent = new Set<string>();
+/** sid -> id of the LAST entry of the envelope just attached — promoted
+ *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
+const envLastSent = new Map<string, string>();
+
+/** The branch's message entries as {id, msg} in session order — undefined
+ *  when the branch is unreadable or any message entry lacks a stable id
+ *  (fail toward legacy, never toward a misaligned list). */
+export function envelopeEntriesOf(ctx: Ctx): { id: string; msg: unknown }[] | undefined {
+    let branch: unknown;
+    try {
+        branch = ctx.sessionManager?.getBranch?.();
+    } catch {
+        branch = undefined;
+    }
+    if (!Array.isArray(branch)) return undefined;
+    const out: { id: string; msg: unknown }[] = [];
+    for (const entry of branch) {
+        if (entry === null || typeof entry !== "object" || (entry as { type?: unknown }).type !== "message") continue;
+        const id = (entry as { id?: unknown }).id;
+        const msg = (entry as { message?: unknown }).message;
+        if (typeof id !== "string" || id.length === 0) return undefined;
+        if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return undefined;
+        if (typeof (msg as { role?: unknown }).role !== "string") return undefined;
+        out.push({ id, msg });
+    }
+    return out.length > 0 ? out : undefined;
+}
+
+/** Attach x_bili_env to the outbound body (openai wire only — the server
+ *  speaks the envelope on that lane in v1). append when the last-acked id
+ *  is still in the branch (anchorId + ONLY the newer entries — the anchor
+ *  row's bytes stay in the server's ledger, never re-sent); create
+ *  otherwise (fresh session, branch shrank — compaction/fork — no ack
+ *  yet, or the acked id vanished from the branch). */
+function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): void {
+    const sid = sessionIdOf(ctx);
+    if (sid === undefined || sid.length === 0) return;
+    if (detectWireFormat(payload) !== "openai") return;
+    const entries = envelopeEntriesOf(ctx);
+    if (entries === undefined) return;
+    const ack = envAcks.get(sid);
+    const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
+    if (ack !== undefined && at > 0 && at < entries.length - 1) {
+        // Append form = { anchorId, entries: only the NEW tail }. The
+        // anchor is an id, not a re-sent row — the server looks it up in
+        // its own ledger (owner ruling 2026-11-30). A pure-new list would
+        // carry no proof of the prefix and could not pin (the 2×2
+        // algebra's contract).
+        const tail = entries.slice(at + 1);
+        payload["x_bili_env"] = { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
+        envLastSent.set(sid, tail[tail.length - 1].id);
+    } else {
+        payload["x_bili_env"] = { v: 1, cmd: "create", entries };
+        envLastSent.set(sid, entries[entries.length - 1].id);
+    }
+    envSent.add(sid);
+}
+
+/** Record (or reset) the ack from a response. Only consulted for the sid
+ *  that just sent an envelope — a concurrent legacy response never stamps
+ *  the state. 200 + well-formed ack → remember; anything else → forget
+ *  (the next turn re-sends `create`, which converges the ledger). */
+function noteEnvelopeResponse(event: unknown, sid: string): void {
+    const lastId = envLastSent.get(sid);
+    if (!envSent.delete(sid) || lastId === undefined) return;
+    const status = (event as { status?: unknown }).status;
+    if (status !== 200) return; // 400 envelope_reanchor / any failure → create mode
+    const ack = (event as { headers?: Record<string, unknown> }).headers?.["x-bili-ack"];
+    if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) return; // gate off / record skipped → create mode
+    const seq = Number(ack.split(",")[0]);
+    if (Number.isInteger(seq) && seq > 0) envAcks.set(sid, { seq, lastId });
+    if (envAcks.size > ENV_ACKS_MAX) {
+        const oldest = envAcks.keys().next().value;
+        if (oldest !== undefined) envAcks.delete(oldest);
+    }
+}
+
 function stampMsgIdEnvelope(
     event: unknown,
     ctx: Ctx,
@@ -1911,7 +2001,18 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // omp, original payload for pi) and returns undefined to leave
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
-            return stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            // Plugin envelope (discussions/7978): ride the same outgoing
+            // body the msgid stamp chose — the server strips the field
+            // unconditionally and acts on it only under its egress gate.
+            if (out !== null && typeof out === "object" && !Array.isArray(out)) {
+                try {
+                    attachEnvelope(out as Record<string, unknown>, ctx);
+                } catch {
+                    // envelope is best-effort — a throw keeps the legacy path
+                }
+            }
+            return out;
         });
         // #3248 incremental turns: the ack channel. after_provider_response
         // fires with status + headers BEFORE the stream is consumed, so the
@@ -1925,6 +2026,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             try {
                 const sid = sessionIdOf(ctx);
                 if (sid === undefined || sid.length === 0) return;
+                // Plugin envelope ack (discussions/7978) — settles the
+                // envelope turn; the incremental ack block below is a
+                // different lane state (anthropic wire) and never overlaps.
+                noteEnvelopeResponse(event, sid);
                 const pending = pendingIncrementalAcks.get(sid);
                 if (pending === undefined) return;
                 const status = (event as { status?: unknown }).status;
