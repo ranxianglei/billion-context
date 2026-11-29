@@ -56,6 +56,7 @@ import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.j
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { enforceIdEnvelope, IdReconcileRejectError } from "./id-reconcile.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
 export async function prepareResponses(
@@ -577,8 +578,21 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // the transformed lane shape. A rejected turn leaves only
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
+                // 2026-11-29 (id-envelope rewrite, P1): the stamped-session
+                // identity gate (src/server/id-reconcile.ts) — a stamped ledger
+                // arriving without any client ids is the churn incident; strict
+                // rejects 400 (pre-record; a rejected turn leaves only in-memory
+                // kernel state and nothing is recorded), the escape warns.
+                const branchIds = enforceIdEnvelope({
+                    req,
+                    prev: st.egressStateView(sessionId),
+                    conversation: laneCore,
+                    clientSentIds: Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0,
+                    sessionId,
+                    log,
+                });
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session));
+                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), branchIds);
                 if (served !== null) laneCore = served;
             }
         }
@@ -732,6 +746,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof IdReconcileRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }

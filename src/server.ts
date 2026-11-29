@@ -170,6 +170,7 @@ import { droppedOpenaiParts } from "./wire-drop-warn.js";
 import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
+import { IdReconcileRejectError } from "./server/id-reconcile.js";
 import { EgressAuthorityRejectError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
@@ -824,6 +825,22 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // a rejected identity envelope means "no pin this turn, resend in
             // full form". Clients recover from the status alone today; the
             // header keeps the two refusals one protocol.
+            // 2026-11-29 (id-envelope rewrite, P1): a stamped session arriving
+            // without ids the ledger can reconcile — the churn incident. HARD
+            // 400 like the R3 identity fault above: the client resends its full
+            // id list next turn (x-bili-msgid-mode: full is the recovery signal);
+            // the silent h_ fallback is forbidden by the strict policy (the
+            // escape hatch downgrades this to a loud warn IN THE LANE, so it
+            // never reaches the funnel).
+            if (err instanceof IdReconcileRejectError) {
+                if (!res.headersSent) {
+                    res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "id_envelope_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
             if (err instanceof FoundationRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });

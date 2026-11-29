@@ -7,6 +7,19 @@
 // with colliding or unstable keys. Reserved prefixes stay out: `acp_summary_`
 // is the kernel's synthetic-anchor namespace (rendered fold anchors carry
 // those ids; a client id claiming one would misattribute decompress lookups).
+//
+// ID ENVELOPE (2026-11-29 owner ruling, proposal discussions/7903 follow-up —
+// the h_ incident): the client's ONLY identity job is COLLECT + SEND — it
+// attaches its session's stable message-id list (native entry ids, never a
+// derivation) and makes NO judgment about pairing, visibility or
+// completeness. All pairing/alignment AUTHORITY is the server's: it
+// reconciles the list against the egress ledger BYTES (it knows its own
+// injected rows) and assigns new rows the client's fresh ids. A stamped
+// session (one that ever sent a list) NEVER silently falls back to
+// content-hash ids — that fallback is the h_ churn source (unstable key →
+// D+I → re-rid → re-tag → byte drift → permanent U storm). Default policy
+// is strict (the turn is rejected, 400); the config escape hatch falls back
+// to hashes with a loud warn. See src/server/id-reconcile.ts.
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -22,6 +35,14 @@ export const MSG_SEQS_BODY_FIELD = "biliLedgerSeqs";
 
 const MAX_ID_LEN = 512;
 const RESERVED_PREFIX = "acp_summary_";
+
+// ID ENVELOPE (2026-11-29 owner ruling): the branch-ids header — the
+// client's stable message-id LIST (its session store's native entry ids,
+// branch order). Replaces the derived parallel array as the identity
+// channel: the client only collects + sends (P2), the server aligns the
+// list against the egress ledger by bytes (P3). Comma-separated on the
+// wire (same shape as the x-bili-msg-ids stamped header — hosts that
+// cannot rewrite the body ride the list on a header).
 
 // STRUCTURAL wire-id identity. The real identity of a pinned core is the
 // (wire-element, ordinal) pair; the on-wire/ledger id string is an INJECTIVE
@@ -94,6 +115,43 @@ function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation
 export function validateMsgIds(raw: unknown, expectedLen: number): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
     return validateIdEntries(raw, expectedLen);
+}
+
+/** Per-id strictness WITHOUT the length contract — the branch-ids list is a
+ * bag of candidate ids (the server aligns it against the ledger by bytes,
+ * so its length is independent of this turn's message count). Returns the
+ * clean ids, or null when ANY entry fails validation (P1: a bad id in the
+ * list poisons the list — we reject the whole thing, never a filtered
+ * subset). */
+export function sanitizeMsgIds(raw: unknown): string[] | null {
+    if (!Array.isArray(raw)) return null;
+    const seen = new Set<string>();
+    for (const v of raw) {
+        if (typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN) return null;
+        if (v.startsWith(RESERVED_PREFIX) || v.startsWith(SIBMARK)) return null;
+        if (/[\s\p{C}]/u.test(v)) return null;
+        if (seen.has(v)) return null;
+        seen.add(v);
+    }
+    return raw as string[];
+}
+
+export const BRANCH_IDS_HEADER = "x-bili-branch-ids";
+
+const BRANCH_IDS_HEADER_MAX_TOTAL_BYTES = 64 * 1024;
+const BRANCH_IDS_HEADER_MAX_IDS = 4096;
+
+/** Parse the branch-ids header into the same light contract as
+ * sanitizeMsgIds: absent / oversized / malformed / any bad entry →
+ * undefined (a stamped session under strict policy turns that into the
+ * 400 — see id-reconcile). */
+export function parseBranchIds(headerValue: string | string[] | undefined): string[] | undefined {
+    const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+    if (typeof raw !== "string" || raw.length === 0) return undefined;
+    if (raw.length > BRANCH_IDS_HEADER_MAX_TOTAL_BYTES) return undefined;
+    const list = raw.split(",").filter((s) => s.length > 0);
+    if (list.length === 0 || list.length > BRANCH_IDS_HEADER_MAX_IDS) return undefined;
+    return sanitizeMsgIds(list) ?? undefined;
 }
 
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {

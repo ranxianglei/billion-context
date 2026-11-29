@@ -64,6 +64,7 @@ interface EgressRecordSourceMsg {
 }
 import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { enforceIdEnvelope, IdReconcileRejectError } from "./id-reconcile.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -178,6 +179,10 @@ export async function prepareOpenai(
     let egressBaseSeq = 0;
     let egressSwapApplied = false;
     let egressBootstrap = false;
+    // 2026-11-29 (id-envelope rewrite): the parsed x-bili-branch-ids list the
+    // identity gate saw this turn — threaded into both recordEgressTurn
+    // sites so the diff can re-identify fresh rows the pin left as h_.
+    let egressBranchIds: string[] | undefined;
     let egressArmed = false;
     let egressServedFromLog = false;
     // The EXACT array fed to the outbound chain (post reasoning-drop / ccr /
@@ -385,6 +390,21 @@ export async function prepareOpenai(
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
+                // 2026-11-29 (id-envelope rewrite, P1): the stamped-session
+                // identity gate — a stamped ledger that arrives without any
+                // client ids is the churn incident; strict rejects 400
+                // (pre-kernel, zero side effects) or the escape hatch warns.
+                const clientSentIds =
+                    (Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0) ||
+                    (Array.isArray(incomingTailIds) && incomingTailIds.length > 0);
+                egressBranchIds = enforceIdEnvelope({
+                    req,
+                    prev: egressBaseRows,
+                    conversation: msgs,
+                    clientSentIds,
+                    sessionId,
+                    log,
+                });
                 if (auth.swappedCore !== null) {
                     msgs = auth.swappedCore;
                     originalMessages = msgs;
@@ -735,6 +755,7 @@ export async function prepareOpenai(
                         baseSeq: egressBaseSeq,
                         conversation: egressMessages,
                         systemText: openaiOutboundSystem,
+                        branchIds: egressBranchIds,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
                     });
@@ -870,6 +891,7 @@ export async function prepareOpenai(
         // fail (500 + x-bili-egress: unreadable) — the generic forward
         // below would send the CLIENT'S bytes, which the ruling forbids.
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof IdReconcileRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
@@ -994,6 +1016,7 @@ export async function prepareOpenai(
                     baseSeq: egressBaseSeq,
                     conversation: egressRecordSource ?? (processedMessages.length > 0 ? processedMessages : originalMessages),
                     systemText: openaiOutboundSystem ?? openaiSystemText,
+                    branchIds: egressBranchIds,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                 });

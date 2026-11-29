@@ -174,6 +174,14 @@ export interface EgressViewRow {
     type: string;
     /** Final core JSON of the message (system row: the system text). */
     bytes: string;
+    /** 2026-11-29 (id-envelope rewrite): the TAG-NORMALIZED pairing key —
+     *  the raw content text (the rendered bytes' `text` field). Present on
+     *  in-memory diff inputs (buildEgressViewRows sets it); on rows coming
+     *  from the store it is derived from the bytes (rawTextOf). The diff's
+     *  adopt pass pairs a server-minted placeholder row (h_ / temp_) with
+     *  an incoming row by THIS key — bytes-equality alone breaks whenever
+     *  the rendered tag is re-derived (restart). */
+    rawText?: string;
     /** The kernel-space role (rebuild needs it; the diff keys on msgid so a
      *  role-only drift is impossible — kernel ids are one-shot). */
     role?: string;
@@ -323,8 +331,61 @@ interface UpdateOp {
     /** System row only: the new client raw system text (see InsertOp). */
     sysIn?: string;
     /** 2026-11-28: U NEVER carries a number — the rid is one-shot. */
+    /** 2026-11-29 (id-envelope rewrite): the ADOPT swap — present only when
+     * this U re-identifies the row: `msgid` is the NEW (client-native) id,
+     * `swapFrom` the old placeholder it replaces (an h_ content-hash
+     * baseline row or a temp_ own-response row). The rid — and therefore
+     * the m+rid tag — never moves; only the identity swaps. A U without
+     * swapFrom keeps the row's msgid (the usual bytes/role update). */
+    swapFrom?: string;
 }
 export type EgressOp = InsertOp | DeleteOp | UpdateOp;
+
+/** 2026-11-29 (id-envelope rewrite): the server-minted placeholder id
+ * spaces — the ONLY ids a row may be re-identified FROM (the adopt swap).
+ * h_ = the content-hash fallback (never issued to a stamped session under
+ * strict policy); temp_ = the turn-end own-response mint (P4: recorded
+ * under a server id, adopted to the client's real id on the next ingest).
+ * A NATIVE (client-sent) id is one-shot server authority — it never swaps. */
+export function isPlaceholderMsgid(msgid: string): boolean {
+    return msgid.startsWith("h_") || msgid.startsWith("temp_");
+}
+
+/** The tag-normalized pairing key of a view row (id-envelope rewrite):
+ * the rawText when carried (in-memory diff inputs), else derived from the
+ * bytes — the system row's bytes ARE its text, a message row's is its
+ * core JSON's `text` field. Empty (never a pairing key) when the bytes
+ * carry no text (tool-call cores). */
+export function rawTextOf(row: EgressViewRow): string {
+    if (row.rawText !== undefined) return row.rawText;
+    if (row.type === "system") return row.bytes;
+    try {
+        const parsed = JSON.parse(row.bytes) as { text?: unknown };
+        return typeof parsed.text === "string" ? parsed.text : "";
+    } catch {
+        return "";
+    }
+}
+
+// The rendered tag: <acp [attrs...]>mNNNNN</acp> — the attrs (tokens /
+// time) move between renders of the SAME message, so neither the raw
+// bytes nor a head-prefix rule pairs two tag variants. Strip EVERY tag
+// (the e-serve overlay can stack a foreign one inside a fresh one) to
+// reach the content the client actually typed — the pairing key.
+const TAG_RE = /<acp(?: [^>]*)?>m\d{4,}<\/acp>/g;
+export function pairRawOf(row: EgressViewRow): string {
+    // The stored form wraps the text in the core-element JSON (whose id
+    // field CHANGES between a native pin and an h_ fallback for the SAME
+    // content — "u3" vs "h_…") while the in-memory form carries the bare
+    // text. Normalize BOTH to the tag-stripped inner text: the content
+    // the client typed, nothing else.
+    let t = rawTextOf(row);
+    try {
+        const parsed = JSON.parse(t) as { text?: unknown };
+        if (typeof parsed.text === "string") t = parsed.text;
+    } catch { /* not a core-element JSON — use as is */ }
+    return t.replace(TAG_RE, "");
+}
 
 /** Pure replay: apply ops (in op order) on top of an existing view.
  * Shared by the db-backed replays and the diff engine's own verification.
@@ -376,9 +437,13 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
             // Cross-check: the flow row's msgid column must name the same
-            // row the rid resolves to — a stale column is corruption.
-            if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
-            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
+            // row the rid resolves to — a stale column is corruption. The
+            // adopt swap (2026-11-29) is the one exception: the column
+            // carries the NEW msgid and swapFrom names the row's current
+            // one (that is what makes the swap verifiable on replay).
+            const expected = op.swapFrom ?? op.msgid;
+            if (row.msgid !== expected) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${expected}`);
+            view[i] = { ...row, msgid: op.msgid, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
         }
     }
     return view;
@@ -408,7 +473,12 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * rid the D+I takes is the message's number from then on (the old rid stays
  * retired — never re-issued).
  */
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0): EgressOp[] {
+export function diffEgressView(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    branchIds?: readonly string[],
+    ridHighWater = 0,
+): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -470,6 +540,119 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     }
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);
+    // prev occurrences already claimed by a next row — spine matches plus
+    // the adopt/inherit pairings (filled as the swap pass runs; GUARD A in
+    // the pool pass reads it). Both passes walk `next` in order and the
+    // pool pass consults only SPINE claims plus its own pointer, so the set
+    // is complete for the rows the pool may mis-identify.
+    // ADOPT / INHERIT pass (2026-11-29 id-envelope rewrite): an unmatched
+    // next row with a non-empty rawText pairs with an UNMATCHED prev
+    // occurrence (monotonic — strictly past the pointer, which tracks every
+    // consumed prev occurrence, spine and swap alike) whose rawText equals.
+    // Two directions:
+    //  * prev PLACEHOLDER (h_ content-hash baseline, temp_ own-response
+    //    mint) + next NATIVE → ADOPT: U{msgid: new, swapFrom: old} — the
+    //    row keeps its rid (its m+rid tag), the identity upgrades. This is
+    //    the h_-baseline session re-identifying when the client first
+    //    stamps, and the own-response adopting its client id.
+    //  * prev NATIVE + next PLACEHOLDER → INHERIT: the client's positional
+    //    ids were missing this turn (the incident shape) but the message is
+    //    the ledger's — the LEDGER's identity wins and the row keeps its
+    //    msgid (bytes may still move by the rendered tag). Without this, the
+    //    pair fell through to D+I: the ledger's id retired, a new row minted
+    //    under the hash, tags re-issued — the permanent churn storm. The
+    //    pool pass ran first, so a row that already took a collected id
+    //    (identified by the client) never reaches here.
+    // Empty raw (tool-call cores) never pairs — the msgid-keyed spine
+    // covers those.
+    const swapPrev = new Map<number, number>(); // next idx -> prev idx
+    for (let j = 0; j < next.length; j++) {
+        const r = next[j];
+        const sp = spinePrev.get(j);
+        if (sp !== undefined) {
+            p = sp;
+            continue;
+        }
+        const raw = pairRawOf(r);
+        if (raw.length === 0) continue;
+        // Pairing key: the TAG-NORMALIZED raw (every rendered <acp>…mNNNNN
+        // …</acp> marker stripped). The tag's attributes (tokens/time) move
+        // between renders of the same message and a foreign tag can nest
+        // inside a fresh one — bytes (and even head-prefix) equality misses
+        // those; stripped-content equality hits them. Untagged content
+        // normalizes to itself, so an own-response raw row pairs with its
+        // rendered successor the same way.
+        let idx = -1;
+        for (let i = p + 1; i < prev.length; i++) {
+            if (matchedPrev.has(i)) continue;
+            if (r.msgid === undefined || isPlaceholderMsgid(r.msgid) === isPlaceholderMsgid(prev[i].msgid)) continue; // same class: not an identity event
+            if (pairRawOf(prev[i]).length === 0) continue;
+            if (raw === pairRawOf(prev[i])) { idx = i; break; }
+        }
+        if (idx !== -1) {
+            swapPrev.set(j, idx);
+            p = idx;
+        }
+    }
+    for (const i of swapPrev.values()) matchedPrev.add(i);
+    // BRANCH-ID ASSIGNMENT (2026-11-29, id-envelope rewrite P2/P3): when the
+    // pin's positional fresh-rank assignment gives up (the client's list did
+    // not line up with the ledger — the incident's root shape), the fresh
+    // rows land as h_ placeholders. The client's COLLECTED branch-id list
+    // (no proof — P2: collected + sent, never proven) carries the ids of its
+    // branch messages; the ids absent from BOTH the ledger (prev) and the
+    // already-pinned next rows are the fresh tail's, in order. Assign them,
+    // in order, to the unmatched PLACEHOLDER next rows. Exhaustion (fewer
+    // fresh ids than placeholder rows) is the anomaly the reconcile gate
+    // catches upstream (strict → 400); here we simply stop assigning — the
+    // leftovers keep h_ under the escape policy, exactly as pre-rewrite.
+    const pooled = new Set<number>();
+    if (branchIds !== undefined && branchIds.length > 0) {
+        // ELEMENT-BASE normalization: the ledger stores the ELEMENT msgid
+        // ("a1") while the client's branch list carries the WIRE ids
+        // ("a1#p1"). Both refer to the same message — without this, a
+        // part-suffix id of an EXISTING element slipped past the exclusion
+        // and was minted as a fresh tail id (the pool gave a1#p1 to the
+        // new row and left the real tail hash-derived).
+        const base = (id: string): string => {
+            const h = id.indexOf("#");
+            return h === -1 ? id : id.slice(0, h);
+        };
+        const ledgerIds = new Set<string>();
+        for (const r of prev) {
+            ledgerIds.add(r.msgid);
+            ledgerIds.add(base(r.msgid));
+        }
+        const pinnedIds = new Set<string>();
+        for (const r of next) if (!isPlaceholderMsgid(r.msgid)) {
+            pinnedIds.add(r.msgid);
+            pinnedIds.add(base(r.msgid));
+        }
+        const taken = new Set<string>();
+        let cursor = 0;
+        for (let j = 0; j < next.length; j++) {
+            const r = next[j];
+            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            if (spinePrev.has(j) || swapPrev.has(j)) continue;
+            if (!isPlaceholderMsgid(r.msgid)) continue;
+            while (
+                cursor < branchIds.length &&
+                (branchIds[cursor] === "?" ||
+                    taken.has(branchIds[cursor]) ||
+                    ledgerIds.has(base(branchIds[cursor])) ||
+                    pinnedIds.has(base(branchIds[cursor])))
+            ) {
+                cursor++;
+            }
+            if (cursor >= branchIds.length) break; // exhausted: leftovers keep h_
+            const id = branchIds[cursor]!;
+            cursor++;
+            taken.add(id);
+            r.msgid = id;
+            pooled.add(j);
+        }
+    }
+
     const ops: EgressOp[] = [];
     let runStart: EgressViewRow | null = null;
     let runEnd: EgressViewRow | null = null;
@@ -499,6 +682,31 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
             }
+        } else {
+            const si = swapPrev.get(j);
+            if (si !== undefined) {
+                // The row stays put (same rid, same slot) — at most the
+                // identity or the bytes move.
+                r.rid = prev[si].rid;
+                const old = prev[si];
+                if (isPlaceholderMsgid(old.msgid)) {
+                    // ADOPT (placeholder → native): the U is emitted even when
+                    // the bytes agree — the msgid column must move (and the
+                    // bytes may drift by the rendered tag when the rid
+                    // re-stamped the text).
+                    const u: UpdateOp = { type: "U", rid: old.rid!, msgid: r.msgid, swapFrom: old.msgid, bytes: r.bytes };
+                    if (r.role !== undefined) u.role = r.role;
+                    ops.push(u);
+                } else if (old.bytes !== r.bytes) {
+                    // INHERIT (native → placeholder, the incident shape): the
+                    // LEDGER's identity wins — the msgid stays; the bytes may
+                    // move by the rendered tag only. Bytes equal ⇒ zero ops,
+                    // which is what ends the incident's every-turn U storm.
+                    const u: UpdateOp = { type: "U", rid: old.rid!, msgid: old.msgid, bytes: r.bytes };
+                    if (r.role !== undefined) u.role = r.role;
+                    ops.push(u);
+                }
+            }
         }
     }
     let last: number | null = null;
@@ -508,6 +716,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         if (pi !== undefined) {
             last = prev[pi].rid!;
         } else {
+            const si = swapPrev.get(j);
+            if (si !== undefined) {
+                // Swapped (adopted) rows anchor inserts exactly like spine
+                // rows — they stay at their prev slot.
+                last = prev[si].rid!;
+                continue;
+            }
             // The system row takes the sentinel rid 0 (not an addressable
             // message — it consumes no number, 2026-11-29); everything else
             // gets the next free rid.
@@ -547,8 +762,13 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            // U never changes a message's id (kernel ids are one-shot), so
-            // the part_id column is written only on I rows.
+            // 2026-11-29 (id-envelope rewrite): the adopt swap — the msgid
+            // COLUMN carries the NEW id (the row's identity after the op,
+            // matching the state table); the payload's swapFrom keeps the
+            // old one for the replay cross-check. Without a swap the
+            // column equals the row's msgid (U never changes ids otherwise)
+            // and the part_id column is written only on I rows.
+            if (op.swapFrom !== undefined) payload["swapFrom"] = op.swapFrom;
             writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, JSON.stringify(payload), op.bytes, nowMs);
         }
     }
@@ -767,6 +987,16 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
         } else {
             const pos = posOf.get(op.rid);
             if (pos === undefined) throw new EgressStateCorruptError(sessionId, `state apply: update target rid ${op.rid} missing`);
+            if (op.swapFrom !== undefined) {
+                // 2026-11-29 (id-envelope rewrite): the adopt swap also
+                // re-identifies the STATE row in place (the flow's msgid
+                // column already carries the new id — state must follow,
+                // or the twin check and the refs overlay diverge). The
+                // part_id column is untouched: an adopt targets the head
+                // (element) row, and the placeholder mints never carry a
+                // part id.
+                db.prepare("UPDATE egress_state SET msgid = ? WHERE session_id = ? AND rid = ?").run(op.msgid, sessionId, op.rid);
+            }
             const sets = ["bytes = ?", "created_at = ?", "op_seq = ?"];
             const params: unknown[] = [op.bytes, nowMs, opSeq];
             if (op.role !== undefined) {
@@ -982,9 +1212,14 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         }
         const i = idxOf(row.rid);
         if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${row.rid} missing at op_seq=${row.op_seq}`);
-        if (view[i].msgid !== row.msgid) throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq}: rid ${row.rid} points at msgid ${view[i].msgid}, not ${row.msgid}`);
+        // 2026-11-29 (id-envelope rewrite): the adopt swap — the msgid
+        // COLUMN carries the NEW id; swapFrom in the payload names the id
+        // the row still has at this point (the replay cross-check).
+        const expected = typeof p.swapFrom === "string" ? p.swapFrom : row.msgid;
+        if (view[i].msgid !== expected) throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq}: rid ${row.rid} points at msgid ${view[i].msgid}, not ${expected}`);
         view[i] = {
             ...view[i],
+            msgid: row.msgid,
             bytes: row.bytes,
             // 2026-11-29: the row's producing op moves to this U (the
             // state table's op_seq column mirrors this when materialized).

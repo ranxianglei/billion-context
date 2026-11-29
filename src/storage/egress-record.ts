@@ -40,9 +40,23 @@
  * complete history with no separate migration (a log that lost rows
  * re-I's whatever the diff sees missing — the same mechanism self-heals a
  * corrupted/truncated log).
+ *
+ * SERVER-OWNED LOG (2026-11-29 owner ruling — id-envelope rewrite, h_
+ * incident): the egress view is a log THE SERVER OWNS, fed by two sources:
+ * (1) the ingest turn — the conversation it is about to send, whose row
+ * ids are RECONCILED against the ledger by bytes (reconcileEgressIdentity;
+ * the client only sends its stable branch-id list — it never derives or
+ * proves anything); (2) the turn end — the server's OWN response
+ * (ownResponse), recorded under a server-minted temp id and ADOPTED to the
+ * client's real id on the next ingest (a U carrying the new msgid — the
+ * rid, and therefore the tag, never moves). Stamped sessions (a session
+ * whose ledger carries a client-native id) NEVER fall back to content-hash
+ * ids: a stamped session that arrives without ids its ledger cannot match
+ * is rejected (400) under strict policy — the silent h_ fallback is the
+ * churn source (unstable key → D+I → re-rid → re-tag → byte drift).
  */
 
-import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, isPlaceholderMsgid, rawTextOf, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore } from "../msgid-pin.js";
@@ -107,6 +121,7 @@ export function buildEgressViewRows(
             type: "system",
             role: "system",
             bytes: systemText,
+            rawText: systemText,
         });
     }
     for (const m of conversation) {
@@ -135,6 +150,11 @@ export function buildEgressViewRows(
         // ref map up by the wire id; the cold-load overlay keys BOTH the
         // element and the part id, or a part-suffixed message re-mints its
         // number on every restart (every restart became a byte-changing U).
+        // rawText (id-envelope rewrite): the TAG-NORMALIZED pairing key —
+        // the raw content text reconciliation aligns rows by. The recorded
+        // bytes differ from turn to turn only in the rendered tag (m+rid /
+        // tokens / first-seen time); rawText-equality is the restart-proof
+        // pairing, bytes-equality the steady-state one.
         const elementId = elementOfCore(m.id).element;
         rows.push({
             msgid: elementId,
@@ -143,9 +163,117 @@ export function buildEgressViewRows(
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
             role: m.role,
             bytes: JSON.stringify(record),
+            rawText: text,
         });
     }
     return rows;
+}
+
+/** 2026-11-29 (id-envelope rewrite, P1/P3): reconcile this turn's ids
+ * against the ledger BEFORE the upstream call — the decision the lane
+ * acts on (reject 400 under strict policy, loud fallback under the
+ * escape hatch). Pure over its inputs:
+ *
+ * - `stamped` = the ledger already carries a client-NATIVE id somewhere in
+ *   the live view (the flow is append-only, so a session stamped once
+ *   stays stamped; the caller may OR in a persisted latch for folded-away
+ *   natives). A stamped session whose ids the ledger cannot match this
+ *   turn is a P1 violation: `stamped-session-without-ids`.
+ * - `identity-anomaly`: a NEXT row whose raw content is UNIQUE in both
+ *   views (exactly one occurrence each side — ambiguity is never an
+ *   anomaly) matches a prev row that carries a NATIVE msgid DIFFERENT
+ *   from the next row's. The client re-minted the id of a message the
+ *   server already owns — a guessed/stale id list. (Placeholder prev rows
+ *   are NOT anomalies: they adopt by design — the diff's swap pass.)
+ * - `newCount`: next rows that enter the log fresh (I ops) — the ids the
+ *   client's branch list must have covered.
+ */
+export interface ReconcileIdentityInput {
+    prev: readonly EgressViewRow[];
+    conversation: readonly EgressSourceMsg[];
+    systemText: string | undefined;
+    /** The client's branch-id list (P2: collected + sent, never proven). */
+    branchIds?: string[];
+    /** The client sent usable ids this turn (body biliMsgIds, the pf-tail-ids
+     *  header, or the branch-ids header). A stamped session that arrives
+     *  WITHOUT any of them is the stamped-session-without-ids violation —
+     *  exactly the incident (the client's resolver dropped the list and the
+     *  ledger silently re-stamped h_ every turn). */
+    clientSentIds: boolean;
+}
+
+export interface ReconcileIdentityResult {
+    stamped: boolean;
+    /** Set → the lane must reject (strict) or loudly fall back (escape). */
+    reject?: "stamped-session-without-ids" | "identity-anomaly";
+    newCount: number;
+}
+
+export function reconcileEgressIdentity(args: ReconcileIdentityInput): ReconcileIdentityResult {
+    const { prev, conversation, systemText, branchIds, clientSentIds } = args;
+    const next = buildEgressViewRows(conversation, systemText);
+    const ledgerNative = prev.some(
+        (r) => r.msgid !== EGRESS_SYSTEM_MSGID && !isPlaceholderMsgid(r.msgid),
+    );
+    // An EMPTY ledger is never stamped: turn 1 issues ids fresh — the pin may
+    // legitimately not have matched yet (nothing to match), and the h_ rows it
+    // leaves get adopt-swapped to native on the next byte match. Rejecting
+    // turn 1 of every new client would make the strict policy useless.
+    const stamped = prev.length > 0 && (ledgerNative || branchIds !== undefined);
+    let reject: ReconcileIdentityResult["reject"];
+    if (stamped && !clientSentIds && branchIds === undefined) {
+        // P1: a stamped session that arrives WITHOUT ANY ids. The silent h_
+        // fallback is the incident (unstable key → D+I → re-rid → re-tag →
+        // byte drift → the permanent U storm).
+        reject = "stamped-session-without-ids";
+    } else {
+        // identity-anomaly scan: 1:1 raw matches only (ambiguity is never
+        // an anomaly — the diff's monotonic pairing owns ambiguous raws).
+        // A next row arriving as a PLACEHOLDER while the ledger owns the
+        // same raw under a native id is NOT an anomaly — it is the client's
+        // positional ids missing for one turn (the incident shape); the
+        // diff's INHERIT rule keeps the ledger's identity. Only a next row
+        // that CLAIMS a different NATIVE id for the same raw is the fault.
+        const rawCount = (rows: readonly EgressViewRow[]): Map<string, number> => {
+            const c = new Map<string, number>();
+            for (const r of rows) {
+                if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+                const raw = rawTextOf(r);
+                if (raw.length === 0) continue;
+                c.set(raw, (c.get(raw) ?? 0) + 1);
+            }
+            return c;
+        };
+        const prevRaw = rawCount(prev);
+        const nextRaw = rawCount(next);
+        outer: for (const r of next) {
+            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            if (isPlaceholderMsgid(r.msgid)) continue; // placeholder arrival: INHERIT territory
+            const raw = rawTextOf(r);
+            if (raw.length === 0) continue;
+            if ((prevRaw.get(raw) ?? 0) !== 1 || (nextRaw.get(raw) ?? 0) !== 1) continue;
+            const match = prev.find((q) => q.msgid !== EGRESS_SYSTEM_MSGID && rawTextOf(q) === raw);
+            if (match !== undefined && match.msgid !== r.msgid && !isPlaceholderMsgid(match.msgid)) {
+                reject = "identity-anomaly";
+                break outer;
+            }
+        }
+    }
+    // newCount: next rows that enter fresh (no prev row with the same
+    // msgid at or before... occurrence-wise: count by surplus occurrences).
+    let newCount = 0;
+    {
+        const prevOcc = new Map<string, number>();
+        for (const r of prev) prevOcc.set(r.msgid, (prevOcc.get(r.msgid) ?? 0) + 1);
+        const nextOcc = new Map<string, number>();
+        for (const r of next) {
+            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            const n = (nextOcc.get(r.msgid) ?? 0) + 1;
+            nextOcc.set(r.msgid, n);
+            if (n > (prevOcc.get(r.msgid) ?? 0)) newCount++;
+        }
+    }
+    return { stamped, ...(reject !== undefined ? { reject } : {}), newCount };
 }
 
 /** The storage seam (UnifiedStore today; keeps the recorder testable). */
@@ -274,6 +402,26 @@ export function recordEgressTurn(args: {
     systemText: string | undefined;
     nowMs: number;
     refMap?: EgressRefMap;
+    /** 2026-11-29 (id-envelope rewrite, P2): the client's collected branch-id
+     * list (x-bili-branch-ids, no proof). Threads into diffEgressView's
+     * assignment pass: unmatched fresh rows that the pin left as h_ take
+     * the branch's fresh ids in order — the incident shape (one dropped
+     * wire element → every later fresh row h_) can no longer churn. */
+    branchIds?: readonly string[];
+    /** 2026-11-29 (id-envelope rewrite, P4): the server's OWN response for
+     * this turn — recorded UNDER A SERVER-MINTED TEMP ID (the caller mints
+     * one from the flow's op_seq, e.g. `temp_<opSeq>`), appended to the
+     * view as the turn's last row. The client never sees the temp id: on
+     * the NEXT ingest its conversation carries the response under the
+     * client's real (native) id, and the diff's adopt pass swaps the row's
+     * identity in place (U with swapFrom — the rid, and therefore the
+     * m+rid tag, never moves). Without this the ledger lags the live
+     * conversation by one turn and every post-restart renumber class is
+     * back on the table. `raw` is the model-visible response TEXT (no tag,
+     * no sidecar fields — it becomes the row's rawText pairing key); empty
+     * raw (a tool-calls-only response) records NOTHING (the client's own
+     * ids cover those cores on ingest; nothing to adopt). */
+    ownResponse?: { raw: string; tempId: string } | null;
     /** #7664 (PR-A): when present (the egress-on latch is set), the
      *  in-memory kernel block set is diffed into the block ledger AFTER the
      *  flow append — the unified-leg recorder's twin, which egress-on
@@ -290,11 +438,24 @@ export function recordEgressTurn(args: {
         prev = store.egressStateView(sessionId);
     }
     const next = buildEgressViewRows(conversation, systemText);
+    if (args.ownResponse && args.ownResponse.raw.length > 0) {
+        // P4 turn-end record: the server appends its own response as the
+        // view's last row under the temp mint (the diff sees it as a
+        // plain fresh I — nothing else references the temp id).
+        next.push({
+            msgid: args.ownResponse.tempId,
+            tokens: Math.max(1, Math.ceil(args.ownResponse.raw.length / 4)),
+            type: "text",
+            role: "assistant",
+            bytes: JSON.stringify({ id: args.ownResponse.tempId, role: "assistant", text: args.ownResponse.raw }),
+            rawText: args.ownResponse.raw,
+        });
+    }
     // ridHighWater: row ids (2026-11-28: = message numbers) continue from
     // the flow's MAX(rid) — ids never reuse, a retired row's rid stays
     // spent forever, and an I takes a FRESH number above every number ever
     // issued — the old cited-number collision class is impossible.
-    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0);
+    const ops = diffEgressView(prev, next, args.branchIds, store.egressStateMaxRid?.(sessionId) ?? 0);
     let stamped: EgressViewRow[];
     if (ops.length === 0) {
         stamped = prev;

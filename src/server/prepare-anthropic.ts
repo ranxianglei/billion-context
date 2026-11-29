@@ -55,6 +55,7 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { enforceIdEnvelope, IdReconcileRejectError } from "./id-reconcile.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
 export async function prepareAnthropic(
@@ -618,8 +619,25 @@ export async function prepareAnthropic(
                 // the transformed lane shape. A rejected turn leaves only
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
+                // 2026-11-29 (id-envelope rewrite, P1): the stamped-session
+                // identity gate (src/server/id-reconcile.ts) — a stamped ledger
+                // arriving without any client ids is the churn incident; strict
+                // rejects 400 (pre-record; a rejected turn leaves only in-memory
+                // kernel state and nothing is recorded), the escape warns.
+                // 2026-11-29 (id-envelope rewrite, P2): the gate returns the
+                // parsed x-bili-branch-ids list — recordAuthorityTurn threads
+                // it into the diff so fresh rows the pin left as h_ take the
+                // branch's fresh ids instead of churning.
+                const branchIds = enforceIdEnvelope({
+                    req,
+                    prev: st.egressStateView(sessionId),
+                    conversation: laneCoreForRecord,
+                    clientSentIds: Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0,
+                    sessionId,
+                    log,
+                });
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log, egressBlockLedgerFor(session));
+                const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log, egressBlockLedgerFor(session), branchIds);
                 if (served !== null) {
                     rebuiltMessages = coreToAnthropic(served, anthropicCacheMarks ?? clientCacheControls);
                 }
@@ -733,6 +751,7 @@ export async function prepareAnthropic(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof IdReconcileRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];

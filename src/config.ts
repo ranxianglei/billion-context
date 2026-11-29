@@ -2343,6 +2343,17 @@ type FileConfig = {
          *  wins; a non-sqlite selection logs one notice and stays on
          *  sqlite until the backend ships. */
         backend?: string;
+        /** 2026-11-29 (id-envelope rewrite, P1): the stamped-session id
+         *  policy. "strict" (default) — a session whose egress ledger
+         *  carries a client-native id (or which has ever sent a branch-id
+         *  list) arrives WITHOUT ids the ledger can reconcile: the turn is
+         *  REJECTED (400, type id_envelope_fault) — the silent content-hash
+         *  (h_) fallback is the churn incident (unstable key → D+I → re-rid
+         *  → re-tag → byte drift → the permanent U storm). "fallback-hash"
+         *  (the operator escape hatch) — proceed with derived ids plus a
+         *  loud warn; the identity is at risk of churning. Env
+         *  BILI_ID_ENVELOPE_STRICT wins ("0"/"false" = fallback-hash). */
+        msgidPolicy?: string;
         /** MySQL DSN for storage.backend="mysql" (#3388 step 2, #3931):
          *  mysql://user:pass@host:3306/db — consumed by the StorageBackend
          *  contract paths (export/replica/checkpoint). env BILI_MYSQL_DSN

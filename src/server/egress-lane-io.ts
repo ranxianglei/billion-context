@@ -327,6 +327,7 @@ export function recordAuthorityTurn(
     systemText: string,
     log: LaneLog,
     blockLedger?: EgressBlockLedgerInput,
+    branchIds?: readonly string[],
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -339,6 +340,7 @@ export function recordAuthorityTurn(
             systemText,
             nowMs: Date.now(),
             blockLedger,
+            branchIds,
         });
     } catch (err) {
         if (err instanceof EgressConcurrentWriteError) {
@@ -445,7 +447,10 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
+    // No branch list on the delta lane: its body msgIds are pinned 1:1 onto
+    // exactly these messages upstream (lanePinnableContent guard) — there is
+    // no positional fresh-rank gap for the assignment pass to repair.
+    const ops = diffEgressView(view, next, undefined, st.egressStateMaxRid?.(sessionId) ?? 0);
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {

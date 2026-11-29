@@ -1000,6 +1000,18 @@ export function egressPlaneGateOn(): boolean {
     return false;
 }
 
+/** 2026-11-29 (id-envelope rewrite, P1): strict stamped-session id
+ * policy — default ON (a stamped session that arrives without reconcilable
+ * ids is rejected 400). The escape hatch (proceed with content-hash ids +
+ * loud warn) is EXPLICIT: env BILI_ID_ENVELOPE_STRICT=0/false or
+ * storage.msgidPolicy="fallback-hash". */
+export function idEnvelopeStrict(): boolean {
+    const envRaw = process.env.BILI_ID_ENVELOPE_STRICT;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().storage?.msgidPolicy;
+    return raw !== "fallback-hash";
+}
+
 export function fileStorageJsonWriter(): string | undefined {
     const v = loadConfigFile().storage?.jsonWriter;
     return typeof v === "string" ? v : undefined;
