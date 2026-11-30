@@ -22,6 +22,19 @@ const PORT = Number(process.env.RECORDER_PORT || 18099);
 const TARGET = process.env.RECORDER_TARGET || "http://127.0.0.1:8199";
 const OUT = process.env.RECORDER_OUT || "/dev/stdout";
 const target = new URL(TARGET);
+// Optional model-based routing for model-switch cells (S2): "m1=url1;m2=url2"
+// — requests whose body `model` field matches a key go to that target,
+// everything else falls through to the default. Unmatched = default, never
+// a hard error (a mistyped switch must look like a switch, not a crash).
+const routes = new Map();
+for (const part of String(process.env.RECORDER_ROUTE || "").split(";")) {
+  const i = part.indexOf("=");
+  if (i > 0) {
+    const m = part.slice(0, i).trim();
+    const u = part.slice(i + 1).trim();
+    if (m && /^https?:\/\//.test(u)) routes.set(m, new URL(u));
+  }
+}
 
 let seq = 0;
 // auth headers must never reach the JSONL artifact — bili forwards the model
@@ -49,6 +62,8 @@ const server = http.createServer((req, res) => {
     const body = Buffer.concat(chunks);
     let parsed = null;
     try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = null; }
+    const model = typeof parsed?.model === "string" ? parsed.model : undefined;
+    const upTarget = (model && routes.get(model)) || target;
     const rec = {
       seq: my,
       tag: "req",
@@ -57,6 +72,7 @@ const server = http.createServer((req, res) => {
       path: req.url,
       headers: maskHeaders(req.headers),
       body: parsed !== null ? parsed : body.toString("utf8").slice(0, 4000),
+      routedTo: `${upTarget.hostname}:${upTarget.port || 80}`,
     };
     recordLine(rec);
 
@@ -65,11 +81,11 @@ const server = http.createServer((req, res) => {
     delete upstreamHeaders["content-length"];
     const upReq = http.request(
       {
-        hostname: target.hostname,
-        port: target.port || 80,
+        hostname: upTarget.hostname,
+        port: upTarget.port || 80,
         method: req.method,
-        path: (target.pathname === "/" ? "" : target.pathname.replace(/\/$/, "")) + req.url,
-        headers: { ...upstreamHeaders, host: target.host },
+        path: (upTarget.pathname === "/" ? "" : upTarget.pathname.replace(/\/$/, "")) + req.url,
+        headers: { ...upstreamHeaders, host: upTarget.host },
       },
       (upRes) => {
         res.writeHead(upRes.statusCode, upRes.headers);
