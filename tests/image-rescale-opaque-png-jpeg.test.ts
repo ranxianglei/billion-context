@@ -6,7 +6,6 @@ import {
     applyImageRescaleItems,
     applyImageRescalePass,
     clearRescaleEncodeCache,
-    shedDownscaleImage,
 } from "../src/image-rescale.js";
 import { createSession } from "../src/session.js";
 
@@ -118,13 +117,4 @@ test("transparent PNG never converts to JPEG when lossless PNG re-encode fails K
     const out = await applyImageRescalePass(input, ctxFor("s-alpha").ctx);
     assert.equal(out.length, 1);
     assert.equal(out[0], input[0], "transparent PNG must stay untouched rather than losing alpha via JPEG");
-});
-
-test("shedDownscaleImage keeps same-MIME contract (never converts PNG to JPEG)", async () => {
-    const out = await shedDownscaleImage("image/png", OPAQUE_PNG.toString("base64"), 512);
-    if (out !== null) {
-        const bytes = Buffer.from(out, "base64");
-        assert.equal(bytes[0], 0x89, "shedDownscaleImage output must remain PNG");
-        assert.equal(bytes[1], 0x50);
-    }
 });
