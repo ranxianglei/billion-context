@@ -1,0 +1,49 @@
+{
+  "dsh-IC-IC-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "pass",
+        "D3": "pass",
+        "D4": "collect",
+        "D5": "pass",
+        "D6": "pass",
+        "D7": "pass",
+        "D1": "pass"
+      },
+      "A": {
+        "A1": "pass",
+        "A2": "pass",
+        "A3": "pass",
+        "A7": "collect",
+        "A9": "collect",
+        "A4": "skip",
+        "A5": "skip",
+        "A6": "skip",
+        "A8": "skip"
+      },
+      "B": {
+        "B8": "pass",
+        "B1": "pass",
+        "B2": "pass",
+        "B3": "pass",
+        "B4": "skip",
+        "B5": "skip",
+        "B6": "skip",
+        "B7": "skip"
+      },
+      "G": {
+        "G1": "collect",
+        "G2": "collect"
+      },
+      "H": {
+        "H3": "pass",
+        "H4": "collect",
+        "H1": "pass",
+        "H2": "collect",
+        "H5": "skip"
+      }
+    },
+    "lastRun": "2026-11-30T17:20:37.725Z",
+    "lastOverall": "pass"
+  }
+}

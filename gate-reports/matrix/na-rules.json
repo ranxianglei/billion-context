@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "NA1",
+      "where": { "S": "S1", "C": "CA" },
+      "reason": "fork（POST /__bili/replicas + 四张 egress 表）是 egressPlane 功能，egressPlane 关时端点不开，格无意义"
+    },
+    {
+      "id": "NA2",
+      "where": { "S": "S6", "C": "CA" },
+      "reason": "会话中切出站 wire 依赖 egressPlane（现 W 车道即以 egressPlane 开跑）"
+    }
+  ],
+  "note": "其余全部有效。S3（回退）功能尚缺但按总原则全格保留——回归倒逼功能，功能缺失记红不记 N/A。"
+}

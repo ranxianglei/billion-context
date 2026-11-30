@@ -1,0 +1,24 @@
+# gate-reports/
+
+bili gate 完整回归的报告与矩阵数据（设计见 discussion 8043，v2 评论）。
+
+- `matrix/axes.json` — 轴取值：宿主×入站 wire 门表、4 出站 wire、7 场景、2 配置
+- `matrix/na-rules.json` — 格级 N/A 裁剪规则（每条带理由）
+- `matrix/layers.json` — 断言层定义（D/A/B/G/H 每格携带哪些断言、取数来源、enforced/collect）
+- `baseline.json` — 阈值初值 + 来源说明（provenance）+ 格×断言覆盖位图（`cells` 由 report.mjs 写）
+- `cov.json` — 覆盖位图运行态（report.mjs 每格运行后更新；coverage.md 的数据源）
+- `coverage.md` — 自动生成，勿手改
+- `runs/` — 运行报告留档（baseline 报告提交入库；例行运行 .gitignore 掉，见下）
+
+## 工具（scripts/gate/ledger/）
+
+```
+node matrix.mjs expand|count|layers <cellId>|coverage    # 矩阵展开/计数/覆盖渲染
+node ledger.mjs  --recorder .. --bililog .. --scenario .. --out run.jsonl --cell <id>
+node assert.mjs  --ledger run.jsonl --cell <id> --baseline baseline.json [--storage dir] --out verdicts.json
+node report.mjs  --verdicts verdicts.json --run-dir <dir> [--commit-report]
+node cell-runner.mjs --cell dsh-IC-IC-S0-CA ...          # 样板间：单格真模型运行
+node selftest.mjs                                         # 离线自检（合成数据，不碰模型）
+```
+
+一个格的完整生命周期：`cell-runner` 驱动宿主跑场景 → recorder/bili.log/scenario 三路证据 → `ledger.mjs` 合成 run.jsonl → `assert.mjs` 按 baseline 逐层判 → `report.mjs` 出 summary.md + 点亮 cov.json 位图 + 重渲染 coverage.md。

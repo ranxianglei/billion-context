@@ -1,0 +1,372 @@
+#!/usr/bin/env node
+// assert.mjs — evaluate the D/A/B/G/H assertion layers of one cell run.
+//
+// Input: the canonical ledger (run.jsonl from ledger.mjs), the cell ID,
+// baseline.json, and optional side inputs (storage dir for H, scenario
+// finals for D6). Output: verdicts.json — per-assertion status:
+//   pass | fail | collect | skip | blocked | n/a
+// "collect" = value recorded, not yet red-able (baseline pending) — the
+// pending-threshold assertions (A7/A9/G1/G2/H4) run as collect first and
+// flip to enforced once baseline.json carries a calibrated value.
+//
+// Usage:
+//   node assert.mjs --ledger run.jsonl --cell <cellId> --baseline \
+//       gate-reports/baseline.json [--storage <dir>] [--scenario scenario.jsonl]
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > -1 ? process.argv[i + 1] : d; };
+
+function readJsonl(file) {
+  if (!file || !fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
+    .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter(Boolean);
+}
+
+// ---------------------------------------------------------------- helpers ---
+
+const calls = (ledger) => ledger.filter((r) => r.kind === "call");
+const folds = (ledger) => ledger.filter((r) => r.kind === "fold");
+const p50 = (xs) => {
+  if (!xs.length) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+};
+
+/** The turn a timestamp belongs to (its turn-start ts, or "pre"). */
+function turnStartOf(t, ledger) {
+  let best = null;
+  for (const r of ledger) if (r.kind === "turn-start" && r.t && t && r.t <= t) best = r.t;
+  return best ?? "pre";
+}
+
+/** Steady-state calls: everything except (a) the cold start (B8's domain) and
+ *  (b) the fold turns themselves — a fold turn's cache dynamics (cold
+ *  post-fold round, partial growth hits) belong to the A layer's fold
+ *  mechanics, not steady state. Real runs show the cache recovers on the
+ *  FIRST call after a fold (98–99% measured), so a time-window warm-up would
+ *  swallow a whole short run. */
+function steadyCalls(ledger, b, cs) {
+  cs = cs ?? calls(ledger).filter((c) => c.usage);
+  if (!cs.length) return [];
+  const foldTurns = new Set(folds(ledger).filter((f) => f.t).map((f) => turnStartOf(f.t, ledger)));
+  return cs.filter((c) => c !== cs[0] && !(c.t && foldTurns.has(turnStartOf(c.t, ledger))));
+}
+
+// ---------------------------------------------------------------- layers ---
+
+function evalB(ledger, b, cell) {
+  const out = {};
+  let cs = calls(ledger).filter((c) => c.usage);
+  let hitSource = "upstream-usage";
+  if (!cs.length) {
+    // Fallback: bili.log "cache hit N%" reports — same signal, coarser
+    // (percentage only, no token weights). Keeps the B layer judgeable when
+    // the upstream does not surface usage in the recorded tail. Carry the
+    // prompt size from the nearest preceding wire call so B2's growth
+    // exemption can still fire.
+    const allCalls = calls(ledger);
+    const rep = ledger.filter((r) => r.kind === "cacheReport").map((r, i) => {
+      let pc = null;
+      for (const c of allCalls) if (c.t && r.t && c.t <= r.t) pc = c.promptChars ?? null;
+      return {
+        i: i, t: r.t, ms: null, promptChars: pc,
+        usage: { promptTokens: null, cachedTokens: null, hitPct: r.hitPct },
+      };
+    });
+    if (!rep.length) {
+      for (const id of ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"])
+        out[id] = { status: "blocked", detail: "no usage reports in ledger (recorder tail nor bili.log cache hit lines)" };
+      return out;
+    }
+    cs = rep;
+    hitSource = "bililog-cacheReport";
+  }
+  const first = cs[0];
+  out.B8 = {
+    status: (first.usage.hitPct ?? 0) <= (b.thresholds.B8.maxColdCachedPct ?? 5)
+      ? "pass" : "fail",
+    value: { hitSource, hitPct: first.usage.hitPct },
+    detail: "new-session first call should be cold",
+  };
+  const steady = steadyCalls(ledger, b, cs);
+  if (steady.length >= 2) {
+    const hits = steady.map((c) => c.usage.hitPct ?? 0);
+    const hit = hits.reduce((a, x) => a + x, 0) / hits.length;
+    out.B1 = { status: hit >= b.thresholds.B1.minHitPct ? "pass" : "fail", value: { hitSource, hitPct: round(hit), steadyCalls: steady.length } };
+    // B2: a low hit is only a genuine cache break when the prompt did NOT
+    // grow — a call that ingests new content (corpus reads, tool results)
+    // legitimately extends the prefix and dilutes the hit ratio.
+    const growthExempt = b.thresholds.B2?.growthExemptPct ?? 25;
+    const low = steady.filter((c, i) => {
+      if ((c.usage.hitPct ?? 0) >= b.thresholds.B2.minHitPct) return false;
+      const prev = steady[i - 1] ?? cs[0]; // first steady call compares against the cold start
+      const cur = c.promptChars ?? c.usage?.promptTokens;
+      const pv = prev?.promptChars ?? prev?.usage?.promptTokens;
+      if (cur != null && pv != null && pv > 0 && cur > pv * (1 + growthExempt / 100)) return false; // growth
+      return true;
+    });
+    out.B2 = { status: low.length ? "fail" : "pass", value: { hitSource, lowCalls: low.length, of: steady.length, minHitPct: Math.round(Math.min(...hits)), growthExemptPct: growthExempt } };
+  } else {
+    out.B1 = { status: "collect", value: { hitSource, steadyCalls: steady.length }, detail: "too few steady-state calls to judge" };
+    out.B2 = { status: "collect", value: { hitSource, steadyCalls: steady.length } };
+  }
+  // B3: after each fold, N consecutive low-hit calls = "one fold, many misses".
+  const N = b.thresholds.B3.N, lo = b.thresholds.B3.minHitPct;
+  let b3bad = null;
+  for (const f of folds(ledger)) {
+    const after = cs.filter((c) => c.t && f.t && c.t > f.t).slice(0, N);
+    if (after.length < N) continue;
+    if (after.every((c) => (c.usage.hitPct ?? 0) < lo)) { b3bad = { afterFoldAt: f.t, run: N }; break; }
+  }
+  out.B3 = b3bad ? { status: "fail", value: b3bad } : { status: "pass", value: { foldsChecked: folds(ledger).length } };
+  // Scenario-bound B-layers only judge when their scenario events exist.
+  const has = (k) => ledger.some((r) => r.kind === k);
+  out.B4 = has("restart") ? scenarioCache(ledger, b, "restart") : { status: "skip", detail: "S4 not in this cell" };
+  out.B5 = has("model-switch") ? scenarioCache(ledger, b, "model-switch") : { status: "skip", detail: "S2 not in this cell" };
+  out.B6 = has("wire-switch") ? scenarioCache(ledger, b, "wire-switch") : { status: "skip", detail: "S6 not in this cell" };
+  out.B7 = has("rewind") ? { status: cell.s === "S3" ? "fail" : "skip", detail: "rewind feature missing — red by design (regression-first)" } : { status: "skip", detail: "S3 not in this cell" };
+  return out;
+}
+
+const EVT2ASSERT = { restart: "B4", "model-switch": "B5", "wire-switch": "B6" };
+function scenarioCache(ledger, b, evt) {
+  const evs = ledger.filter((r) => r.kind === evt);
+  const last = evs[evs.length - 1];
+  const after = calls(ledger).filter((c) => c.usage && last.t && c.t > last.t);
+  const steady = after.slice(Math.min(2, after.length)); // drop warm-up rounds
+  if (steady.length < 2) return { status: "collect", value: { after: after.length }, detail: "not enough post-event calls" };
+  const hit = (steady.reduce((n, c) => n + c.usage.cachedTokens, 0) / Math.max(1, steady.reduce((n, c) => n + c.usage.promptTokens, 0))) * 100;
+  const th = b.thresholds[EVT2ASSERT[evt]];
+  return { status: hit >= (th?.minHitPct ?? 50) ? "pass" : "fail", value: { hitPct: round(hit), calls: steady.length } };
+}
+
+function evalA(ledger, b, cell) {
+  const out = {};
+  const fs_ = folds(ledger);
+  const turns = ledger.filter((r) => r.kind === "turn-start");
+  const A = (id, pass, value, collectOnly) => {
+    out[id] = collectOnly
+      ? { status: "collect", value }
+      : { status: pass ? "pass" : "fail", value };
+  };
+  // A1: no fold while everything is fresh — judge from scenario's "expect-no-fold"
+  // turns: no fold event may land inside that turn's window.
+  const noFoldTurns = ledger.filter((r) => r.kind === "turn-start" && r.expectNoFold);
+  if (noFoldTurns.length) {
+    const foldedDuring = noFoldTurns.some((t) => foldInTurn(t, ledger, fs_));
+    A("A1", !foldedDuring, { noFoldTurns: noFoldTurns.length, foldedDuring });
+  } else out.A1 = { status: "skip", detail: "no expect-no-fold turn in this run" };
+  const expectFoldTurns = ledger.filter((r) => r.kind === "turn-start" && r.expectFold);
+  A("A2", fs_.length >= 1 && (expectFoldTurns.length === 0 || expectFoldTurns.every((t) => foldInTurn(t, ledger, fs_))),
+    { folds: fs_.length, expectFoldTurns: expectFoldTurns.length }, false);
+  A("A3", expectFoldTurns.length >= 2 ? expectFoldTurns.every((t) => foldInTurn(t, ledger, fs_)) : fs_.length >= 2,
+    { folds: fs_.length, multiFoldExpected: expectFoldTurns.length >= 2 }, false);
+  if (fs_.length) {
+    const shrinks = fs_.map((f) => f.shrinkPct).filter((x) => x != null);
+    const { shrinkPctMin, shrinkPctMax } = b.thresholds.A7;
+    const bad = shrinks.filter((x) => x < shrinkPctMin || x > shrinkPctMax);
+    A("A7", true, { shrinks, bad }, true); // collect until calibrated
+    // A9: fragmentation — folds packed inside one turn.
+    const perTurn = {};
+    for (const f of fs_) {
+      const t0 = lastTurnStartBefore(f.t, ledger);
+      perTurn[t0] = (perTurn[t0] ?? 0) + 1;
+    }
+    const maxPerTurn = Math.max(...Object.values(perTurn));
+    A("A9", true, { maxFoldsPerTurn: maxPerTurn, limit: b.thresholds.A9.maxFoldsPerTurn }, true);
+  } else {
+    out.A7 = { status: "skip", detail: "no folds" };
+    out.A9 = { status: "skip", detail: "no folds" };
+  }
+  for (const id of ["A4", "A5", "A6", "A8"])
+    out[id] = cell.s === "S5"
+      ? { status: "skip", detail: "S5 scenario driver not built yet" }
+      : { status: "skip", detail: "S5-only" };
+  return out;
+}
+function foldInTurn(t, ledger, fs_) {
+  const next = ledger.find((r) => r.kind === "turn-start" && r.t && t.t && r.t > t.t) || { t: "9999" };
+  return fs_.some((f) => f.t && f.t >= t.t && f.t <= next.t);
+}
+function lastTurnStartBefore(t, ledger) {
+  let best = null;
+  for (const r of ledger) if (r.kind === "turn-start" && r.t && t && r.t <= t) best = r.t;
+  return best ?? "pre";
+}
+
+function evalG(ledger, b, cell) {
+  const out = {};
+  const ms = calls(ledger).map((c) => c.ms).filter((x) => x != null);
+  out.G1 = { status: "collect", value: ms.length ? { p50: p50(ms), p95: [...ms].sort((a, x) => a - x)[Math.floor(ms.length * 0.95)], max: Math.max(...ms), n: ms.length } : null };
+  const buckets = b.thresholds.G2.buckets;
+  const per = Object.fromEntries(buckets.map((bk) => [bk, []]));
+  for (const c of calls(ledger)) {
+    if (c.ms == null) continue;
+    const pt = c.usage?.promptTokens ?? Math.round((c.promptChars ?? 0) / 4);
+    const bk = pt <= 8192 ? "<=8k" : pt <= 16384 ? "8-16k" : pt <= 32768 ? "16-32k" : pt <= 65536 ? "32-64k" : ">64k";
+    per[bk].push(c.ms);
+  }
+  out.G2 = { status: "collect", value: Object.fromEntries(Object.entries(per).filter(([, v]) => v.length).map(([k, v]) => [k, { p50: p50(v), n: v.length }])) };
+  return out;
+}
+
+function evalH(ledger, b, cell, storageDir) {
+  const out = {};
+  // storageDir is a comma-separated list of bili's storage roots (sessions,
+  // xdg state/data/cache) — the driver must NOT point this at the whole
+  // scratch: that would scan the pnpm package store and dsh's own home.
+  const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+    .filter((d) => fs.existsSync(d));
+  if (!roots.length) {
+    for (const id of ["H1", "H2", "H3", "H4", "H5"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    return out;
+  }
+  // H3: oversize field scan — every JSON line in storage files, and every
+  // top-level value size; the explosion mode we guard against is one field
+  // (a tool result / fold block) ballooning.
+  let maxField = 0, maxWhere = null, totalBytes = 0, files = 0, dbBytes = 0;
+  // node_modules / pnpm store / npm-cache are the install, not bili's storage.
+  const SKIP = new Set(["node_modules", "npm-cache", ".git", "pnpm"]);
+  // Binary DB + rotating log files are not "fields": their size is volume
+  // (reported under H4), not a single ballooning value. Field explosion in
+  // them can only be judged by the storage reader (H category build).
+  // sqlite family: index.db / index.db-wal / index.db-shm / index.db.chk …
+  const BULK = /\.(db|sqlite|sqlite3|log|wal|shm|chk)(-[a-z0-9]+)?(\.[a-z0-9]+)?$/i;
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { if (SKIP.has(e.name)) continue; walk(p); continue; }
+      files++;
+      const size = fs.statSync(p).size;
+      totalBytes += size;
+      if (BULK.test(e.name)) { dbBytes += size; continue; }
+      const buf = size <= 50 * 1024 * 1024 ? fs.readFileSync(p) : Buffer.alloc(0);
+      if (buf.length > maxField) { maxField = buf.length; maxWhere = p; }
+      if (/\.(json|jsonl|ndjson)$/i.test(e.name)) {
+        for (const line of buf.toString("utf8").split("\n")) {
+          if (line.length > maxField) { maxField = line.length; maxWhere = `${p}:line`; }
+          try {
+            const o = JSON.parse(line);
+            for (const v of Object.values(o ?? {})) {
+              const s = JSON.stringify(v)?.length ?? 0;
+              if (s > maxField) { maxField = s; maxWhere = `${p}:field`; }
+            }
+          } catch {}
+        }
+      }
+    }
+  };
+  for (const d of roots) walk(d);
+  const { maxFieldBytesWarn, maxFieldBytesFail } = b.thresholds.H3;
+  out.H3 = {
+    status: maxField > maxFieldBytesFail ? "fail" : maxField > maxFieldBytesWarn ? "warn" : "pass",
+    value: { maxFieldBytes: maxField, maxWhere: maxWhere ?? "", dbBytes, roots: roots.length },
+  };
+  out.H4 = { status: "collect", value: { totalBytes, files, dbBytes } };
+  // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
+  // storage seam is the sessions dir; judge "fold blocks exist in storage"
+  // via block markers when the run folded. H5 (restart consistency) is S4-only.
+  const folded = folds(ledger).length > 0;
+  const blob = scanForBlocks(storageDir);
+  out.H1 = folded
+    ? { status: blob ? "pass" : "fail", value: { blocksInStorage: blob } }
+    : { status: "skip", detail: "no folds this run" };
+  out.H2 = blob ? { status: "collect", value: { note: "decompress byte-stability needs the storage reader API — wired in the H category build" } } : { status: "skip" };
+  out.H5 = ledger.some((r) => r.kind === "restart")
+    ? { status: "skip", detail: "S4 driver not built yet" }
+    : { status: "skip", detail: "S4-only" };
+  return out;
+}
+function scanForBlocks(storageDir) {
+  // Count storage files containing fold-block markers. Marker shape is
+  // storage-format dependent; the H category build replaces this with the
+  // real storage reader (decompress byte-stability = H2).
+  const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+    .filter((d) => fs.existsSync(d));
+  let n = 0;
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      if (fs.statSync(p).size > 20 * 1024 * 1024) continue;
+      const s = fs.readFileSync(p, "utf8");
+      if (/acp-compress|blockId|"b\d{1,4}"/.test(s)) n++;
+    }
+  };
+  for (const d of roots) { try { walk(d); } catch {} }
+  return n;
+}
+
+function evalD(ledger, cell, scenario) {
+  const out = {};
+  const cs = calls(ledger);
+  out.D2 = { status: cs.length > 0 ? "pass" : "fail", value: { egressCalls: cs.length } };
+  out.D3 = cs.length ? { status: cs.some((c) => c.hasTools) ? "pass" : "fail", value: { toolCallsOnWire: cs.filter((c) => c.hasTools).length } }
+    : { status: "fail", value: {} };
+  out.D4 = { status: "collect", value: { note: "pluginAgent claim parsed from bili.log in the D category build" } };
+  const nudge = ledger.some((r) => r.kind === "nudge");
+  const preflight = ledger.some((r) => r.kind === "preflight");
+  out.D5 = { status: nudge ? "pass" : preflight ? "warn" : "skip", value: { nudge, preflight }, detail: "hard nudge expected when a fold was forced" };
+  // D6: marker recall — the runner records expected codewords + finals.
+  const finals = (scenario ?? []).filter((s) => s.kind === "final");
+  if (finals.length) {
+    const bad = finals.filter((f) => f.expected?.length && !f.expected.every((w) => String(f.text ?? "").includes(w)));
+    out.D6 = { status: bad.length ? "fail" : "pass", value: { finals: finals.length, missed: bad.map((f) => ({ label: f.label, expected: f.expected })) } };
+  } else out.D6 = { status: "skip", detail: "no recall finals recorded" };
+  out.D7 = { status: ledger.some((r) => r.kind === "unknownTool") ? "fail" : "pass", value: {} };
+  const inst = (scenario ?? []).find((s) => s.kind === "install-check");
+  out.D1 = inst
+    ? { status: inst.realCopy ? "pass" : "fail", value: { realCopy: inst.realCopy, version: inst.version } }
+    : { status: "collect", value: { note: "no install-check event (driver did not run a hermetic install)" } };
+  return out;
+}
+
+const round = (x) => Math.round(x * 10) / 10;
+
+// -------------------------------------------------------------------- main ---
+
+export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
+  const b = baseline;
+  const layers = {
+    D: evalD(ledger, cell, scenario),
+    A: evalA(ledger, b, cell),
+    B: evalB(ledger, b, cell),
+    G: evalG(ledger, b, cell),
+    H: evalH(ledger, b, cell, storageDir),
+  };
+  const all = Object.values(layers).flatMap((layer) => Object.values(layer).map((v) => v.status));
+  const overall = all.includes("fail") ? "fail" : all.includes("warn") ? "warn" : "pass";
+  return {
+    cell: cell.id,
+    ts: new Date().toISOString(),
+    overall,
+    layers,
+    summary: {
+      calls: calls(ledger).length,
+      folds: folds(ledger).length,
+      steadyHitPct: layers.B.B1?.value?.hitPct ?? null,
+      p50Ms: layers.G.G1?.value?.p50 ?? null,
+      maxFieldBytes: layers.H.H3?.value?.maxFieldBytes ?? null,
+    },
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const m = /^([a-z0-9]+-[A-Z0-9]+-[A-Z0-9]+)-(S\d)-(C[A-Z])$/.exec(arg("cell", ""));
+  const cell = m ? { id: arg("cell"), s: m[3], c: m[4] } : { id: arg("cell"), s: "S0", c: "CA" };
+  const verdicts = evaluate({
+    ledger: readJsonl(arg("ledger", "")),
+    cell,
+    baseline: JSON.parse(fs.readFileSync(arg("baseline", ""), "utf8")),
+    storageDir: arg("storage", null),
+    scenario: readJsonl(arg("scenario", "")),
+  });
+  const out = arg("out", "verdicts.json");
+  fs.writeFileSync(out, JSON.stringify(verdicts, null, 2) + "\n");
+  console.log(`verdicts: ${verdicts.overall} -> ${out}`);
+  process.exitCode = verdicts.overall === "fail" ? 1 : 0;
+}

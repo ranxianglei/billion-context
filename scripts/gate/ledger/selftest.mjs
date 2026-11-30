@@ -1,0 +1,169 @@
+#!/usr/bin/env node
+// selftest.mjs — OFFLINE self-check of the P0 metric chain (no model, no
+// network): synthetic recorder/bili.log/scenario evidence is pushed through
+// ledger.mjs → assert.mjs and the verdicts are checked against the expected
+// D/A/B/G/H statuses. Also locks the matrix counts (a data drift in
+// gate-reports/matrix/*.json must fail CI, not silently reshape the gate).
+//
+// Usage: node scripts/gate/ledger/selftest.mjs
+// Exit 0 = all green.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildLedger } from "./ledger.mjs";
+import { evaluate } from "./assert.mjs";
+import { renderSummary } from "./report.mjs";
+import { loadMatrix, expandCells, layersForCell, counts, renderCoverage } from "./matrix.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, "..", "..", "..");
+const baseline = JSON.parse(fs.readFileSync(path.join(REPO, "gate-reports", "baseline.json"), "utf8"));
+
+let failures = 0;
+const ok = (cond, name, extra) => {
+  if (cond) console.log(`  ✅ ${name}`);
+  else { failures++; console.error(`  ❌ ${name}${extra ? ` — ${extra}` : ""}`); }
+};
+
+// ------------------------------------------------------------- matrix data --
+console.log("matrix data:");
+const m = loadMatrix();
+const c = counts(expandCells(m));
+ok(c.main.total === 728 && c.main.na === 104, "main: 728 raw / 104 N-A", JSON.stringify(c.main));
+ok(c.ext1.total === 64, "ext1: 64", JSON.stringify(c.ext1));
+ok(c.ext2.total === 48, "ext2: 48 (C-A only)", JSON.stringify(c.ext2));
+ok(c.ext3.total === 88, "ext3: 88 (C-A only)", JSON.stringify(c.ext3));
+const valid = expandCells(m).filter((x) => !x.na).length;
+ok(valid === 824, "total valid cells = 824 (v2 + correction comment)", `got ${valid}`);
+const s0layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S0-CA"), m);
+ok(s0layers.includes("A2") && s0layers.includes("B1") && s0layers.includes("D2") && !s0layers.includes("D1"),
+  "S0 cell carries A/B/D/G/H bits, D1 excluded (per-host)", s0layers.join(","));
+ok(expandCells(m).every((x) => /^(dsh|pi|codex|opencode2?|claude|[a-z]+)-[A-Z0-9]+-[A-Z]{2}-S\d-C[A-Z]$/.test(x.id)),
+  "cell IDs match the host-door-ew-scenario-config grammar");
+
+// ---------------------------------------------------------- synthetic run ---
+// One S0-shaped run: 7 egress calls (call 1 cold), 2 folds each inside their
+// expectFold turn, nudges, cache reports, a marker-bearing storage block.
+const T = (h, min, s) => `2026-12-01T09:${String(min).padStart(2, "0")}:${String(s).padStart(2, "0")}.000Z`;
+const usage = (prompt, cached) => JSON.stringify({
+  choices: [{ message: { content: "ok" } }],
+  usage: { prompt_tokens: prompt, completion_tokens: 5, total_tokens: prompt + 5, prompt_tokens_details: { cached_tokens: cached } },
+});
+const CALLS = [
+  { t: [0, 1, 2], ms: 1000, prompt: 100, cached: 0 },     // cold start (B8)
+  { t: [0, 11, 13], ms: 2000, prompt: 120, cached: 80 },  // steady
+  { t: [1, 6, 20], ms: 14000, prompt: 1000, cached: 900 },// fold turn t2
+  { t: [1, 46, 47], ms: 1000, prompt: 1000, cached: 950 },// post-fold warm-up (excluded)
+  { t: [2, 1, 2], ms: 1000, prompt: 2000, cached: 1700 }, // fold turn t5
+  { t: [2, 8, 9], ms: 1000, prompt: 4000, cached: 3500 },
+  { t: [3, 1, 2], ms: 1000, prompt: 5000, cached: 4950 },
+].map((c, i) => ({
+  req: { seq: i + 1, tag: "req", t: T(0, c.t[0], c.t[1]), method: "POST", path: "/v1/chat/completions", headers: {}, body: { model: "test", messages: [{ role: "user", content: "x".repeat(c.prompt * 3) }], tools: [{ type: "function", function: { name: "read" } }] } },
+  resp: { seq: i + 1, tag: "resp", t: T(0, c.t[0], c.t[2]), status: 200, ms: c.ms, bytes: 100, tail: usage(c.prompt, c.cached) },
+}));
+const BILILOG = [
+  `${T(0, 0, 5)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 0% (0/100 tok)`,
+  `${T(0, 0, 14)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 67% (80/120 tok)`,
+  `${T(0, 1, 21)} [info] [sess=pfa-test] [v=0.0.0-test] nudge INJECT (hard) — fold pressure`,
+  `${T(0, 1, 22)} [info] [sess=pfa-test] [v=0.0.0-test] preflight compressing (4 active blocks, sys excluded)`,
+  `${T(0, 1, 30)} [info] [sess=pfa-test] [v=0.0.0-test] [acp-compress-obs] shrink 42% this-fold (~5000/12000 tok) · cumulative 42% (~5000/12000 tok) foldPoint=3 blocks=4 anchor≈300 tok (4 active blocks, sys excluded) postCtx≈7000 → next-request cache ceiling ≥80%`,
+  `${T(0, 1, 35)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 80% (800/1000 tok)`,
+  `${T(0, 1, 47)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 95% (950/1000 tok)`,
+  `${T(0, 2, 12)} [info] [sess=pfa-test] [v=0.0.0-test] nudge INJECT (hard) — fold pressure`,
+  `${T(0, 2, 15)} [info] [sess=pfa-test] [v=0.0.0-test] [acp-compress-obs] shrink 38% this-fold (~4000/10000 tok) · cumulative 65% (~7000/10000 tok) foldPoint=5 blocks=3 anchor≈200 tok (3 active blocks, sys excluded) postCtx≈3000 → next-request cache ceiling ≥85%`,
+  `${T(0, 2, 18)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 82% (3280/4000 tok)`,
+  `${T(0, 3, 2)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 99% (4950/5000 tok)`,
+].join("\n") + "\n";
+const scenBase = [
+  { t: T(0, 0, 0), kind: "run-start", cell: "dsh-IC-IC-S0-CA", config: { egressPlane: false }, model: "test", version: "0.0.0-test" },
+  { t: T(0, 0, 0.5), kind: "install-check", realCopy: true, version: "0.0.0-test" },
+  { t: T(0, 0, 10), kind: "turn-start", label: "t1", expectNoFold: true },
+  { t: T(0, 0, 20), kind: "final", label: "t1", text: "TITLE: GATE-MARK-S40-KYRATHE", expected: ["KYRATHE"], recalled: true },
+  { t: T(0, 1, 0), kind: "proxy-restart", from: 262144, to: 16384 },
+  { t: T(0, 1, 5), kind: "turn-start", label: "t2", expectFold: true },
+  { t: T(0, 1, 40), kind: "final", label: "t2", text: "TITLE: GATE-MARK-S07-QUIMERA", expected: ["QUIMERA"], recalled: true },
+  { t: T(0, 1, 45), kind: "turn-start", label: "t2b" },
+  { t: T(0, 1, 50), kind: "final", label: "t2b", text: "DONE" },
+  { t: T(0, 2, 0), kind: "turn-start", label: "t5", expectFold: true },
+  { t: T(0, 2, 20), kind: "final", label: "t5", text: "TITLE: GATE-MARK-S07-QUIMERA\nTITLE: GATE-MARK-S40-KYRATHE\nDONE", expected: ["QUIMERA", "KYRATHE"], recalled: true },
+  { t: T(0, 3, 0), kind: "turn-start", label: "t6" },
+  { t: T(0, 3, 5), kind: "final", label: "t6", text: "OK" },
+  { t: T(0, 3, 10), kind: "run-end" },
+];
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ledger-selftest-"));
+const recFile = path.join(tmp, "upstream.jsonl");
+fs.writeFileSync(recFile, CALLS.flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
+const biliFile = path.join(tmp, "bili.log");
+fs.writeFileSync(biliFile, BILILOG);
+const scenFile = path.join(tmp, "scenario.jsonl");
+const storageDir = path.join(tmp, "storage", "sessions");
+fs.mkdirSync(storageDir, { recursive: true });
+fs.writeFileSync(path.join(storageDir, "blk.json"), JSON.stringify({ blockId: "b1", summary: "acp-compress block: folded t1 reads" }) + "\n");
+
+const readScen = (f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const run = (scenario, cellId, rec = recFile) => {
+  const ledger = buildLedger({ recorder: readScen(rec), bililog: biliFile, scenario, cell: cellId });
+  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: path.join(tmp, "storage"), scenario });
+};
+// Recorder variant with NO usage in response tails — forces the B layer onto
+// the bili.log cacheReport fallback path (real sglang runs do exactly this).
+const recFileNU = path.join(tmp, "upstream-nousage.jsonl");
+fs.writeFileSync(recFileNU,
+  CALLS.map((c) => ({ req: c.req, resp: { ...c.resp, tail: "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}" } }))
+    .flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+// ---- case 1: green S0 -------------------------------------------------------
+console.log("case 1: green S0 run → expect overall pass:");
+const g = run(scenBase, "dsh-IC-IC-S0-CA");
+const expect = {
+  D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass" },
+  A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
+  B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
+  G: { G1: "collect", G2: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip" },
+};
+for (const [layer, asserts] of Object.entries(expect))
+  for (const [id, status] of Object.entries(asserts))
+    ok(g.layers[layer]?.[id]?.status === status, `${layer}${id} = ${status}`, `got ${g.layers[layer]?.[id]?.status} ${g.layers[layer]?.[id]?.detail ?? ""}`);
+ok(g.overall === "pass", "overall = pass", g.overall);
+
+// ---- case 2: red D6 (marker missed) -----------------------------------------
+console.log("case 2: recall miss → expect D6 fail, overall fail:");
+const miss = scenBase.map((s) => (s.label === "t2" ? { ...s, text: "DONE", recalled: false } : s));
+const r = run(miss, "dsh-IC-IC-S0-CA");
+ok(r.layers.D.D6.status === "fail", "D6 = fail", r.layers.D.D6.status);
+ok(r.overall === "fail", "overall = fail", r.overall);
+
+// ---- case 3: S3 rewind — red BY DESIGN (feature missing) --------------------
+console.log("case 3: S3 rewind cell → expect B7 fail by design, overall fail:");
+const rw = scenBase.concat([{ t: T(0, 3, 3), kind: "rewind", message: "user asked to withdraw the last message" }]);
+const w = run(rw, "dsh-IC-IC-S3-CA");
+ok(w.layers.B.B7.status === "fail", "B7 = fail (regression-first: 撤回未实现)", w.layers.B.B7.status);
+ok(w.overall === "fail", "overall = fail", w.overall);
+
+// ---- case 4: bililog cacheReport fallback (no usage on the wire) -------------
+// Real sglang runs surface no usage in the recorded tail; the B layer must
+// still judge from bili.log "cache hit N%" reports.
+console.log("case 4: no usage on wire → B layer judges from bili.log fallback:");
+const nu = run(scenBase, "dsh-IC-IC-S0-CA", recFileNU);
+ok(nu.layers.B.B8.status === "pass", "B8 = pass (fallback cold report 0%)", nu.layers.B.B8.status);
+ok(nu.layers.B.B1.status === "pass" && nu.layers.B.B1.value?.hitSource === "bililog-cacheReport",
+  "B1 = pass via bililog-cacheReport", `got ${nu.layers.B.B1.status} ${JSON.stringify(nu.layers.B.B1.value ?? {})}`);
+ok(nu.layers.B.B2.status === "pass", "B2 = pass (fallback, no non-growth low hits)", nu.layers.B.B2.status);
+ok(nu.layers.B.B3.status === "pass", "B3 = pass", nu.layers.B.B3.status);
+ok(nu.overall === "pass", "overall = pass", nu.overall);
+
+// ---- report rendering smoke --------------------------------------------------
+console.log("report rendering:");
+const sum = renderSummary(g);
+ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summary.md renders cell + overall");
+const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
+const covMd = renderCoverage(m, cov);
+ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("824"), "coverage.md renders table + legend + 824 total");
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(failures ? `\nselftest: ${failures} FAILURE(S)` : "\nselftest: all green");
+process.exitCode = failures ? 1 : 0;

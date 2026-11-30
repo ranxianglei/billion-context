@@ -261,3 +261,37 @@ container gate and the remote CI lane (`ci-gate-plugins.yml`,
 workflow_dispatch-only, no push/PR triggers) run the SAME script from the
 candidate checkout. The only thing that stays out of the repo is the local
 config file carrying machine-specific endpoints and keys (contract above).
+
+## Regression matrix (full coverage, #8046)
+
+The lanes above cover ~3% of the regression surface. The full matrix is data
+in [`gate-reports/matrix/`](../../gate-reports/matrix/): a cell is the 5-tuple
+`(host, inbound wire, egress wire, scenario, config)` — 928 raw cells, 824
+valid (S1×C-A and S6×C-A are N/A: fork and wire-switch are egress-plane
+features). Proposal + counts: discussion #8043.
+
+Tooling in [`ledger/`](ledger/):
+
+- `matrix.mjs` — expand cells / print per-cell assertion bits / render
+  `gate-reports/coverage.md` from the coverage bitmap
+- `ledger.mjs` — one unified per-run ledger from upstream-recorder JSONL +
+  `bili.log` + scenario events (time-ordered calls + kernel events)
+- `assert.mjs` — D/A/B/G/H layer verdicts vs `gate-reports/baseline.json`
+  (D function, A compression scenarios, B cache-hit ledger, G latency,
+  H storage)
+- `report.mjs` — `summary.md` + `cov.json` bitmap + coverage re-render;
+  `--commit-report <tag>` archives a run into `gate-reports/runs/`
+- `cell-runner.mjs` — per-cell driver (S0 baseline is built; one real
+  hermetic dsh session against a real model, recorder between bili and the
+  model), then spawns ledger→assert→report
+- `selftest.mjs` — OFFLINE self-check (no model): matrix count lock, a green
+  run, and two red paths (a recall miss and the missing rewind feature MUST
+  both fail) — run it before trusting any gate result
+
+Usage:
+
+```sh
+node scripts/gate/ledger/selftest.mjs
+node scripts/gate/ledger/cell-runner.mjs --cell dsh-IC-IC-S0-CA \
+    --commit-report baseline   # GATE_SGLANG_URL / GATE_SGLANG_MODEL select the model
+```

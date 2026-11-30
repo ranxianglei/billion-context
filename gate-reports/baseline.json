@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "created": "2026-12-01",
+  "provenance": "初值。B1/B2/B4 沿用现有 gate 车道断言（A 车道 cache recovered ≥50%、R 车道 ≥50%）；B5 沿用 B 车道 ≥75%；margin 1.2 沿用 tests/e2e/bench/egress-bench.baseline.json。A7/A9/B6/B7/H3 为初值，待 2-3 轮 L2 实测校准（discussion 8043 待定问题 1/2）。稳态定义（2026-12-01 第一轮真跑后定）：非 fold turn 的调用，去冷启动；fold turn 内调用归 A 层（实测 fold 后首调即恢复 98-99%，无 60s warmup 概念）。B2 growthExemptPct：prompt 比上次稳态调用涨超 25% 的低命中算正常内容增长，不判红。status: collect = 只记录不判红，enforced = 判红。",
+  "thresholds": {
+    "B1": { "minHitPct": 50, "desc": "稳态段（非 fold turn，去冷启动）总体命中率" },
+    "B2": { "minHitPct": 50, "growthExemptPct": 25, "desc": "稳态段逐调用命中率；prompt 增长超 growthExemptPct% 的调用豁免" },
+    "B3": { "N": 5, "minHitPct": 50, "desc": "单次 fold 后连续 N 次低命中 = 压缩一次 miss 多次" },
+    "B4": { "minHitPct": 50 },
+    "B5": { "minHitPct": 75 },
+    "B6": { "minHitPct": 50, "desc": "初值待校准" },
+    "B7": { "recoveryCalls": 5, "minHitPct": 50, "desc": "回退后 recoveryCalls 轮内恢复；功能缺失整格红" },
+    "B8": { "maxColdCachedPct": 5, "desc": "新会话首调 cached_tokens/prompt_tokens ≤ 5%" },
+    "A7": { "shrinkPctMin": 30, "shrinkPctMax": 90, "desc": "每 fold shrink% 初值区间，对齐 kernel 推荐值待校准" },
+    "A9": { "maxFoldsPerTurn": 2, "desc": "单 turn 内 fold 次数 >2 判碎压缩（初值，collect）" },
+    "G1": { "margin": 1.2, "desc": "无 baseline 时 collect；有 baseline 时 p50 ≤ baseline*margin" },
+    "G2": { "buckets": ["<=8k", "8-16k", "16-32k", "32-64k", ">64k"], "margin": 1.2 },
+    "H3": { "maxFieldBytesWarn": 1048576, "maxFieldBytesFail": 4194304, "desc": "单 JSON 字段 >1MB warn、>4MB fail（初值）" },
+    "H4": {}
+  },
+  "cells": {}
+}

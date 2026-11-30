@@ -407,6 +407,23 @@ jobs:
         env:
           BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
 
+  # #8046: regression-matrix data selftest (offline, no model, no npm install —
+  # pure .mjs over gate-reports/matrix/*.json). Locks the cell counts and the
+  # verdict chain (green path + two red paths), so a drift in the matrix data
+  # or a broken verdict computation fails the PR instead of silently reshaping
+  # or rubber-stamping the gate.
+  gate-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/gate/ledger/selftest.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as

@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "layerDefs": {
+    "D": {
+      "name": "宿主基线",
+      "perHost": ["D1"],
+      "perCell": ["D2", "D3", "D4", "D5", "D6", "D7"]
+    },
+    "A": { "name": "压缩", "perScenario": { "S0": ["A1", "A2", "A3", "A7", "A9"], "S5": ["A4", "A5", "A6", "A8"] } },
+    "B": {
+      "name": "缓存",
+      "perCell": ["B1", "B2", "B3", "B8"],
+      "perScenario": { "S2": ["B5"], "S3": ["B7"], "S4": ["B4"], "S6": ["B6"] }
+    },
+    "G": { "name": "性能", "perCell": ["G1", "G2"] },
+    "H": { "name": "存储", "perCell": ["H3", "H4"], "perScenario": { "S0": ["H1", "H2"], "S4": ["H5"] } }
+  },
+  "assertions": {
+    "D1": { "desc": "安装真拷贝（--install-links 产物为真文件非链接）", "source": "runner", "status": "enforced" },
+    "D2": { "desc": "流量走 bili（recorder 有请求 = 经过了 bili 转发）", "source": "ledger", "status": "enforced" },
+    "D3": { "desc": "工具调用在 wire 上（出站请求 body.tools 非空且被宿主真实使用）", "source": "ledger", "status": "enforced" },
+    "D4": { "desc": "pluginAgent 自报（宿主报 bili 插件身份）", "source": "bililog", "status": "enforced" },
+    "D5": { "desc": "硬 nudge 注入（nudge INJECT 出现在逼压场景）", "source": "bililog", "status": "enforced" },
+    "D6": { "desc": "标记词回忆（fold 后的折叠上下文能召回早期 codeword）", "source": "runner", "status": "enforced" },
+    "D7": { "desc": "无 unknown-tool 循环（日志无 unknown tool / 工具名幻觉循环）", "source": "bililog", "status": "enforced" },
+    "A1": { "desc": "不该压时不压（新读内容在 protected zone，不触发 fold）", "source": "ledger", "status": "enforced" },
+    "A2": { "desc": "该压时压（超阈值场景 fold fires）", "source": "ledger", "status": "enforced" },
+    "A3": { "desc": "多次压缩正常（二次注入后再次 fold，状态回收正常）", "source": "ledger", "status": "enforced" },
+    "A4": { "desc": "不频繁压缩（相邻 fold 间隔/turn 数 ≥ 下限，无压缩抖动）", "source": "ledger", "status": "enforced", "scenario": "S5" },
+    "A5": { "desc": "不出现该压不压（超阈值后 N 轮内必 fold）", "source": "ledger", "status": "enforced", "scenario": "S5" },
+    "A6": { "desc": "压缩报错可恢复（注入失败路径后后续轮次正常，不崩不卡）", "source": "ledger", "status": "enforced", "scenario": "S5" },
+    "A7": { "desc": "每次回收大小符合推荐（每 fold 的 shrink% 在推荐区间）", "source": "ledger", "status": "collect", "baseline": "A7" },
+    "A8": { "desc": "不自作主张压缩（低上下文、无 nudge/preflight 场景零 fold，issue5683）", "source": "ledger", "status": "enforced", "scenario": "S5" },
+    "A9": { "desc": "无碎压缩（单 turn 内 fold 次数 ≤2；单 fold 产出的块数合理）", "source": "ledger", "status": "collect", "baseline": "A9" },
+    "B1": { "desc": "总体缓存命中率正常（稳态段 Σcached/Σprompt ≥ 下限，排除冷启动与 fold 暖首轮）", "source": "ledger", "status": "enforced", "baseline": "B1" },
+    "B2": { "desc": "每次缓存命中正常（稳态段逐调用 hit% ≥ 下限）", "source": "ledger", "status": "enforced", "baseline": "B2" },
+    "B3": { "desc": "不出现压缩一次 miss 多次（每次 fold 后连续 N 次低命中判红）", "source": "ledger", "status": "enforced", "baseline": "B3" },
+    "B4": { "desc": "重启后缓存恢复（resume 后稳态 hit% ≥ 下限）", "source": "ledger", "status": "enforced", "baseline": "B4", "scenario": "S4" },
+    "B5": { "desc": "切模型后新上游缓存预热（新上游稳态 hit% ≥ 下限）", "source": "ledger", "status": "enforced", "baseline": "B5", "scenario": "S2" },
+    "B6": { "desc": "切出站 wire 后缓存恢复（切换后稳态 hit% ≥ 下限）", "source": "ledger", "status": "enforced", "baseline": "B6", "scenario": "S6" },
+    "B7": { "desc": "回退后缓存不永久塌方（回退后 N 轮内 hit% 恢复到下限；功能缺失 → 红）", "source": "ledger", "status": "enforced", "baseline": "B7", "scenario": "S3" },
+    "B8": { "desc": "冷启动首调（新会话第一次调用 cached≈0；若出现命中 → 跨会话污染嫌疑）", "source": "ledger", "status": "enforced", "baseline": "B8" },
+    "G1": { "desc": "每调用耗时（p50/p95/max，对照 baseline margin）", "source": "ledger", "status": "collect", "baseline": "G1" },
+    "G2": { "desc": "会话增长下耗时曲线（按 prompt token 分桶的 p50 对照 baseline）", "source": "ledger", "status": "collect", "baseline": "G2" },
+    "H1": { "desc": "fold 块内容断言（特定情况检查存储内容：fold 后块存在且可解压还原）", "source": "storage", "status": "enforced" },
+    "H2": { "desc": "解压还原字节稳定（decompress 还原与折叠前内容一致）", "source": "storage", "status": "enforced" },
+    "H3": { "desc": "超大字段扫描（存储无爆炸字段：单 JSON 字段 ≤ warn/fail 阈值）", "source": "storage", "status": "enforced", "baseline": "H3" },
+    "H4": { "desc": "存储性能（存储文件读延迟 / 总字节随 fold 增长曲线）", "source": "storage", "status": "collect", "baseline": "H4" },
+    "H5": { "desc": "重启后存储状态一致（resume from disk，零 U op 字节一致）", "source": "storage", "status": "enforced", "scenario": "S4" }
+  }
+}
