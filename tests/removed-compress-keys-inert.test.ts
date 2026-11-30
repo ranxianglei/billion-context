@@ -142,3 +142,34 @@ test("config without a crush key stays silent about crush", () => {
     });
     stop();
 });
+
+// #7693: the auto image-shed was removed wholesale — its pre-send byte budgets
+// network.wsOutboundBytes / network.httpOutboundBytes parse nowhere now.
+const networkWarns = (captured: Captured[]) =>
+    captured.filter((e) => e.level === "warn" && e.msg.includes("is INERT") && /wsOutboundBytes|httpOutboundBytes/.test(e.msg));
+
+test("#7693: removed network.outbound shed budgets warn INERT once and are ignored", () => {
+    const { captured, stop } = captureLogs();
+    withConfigFile(`{"network":{"wsOutboundBytes":10485760,"httpOutboundBytes":20971520}}`, () => {
+        loadConfigFile();
+        const warns = networkWarns(captured);
+        assert.equal(warns.length, 1, `expected exactly one INERT warning, got: ${warns.map((w) => w.msg).join(" | ")}`);
+        const msg = warns[0]!.msg;
+        assert.match(msg, /network\.wsOutboundBytes\/network\.httpOutboundBytes/);
+        assert.match(msg, /#7693/);
+        assert.match(msg, /auto image-shed was removed/);
+        // Second load of the SAME content: deduped (one notice per process).
+        loadConfigFile();
+        assert.equal(networkWarns(captured).length, 1);
+    });
+    stop();
+});
+
+test("#7693: configs without the removed network keys stay silent", () => {
+    const { captured, stop } = captureLogs();
+    withConfigFile(`{"network":{"receiveBodyBytes":5368709120}}`, () => {
+        loadConfigFile();
+        assert.equal(networkWarns(captured).length, 0);
+    });
+    stop();
+});
