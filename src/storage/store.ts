@@ -386,6 +386,11 @@ export interface SessionStorageStats {
         /** #6785 step 7: the reaped-block journal rows (orphan_blocks). */
         orphanBlocks: number;
         sessionExt: number;
+        egressState: number;
+        egressFlow: number;
+        egressBlockState: number;
+        egressBlockFlow: number;
+        egressUsage: number;
         checkpoints: number;
         pinnedCheckpoints: number;
         /** #5874: the L1 identity entry this session owns (l1_world, keyed
@@ -394,9 +399,7 @@ export interface SessionStorageStats {
         /** #6785 step 8: the row-backed CompressionState fields (state_fields). */
         stateFields: number;
     };
-    /** Bytes held in inline JSON columns of this session's rows (sessions
-     *  record + blocks payload_json + session_ext value_json) — everything
-     *  except the content-addressed blobs. */
+    /** Logical bytes of inline session, extension, block and egress payloads. */
     inlineBytes: number;
     /** CAS payload bytes whose last references are released by deletion. */
     casExclusiveBytes: number;
@@ -3504,15 +3507,41 @@ export class UnifiedStore {
         });
     }
 
-    /** #3928: per-session storage footprint for `bili sessions ls`. Counts
-     *  never cascade into each other: inline bytes cover only JSON columns,
-     *  CAS bytes only content-addressed blobs; the CAS split compares the
-     *  global refcount with this deletion's per-hash release count. */
+    /** #3928: per-session logical footprint for ls/rm. Inline payloads and
+     *  exclusive CAS blobs are disjoint. eg_debug survives session deletion. */
     sessionStorageStats(sessionId: string): SessionStorageStats {
+        const coreRows = { sessions: 0, sessionExt: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
+        const totals = this.db.prepare(`
+            SELECT 'sessions' AS kind, COUNT(*) AS n, SUM(
+                LENGTH(CAST(meta_json AS BLOB)) + LENGTH(CAST(stats_json AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) +
+                LENGTH(CAST(kstate_json AS BLOB)) + LENGTH(CAST(tail_json AS BLOB)) +
+                COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
+            ) AS bytes FROM sessions WHERE session_id = ?
+            UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
+            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
+                FROM egress_state WHERE session_id = ?
+            UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
+                FROM egress_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
+                FROM egress_block_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
+        `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];
+        let inlineBytes = 0;
+        for (const row of totals) {
+            coreRows[row.kind] = row.n;
+            inlineBytes += row.bytes ?? 0;
+        }
+        const emptyProjection = {
+            conversations: 0, messages: 0, media: 0, blocks: 0, deadRefs: 0, refs: 0, ccrEntries: 0,
+            orphanBlocks: 0, checkpoints: 0, pinnedCheckpoints: 0, l1Entries: 0, stateFields: 0,
+        };
+        if (!this.legacyTablesPresent) {
+            return { rows: { ...coreRows, ...emptyProjection }, inlineBytes, casExclusiveBytes: 0, casExclusiveBlobs: 0, casSharedBlobs: 0 };
+        }
         const counts = this.db
             .prepare(
                 "SELECT " +
-                    "(SELECT COUNT(*) FROM sessions WHERE session_id = ?) AS sessions, " +
                     "(SELECT COUNT(*) FROM conversations WHERE session_id = ?) AS conversations, " +
                     "(SELECT COUNT(*) FROM messages WHERE session_id = ?) AS messages, " +
                     "(SELECT COUNT(*) FROM message_media WHERE session_id = ?) AS media, " +
@@ -3521,34 +3550,15 @@ export class UnifiedStore {
                     "(SELECT COUNT(*) FROM refs WHERE session_id = ?) AS refs, " +
                     "(SELECT COUNT(*) FROM ccr_entries WHERE session_id = ?) AS ccrEntries, " +
                     "(SELECT COUNT(*) FROM orphan_blocks WHERE session_id = ?) AS orphanBlocks, " +
-                    "(SELECT COUNT(*) FROM session_ext WHERE session_id = ?) AS ext, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS cps, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCps, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS checkpoints, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCheckpoints, " +
                     "(SELECT COUNT(*) FROM l1_world WHERE ledger_id = ?) AS l1Entries, " +
                     "(SELECT COUNT(*) FROM state_fields WHERE session_id = ?) AS stateFields",
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as {
-            sessions: number; conversations: number;
-            messages: number; media: number; blocks: number; deadRefs: number;
-            refs: number; ccrEntries: number; orphanBlocks: number; ext: number; cps: number; pinnedCps: number;
-            l1Entries: number; stateFields: number;
-        };
-        const inlineBytes =
-            ((this.db
-                .prepare(
-                    "SELECT COALESCE(SUM(LENGTH(CAST(meta_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(stats_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(metadata_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(kstate_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(tail_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(ccr_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(orphans_json AS BLOB))), 0) AS b " +
-                        "FROM sessions WHERE session_id = ?",
-                )
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM session_ext WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0);
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as typeof emptyProjection;
+        inlineBytes += (this.db
+            .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
+            .get(sessionId) as { b: number }).b;
         const cas = this.db
             .prepare(
                 `WITH owned_refs(hash, released) AS (
@@ -3567,22 +3577,7 @@ export class UnifiedStore {
             )
             .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
         return {
-            rows: {
-                sessions: counts.sessions,
-                conversations: counts.conversations,
-                messages: counts.messages,
-                media: counts.media,
-                blocks: counts.blocks,
-                deadRefs: counts.deadRefs,
-                refs: counts.refs,
-                ccrEntries: counts.ccrEntries,
-                orphanBlocks: counts.orphanBlocks,
-                sessionExt: counts.ext,
-                checkpoints: counts.cps,
-                pinnedCheckpoints: counts.pinnedCps,
-                l1Entries: counts.l1Entries,
-                stateFields: counts.stateFields,
-            },
+            rows: { ...coreRows, ...counts },
             inlineBytes,
             casExclusiveBytes: cas.exclusiveBytes,
             casExclusiveBlobs: cas.exclusiveBlobs,
