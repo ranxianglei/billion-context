@@ -182,10 +182,49 @@ function evalA(ledger, b, cell) {
     out.A7 = { status: "skip", detail: "no folds" };
     out.A9 = { status: "skip", detail: "no folds" };
   }
-  for (const id of ["A4", "A5", "A6", "A8"])
-    out[id] = cell.s === "S5"
-      ? { status: "skip", detail: "S5 scenario driver not built yet" }
-      : { status: "skip", detail: "S5-only" };
+  // A4/A5/A6/A8 — the S5 compression-injection scenario bits. Attribution is
+  // by the driver's `phase` field on turn-start events (burst / overload /
+  // fault / lowctx); a run without the matching phase events (a non-S5 cell)
+  // skips. See drivers/s5-dsh.mjs and gate-reports/matrix/layers.json.
+  const phaseTurns = (ph) => turns.filter((t) => t.phase === ph);
+  const foldsInPhase = (ph) => {
+    const ts = new Set(phaseTurns(ph).map((t) => t.t).filter(Boolean));
+    return fs_.filter((f) => ts.has(lastTurnStartBefore(f.t, ledger)));
+  };
+  // A4: high-frequency short turns (burst) must NOT fold — no compression
+  // jitter on small increments.
+  const burstTurns = phaseTurns("burst");
+  if (burstTurns.length) {
+    const bf = foldsInPhase("burst");
+    A("A4", bf.length === 0, { burstTurns: burstTurns.length, foldsInBurst: bf.length, at: bf.map((f) => f.t) }, false);
+  } else out.A4 = { status: "skip", detail: "no burst phase in this run" };
+  // A5: the first expectFold turn of the overload phase must fold (该压要压).
+  const overloadEF = phaseTurns("overload").filter((t) => t.expectFold);
+  if (overloadEF.length) {
+    const foldedFirst = foldInTurn(overloadEF[0], ledger, fs_);
+    A("A5", foldedFirst, { overloadExpectFoldTurns: overloadEF.length, foldedFirst }, false);
+  } else out.A5 = { status: "skip", detail: "no expectFold turn in overload phase" };
+  // A6: fault injection — a recoverable fault (available) is judged on the
+  // post-injection turns; no clean injection point (available:false) records
+  // collect, never a fabricated fail.
+  const faultTurns = phaseTurns("fault");
+  const fi = ledger.filter((r) => r.kind === "fault-injection").pop() ?? null;
+  if (!faultTurns.length && !fi) out.A6 = { status: "skip", detail: "no fault phase in this run" };
+  else if (fi && fi.available === false) out.A6 = { status: "collect", value: { available: false }, detail: fi.why ?? "" };
+  else if (fi && fi.available === true) {
+    const lastFault = faultTurns[faultTurns.length - 1];
+    const fin = lastFault ? ledger.find((r) => r.kind === "final" && r.label === lastFault.label) : null;
+    const ok = fin && fin.ok !== false;
+    const badAfter = ledger.filter((r) => (r.kind === "unknownTool" || r.kind === "crash") && r.t && fi.t && r.t >= fi.t);
+    A("A6", ok && badAfter.length === 0, { lastFaultTurn: lastFault?.label ?? null, ok, badAfter: badAfter.length }, false);
+  } else out.A6 = { status: "skip", detail: "fault phase present but no usable fault-injection event" };
+  // A8: low-context, big-window turns must NOT fold (no self-initiated
+  // compression — issue5683).
+  const lowctxTurns = phaseTurns("lowctx");
+  if (lowctxTurns.length) {
+    const lf = foldsInPhase("lowctx");
+    A("A8", lf.length === 0, { lowctxTurns: lowctxTurns.length, foldsInLowctx: lf.length, at: lf.map((f) => f.t) }, false);
+  } else out.A8 = { status: "skip", detail: "no lowctx phase in this run" };
   return out;
 }
 function foldInTurn(t, ledger, fs_) {
