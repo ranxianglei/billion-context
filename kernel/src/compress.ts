@@ -16,7 +16,6 @@ import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyCrushToMessages } from "./crush.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
@@ -1039,8 +1038,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state.renderDeferredRefs = undefined;
       // #3939 ⑤: the latch refresh rides the fold's own history rewrite —
       // the next pass re-latches every visible message's transform output
-      // fresh (absorb hides apply, crush re-evaluates under the new pressure,
-      // keep-last-only demotions land).
+      // fresh (absorb hides apply, keep-last-only demotions land).
       state.viewLatches = undefined;
     }
 
@@ -1191,7 +1189,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       preTransformSnapshotNode,
       ccrStoreNode,
       absorbHideNode,
-      crushNode,
       absorbPromptNode,
       filterNode,
       hideCompressCallsNode,
@@ -1436,33 +1433,6 @@ const absorbPromptNode: PipelineNode = {
       ...io,
       messages: applied.messages,
       effects: { ...io.effects, absorbPromptedCount: applied.promptedCount },
-    };
-  },
-};
-
-// Tier 1 of the two-tier absorb gate: deterministic compression of eligible
-// oversized tool results. Runs after absorb-hide (already-absorbed pairs are
-// gone) and before absorb-prompt, which then re-decides on post-crush sizes —
-// results crushed below minToolTokens stop triggering model round-trips.
-const crushNode: PipelineNode = {
-  name: "crush",
-  enabled: (_io, ctx) =>
-    ctx.config.crush?.enabled === true && ctx.config.absorb?.enabled === true,
-  run(io, ctx) {
-    const applied = applyCrushToMessages(
-      io.messages,
-      ctx.config,
-      ctx.tokenCount,
-      ctx.countTokens,
-    );
-    return {
-      ...io,
-      messages: applied.messages,
-      effects: {
-        ...io.effects,
-        crushCount: applied.crushedCount,
-        crushDistilledCount: applied.distilledCount,
-      },
     };
   },
 };
