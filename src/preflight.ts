@@ -839,7 +839,17 @@ function mergeSubMinimumFragments(
 // deadline or the futility math: everything downstream (splitChunks,
 // snapToUsableBounds, the applyCompression preview) sees one ordinary range.
 //
-// Adjacency is by ref number (refs are minted in wire order), plus the same
+// Adjacency is by ref number — deliberately NOT the kernel's
+// startIndex/endIndex. Ref order is monotonic vs array order in the common
+// case, and the ref check stays conservative across dead-ref holes: a
+// dropped message leaves no array slot, so a positional check alone would
+// bridge the hole (the kernel's #3192/#3205 blind spot, which it patches
+// with noMergeBefore). The one over-merge case is non-monotonic ref order
+// (subagent interleaving, mid-array summary nodes — kernel #887): a
+// positional gap between two ref-adjacent nominations. Bounded three ways:
+// the walk only merges ranges also array-adjacent in the size-sorted list,
+// the caller's `mergedEndIdx > endIdx` guard rejects a collapsed span, and
+// the kernel excludes protected messages from the fold block. Plus the same
 // dispatch tier (#2682: a zone range must never be pulled into an old fold),
 // not skipped, and the accumulated mass staying under capTokens.
 export function coalesceAdjacentRanges<T extends { startRef: string; endRef: string; tokens?: number }>(
