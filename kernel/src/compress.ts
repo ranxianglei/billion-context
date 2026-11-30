@@ -49,7 +49,7 @@ import {
   mergeRangesToThreshold,
   screenRecommendedUnits,
   warnScreenDrop,
-  consoleWarnSink,
+  createDefaultWarnSink,
   type WarnSink,
 } from "./recommend.js";
 import {
@@ -359,7 +359,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
   // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
   // interactive agent process inject their durable-log writer here; everything
   // else keeps the byte-identical `console.warn` behavior.
-  const warn: WarnSink = ports.warn ?? consoleWarnSink;
+  // #8016: the screen-drop budget is keyed by sink identity (recommend.ts
+  // WeakMap). Sharing the module-level consoleWarnSink between cores let one
+  // core's 40-drop budget silence another's diagnostics; a fresh sink per core
+  // keeps the console behavior identical while isolating the budget.
+  const warn: WarnSink = ports.warn ?? createDefaultWarnSink();
   // #4313 toggle: single gate for both pipeline nodes (stamp + render);
   // captured once per core so every lane built from this core agrees.
   const timestampsOn = ports.timestamps === true;

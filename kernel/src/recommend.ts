@@ -843,6 +843,16 @@ export type WarnSink = (message: string) => void;
  *  environment read; the sink itself is an injected, uninterpreted port). */
 export const consoleWarnSink: WarnSink = (message: string) => console.warn(message);
 
+/** A FRESH console sink. Cores default to this instead of the module-level
+ *  `consoleWarnSink`: the screen-drop budget is keyed by sink identity, so a
+ *  shared singleton made one core's budget silence another's diagnostics
+ *  (#7791 fixed the map, not the shared key; #8016 makes the default fresh).
+ *  Direct callers of screenRecommendedUnits that pass no sink keep the legacy
+ *  shared leg. */
+export function createDefaultWarnSink(): WarnSink {
+  return (message: string) => console.warn(message);
+}
+
 // Budgeted warn channel for screen-stage drops: the first SCREEN_DROP_WARN_BUDGET
 // drops are logged verbatim, afterwards only every Nth (a run of doomed units
 // over a long session must stay observable without flooding the host log — the
