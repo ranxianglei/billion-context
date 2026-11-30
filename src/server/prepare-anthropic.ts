@@ -585,7 +585,17 @@ export async function prepareAnthropic(
             // budget — count them here.
             const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools) - unharvestedMarks);
             const liveOrder = processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0);
-            clientCacheControls = pinClientMessageMarks(cacheControls, new Set(liveOrder), session, messageCap, liveOrder);
+            // #7992: the verbatim marks' wire positions — a rawAnthropicBlock
+            // core re-emits its own block (mark included) and its map entry,
+            // if any, never rides the wire; the ttl-ordering repair must see
+            // these to find the last 1h. Set for EVERY raw-block id (value
+            // possibly undefined) so an unmarked raw block also shadows a
+            // pinned map entry that would otherwise read as a phantom 1h.
+            const verbatimMarks = new Map<string, unknown>();
+            for (const m of processedMessages as BiliMessage[]) {
+                if (m.rawAnthropicBlock) verbatimMarks.set(m.id, (m.rawAnthropicBlock as { cache_control?: unknown }).cache_control);
+            }
+            clientCacheControls = pinClientMessageMarks(cacheControls, new Set(liveOrder), session, messageCap, liveOrder, verbatimMarks);
         } else {
             clientCacheControls = cacheControls;
         }
