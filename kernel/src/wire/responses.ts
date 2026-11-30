@@ -15,7 +15,7 @@ import { parseDataUrl, type BiliMessage } from "./bili-message.js";
 export type ResponseContentPart =
   | { type: "input_text"; text: string; [key: string]: unknown }
   | { type: "output_text"; text: string; [key: string]: unknown }
-  | { type: "input_image"; image_url: string; [key: string]: unknown }
+  | { type: "input_image"; image_url?: string; file_id?: string; [key: string]: unknown }
   | { type: string; [key: string]: unknown };
 
 export type ResponseInputMessage = {
@@ -444,18 +444,14 @@ export function responsesToCore(
                   text: CANONICAL_IMAGE_TEXT,
                   imagePart: true,
                   rawResponsesItem: item,
-                  // #7824: parse-time binding — the file_id part has no
-                  // image_url, so the shared cursor would drift when a
-                  // sibling image_url core already consumed its slot.
+                  // #7824 contract: bind the exact source part so egress
+                  // re-emits THIS part — the legacy positional cursor
+                  // mis-attributes when a sibling image core is folded.
                   rawResponseImagePart: {
                     ...(part as object),
                     type: "input_image",
-                  } as {
-                    type: "input_image";
-                    image_url?: string;
-                    file_id?: string;
-                    [key: string]: unknown;
-                  },
+                    file_id: fileId,
+                  } as { type: "input_image"; file_id: string; [key: string]: unknown },
                 });
               }
             }
@@ -517,6 +513,16 @@ export function responsesToCore(
                       const raw = part.image_url;
                       const decoded = parseDataUrl(raw);
                       return [imageMediaFingerprint(decoded ? decoded.base64 : raw)];
+                    }
+                    // #8025 Plan B: a file_id upload reference is the payload
+                    // address for that image — same #3751 contract, so the
+                    // single-part (merged) and multi-part (split) forms of one
+                    // logical message share one id.
+                    if (
+                      part?.type === "input_image" &&
+                      typeof part.file_id === "string"
+                    ) {
+                      return [imageMediaFingerprint(part.file_id)];
                     }
                     return [];
                   })

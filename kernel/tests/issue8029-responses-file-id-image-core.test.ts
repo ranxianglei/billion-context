@@ -157,3 +157,58 @@ test("#8029 a degenerate input_image (neither handle) stays on the merged path",
   assert.ok(egress.includes("input_image"), "the degenerate part survives on egress");
   assert.ok(egress.includes("odd part"), "the companion text survives");
 });
+
+test("#8029 the file_id image core binds its exact source part (#7824 contract)", () => {
+  const body: ResponsesRequestBody = {
+    model: "g",
+    input: [
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "compare this screenshot with the spec" },
+          { type: "input_image", file_id: FILE_ID } as never,
+        ],
+      },
+    ],
+  };
+  const core = responsesToCore(body).msgs;
+  const imageCore = core.find((m) => (m as { imagePart?: boolean }).imagePart);
+  const bound = (imageCore as { rawResponseImagePart?: unknown })
+    ?.rawResponseImagePart as
+    | { type?: string; file_id?: string }
+    | undefined;
+  assert.ok(bound, "the file_id image core carries the parse-time part binding");
+  assert.strictEqual(bound!.type, "input_image");
+  assert.strictEqual(bound!.file_id, FILE_ID, "the binding is the exact source part");
+});
+
+test("#8029 a surviving file_id image core re-emits ITS part, not a sibling's (cursor drift)", () => {
+  const body: ResponsesRequestBody = {
+    model: "g",
+    input: [
+      {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "two uploads" },
+          { type: "input_image", file_id: "file-aaa" } as never,
+          { type: "input_image", file_id: "file-bbb" } as never,
+        ],
+      },
+    ],
+  };
+  const core = responsesToCore(body).msgs;
+  assert.strictEqual(core.length, 3);
+  // Simulate the fold of [text core, first image core]: egress sees the
+  // surviving cores only. The surviving image core must re-emit file-bbb —
+  // the legacy positional cursor would hand it file-aaa instead (#7824 class).
+  const textCore = core.find((m) => !((m as { imagePart?: boolean }).imagePart))!;
+  const secondImageCore = core.filter(
+    (m) => (m as { imagePart?: boolean }).imagePart,
+  )[1]!;
+  const egress = JSON.stringify(coreToResponses([textCore, secondImageCore] as never));
+  assert.ok(egress.includes("file-bbb"), "the surviving image re-emits its own part");
+  assert.ok(!egress.includes("file-aaa"), "the folded sibling part is not resurrected");
+  assert.ok(egress.includes("two uploads"), "the surviving text part is intact");
+});
