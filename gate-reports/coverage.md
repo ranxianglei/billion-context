@@ -23,34 +23,34 @@
 | dsh-IC-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
 | dsh-IC-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
 | dsh-IC-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
-| dsh-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ✅ |
+| dsh-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
 | dsh-IC-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
 | dsh-IC-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
 | dsh-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
-| dsh-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| dsh-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| dsh-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
+| dsh-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | — |
+| dsh-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ❌ |
+| dsh-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ❌ |
+| dsh-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | 🔵 |
+| dsh-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | 🔵 |
+| dsh-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
+| dsh-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ❌ |
+| dsh-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
+| dsh-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| dsh-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
+| dsh-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -95,36 +95,36 @@
 | dsh-IC-IC-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-IC-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IC-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-IC-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-IC-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-IC-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-IC-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IC-IC-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-IC-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-IC-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-IC-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-IC-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-IC-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IC-IC-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-IC-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| dsh-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
+| dsh-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
+| dsh-IC-IC-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| dsh-IC-IC-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-IC-IC-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
+| dsh-IC-IC-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | — |
+| dsh-IC-IC-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-IC-IC-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| dsh-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| dsh-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| dsh-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
+| dsh-IC-IC-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| dsh-IC-IC-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-IC-IC-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
+| dsh-IC-IC-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | — |
+| dsh-IC-IC-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-IC-IC-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1090,36 +1090,36 @@
 | dsh-IR-IR-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-IR-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IR-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-IR-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-IR-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-IR-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-IR-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IR-IR-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-IR-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-IR-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-IR-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-IR-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-IR-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IR-IR-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-IR-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| dsh-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| dsh-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
+| dsh-IR-IR-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | 🔵 |
+| dsh-IR-IR-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-IR-IR-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ✅ |
+| dsh-IR-IR-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | — |
+| dsh-IR-IR-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-IR-IR-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| dsh-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| dsh-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
+| dsh-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
+| dsh-IR-IR-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | 🔵 |
+| dsh-IR-IR-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-IR-IR-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
+| dsh-IR-IR-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | — |
+| dsh-IR-IR-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-IR-IR-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -10409,4 +10409,4 @@
 | amp (ext3) | 8 | 0 |
 | kiro (ext3) | 8 | 0 |
 
-**格级点亮: 35/84 已跑断言位**（全矩阵有效格 824：主流 624 + 扩展 200）。
+**格级点亮: 70/165 已跑断言位**（全矩阵有效格 824：主流 624 + 扩展 200）。

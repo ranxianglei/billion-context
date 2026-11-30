@@ -74,15 +74,24 @@ function extractUsage(tail) {
   }
   let prompt = null, completion = null, total = null, cached = null;
   for (const u of found) {
-    prompt ??= u.prompt_tokens ?? u.input_tokens ?? u.prompt_token_count ?? null;
+    if (u.cache_read_input_tokens != null) {
+      // Anthropic wire: input_tokens EXCLUDES the cached read — the prompt
+      // total is the sum of the parts (verified against bili's own
+      // [acp-usage] lines: input=39677 = 28605 + 11072). OpenAI-style wires
+      // count the cached tokens INSIDE prompt_tokens/input_tokens.
+      if (prompt == null)
+        prompt = (u.input_tokens ?? 0) + u.cache_read_input_tokens + (u.cache_creation_input_tokens ?? 0);
+      cached ??= u.cache_read_input_tokens;
+    } else {
+      prompt ??= u.prompt_tokens ?? u.input_tokens ?? u.prompt_token_count ?? null;
+      cached ??= u.prompt_tokens_details?.cached_tokens
+        ?? u.input_tokens_details?.cached_tokens
+        ?? u.cached_content_token_count
+        ?? u.cached_tokens
+        ?? null;
+    }
     completion ??= u.completion_tokens ?? u.output_tokens ?? null;
     total ??= u.total_tokens ?? null;
-    cached ??= u.prompt_tokens_details?.cached_tokens
-      ?? u.input_tokens_details?.cached_tokens
-      ?? u.cache_read_input_tokens
-      ?? u.cached_content_token_count
-      ?? u.cached_tokens
-      ?? null;
   }
   if (prompt === null) return null;
   cached = cached ?? 0;

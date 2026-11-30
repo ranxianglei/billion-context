@@ -28,7 +28,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { log, warn, arg, env, inferenceProbe, EnvBlocked, createCtx, loadCell, findDriver } from "./cell-core.mjs";
+import { log, warn, arg, env, inferenceProbe, flushModelCache, EnvBlocked, createCtx, loadCell, findDriver } from "./cell-core.mjs";
 
 async function main() {
   const cellId = String(arg("cell", ""));
@@ -79,6 +79,12 @@ async function main() {
 
   const baseDir = String(arg("scratch", "")) || path.join(os.tmpdir(), `bili-cell-${Date.now()}`);
   const ctx = await createCtx({ cell, G, baseDir });
+
+  // Cold-start precondition for B8: flush the upstream prefix cache so the
+  // first call of a NEW session is genuinely cold. Servers without the
+  // endpoint report ok=false → B8 degrades to collect (no fake red).
+  const flush = await flushModelCache(G.sglangUrl);
+  ctx.scen({ kind: "cache-flush", ...flush });
 
   let red = false;
   try {

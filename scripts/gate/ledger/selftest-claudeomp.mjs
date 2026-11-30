@@ -79,10 +79,13 @@ const usageIC = (prompt, cached) => JSON.stringify({
   choices: [{ message: { content: "ok" } }],
   usage: { prompt_tokens: prompt, completion_tokens: 5, total_tokens: prompt + 5, prompt_tokens_details: { cached_tokens: cached } },
 });
-const usageAM = (prompt, cached) => JSON.stringify({
+// Anthropic wire: input_tokens EXCLUDES the cached read — the caller passes
+// the TOTAL prompt (same semantics as the IC column) and we derive the fresh
+// part. Effective total after the ledger merge = fresh + cache_read = total.
+const usageAM = (totalPrompt, cached) => JSON.stringify({
   id: "msg_test", type: "message", role: "assistant",
   content: [{ type: "text", text: "ok" }],
-  message: { usage: { input_tokens: prompt, cache_read_input_tokens: cached, output_tokens: 5 } },
+  message: { usage: { input_tokens: Math.max(0, totalPrompt - cached), cache_read_input_tokens: cached, output_tokens: 5 } },
 });
 const bodyFor = (ew) => ew === "AM"
   ? { model: "test", max_tokens: 1024, system: "gate", messages: [{ role: "user", content: "x".repeat(100) }], tools: [{ name: "Read", description: "read file", input_schema: { type: "object" } }] }

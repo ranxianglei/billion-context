@@ -63,13 +63,13 @@ export async function run(ctx) {
     `\nRead the gate corpus in 13 chunks. Use the read tool for each chunk, in order. When done reply with the single word DONE.`;
 
   const failed = await runSteps(ctx, [
-    { label: "t1", prompt: t1p, start: { turn: 1, expectFold: false }, expected: [CODEWORDS[39]] },
+    { label: "t1", prompt: t1p, start: { turn: 1, expectNoFold: true }, expected: [CODEWORDS[39]] },
     { label: "shrink", action: shrink },
     { label: "t2", prompt: `Without using any tools, answer with the exact title line of section ${S(6)} (it starts with GATE-MARK-). Nothing else.`, start: { turn: 2, expectFold: true }, expected: [CODEWORDS[6]] },
-    { label: "t2b", prompt: "Reply with the single word DONE.", start: { turn: "2b", expectFold: false }, expected: [] },
+    { label: "t2b", prompt: "Reply with the single word DONE.", start: { turn: "2b", expectNoFold: true }, expected: [] },
     { label: "t5a", prompt: t5aPrompt, start: { turn: 5, expectFold: true }, expected: ["DONE"] },
-    { label: "t5b", prompt: `Without using any tools, answer with BOTH section title lines, one per line: ${S(6)} first (starts with GATE-MARK-), then ${S(39)}. Nothing else.`, start: { turn: "5b", expectFold: false }, expected: [CODEWORDS[6], CODEWORDS[39]] },
-    { label: "t6", prompt: "Reply with the single word OK.", start: { turn: 6, expectFold: false }, expected: ["OK"] },
+    { label: "t5b", prompt: `Without using any tools, answer with BOTH section title lines, one per line: ${S(6)} first (starts with GATE-MARK-), then ${S(39)}. Nothing else.`, start: { turn: "5b", expectNoFold: true }, expected: [CODEWORDS[6], CODEWORDS[39]] },
+    { label: "t6", prompt: "Reply with the single word OK.", start: { turn: 6, expectNoFold: true }, expected: ["OK"] },
   ]);
 
   if (failed) throw new Error("S0 pi: turn failed — see scenario.jsonl + summary.md");

@@ -45,8 +45,11 @@ export const meta = {
 export const match = (cell) =>
   cell.host === "dsh" && cell.s === "S2" && cell.door !== "PRX" && cell.ew === cell.doorShape;
 
+/** Normalize a route target to origin+path for comparison. Route specs may
+ *  carry a trailing path-rewrite ("url /chat/completions") that the recorder
+ *  strips before forwarding — compare only the URL part. */
 const normUrl = (u) => {
-  const x = new URL(u);
+  const x = new URL(String(u).split(/\s+/)[0]);
   return x.origin + (x.pathname !== "/" ? x.pathname.replace(/\/+$/, "") : "");
 };
 

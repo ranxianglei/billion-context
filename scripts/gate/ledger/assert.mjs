@@ -469,7 +469,8 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const m = /^([a-z0-9]+-[A-Z0-9]+-[A-Z0-9]+)-(S\d)-(C[A-Z])$/.exec(arg("cell", ""));
-  const cell = m ? { id: arg("cell"), s: m[3], c: m[4] } : { id: arg("cell"), s: "S0", c: "CA" };
+  // groups: 1 = host-door-ew, 2 = scenario, 3 = config
+  const cell = m ? { id: arg("cell"), s: m[2], c: m[3] } : { id: arg("cell"), s: "S0", c: "CA" };
   const verdicts = evaluate({
     ledger: readJsonl(arg("ledger", "")),
     cell,

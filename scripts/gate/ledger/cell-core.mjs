@@ -128,6 +128,26 @@ export async function inferenceProbe(baseUrl, model, budgetMs) {
   } catch (e) { warn(`inference probe FAILED: ${e?.message ?? e}`); return false; }
 }
 
+/** Best-effort prefix-cache flush before a cell so B8 (cold-start first call
+ *  is actually cold) has a real precondition. sglang exposes POST /flush_cache;
+ *  builds without it answer 4xx — that is recorded (flush.ok=false) and B8
+ *  degrades to collect instead of judging on a warm cache. */
+export async function flushModelCache(baseUrl, budgetMs = 20000) {
+  const t = Date.now();
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), budgetMs);
+    const res = await fetch(`${baseUrl}/flush_cache`, { method: "POST", signal: ac.signal });
+    clearTimeout(timer);
+    const body = (await res.text().catch(() => "")).slice(0, 300);
+    const ok = res.ok && /succeeded|flushed|success/i.test(body);
+    if (!ok) warn(`model-cache flush not confirmed (HTTP ${res.status}, ${Date.now() - t}ms): ${body.replace(/\s+/g, " ").slice(0, 120)}`);
+    return { ok, detail: `HTTP ${res.status} in ${Date.now() - t}ms: ${body.replace(/\s+/g, " ").slice(0, 160)}` };
+  } catch (e) {
+    return { ok: false, detail: `flush request failed: ${e?.message ?? e}` };
+  }
+}
+
 /** Upstream cannot serve this cell's egress wire (ENV gap, not a product bug):
  *  the cell is recorded ⛔ blocked, never a red verdict. */
 export class EnvBlocked extends Error {
