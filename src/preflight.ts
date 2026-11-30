@@ -762,15 +762,20 @@ export function splitSummaryContent(content: string, budget: number, countTokens
 // still shorter than the folded content — truncating to the cap nets savings,
 // so keep the summary instead of discarding the whole range (the halving retry
 // cannot help: on tool-dense spans summary length does not scale with input
-// size, so every half fails identically). Cuts at a line boundary with a
-// marker, only if the result still passes the kernel's minSummaryLength gate;
-// null when the cap cannot carry a usable result (caller keeps the discard).
-function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
+// size, so every half fails identically). Cuts at a paragraph boundary with a
+// marker (falling back to a line boundary, then the raw cap), only if the
+// result still passes the kernel's minSummaryLength gate; null when the cap
+// cannot carry a usable result (caller keeps the discard).
+// #8031: the boundary is a paragraph (\n\n) first because a part — e.g. a
+// tool-call's multi-line JSON — is one \n\n-delimited section, so a paragraph
+// cut keeps it intact; the old bare-\n cut could split that JSON mid-brace.
+export function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
     if (text.length <= maxChars) return text;
     const marker = "\n[truncated]";
     const room = maxChars - marker.length;
     if (room < minChars) return null;
-    let cut = text.lastIndexOf("\n", room);
+    let cut = text.lastIndexOf("\n\n", room);
+    if (cut < minChars) cut = text.lastIndexOf("\n", room);
     if (cut < minChars) cut = room;
     const out = `${text.slice(0, cut)}${marker}`;
     return out.length <= maxChars && out.trim().length >= minChars ? out : null;
@@ -1430,6 +1435,22 @@ function emptyCompletionDetail(json: Record<string, unknown>): string | null {
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 }
 
+// #8031: the tier-1 fold TASK gains an explicit faithfulness clause. The
+// segment is the ACTUAL transcript, and a line labeled [assistant tool-call X]
+// is a command that was executed — so the model must not invent, reorder, or
+// "complete" a call the segment does not contain. Previously the labels were
+// flat (no provenance) and the default prompt carried no anti-fabrication
+// rule, so a tool-dense span's shortest path to a "plausible" summary was
+// narrating the probes the agent would have run. This is the host-side interim
+// fix; the permanent doctrine line in the kernel default prompt is gated on
+// owner approval (issue decision request). Shared by the serial walk /
+// fresh-session path (summarizeRange) and the external batch lane below so the
+// clause lives in exactly one place.
+export function preflightTier1Task(startRef: string, endRef: string, lengthBudget?: number): string {
+    return `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.\n\nFAITHFULNESS: The segment is the actual transcript, not a plan. Lines labeled [assistant tool-call X] are commands that were executed (their output, if any, follows as [tool result X]). Reference only what the segment contains — never invent, reorder, or "complete" a tool call, command, or output that is absent.` +
+        summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
+}
+
 async function summarizeRange(deps: PreflightDeps, content: string, startRef: string, endRef: string, lengthBudget?: number, systemOverride?: string): Promise<SummaryOutcome> {
     // #1775: the cap used to be enforced only after the fact — an over-cap
     // assembly was discarded wholesale (the #1775 incident). Tell the model the
@@ -1439,8 +1460,7 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     // #2952: systemOverride carries a tier-distillation TASK (T2/T3 rules) in
     // place of the default tier-1 TASK; absent → byte-identical default below.
     const system = systemOverride ?? buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
-        `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
-        summaryLengthBudgetClause(lengthBudget, MIN_SUMMARY_CHARS);
+        preflightTier1Task(startRef, endRef, lengthBudget);
     if (deps.externalSummary) {
         const batch = await deps.externalSummary.summarize([{ instructions: system, content, minSummaryChars: MIN_SUMMARY_CHARS,
             maxSummaryChars: deps.config.compress.maxSummaryLength }], deps.signal);
@@ -2919,8 +2939,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const perChunkBudget = maxSummary > 0 ? Math.floor((maxSummary - (chunks.length - 1) * SUMMARY_JOIN_GAP) / chunks.length) : undefined;
                     const instructions =
                         buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
-                        `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
-                        summaryLengthBudgetClause(perChunkBudget, MIN_SUMMARY_CHARS);
+                        preflightTier1Task(startRef, endRef, perChunkBudget);
                     nominations.push({ skipKey, startRef, endRef, content, chunks, instructions, effectiveMessageIds: [...planned.effectiveMessageIds], targetKey: foldTargetKey(planned, deps.session.state), spanUnits, offset: workTotal });
                     workTotal += chunks.length;
                 }
