@@ -26,8 +26,11 @@ import { listSessions } from "../src/session.ts";
 // name resolvable messages.
 //
 // Geometry (token regime, named session; ASCII text estimates at chars/4 plus
-// a fixed tool-schema/wire overhead — measured ~4.3k tok here): window 8000,
-// chunk budget 0.6x = 4800 tok. The kernel segments compressible ranges at
+// a fixed tool-schema/wire overhead — measured ~4.3k tok here): window 8500
+// (raised from 8000 after the when-not-to-compress gate added ~450 tok to
+// every outbound body — the fold set below is unchanged, but the post-fold
+// payload moved 7558 → 8008, 8 tok past the old rim), chunk budget 0.6x =
+// 5100 tok. The kernel segments compressible ranges at
 // USER messages once a group reaches >= 3 (kernel recommend.ts), while
 // BLOCKED-ref messages create NO gap — so the old region is one user opener
 // followed by assistant messages only, keeping it a SINGLE range that spans
@@ -40,7 +43,7 @@ import { listSessions } from "../src/session.ts";
 //   idx 9      assistant foldable 2697 chars     [4..7]/[0..3] touch the pair
 //   idx 10..14 assistant tail 358 chars          -> recent zone (M=1000 grows
 //   idx 15     latest user msg                    backward; endpoint drifts +-1)
-// est ~10.7k tok vs 8000: gap (< old-region mass) so the #1841/#330 strict
+// est ~10.7k tok vs 8500: gap (< old-region mass) so the #1841/#330 strict
 // walk runs UNRELAXED; overshoot ~1.3x stays far below the emergency-digest
 // coverage bound (19.2x), so the LLM summary path is exercised. c1's body
 // (~13.6k chars, protected pair excluded) exceeds FAIL_ABOVE_CHARS; the
@@ -191,11 +194,11 @@ function startProxy(upstreamPort: number, models: Record<string, { context: numb
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models } },
-        modelContextLimit: 8_000,
+        modelContextLimit: 8_500,
         // Content-keyed protection: idx 3..4 sit exactly on c1's halving
         // midpoint; idx 8 keeps the residual chunk sub-minimum no matter where
         // the shrunken recent-zone endpoint lands (it drifts +-1 message).
-        kernelConfig: defaultConfig(8_000, {
+        kernelConfig: defaultConfig(8_500, {
             preserveRecentMessages: 6,
             preserveRecentTokens: 1_000,
             isMessageProtected: (m) => (m.text ?? "").includes(PROTECT_MARKER),
@@ -233,7 +236,7 @@ test("#2672 halving midpoint on a protected message: halves snap past the BLOCKE
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 8_000 } });
+    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 8_500 } });
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
 
