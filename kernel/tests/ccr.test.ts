@@ -779,6 +779,18 @@ test("core.retrieve resolves originals as tool results; hallucinated refs are no
     assert.ok(hit.toolResultText.endsWith(`\n${bigText()}\n</acp-retrieved>`));
     assert.equal(hit.export, undefined);
   }
+  const exported = core.retrieve(turn.contentStore, "m00004", {
+    exportDir: "virtual-export-dir",
+    inlineTokenLimit: 1,
+  });
+  assert.ok(exported.ok);
+  if (exported.ok) {
+    assert.equal(
+      exported.export?.path,
+      path.join("virtual-export-dir", "m00004.txt"),
+    );
+    assert.ok(exported.toolResultText.includes("<acp-retrieved-file"));
+  }
   const miss = core.retrieve(turn.contentStore, "m99999");
   assert.equal(miss.ok, false);
   if (!miss.ok) {

@@ -361,9 +361,7 @@ export function restoreStoredPlaceholderText(
   });
 }
 
-export interface ApplyRetrieveInput {
-  store: MessageContentStore;
-  ref: string;
+export interface RetrieveOptions {
   /** Host-managed directory for exported originals. When set, originals
    *  with entry.tokens >= inlineTokenLimit are exported to
    *  `<dir>/<ref>.txt` (an effect the host writes; the kernel performs no
@@ -374,6 +372,11 @@ export interface ApplyRetrieveInput {
    *  resolveCcrConfig(config).retrieveInlineTokens; defaults to
    *  RETRIEVE_INLINE_TOKENS_DEFAULT (4000). */
   inlineTokenLimit?: number;
+}
+
+export interface ApplyRetrieveInput extends RetrieveOptions {
+  store: MessageContentStore;
+  ref: string;
 }
 
 export type ApplyRetrieveResult =
