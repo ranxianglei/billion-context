@@ -132,6 +132,14 @@ test("no advertised unit spans the retired block's ref span", () => {
 
 test("without the retire the same stretch stays advertised and applies", () => {
   const { core, messages, state } = threeBlocks();
+  const b2 = state.blocks.find((b) => b.blockId === "b2")!;
+  const refs = b2.effectiveMessageIds
+    .map((id) => state.messageRefs.byRaw[id])
+    .filter((r): r is string => !!r)
+    .map((r) => refToIndex(r)!)
+    .sort((a, b) => a - b);
+  const lo = refs[0]!;
+  const hi = refs[refs.length - 1]!;
   const ranges =
     core.processTurn({ messages, state, config: config(), tokenCount: 9000, renderTags: "none" })
       .nudge?.compressibleRanges ?? [];
@@ -139,7 +147,7 @@ test("without the retire the same stretch stays advertised and applies", () => {
   const spanning = ranges.find((r) => {
     const a = refToIndex(r.startRef);
     const b = refToIndex(r.endRef);
-    return a !== null && b !== null && a <= 8 && b >= 12;
+    return a !== null && b !== null && a <= lo && b >= hi;
   });
   assert.ok(spanning, "the b2 stretch is foldable when b2 is not retired (control)");
   const applied = core.applyCompression({
