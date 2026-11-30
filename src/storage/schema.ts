@@ -523,6 +523,27 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 `;
 
+// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+// forwarded request — inc_headers = client→bili as received, out_headers =
+// bili→upstream actually forwarded, resp_headers + status = upstream reply.
+// `ids` records the id channels observed (body x-bili-msg-ids count, header
+// x-bili-pf-tail-ids, header x-bili-branch-ids) — a SEPARATE plane from the
+// header JSON (a body field is not a header); never folded into headers.
+// Evidence table: NEVER pruned ("大了就大了").
+const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    url TEXT,
+    status INTEGER,
+    inc_headers TEXT,
+    out_headers TEXT,
+    resp_headers TEXT,
+    ids TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_eg_debug_session_ts ON eg_debug(session_id, ts);`
+
+
 /** #7577 (follow-up to #7439, owner design 2026-11-23): the BLOCK LIFECYCLE
  *  log — the op-log of the fold blocks, symmetric to the message egress log.
  *  egress_block_flow is append-only (row types I block-born / U
@@ -691,6 +712,9 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
     if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
+    // eg_debug: fresh evidence table — idempotent, unconditional, no legacy
+    // shapes (created 2026-11-29, never shipped before this build).
+    db.exec(EG_DEBUG_DDL);
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
