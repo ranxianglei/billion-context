@@ -33,7 +33,7 @@ import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
-import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+import { toolFail, toolOk, type ProxyToolResult, type ToolOutcomeKind } from "../proxy-tool-result.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
@@ -83,13 +83,29 @@ export function failedCallSignature(name: string, argsJson: string): string {
     return `${name}:${norm}`;
 }
 
-export function buildVisibilityMarker(toolName: string, result: string): string {
+// #8032: map a proxy tool's machine-readable outcome to the marker's failed
+// flag. "refused" (compress) and "failure" (every other tool) are the only
+// failure outcomes; "applied"/"partial"/"success" are not. An undefined outcome
+// yields undefined so the marker falls back to its status-line heuristic
+// instead of guessing success.
+export function outcomeToFailedFlag(outcome?: ToolOutcomeKind): boolean | undefined {
+    if (outcome === undefined) return undefined;
+    return outcome === "refused" || outcome === "failure";
+}
+
+export function buildVisibilityMarker(toolName: string, result: string, failed?: boolean): string {
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-    const failed = lines.some((l) =>
-        l.includes("FAILED")
-        || l.includes("not found")
-        || l.includes("is required")
-    );
+    // #8032: the icon reflects the tool's REAL outcome, not a text scan of the
+    // receipt. The receipt's later fingerprint lines quote the model-authored
+    // summary (head/tail excerpts) and its first line may quote user speech
+    // (Last-user anchor warning) — both can legitimately carry "not found" /
+    // "is required" / "FAILED", which flipped a successful compress to ❌. When
+    // the caller knows the outcome (toolOk/toolFail/compressResult), `failed`
+    // is authoritative. Otherwise fall back to the STATUS LINE only (never the
+    // excerpt lines), and a `[Compressed …` receipt is a success by definition.
+    const head = lines[0] ?? "";
+    const isFailed = failed ?? (!head.startsWith("[Compressed ")
+        && (head.includes("FAILED") || head.includes("not found") || head.includes("is required")));
     const icons: Record<string, string> = {
         compress: "📦",
         decompress: "📤",
@@ -100,7 +116,7 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
         acp_rewrite: "✂️",
         absorb: "🫧",
     };
-    const icon = failed ? "❌" : (icons[toolName] ?? "📦");
+    const icon = isFailed ? "❌" : (icons[toolName] ?? "📦");
 
     if (toolName === "acp_status") {
         // #2789: the status report is multi-line BY DESIGN — wrap the body in
@@ -429,7 +445,9 @@ export interface CompressLoopAdapter {
     emitText(delta: string): Buffer;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
-    emitMarker(toolName: string, result: string): Buffer;
+    // #8032: `failed` is the executed tool's real outcome (see outcomeToFailedFlag);
+    // undefined lets the marker fall back to its status-line heuristic.
+    emitMarker(toolName: string, result: string, failed?: boolean): Buffer;
     emitCompletion(opts?: EmitCompletionOpts): Buffer;
     emitError(message: string): Buffer;
     extractTextTriggers?(text: string): ExtractedTextTriggers;
@@ -1403,7 +1421,7 @@ export async function* runCompressLoop(
 
             let realCalls = 0;
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; outcome?: ToolOutcomeKind; image?: { base64: string; mediaType: string } }[] = [];
             // #5220: the marker lines ACTUALLY streamed to the client this round
             // (deduped, same order as the stream). On a failed-only round this IS
             // the recovery receipt the retry body must carry — reconstructing it
@@ -1434,15 +1452,15 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
-                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, outcome: result.outcome, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
                             ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
                         } else {
                             seenMarkers.add(markerKey);
-                            yield adapter.emitMarker(call.name, result.text);
-                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
+                            yield adapter.emitMarker(call.name, result.text, outcomeToFailedFlag(result.outcome));
+                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text, outcomeToFailedFlag(result.outcome)));
                         }
                     }
                 } else {
@@ -1613,7 +1631,7 @@ export async function* runCompressLoop(
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",
                             contentType: "text",
-                            text: buildVisibilityMarker(pr.name, pr.result),
+                            text: buildVisibilityMarker(pr.name, pr.result, outcomeToFailedFlag(pr.outcome)),
                         });
                         // #2701: visibility markers are CLIENT-side noise; they
                         // are streamed to the client (emitMarker) and deliberately
