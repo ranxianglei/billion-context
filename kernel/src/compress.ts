@@ -1,4 +1,4 @@
-import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refToIndex } from "./refs.js";
+import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
@@ -2011,6 +2011,24 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
+  // #8015: an auto-split stripped the kept higher-tier block's ids from the
+  // coverage but the requested refs still span them — persisting them would
+  // claim ownership the block does not have (two active blocks with overlapping
+  // recorded spans, refold "partially covered" on the real coverage). Record
+  // the covered frontier instead; untouched folds keep the requested refs.
+  const coveredRefs =
+    boundaryKeptBlockIds.length > 0
+      ? [...effectiveMessageIds]
+          .map((id) => refForRaw(input.state.messageRefs, id))
+          .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
+          .sort((a, b) => (refToIndex(a) ?? 0) - (refToIndex(b) ?? 0))
+      : [];
+  const ledgerStartRef =
+    coveredRefs.length > 0 ? coveredRefs[0]! : input.spec.startRef;
+  const ledgerEndRef =
+    coveredRefs.length > 0
+      ? coveredRefs[coveredRefs.length - 1]!
+      : input.spec.endRef;
   const block: CompressionBlock = {
     blockId,
     runId: input.runId,
@@ -2026,8 +2044,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     generation: "young",
     active: true,
     compressCallId: input.spec.compressCallId,
-    startRef: input.spec.startRef,
-    endRef: input.spec.endRef,
+    startRef: ledgerStartRef,
+    endRef: ledgerEndRef,
     ...(interval
       ? { startSeq: interval.start, endSeq: interval.end }
       : {}),
