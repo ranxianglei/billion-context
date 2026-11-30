@@ -458,12 +458,26 @@ export function resetProxyCache(): void {
 }
 
 function openProxySocket(proxy: ParsedHttpProxy): net.Socket {
+    // #8065: the blind-tunnel egress is a raw connect that, like the undici
+    // dispatchers, inherits Node's 250ms Happy Eyeballs per-attempt default —
+    // raise it to the same floor so a slow/saturated uplink does not abandon
+    // each candidate address mid-handshake.
+    const attemptTimeout = autoSelectFamilyAttemptTimeoutMs();
     if (proxy.protocol === "https:") {
         const ca = upstreamExtraCa();
-        return tls.connect({ host: proxy.host, port: proxy.port, servername: net.isIP(proxy.host) ? undefined : proxy.host,
-            ...(ca ? { ca } : {}) });
+        // tls.connect passes autoSelectFamilyAttemptTimeout through to the
+        // underlying net connect, but @types/node's ConnectionOptions does not
+        // declare it — type the bag as the net-level option where the field lives.
+        const opts: tls.ConnectionOptions & net.NetConnectOpts = {
+            host: proxy.host,
+            port: proxy.port,
+            servername: net.isIP(proxy.host) ? undefined : proxy.host,
+            autoSelectFamilyAttemptTimeout: attemptTimeout,
+            ...(ca ? { ca } : {}),
+        };
+        return tls.connect(opts);
     }
-    return net.connect(proxy.port, proxy.host);
+    return net.connect({ port: proxy.port, host: proxy.host, autoSelectFamilyAttemptTimeout: attemptTimeout });
 }
 
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -472,10 +486,14 @@ const CONNECT_TIMEOUT_MS = 10_000;
 // so the direct-path timeout can be asserted in milliseconds instead of
 // simulating a black-holed port (ESM namespaces are immutable — the repo's
 // established _...ForTest pattern instead of module mocking).
-let connectFactory: (port: number, host: string) => net.Socket = (port, host) => net.connect(port, host);
+// #8065: the default factory is the production blind-tunnel connect — raise its
+// Happy Eyeballs per-attempt budget to the same floor as the undici dispatchers.
+let connectFactory: (port: number, host: string) => net.Socket = (port, host) =>
+    net.connect({ port, host, autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs() });
 
 export function _setConnectFactoryForTest(factory: ((port: number, host: string) => net.Socket) | undefined): void {
-    connectFactory = factory ?? ((port, host) => net.connect(port, host));
+    connectFactory = factory ?? ((port, host) =>
+        net.connect({ port, host, autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs() }));
 }
 
 /** Plain (non-proxied) outbound TCP connect with a bounded handshake:
