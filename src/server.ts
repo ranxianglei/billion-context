@@ -2102,7 +2102,7 @@ export type Prepared = {
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  eg_debug ids plane. The field is stripped from the outbound body during
+     *  egress_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */

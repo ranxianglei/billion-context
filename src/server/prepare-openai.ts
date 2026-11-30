@@ -143,10 +143,23 @@ export async function prepareOpenai(
     // envelope carries the canonical history, so a deferred-parse turn
     // materializes the body now (the wire messages are ignored downstream,
     // but the converter below must not run on the null marker).
-    const envRaw: unknown = envelopeGateOn(sessionId)
-        ? (parsed as Record<string, unknown>)[ENV_BODY_FIELD]
-        : undefined;
+    const envGateOn = envelopeGateOn(sessionId);
+    const envPresent = (parsed as Record<string, unknown>)[ENV_BODY_FIELD] !== undefined;
+    const envRaw: unknown = envGateOn ? (parsed as Record<string, unknown>)[ENV_BODY_FIELD] : undefined;
     delete (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
+    // Defense in depth (2026-11-30 field report): gate OFF + envelope
+    // PRESENT is a client/server config drift. The old fall-through ran
+    // the legacy path on the envelope-only minimal body (no messages) and
+    // died upstream as a 502 "acp-proxy failure" with zero trace here.
+    // Fail loudly instead: the 400 resets the client to full-branch
+    // create (plain legacy body) on the next turn, which converges.
+    if (!envGateOn && envPresent) {
+        throw new EnvelopeRejectError(
+            sessionId,
+            "envelope_malformed",
+            "x_bili_env present while the egress envelope gate is off for this session — the client must not send the envelope here (client/server rollout config drift); retry next turn with a plain full-resend body",
+        );
+    }
     // #7064 §8: the INCREMENTAL pin reuses the watermark's bounded tail-ids
     // header — the same bytes that ride the wire for the hit verdict pin the
     // prefix when the full list is absent. Three-state handoff to stage 0
@@ -292,7 +305,7 @@ export async function prepareOpenai(
     // #7064 §8: hoisted so the end-of-prepare response-header block can stamp
     // the pin-mode signal (stage 0 runs inside the try below).
     let s0PinMode: "full" | "incremental" | null = null;
-    // Envelope identity for the eg_debug ids plane (discussions/7978) — hoisted
+    // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {

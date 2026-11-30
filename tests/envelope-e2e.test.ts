@@ -165,14 +165,14 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4.includes(id), `ledger holds ${id} after recovery (got ${JSON.stringify(ids4)})`);
         assert.ok(!ids4.some((m) => m.startsWith("h_")), `recovery leaves no hash ids (got ${JSON.stringify(ids4)})`);
 
-        // 5b. WIRE EVIDENCE — eg_debug's ids plane tracked the envelope channel
+        // 5b. WIRE EVIDENCE — egress_debug's ids plane tracked the envelope channel
         //     (discussions/7978): identity only (cmd + anchorId + entry count),
         //     never folded into the header JSON, plus the matching x-bili-ack.
         {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                const rows = (db.prepare("SELECT ids FROM eg_debug WHERE session_id = ? ORDER BY id").all(SID) as { ids: string }[]).map((r) => JSON.parse(r.ids) as Record<string, unknown>);
-                assert.ok(rows.length >= 3, `eg_debug recorded the forwarded envelope turns (got ${rows.length} rows)`); // the two 400 faults never forward, so no rows
+                const rows = (db.prepare("SELECT ids FROM egress_debug WHERE session_id = ? ORDER BY id").all(SID) as { ids: string }[]).map((r) => JSON.parse(r.ids) as Record<string, unknown>);
+                assert.ok(rows.length >= 3, `egress_debug recorded the forwarded envelope turns (got ${rows.length} rows)`); // the two 400 faults never forward, so no rows
                 const creates = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "create");
                 const appends = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "append");
                 assert.ok(creates.length >= 2, `ids plane saw the create envelopes (got ${creates.length})`);

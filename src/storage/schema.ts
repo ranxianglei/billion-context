@@ -154,6 +154,7 @@ export const STORAGE_PRAGMAS = storagePragmas(WAL_JOURNAL_SIZE_LIMIT);
 
 import { identityOfStoredContent } from "./identity.js";
 import { log as loggerLog } from "../logger.js";
+import { egressPlaneGateOn } from "../knobs.js";
 
 /** egress-mode table creation gate (KDD #25, discussions/7735). The CORE
  *  group — sessions (identity rows + R3 latch + point-fork children),
@@ -523,7 +524,8 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 `;
 
-// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+// egress_debug (wire evidence table, 2026-11-29 owner ruling, renamed
+// eg_debug→egress_debug 2026-11-30 owner ruling): ONE row per
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
 // `ids` records the id channels observed (body x-bili-msg-ids count, header
@@ -531,7 +533,7 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msg
 // Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
 // the header JSON (a body field is not a header); never folded into headers.
 // Evidence table: NEVER pruned ("大了就大了").
-const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
+const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS egress_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
     ts INTEGER NOT NULL,
@@ -542,7 +544,7 @@ const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
     resp_headers TEXT,
     ids TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_eg_debug_session_ts ON eg_debug(session_id, ts);`
+CREATE INDEX IF NOT EXISTS idx_egress_debug_session_ts ON egress_debug(session_id, ts);`
 
 
 /** #7577 (follow-up to #7439, owner design 2026-11-23): the BLOCK LIFECYCLE
@@ -713,9 +715,15 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
     if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-    // eg_debug: fresh evidence table — idempotent, unconditional, no legacy
-    // shapes (created 2026-11-29, never shipped before this build).
-    db.exec(EG_DEBUG_DDL);
+    // egress_debug: fresh evidence table — no legacy shapes (created
+    // 2026-11-29, never shipped before this build). Created ONLY under
+    // the egress-plane gate (owner ruling 2026-11-30): the table exists
+    // purely to record the egress plane's wire evidence, so a gate-off
+    // install must not grow schema for a plane it never runs. Idempotent
+    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
+    // any SQL failure, so a missing table can never hurt the request
+    // path.
+    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
