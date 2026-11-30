@@ -108,8 +108,11 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     const dir = mkdtempSync(join(tmpdir(), "issue7884-srv-"));
     const saved = saveEnv();
     test.after(() => {
-        rmSync(dir, { recursive: true, force: true });
+        // close the store BEFORE the rimraf: on Windows the open index.db
+        // handle pins the file and rmSync throws EBUSY (the #2690 review-4
+        // class that _resetStoreForTest documents)
         _resetStoreForTest();
+        rmSync(dir, { recursive: true, force: true });
         restoreEnv(saved);
     });
     for (const k of XDG_KEYS) process.env[k] = dir;
@@ -203,11 +206,12 @@ test("issue 7884 storage: egress_debug table exists only with the gate on", asyn
     process.env.BILI_STORAGE_UNIFIED = "full";
     for (const [gate, want] of [["0", 0], ["1", 1]] as const) {
         const dir = mkdtempSync(join(tmpdir(), `issue7884-db-${gate}-`));
+        let store: SessionStore | undefined;
         try {
             for (const k of XDG_KEYS) process.env[k] = dir;
             process.env.BILI_ROLLOUT_EGRESS_PLANE = gate;
             delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-            new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
+            store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
             const dbPath = join(dir, "sessions", "index.db");
             const deadline = Date.now() + 5000;
             while (!existsSync(dbPath)) {
@@ -224,6 +228,9 @@ test("issue 7884 storage: egress_debug table exists only with the gate on", asyn
                 db.close();
             }
         } finally {
+            // close the store's index.db handle BEFORE the rimraf: on Windows
+            // the open handle pins the file and rmSync throws EBUSY
+            store?.closeQuietly();
             _resetStoreForTest();
             rmSync(dir, { recursive: true, force: true });
         }
