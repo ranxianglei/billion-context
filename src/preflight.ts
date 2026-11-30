@@ -766,7 +766,7 @@ export function splitSummaryContent(content: string, budget: number, countTokens
 // marker (falling back to a line boundary, then the raw cap), only if the
 // result still passes the kernel's minSummaryLength gate; null when the cap
 // cannot carry a usable result (caller keeps the discard).
-// #8031: the boundary is a paragraph (\n\n) first because a part — e.g. a
+// #8030: the boundary is a paragraph (\n\n) first because a part — e.g. a
 // tool-call's multi-line JSON — is one \n\n-delimited section, so a paragraph
 // cut keeps it intact; the old bare-\n cut could split that JSON mid-brace.
 export function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
@@ -1435,7 +1435,7 @@ function emptyCompletionDetail(json: Record<string, unknown>): string | null {
     return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 }
 
-// #8031: the tier-1 fold TASK gains an explicit faithfulness clause. The
+// #8030: the tier-1 fold TASK gains an explicit faithfulness clause. The
 // segment is the ACTUAL transcript, and a line labeled [assistant tool-call X]
 // is a command that was executed — so the model must not invent, reorder, or
 // "complete" a call the segment does not contain. Previously the labels were

@@ -1,4 +1,4 @@
-// #8031: preflight fold summaries fabricated tool calls that never happened.
+// #8030: preflight fold summaries fabricated tool calls that never happened.
 // Two host-side mechanisms fixed here and pinned:
 //
 // (A) Structure-aware truncation — truncateSummaryToLimit used to cut at a bare
@@ -28,7 +28,7 @@ const part2 = "{\n  \"command\": \"ls -la\"\n}";
 const part3 = "[tool result Bash]\ntotal 42";
 const CONTENT = `${part1}\n\n${part2}\n\n${part3}`;
 
-test("#8031 A: truncation cuts at the paragraph boundary, keeping the multi-line JSON intact (not split mid-brace)", () => {
+test("#8030 A: truncation cuts at the paragraph boundary, keeping the multi-line JSON intact (not split mid-brace)", () => {
     // room = 40 lands inside part2's JSON (between its internal \n's). The
     // \n\n before part2 is at index 26, so the paragraph cut drops part2
     // whole instead of slicing it.
@@ -39,7 +39,7 @@ test("#8031 A: truncation cuts at the paragraph boundary, keeping the multi-line
     assert.ok(!out!.includes("command"), "the JSON body is not partially present");
 });
 
-test("#8031 A: falls back to a \\n cut when no \\n\\n is in range", () => {
+test("#8030 A: falls back to a \\n cut when no \\n\\n is in range", () => {
     const content = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj"; // no paragraph breaks
     const out = truncateSummaryToLimit(content, 18, 5);
     assert.ok(out !== null);
@@ -47,11 +47,11 @@ test("#8031 A: falls back to a \\n cut when no \\n\\n is in range", () => {
     assert.ok(out!.length <= 18);
 });
 
-test("#8031 A: text that already fits is returned unchanged", () => {
+test("#8030 A: text that already fits is returned unchanged", () => {
     assert.equal(truncateSummaryToLimit("short", 100, 5), "short");
 });
 
-test("#8031 A: returns null when the truncation would fall below the minimum", () => {
+test("#8030 A: returns null when the truncation would fall below the minimum", () => {
     // A single long line, no breaks: the raw-cap cut yields a trimmed result
     // shorter than minChars, so the caller keeps the discard.
     const content = "a".repeat(40);
@@ -60,7 +60,7 @@ test("#8031 A: returns null when the truncation would fall below the minimum", (
 
 // ---- (B) faithfulness clause in the tier-1 fold TASK ---------------------
 
-test("#8031 B: the tier-1 TASK carries the FAITHFULNESS clause naming tool-calls as executed", () => {
+test("#8030 B: the tier-1 TASK carries the FAITHFULNESS clause naming tool-calls as executed", () => {
     const task = preflightTier1Task("m00100", "m00150");
     assert.ok(task.startsWith("\n\nTASK:"), "TASK framing preserved");
     assert.ok(task.includes("FAITHFULNESS:"), "faithfulness clause present");
@@ -69,7 +69,7 @@ test("#8031 B: the tier-1 TASK carries the FAITHFULNESS clause naming tool-calls
     assert.ok(task.includes("m00100") && task.includes("m00150"), "range refs carried through");
 });
 
-test("#8031 B: the FAITHFULNESS clause is independent of the length budget", () => {
+test("#8030 B: the FAITHFULNESS clause is independent of the length budget", () => {
     const noBudget = preflightTier1Task("m00100", "m00150");
     const withBudget = preflightTier1Task("m00100", "m00150", 4000);
     assert.ok(noBudget.includes("FAITHFULNESS:"), "clause present without a budget");
