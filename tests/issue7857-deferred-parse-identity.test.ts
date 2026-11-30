@@ -81,6 +81,11 @@ test("#7857 deferred-parse gate keeps conversation identity distinct without a h
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // The deferred-parse gate under test (handle.ts, >=1MiB openai pf turn)
+    // is gated on pluginFullResendWatermark, which defaults OFF again since
+    // #7960 — force it on so this test exercises the gated path regardless
+    // of the baked default.
+    process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = "1";
     setLogCapture((_lvl, _m) => { /* log capture only; assertions are id-based */ });
     let store: SessionStore | null = null;
     let srv: http.Server | null = null;
@@ -118,7 +123,7 @@ test("#7857 deferred-parse gate keeps conversation identity distinct without a h
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
         // pf handshake header (x-bili-pf-count) + openai + >= 1 MiB +
-        // pluginFullResendWatermark GA = the deferral gate.
+        // pluginFullResendWatermark forced on via env = the deferral gate.
         const post = (body: string, headers: Record<string, string>): Promise<{ status: number; text: string }> =>
             fetch(`${base}/v1/chat/completions`, {
                 method: "POST",

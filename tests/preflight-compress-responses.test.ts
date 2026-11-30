@@ -42,10 +42,12 @@ function fcEvents(callId: string, args: string): string {
 function longInput() {
     const input: { type: string; role: string; content: string }[] = [];
     for (let i = 0; i < 12; i++) {
-        // #3298: repeat(235) keeps ~700 est-tokens of margin under the 10k window
+        // #3298: repeat(235) kept ~700 est-tokens of margin under the 10k window
         // after the preflight fold — repeat(250) was knife-edge against the
         // injected system-prompt size and flipped the #330 soft-zone relaxation.
-        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(235) });
+        // The when-not-to-compress gate section (~+450 est-tokens on every
+        // prompt) ate most of that margin, so repeat(215) re-establishes it.
+        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
     }
     return input;
 }
