@@ -187,10 +187,11 @@ export async function createCtx({ cell, G, baseDir }) {
   log(`starting upstream recorder on 127.0.0.1:${recPort} (target ${G.sglangUrl}) …`);
   let recorderChild = null;
   let proxyChild = null;
-  const killChild = async (child) => {
+  const killChild = async (child, signal = "SIGTERM") => {
     if (!child) return;
     const pid = child.pid;
-    try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
+    try { process.kill(-pid, signal); } catch { try { process.kill(pid, signal); } catch {} }
+    if (signal !== "SIGTERM") return; // SIGKILL / SIGSTOP etc.: no escalation, caller decides
     await sleep(1500);
     try { process.kill(-pid, "SIGKILL"); } catch {}
   };
@@ -245,7 +246,8 @@ export async function createCtx({ cell, G, baseDir }) {
     if (!ctx.profileEntry) throw new Error("startProxy before profile materialization");
     return asyncStartProxy();
   };
-  ctx.killProxy = async () => { await killChild(proxyChild); proxyChild = null; };
+  ctx.killProxy = async (signal = "SIGTERM") => { await killChild(proxyChild, signal); proxyChild = null; };
+  ctx.proxyPid = () => proxyChild?.pid ?? null;
   ctx.killRecorder = async () => { await killChild(recorderChild); recorderChild = null; };
   ctx.cleanup = async () => { await ctx.killProxy(); await ctx.killRecorder(); };
 

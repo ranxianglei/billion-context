@@ -60,6 +60,10 @@ async function main() {
     corpusTokens: Number(env("GATE_CORPUS_TOKENS", 9000)),
     tarball: String(arg("tarball", "")),
     keep: !!arg("keep"),
+    // Model-switch cells (S2): extra env for the recorder hop, e.g.
+    // GATE_RECORDER_ROUTE='glm-5.2=http://127.0.0.1:18081' routes the second
+    // upstream's model through the same recorder.
+    recorderEnv: env("GATE_RECORDER_ROUTE", "").length ? { RECORDER_ROUTE: env("GATE_RECORDER_ROUTE", "") } : undefined,
   };
 
   log(`== cell-runner: ${cell.id} (config ${cell.c}${cell.c === "CB" ? " egressPlane=on" : " baseline"} · driver ${drv.name} · model via ${G.sglangUrl}) ==`);
