@@ -8,6 +8,7 @@ import { getSession } from "../src/session.ts";
 import { estimateCoreMessages } from "../src/preflight.ts";
 import { calibratedImageTextSide, estimateWireOverhead } from "../src/server/budget.ts";
 import { learnedImageReserve, noteForwardedImageFacts, settleUsageReport, type LearnedImageCostEntry } from "../src/cache-ledger.ts";
+import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../src/util.ts";
 
 // #7621: settleImageLearning learns the per-image cost as
 //   observed = billedTotal - textSide,  per = observed / nImages.
@@ -37,9 +38,11 @@ test("#7621 unit: calibratedImageTextSide scales the text side with the active o
     // No calibration yet → raw unchanged (legacy behavior preserved).
     assert.equal(calibratedImageTextSide(s, "anthropic", msgs, body, ORIGIN), raw, "no active k̂ → raw estimate");
 
-    // Learn k̂ = 1.46 on this origin (a CJK-heavy route).
+    // Learn k̂ = 1.46 on this origin (a CJK-heavy route). #5952: an active
+    // factor carries the text-only provenance stamp.
     s.stats.calibratedEstimate = 1.46;
     s.stats.calibratedEstimateOrigin = ORIGIN;
+    s.stats.calibratedEstimateProvenance = CALIBRATION_PROVENANCE_TEXT_ONLY;
     assert.equal(calibratedImageTextSide(s, "anthropic", msgs, body, ORIGIN), raw * 1.46, "matching origin → raw × k̂");
     assert.equal(calibratedImageTextSide(s, "anthropic", msgs, body, OTHER_ORIGIN), raw, "mismatched origin → raw (no cross-route bleed)");
     assert.equal(calibratedImageTextSide(s, "anthropic", msgs, body, undefined), raw, "unknown origin → raw");
@@ -52,6 +55,7 @@ test("#7621 unit: a k̂ learned for one model does not calibrate a different mod
     const raw = estimateCoreMessages(msgs) + estimateWireOverhead("anthropic", body);
     s.stats.calibratedEstimate = 2;
     s.stats.calibratedEstimateOrigin = ORIGIN;
+    s.stats.calibratedEstimateProvenance = CALIBRATION_PROVENANCE_TEXT_ONLY;
     s.stats.calibratedEstimateModel = "model-A";
     s.metadata.lastModel = "model-B";
     assert.equal(calibratedImageTextSide(s, "anthropic", msgs, body, ORIGIN), raw, "cross-model factor → raw");
@@ -68,6 +72,7 @@ test("#7621 e2e: image learning on a k̂>1 route no longer mis-attributes the to
     const k = 2; // CJK-heavy route: billed ≈ 2× raw
     s.stats.calibratedEstimate = k;
     s.stats.calibratedEstimateOrigin = ORIGIN;
+    s.stats.calibratedEstimateProvenance = CALIBRATION_PROVENANCE_TEXT_ONLY;
 
     const nImages = 2;
     const truePerImage = 3_000;
