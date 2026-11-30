@@ -2,6 +2,8 @@
 
 Framework-agnostic, model-driven context-compression engine. This document is the authoritative contract for the pure core.
 
+Verified against kernel 0.0.217 (5bb3eb2cd).
+
 ---
 
 ## 1. Mental Model
@@ -231,7 +233,7 @@ A default `countTokens` ships with the core: CJK characters count 1:1 and other 
 | message-id ↔ ref mapping                                                                                       | **core** `processTurn` (pure)                                                                             |
 | prune (range → summary block)                                                                                  | **core** `processTurn` (pure)                                                                             |
 | boundary resolution                                                                                            | **core** `resolveBoundaries` (standalone export, pure)                                                    |
-| search                                                                                                         | **core** `searchBlocks` / search registry; `core.search` is a legacy substring helper                     |
+| search                                                                                                         | **core** `searchBlocks` / search registry; `core.search` is a built-in lightweight term scorer            |
 | block allocation / state mutation / tiers                                                                      | **core** `applyCompression` (pure)                                                                        |
 | compress **argument parsing** (lenient: fences, trailing commas, truncated-array salvage; field-name variants) | **core** `parseCompressArgs` (pure; diagnostics are data — adapters emit them)                            |
 | young→old promotion                                                                                            | **core** `sync-blocks` node (`advanceSurvival`); `generation` is display-only                             |
