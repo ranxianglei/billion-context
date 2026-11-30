@@ -4821,6 +4821,7 @@ export class UnifiedStore {
      *  drop the newest live rows from the cloned child. Null when the session
      *  has no live rows. */
     lastLiveSeq(sessionId: string): number | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data (fork throughSeq degrades to -1)
         const row = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL")
             .get(sessionId) as Record<string, unknown>;
@@ -4897,43 +4898,56 @@ export class UnifiedStore {
                     if (existing.parentSessionId === parentId && existing.forkPointSeq === throughSeq) return true;
                     throw new Error("cloneSessionRows: conflicting fork lineage");
                 }
-                const already = this.db
-                    .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
-                    .get(childId) as Record<string, unknown>;
-                if ((already.n as number) > 0) throw new Error("cloneSessionRows: conflicting fork lineage (child already has messages)");
+                // KDD #25: a 7-table instance has no `messages` table — the
+                // child can hold no legacy rows, so the "already has messages"
+                // conflict probe is vacuous there (and would throw otherwise).
+                if (this.legacyTablesPresent) {
+                    const already = this.db
+                        .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
+                        .get(childId) as Record<string, unknown>;
+                    if ((already.n as number) > 0) throw new Error("cloneSessionRows: conflicting fork lineage (child already has messages)");
+                }
             }
-            this.db
-                .prepare(
-                    `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
-                     SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            this.db
-                .prepare(
-                    `INSERT INTO message_media (session_id, seq, media_hash)
-                     SELECT ?, seq, media_hash FROM message_media
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            // One refcount bump per COPIED ROW — the same discipline as the
-            // insert path (putContent per landed row) and every release path
-            // (deleteSession/gc/retire release per row). DISTINCT here
-            // under-counted when one session attached the same media bytes to
-            // two messages (two mapping rows, one hash → +1 instead of +2):
-            // deleting the child then the parent dropped the count to zero
-            // while a third session still referenced the bytes, and the
-            // zero-ref sweep deleted live media. (For message content the
-            // serialized JSON embeds the message id, so distinct == per-row
-            // there — but per-row is the invariant, not the optimization.)
-            const hashes = this.db
-                .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of hashes) this.putContentRef(row.h as string);
-            const media = this.db
-                .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of media) this.putContentRef(row.h as string);
+            // KDD #25: the legacy projection (messages + message_media) is
+            // absent on a 7-table instance — an egress-on parent's ledger is
+            // the op log (copied below by egressPointForkSession), never the
+            // messages table. Skip the whole-table copy + per-row refcount
+            // bumps when the group is missing; the egress copy + lineage row
+            // below are unaffected and still run.
+            if (this.legacyTablesPresent) {
+                this.db
+                    .prepare(
+                        `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
+                         SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
+                         WHERE session_id = ? AND seq <= ?`,
+                    )
+                    .run(childId, parentId, throughSeq);
+                this.db
+                    .prepare(
+                        `INSERT INTO message_media (session_id, seq, media_hash)
+                         SELECT ?, seq, media_hash FROM message_media
+                         WHERE session_id = ? AND seq <= ?`,
+                    )
+                    .run(childId, parentId, throughSeq);
+                // One refcount bump per COPIED ROW — the same discipline as the
+                // insert path (putContent per landed row) and every release path
+                // (deleteSession/gc/retire release per row). DISTINCT here
+                // under-counted when one session attached the same media bytes to
+                // two messages (two mapping rows, one hash → +1 instead of +2):
+                // deleting the child then the parent dropped the count to zero
+                // while a third session still referenced the bytes, and the
+                // zero-ref sweep deleted live media. (For message content the
+                // serialized JSON embeds the message id, so distinct == per-row
+                // there — but per-row is the invariant, not the optimization.)
+                const hashes = this.db
+                    .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of hashes) this.putContentRef(row.h as string);
+                const media = this.db
+                    .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of media) this.putContentRef(row.h as string);
+            }
             // Ruling 7439 (fork = whole-table copy): the egress op log is
             // self-contained (bytes + canonical numbers in its own tables),
             // so the fork copies BOTH tables wholesale in this same
