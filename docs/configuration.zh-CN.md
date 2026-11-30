@@ -518,7 +518,7 @@
 - **类型：** `string`
 - **默认值：** XDG state 路径（`~/.local/state/billion-context/bili.log`）
 - **状态：** ACTIVE
-- **说明：** 代理 tee 日志（文件 + stderr）的位置。设为 `"off"` 完全禁用文件日志（仅 stderr）。10 MB 自动轮转为 `bili.log.old`。设置时由 `ACP_LOG_FILE` 覆盖（空值解析回默认路径，而非 off）。
+- **说明：** 代理 tee 日志（文件 + stderr）的位置。设为 `"off"` 完全禁用文件日志（仅 stderr）。10 MB 自动轮转；较旧的内容会封存到文件同目录下的 `bili.log.archive/`。设置时由 `ACP_LOG_FILE` 覆盖（空值解析回默认路径，而非 off）。
 
 **日志位置与清理。** 共有两个日志文件：
 
@@ -772,6 +772,7 @@
 - **默认值：** `true`
 - **状态：** ACTIVE
 - **说明：** 周期性 npm registry 版本检查（每 `update.checkIntervalMs`，默认 3 分钟；每进程首次检查忽略节流）。检测所配 `updateTag` 通道上的新版本构建；运行进程是否真正换装取决于 `autoRestartOnUpdate`（自我重启）或公告通道（强制安装）。`ACP_AUTO_UPDATE=0` 关闭。独立于 `advisoryCheck`：关闭自动更新的安装仍会经公告监视器被强制移出已知缺陷版本范围。自 #3619 起，发现新版本后不再立即应用——自动升级在随机延迟窗口内撒点执行（内置默认 15 分钟 – 48 小时，远程策略可调；见下文 [`update`](#update)），以便有问题发版能在铺满前拦下，而不是等全量升级完才发现。
+- **另见：**[受控更新（不做无人值守安装）](#受控更新不做无人值守安装)。
 
 ### `autoRestartOnUpdate`
 
@@ -793,6 +794,7 @@
 - **默认值：** `true`
 - **状态：** ACTIVE
 - **说明：** 严重缺陷公告监视器（#1481）：轮询伴生包 `billion-context-advisories`（CI 从 `advisories/` 发布），运行版本落入声明的缺陷范围时强制安装钉死的 `target` 版本 —— 可能是**回滚**。独立于 `autoUpdate` 运行，所以关闭自动更新的安装也能被强制移出已知缺陷版本。fail-open：公告源不可达/格式错误只告警，绝不阻断模型流量。`BILI_ADVISORY_CHECK=0` 关闭。
+- **另见：**[受控更新（不做无人值守安装）](#受控更新不做无人值守安装)。
 
 ### `advisoryUrl`
 
@@ -2257,6 +2259,65 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 
 排障时关联两份日志：bili 每次传输重放都记录 `[<session>] [acp-proxy] upstream <kind> (pre-response network failure): <error>; retrying in <ms>ms (attempt n/m)`（warn 级，`bili.log`）；pi 每次轮级重试发出 `auto_retry_start` / `auto_retry_end` 事件（交互式 TUI 中显示为状态行）。按 session id + 时间窗对齐——两层之间没有共享关联 id。
 
+## 受控更新（不做无人值守安装）
+
+适用于软件只能在有人决定时才变更的机器：受限工作站、有变更管控的机群、固定版本的 CI 镜像。默认情况下 bili 会自行保持最新：每隔几分钟检查 npm 并自动安装新版本；已发布版本被确认有缺陷时强制安装修复版本；Node 没有内置引擎时还会下载 SQLite 引擎。用三个现有配置键即可关掉这些**无人值守**的安装；人工主动安装仍然可用（见[仍会在你要求时安装的途径](#仍会在你要求时安装的途径)）。本节只涉及安装，不改变代理处理流量的方式。
+
+### 关闭无人值守安装
+
+```json
+{
+  "autoUpdate": false,
+  "advisoryCheck": false,
+  "storage": { "sqliteAutoDownload": false }
+}
+```
+
+| 配置键 | 停止的行为 | 环境变量孪生 |
+|--------|------------|--------------|
+| [`autoUpdate`](#autoupdate) | 后台版本检查与安装（远程更新策略只有在发现新版本之后才会拉取，所以除非有人手动触发检查或更新，它也不会被拉取） | `ACP_AUTO_UPDATE` |
+| [`advisoryCheck`](#advisorycheck) | 缺陷公告通道的监视器（会强制安装修复版本或回滚版本） | `BILI_ADVISORY_CHECK` |
+| `storage.sqliteAutoDownload` | SQLite 引擎下载（见[参数参考](#参数参考)中它的那一行） | `BILI_SQLITE_AUTO_DOWNLOAD` |
+
+- **配置文件。** `~/.config/billion-context/billion-context.json`（macOS/Linux），`%USERPROFILE%\.config\billion-context\billion-context.json`（Windows）；见[配置文件位置](#配置文件位置)。`XDG_CONFIG_HOME` 会移动整个目录；`BILI_CONFIG_FILE` 或 `-c`/`--config` 可选用另一个文件（裸名称表示 `<配置目录>/<名称>.json`）。配置文件之间不继承：你实际运行所用的每个文件都需要这些键。如果文件里已经有 `storage` 对象，请把键加进去，不要再写第二个。
+- **静默回退。** 无法解析的文件会记录 `[acp-config] failed to parse <path>`，并按默认值运行；文件不存在时，下次启动会生成一个空模板（`[acp-config] created empty config at <path>`），同样是默认值。写在代理并不读取的文件里的键不会生效。布尔值必须是 JSON `false`，不能是字符串 `"false"`：字符串会被忽略，仍按默认值（开启）处理。务必用下面的启动日志行确认。
+- **环境变量只要设置了就优先。** `ACP_AUTO_UPDATE` 与 `BILI_ADVISORY_CHECK` 仅当值恰好为 `0` 时才关闭；其它任何值（包括 `false`、导出的空字符串或 `1`）都会盖过文件里的 `false`，重新开启该功能。`BILI_SQLITE_AUTO_DOWNLOAD` 接受 `1`/`true`/`0`/`false`（不区分大小写），其它值会回落到文件配置。请在代理环境的所有来源处取消设置这三个变量或将其设为 `0`：shell 配置文件、启动脚本、服务管理器的单元、Windows 的用户和系统变量、客户端自己的环境设置（例如 Claude Code 的 `env` 设置、MCP 服务器的 `env` 块），以及宿主应用的环境。
+- **单次运行的开关仅适用于 `bili start`。** `bili start --no-auto-update`（因为 `start` 是默认命令，直接写 `bili --no-auto-update` 是同一个命令）会让该进程的 `autoUpdate` 关闭，无论环境变量如何。启动器通道（`bili claude`、`bili codex` 等）不会把该标志传给它拉起的代理：请改用配置文件或 `ACP_AUTO_UPDATE=0`。它不涉及 `advisoryCheck` 或 SQLite 开关。
+- **保持默认值。** 让 `autoRestartOnUpdate` 保持 `false`（开启后，代理运行期间落地的安装，如 Web 面板安装或公告修复，可能让代理重启），`update.registry` 也不要动（它只改变从哪里安装，不决定是否安装；见 [`update`](#update)）。
+- **不支持热加载。** 代理沿用启动时解析出的值：改完文件后要重启每一个正在运行的代理。没有 `bili stop` 命令；`bili doctor` 会列出已注册的代理及其 pid 和端口。启动器通道和 Claude 通道的代理归会话所有，会随会话结束而停止；手动或由服务运行的 `bili start` 会比所有会话存活更久，并且在你停止它之前一直忽略配置修改。新的启动器会话也可能附着到已在运行的代理（自己通道的代理，或手动启动的 `bili start`），然后沿用该代理的旧值；请先关闭那些会话，或先停止该代理。插件模式下代理运行在宿主内部：需要重启宿主。
+- **覆盖的启动方式。** `bili start` 和每个启动器通道（它们以启动进程的环境拉起 `bili start`）都会读取该文件。内联通道（`pi.inline`，默认开启；以及需主动开启的 `opencode.inline`）不运行代理进程，也不启动更新器和公告监视器，但会执行 SQLite 引导，因此在那里只有 SQLite 这个键起作用。
+- **宿主托管的副本。** bili 不会就地覆盖由宿主拥有的安装目录（例如 pi、dsh、OpenCode 的插件管理器、kimi、omp）；它通过宿主自己的通道刷新。（bili 自有的 dsh 桌面 profile 副本和 OpenCode 缓存副本就地更新，因此直接受这些键控制。）`autoUpdate` 开启时，bili 的周期检查会自己驱动该通道（未固定版本的 pi 条目对应 `pi update --extension npm:billion-context`）；关掉这些键后 bili 不再这样做，但宿主仍可自行更新该副本。要固定版本，请在宿主的配置里设置（pi 是 `npm:billion-context@<version>`，bili 不会动它），并且之后不要再运行 `bili plugin install pi`：它会把已固定的条目改写回未固定的 `npm:billion-context`。`bili doctor` 会显示全局安装归哪个宿主所有。
+
+### 关闭 advisoryCheck 意味着放弃什么
+
+缺陷公告通道是项目的紧急制动：当某个已发布版本被确认有缺陷时，即使 `autoUpdate: false`，它也会把受影响的安装切换到修复版本（有时是更旧的版本）。监视器默认每 3 分钟检查一次（`update.checkIntervalMs`）。本地固定（`bili pin`，或 `bili install <ref>` 设置的固定；`bili unpin` 解除）拦不住它：公告代码从不读取固定状态，公告安装成功后还会解除固定。与其它安装一样，它会拒绝源码检出和由宿主拥有的安装目录（改为记录手动更新的方法），安装成功后还会刷新 dsh profile 包。设置 `advisoryCheck: false` 就等于主动放弃这条保护：如果你正在运行一个有缺陷的版本，不会有任何东西把你从中切走，这件事就由你自己负责。普通的 `bili doctor`（不带 `--fix`）会以只读方式按已安装的版本评估公告源，打印一行 `advisory` 并且不安装任何东西，即使 `advisoryCheck: false` 也是如此，所以可以按你自己的节奏运行它。公告源是 npm 包 `billion-context-advisories`（由仓库的 `advisories/` 目录发布）；请结合发布说明阅读，然后用 `bili update <version>` 手动升级或回滚。只有在你已有这套流程时才关闭该检查。
+
+### 验证已生效
+
+1. **启动日志行。** 每次代理启动都会记录 `[update] effective settings (this process, until restart): autoUpdate=false advisoryCheck=false ...`，两项都必须是 `false`。日志文件是 `~/.local/state/billion-context/bili.log`（Windows 为 `%USERPROFILE%\.local\state\billion-context\bili.log`），可用 [`logFile`](#logfile)、`ACP_LOG_FILE` 或 `XDG_STATE_HOME` 改位置；较旧的内容会封存到同目录下的 `bili.log.archive/`，长时间运行后也要在那里查找。由启动器拉起的代理会静音 stderr，所以应看这个文件。`logFile` 设为 `"off"` 时不会写 `bili.log`，这一行只写到 stderr：前台 `bili start` 是终端，启动器拉起的代理则是 `<临时目录>/bili-proxy-<port>.log`。
+   - macOS/Linux：`grep 'effective settings' <日志文件> | tail -n 3`，较早的世代再用 `grep -r 'effective settings' <日志文件>.archive/`（子目录 `<stamp>-<pid>-<n>/bili.log`）。
+   - PowerShell：`Select-String -Path '<日志文件>' -Pattern 'effective settings' | Select-Object -Last 3`
+2. **环境变量。** 在启动代理的环境里（不只是你的交互式 shell），下面的命令应当没有输出，或只有取值为 `0` 的行（SQLite 变量取 `false` 也算）：
+   - macOS/Linux：`env | grep -E '^(ACP_AUTO_UPDATE|BILI_ADVISORY_CHECK|BILI_SQLITE_AUTO_DOWNLOAD)='`
+   - PowerShell：`Get-ChildItem Env: | Where-Object { $_.Name -in 'ACP_AUTO_UPDATE','BILI_ADVISORY_CHECK','BILI_SQLITE_AUTO_DOWNLOAD' }`
+3. **状态端点。** `curl -s http://127.0.0.1:<port>/__bili/status`（PowerShell：`Invoke-RestMethod http://127.0.0.1:<port>/__bili/status`），端口取自 `bili doctor`（普通 `bili start` 为 8787，除非设置了 `port`/`ACP_PORT`）：
+   - `lastInstall` 含有 `version`、`source`、`at`（毫秒级 epoch 时间戳）和可选的 `from`（被替换的版本），并且只保留最近一条记录。它由同一用户账户下的所有代理共享，而不是每个代理一份。`source` 为 `auto-update` 或 `advisory:<id>` 且 `at` 晚于你改配置的时间，说明有东西在无人值守的情况下安装了。`manual`、`manual-web`、`manual-cli` 是人工操作；`bili install <ref>` 不会写入记录。
+   - `storage.bootstrap` 就是 SQLite 的检查项：`not-needed`、`cache-hit`、`disabled`、`cooldown`、`unsupported-node` 和 `unsupported-platform` 表示没有下载任何东西；`downloaded` 或 `failed` 表示下载运行过；`null` 表示引导尚未运行。统一存储关闭（`storage.unified: "legacy"`）、Node 自带内置 `node:sqlite`（22.13+ 或 23.4+；22.5-22.12 和 23.0-23.3 只有在开启 Node 的实验性 SQLite 选项时才有）或宿主提供 `better-sqlite3` 时，不会下载任何东西。否则 Node 20 和 22.0-22.12 会获取与 ABI 对应的预编译文件。每次下载的都是固定的构件，使用前会用固定的 sha512 校验。关闭开关后，缓存里已有的副本仍会被使用。
+
+### 仍会在你要求时安装的途径
+
+这些有人主动发起的操作会刻意忽略 `autoUpdate: false`：
+
+- `bili update` 与 `bili update <version>`；安装成功后也会解除本地 `bili pin`。
+- `bili install <ref>`（从 git 分支、tag 或 pull request 构建并安装）。
+- `bili plugin update`：它会执行与 `bili update` 相同的全局检查，并刷新各插件通道；以及 `bili plugin install <agent>`：它会写入或驱动该宿主自己的插件条目。
+- Web 面板 Updates 页里的安装按钮（其「立即检查」（Check now）只报告，不会安装）。
+
+### 仍然保持开启的部分
+
+- 远程公告（Announcements）源和 models.dev 目录拉取仍会运行：它们只是数据，不会安装任何东西。关闭它们的开关在 [#6307](https://github.com/ranxianglei/billion-context/issues/6307) 中跟踪，该 issue 也列出了其它出站请求；这份清单并不完整。
+- `releaseNotesCheck` 是另一个只取数据、从不安装的检查；想一并关闭，设置 `"releaseNotesCheck": false`。
+
 ## CLI 参考
 
 完整命令面（`bili --help` 打印的是精简版）。优先级处处一致：**CLI 参数 > 环境变量 > 配置文件 > 内置默认值**。
@@ -2510,7 +2571,7 @@ Claude Code 的 undici fetch 忽略 `HTTPS_PROXY`，所以证书 MITM 拦不到�
 - **codex 直连模式**：LLM 流量**不**经过代理，压缩不生效 —— 只有 bili MCP 工具调用经过。要完整压缩请用默认 MITM 模式（不设 `BILI_LAUNCHER_DIRECT`）。
 - **claude 直连模式**：`ANTHROPIC_BASE_URL` 被覆盖指向代理；预先配置的 relay 被旁路，除非设 `BILI_CLAUDE_UPSTREAM=<relay>`。OAuth 订阅流量需要默认 MITM 模式。
 
-`--mitm-domain <domain>`（可重复）在自动发现之外追加 MITM 白名单域名 —— 适用于客户端在运行时才获取、不写进配置文件的主机。默认端口被占用时启动器自动换空闲端口；`--passthrough` / `--debug` / `--no-auto-update` 与普通 `bili` 用法相同。
+`--mitm-domain <domain>`（可重复）在自动发现之外追加 MITM 白名单域名 —— 适用于客户端在运行时才获取、不写进配置文件的主机。默认端口被占用时启动器自动换空闲端口；`--passthrough` / `--debug` 与普通 `bili` 用法相同。`--no-auto-update` 不会传给启动器拉起的代理，请改用 `"autoUpdate": false` 或 `ACP_AUTO_UPDATE=0`（见[受控更新](#受控更新不做无人值守安装)）。
 
 ---
 
