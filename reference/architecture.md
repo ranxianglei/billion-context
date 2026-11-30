@@ -56,6 +56,7 @@ billion-context/
 │   ├── event-loop-watchdog.ts    # Worker-thread event-loop wedge detector: self-exit after 5 min of continuous main-loop silence (#4762)
 │   ├── paths.ts                  # XDG paths (config/cache/state) + relocation env vars
 │   ├── logger.ts                 # Tee logger: state-dir file + stderr
+│   ├── kernel-warn-channel.ts    # Kernel diagnostic sink per lane: inline → bili.log, server → tee logger (#7791)
 │   ├── log-retention.ts          # Private-log generations: 48h target under a hard byte budget, 0600, honest coverage
 │   ├── log-retention-coverage.ts # Retention coverage reader: measured span from the oldest retained line, continuity always unknown
 │   ├── log-file-lines.ts         # Streaming line reader over the retained generations (bounded memory, per-file error reporting)
@@ -284,7 +285,6 @@ billion-context/
 │   ├── dump-banner.ts            # PLAINTEXT warning header for (and stripped from) body dumps (#4482)
 │   ├── durable-message-guards.ts # Projects host durable-state message carriers to virtual tool paths (#2446)
 │   ├── duration.ts               # Duration string parsing (1d12h) for update-policy keys (#3619)
-│   ├── egress-shed.ts            # Byte-space egress shed: archive/downscale outbound images past lane budget (#3701)
 │   ├── fold-decomposition-lookup.ts # Stored message decompositions for fold-anchor backfill (#3301)
 │   ├── host-profiles.ts          # Per-agent declared-defaults registry, import-free leaf (#3417)
 │   ├── identity-claude.ts        # Identity harvest source: claude-code transcript JSONL uuids (#5825)
