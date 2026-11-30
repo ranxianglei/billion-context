@@ -21,7 +21,7 @@ import type {
 } from "./types.js";
 import type { CompressionState } from "./types.js";
 import { isToolMessage } from "./message-kind.js";
-import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
+import { blockById, coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
   collectFailedCompressCallIds,
@@ -798,6 +798,27 @@ export function screenRecommendedUnits(
           `dropped unit ${unit.startRef}..${unit.endRef}: ${projection.fatal.error.message}`,
         );
       }
+      return false;
+    }
+    // #8014: the apply lane refuses any range that would consume a RETIRED
+    // block (compress.ts "would consume retired block(s)" guard — its summary
+    // is out of the resident view by an explicit user decision). Screen the
+    // same judgment here so an advertised unit is never a guaranteed
+    // apply-time throw (#3236 discipline: one shape, one judgment).
+    const retiredConsumed = projection.consumedBlockIds.filter(
+      (id) => blockById(state, id)?.retired === true,
+    );
+    if (
+      retiredConsumed.length > 0 &&
+      evaluateRefold(state, unit).kind !== "refold"
+    ) {
+      // A restored-inline refold is apply's separate route (it rewrites the
+      // block in place and never reaches the retired guard); everything else
+      // that consumes a retired block throws there.
+      warnScreenDrop(
+        warn,
+        `dropped unit ${unit.startRef}..${unit.endRef}: would consume retired block(s) ${retiredConsumed.join(", ")}`,
+      );
       return false;
     }
     if (
