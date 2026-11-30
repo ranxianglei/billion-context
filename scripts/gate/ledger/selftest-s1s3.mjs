@@ -173,7 +173,7 @@ const S3_SCEN = [
   { t: T(9, 14, 0), kind: "run-end" },
 ];
 
-const tmp = fs.mkdtempSync(path.join("/home/dog/tmp", "bili-ledger-selftest-s1s3-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ledger-selftest-s1s3-"));
 const mkFiles = (name, calls, bililog, scen) => {
   const dir = fs.mkdtempSync(path.join(tmp, name));
   const recFile = path.join(dir, "upstream.jsonl");
