@@ -40,6 +40,16 @@ export class EnvelopeClientState {
 
     constructor(private ackCap = 4096) {}
 
+    /** lastSent is capped like acks: a sid whose response never comes back
+     *  (crash, network drop) must not grow the map forever. */
+    private rememberLastSent(sid: string, id: string): void {
+        this.lastSent.set(sid, id);
+        if (this.lastSent.size > this.ackCap) {
+            const oldest = this.lastSent.keys().next().value;
+            if (oldest !== undefined) this.lastSent.delete(oldest);
+        }
+    }
+
     /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
      *  undefined when there is nothing to send (no entries).
      *
@@ -53,11 +63,11 @@ export class EnvelopeClientState {
         const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
         if (ack !== undefined && at > 0 && at < entries.length - 1) {
             const tail = entries.slice(at + 1);
-            this.lastSent.set(sid, tail[tail.length - 1].id);
+            this.rememberLastSent(sid, tail[tail.length - 1].id);
             this.sent.add(sid);
             return { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
         }
-        this.lastSent.set(sid, entries[entries.length - 1].id);
+        this.rememberLastSent(sid, entries[entries.length - 1].id);
         this.sent.add(sid);
         return { v: 1, cmd: "create", entries };
     }

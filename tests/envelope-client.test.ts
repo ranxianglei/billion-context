@@ -127,6 +127,24 @@ test("ack table is bounded (oldest evicted past the cap)", () => {
     assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
 });
 
+test("lastSent table is bounded like acks (oldest evicted past the cap)", () => {
+    const c = new EnvelopeClientState(2);
+    const branch = [E("u0"), E("u1"), E("u2")];
+    // send without noteResponse: the response never comes back (crash/drop)
+    c.shape("s1", branch);
+    c.shape("s2", branch);
+    c.shape("s3", branch); // evicts s1's lastSent entry
+    // s1's entry is gone -> its late response can't stamp an ack
+    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
+    const env = c.shape("s1", [...branch, E("u3")]);
+    assert.equal(env?.cmd, "create");
+    // s3's entry survived -> its response stamps the ack -> append
+    c.noteResponse("s3", 200, { "x-bili-ack": "3,3" });
+    const env3 = c.shape("s3", [...branch, E("u3")]);
+    assert.equal(env3?.cmd, "append");
+    assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
+});
+
 test("empty branch / empty sid -> nothing to send", () => {
     const c = new EnvelopeClientState();
     assert.equal(c.shape("s1", []), undefined);
