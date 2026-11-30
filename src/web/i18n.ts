@@ -1916,6 +1916,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
         "conflict.hint.codex": "codex: bili는 기본적으로 네이티브 compaction을 가로챕니다 (BILI_CODEX_COMPACT=intercept) — pass로 설정했다면 재정의를 제거하세요. 그렇지 않다면 bili 버전을 보고해 주세요",
         "conflict.hint.pi": "pi: bili 확장은 대화를 운반하는 동안 클라이언트의 네이티브 자동 compaction을 취소합니다 — 이 메시지가 보인다면 운반 증거가 없거나 버전이 오래된 것입니다. 클라이언트 + bili 버전을 보고해 주세요",
         "conflict.hint.omp": "omp: bili 확장은 대화를 운반하는 동안 클라이언트의 네이티브 자동 compaction을 취소합니다 — 이 메시지가 보인다면 운반 증거가 없거나 버전이 오래된 것입니다. 클라이언트 + bili 버전을 보고해 주세요",
+        "conflict.hint.hermes": "hermes: hermes의 최상위 compression.enabled를 false로 설정해 네이티브 자동 compaction을 멈추세요 (설치자가 이 스위치를 자동으로 처리하는 것은 미결 요청 #7095입니다), 그 후 새 세션을 시작하세요 — 원장은 세션별이므로 이전 기록은 이전 세션과 함께 정리됩니다",
         "conflict.hint.generic": "클라이언트 자체의 자동 compaction을 끄고(또는 이 세션이 bili를 거치지 않게 하고) 새 세션을 시작하세요 — 원장은 세션별이므로 이전 기록은 이전 세션과 함께 정리됩니다",
         "conflict.hint_more": "클라이언트 {n}개 더 — 아래 세션 페이지를 참고하세요",
         "conflict.docs": "전체 매트릭스: docs/configuration.md → \"Detecting other compression plugins (#1206)\"",
