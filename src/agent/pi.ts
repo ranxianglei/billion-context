@@ -28,7 +28,8 @@ import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetch
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
-import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
+import { allowPrivateHttpProviders, debugEnabled, egressPlaneGateOn, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
 import { hostProfileFor } from "../host-profiles.js";
 
 export type Ctx = {
@@ -672,6 +673,16 @@ export function envelopeEntriesOf(ctx: Ctx): { id: string; msg: unknown }[] | un
 function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
+    // Envelope plane gate — exact mirror of the server's envelopeGateOn
+    // (src/server/envelope.ts: egress plane on AND the pluginEnvelope
+    // rollout feature, same config file + same machine-derived install id
+    // on both sides). Only ship x_bili_env when the server would ACT on
+    // it: a client that stamps while the server gate is off sends the
+    // envelope-only minimal body (no vendor messages) into the legacy
+    // path, which dies upstream and surfaces as 502 "acp-proxy failure"
+    // (2026-11-30 field report — pi under `bili -c eg`, egress on but
+    // pluginEnvelope absent from the config).
+    if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
     if (detectWireFormat(payload) !== "openai") return undefined;
     const entries = envelopeEntriesOf(ctx);
     if (entries === undefined) return undefined;
@@ -690,6 +701,8 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
     body["x_bili_env"] = env;
     return body;
 }
+
+export { attachEnvelope as _attachEnvelopeForTest };
 
 // Vendor keys a minimal envelope body keeps (upstream-call scalars).
 // Everything else — messages, tools, tool_choice, reasoning_* — is

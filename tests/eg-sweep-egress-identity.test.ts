@@ -447,7 +447,12 @@ function readOnlyDb(p: string): InstanceType<typeof DatabaseSync> {
     return new DatabaseSync(p, { readOnly: true });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, identity row first request, no big kv blobs", async () => {
+test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
+    // egress_debug (2026-11-30 owner ruling) is created ONLY under the
+    // egress-plane gate — pin the gate on BEFORE the harness creates the
+    // fresh DB so the expected table set below is deterministic.
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     const h = await harness("1");
     try {
         // --- the identity row lands with the FIRST request (before any flush)
@@ -471,7 +476,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, 
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, EG_CORE_TABLES, `fresh eg db after real traffic has exactly the 8 core+egress tables (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, [...EG_CORE_TABLES, "egress_debug"].sort(), `fresh eg db after real traffic has the 8 core+egress tables + egress_debug (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)
@@ -510,6 +515,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, 
             assert.ok(!existsSync(join(h.dir, "billion-context", "prefix-affinity.json")), "no legacy prefix-affinity file in eg mode (identified client, gated)");
         } finally { db.close(); }
     } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
         await h.close();
     }
 });
