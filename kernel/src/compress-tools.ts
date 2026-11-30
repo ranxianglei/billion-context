@@ -209,6 +209,24 @@ export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
 Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
 
+/** "WHEN NOT TO COMPRESS" gate block — the default for the
+ *  `whenNotToCompress` section slot, sitting between philosophy and
+ *  howToCompress in every protocol assembly. Distinct from philosophy's
+ *  one-line "be frugal" principle: the actionable gate for WHEN to refuse
+ *  or scale back a fold (mid-task work, live user discussion, closing-ritual
+ *  folds, tiny ranges). The nudge mechanics it references match nudge-text.ts
+ *  (efficiency vs emergency voices) and viable.ts (VIABLE_RANGE_MIN_TOKENS
+ *  = 200). */
+export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
+
+All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
+
+- Mid-task, do not compress on your own initiative. While you are actively in the current step — the file you just edited, the error you just hit, the decision you are making — the range you are working from stays visible. A summary you decompress back minutes later saved nothing.
+- A nudge mid-task is judged by its voice, not obeyed blindly. An emergency nudge (context limit reached) means compress now — but still in task order: consumed tool outputs first, never what the current step is reading. A routine nudge is advisory: if the task is still running, either do nothing or partially compress — fold only the consumed part of a range and leave the live part; unconsumed ranges reappear in later nudges.
+- While discussing with the user, do not fold the discussion. A proposal, design debate, or requirement exchange is live content, not content already consumed. If a message in the range must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
+- Compress is not a closing ritual. Finishing a sub-task, answering the user, or ending a turn is not a reason to compress "to tidy up". Compress because the content was consumed by what comes next — otherwise the next step re-reads through the summary instead of the original.
+- Never compress tiny content. A range that would save only a few hundred tokens does not earn a compress call — the summary and the call cost more attention than it saves (the machinery already ignores ranges under 200 tokens; don't volunteer to fold what the nudges won't recommend).`;
+
 const FUNCTION_PROMPT_SECTIONS: ReadonlyArray<
   readonly [keyof CompressPromptSections, string]
 > = [
@@ -248,6 +266,7 @@ export function buildCompressSystemPrompt(
   return applySectionOverrides(
     [
       ["philosophy", prompts.compressPhilosophy],
+      ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
       ["howToCompress", prompts.howToCompressRules],
       ...FUNCTION_PROMPT_SECTIONS,
     ],
@@ -313,6 +332,7 @@ export function buildCompressTextSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...TEXT_PROMPT_SECTIONS,
       ],
@@ -372,6 +392,7 @@ export function buildCompressHybridSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...HYBRID_PROMPT_SECTIONS,
       ],
