@@ -601,8 +601,8 @@ async function handleRequest(
                 // "over-band = over-window" does not hold for them. #3909's
                 // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
                 // WS-screenshot bodies are supported workloads governed by the
-                // slot budget, the receive cap and each lane's own shed /
-                // pre-send byte budget. The probe is a cheap substring gate,
+                // slot budget, the receive cap and the per-request byte caps. The
+                // probe is a cheap substring gate,
                 // so the text-dump rejection (#5794's shape) stays parse-free.
                 const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
                 if (ingestCap > 0 && decoded.body.byteLength > ingestCap
