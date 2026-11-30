@@ -28,7 +28,9 @@ function listen(server: http.Server): Promise<void> {
     return once(server, "listening").then(() => undefined);
 }
 
-const wireMsg = (role: "user" | "assistant", text: string) => ({ role, content: text });
+// Minimal body (owner ruling 2026-11-30, discussions/7978): envelope
+// sessions ship ONLY the envelope + model — no vendor `messages`.
+const mbody = (env: Record<string, unknown>) => ({ model: MODEL, stream: false, x_bili_env: env });
 const entry = (id: string, role: "user" | "assistant", text: string) => ({ id, msg: { role, content: text } });
 
 test("envelope e2e: create → append → replay 400 → create recovery", async () => {
@@ -80,9 +82,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
         const SID = "conv-envelope-e2e";
-        const post = async (messages: unknown[], env: unknown): Promise<{ status: number; header: (n: string) => string | null; body: string }> => {
-            const body: Record<string, unknown> = { model: MODEL, stream: false, messages };
-            if (env !== undefined) body["x_bili_env"] = env;
+        const post = async (body: Record<string, unknown>): Promise<{ status: number; header: (n: string) => string | null; body: string }> => {
             const resp = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
@@ -109,7 +109,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         };
 
         // 1. CREATE — first turn of a stamped session.
-        const r1 = await post([wireMsg("user", "hello")], { v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] });
+        const r1 = await post(mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] }));
         assert.equal(r1.status, 200, `create turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         const ack1 = r1.header("x-bili-ack");
         assert.match(ack1 ?? "", /^\d+,1$/, `create acks the branch count (got ${String(ack1)})`);
@@ -123,10 +123,10 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         //    last-acked entry stays in the server's ledger — never re-sent,
         //    owner ruling 2026-11-30); entries = only the new tail.
         const r2 = await post(
-            [wireMsg("user", "hello"), wireMsg("assistant", "hi there"), wireMsg("user", "again")],
-            { v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] },
+            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
         );
         assert.equal(r2.status, 200, `append turn must succeed (got ${r2.status}: ${r2.body.slice(0, 200)})`);
+        await settle();
         const ack2 = r2.header("x-bili-ack");
         assert.match(ack2 ?? "", /^\d+,3$/, `append acks the grown branch (got ${String(ack2)})`);
         await settle();
@@ -138,8 +138,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         //    compaction/fork retired it, or the session half-reset): a hard
         //    400 re-anchor, no half-positioned tail.
         const r3 = await post(
-            [wireMsg("user", "hello"), wireMsg("assistant", "hi there"), wireMsg("user", "again"), wireMsg("user", "x")],
-            { v: 1, cmd: "append", anchorId: "u9", entries: [entry("u4", "user", "x")] },
+            mbody({ v: 1, cmd: "append", anchorId: "u9", entries: [entry("u4", "user", "x")] }),
         );
         assert.equal(r3.status, 400, `a stale-anchor append must fail (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.equal(r3.header("x-bili-env-fault"), "envelope_reanchor");
@@ -147,8 +146,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         // 4. REPLAY — the same append twice (lost ack / retry) is a hard 400
         //    with the machine-readable fault; the ledger must not double-apply.
         const r3b = await post(
-            [wireMsg("user", "hello"), wireMsg("assistant", "hi there"), wireMsg("user", "again")],
-            { v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] },
+            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
         );
         assert.equal(r3b.status, 400, `a replayed append must fail (got ${r3b.status}: ${r3b.body.slice(0, 200)})`);
         assert.equal(r3b.header("x-bili-env-fault"), "envelope_reanchor");
@@ -158,8 +156,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         // 5. RECOVERY — the client re-creates with the full branch and a new
         //    entry; the ledger converges in one turn.
         const r4 = await post(
-            [wireMsg("user", "hello"), wireMsg("assistant", "hi there"), wireMsg("user", "again"), wireMsg("user", "third")],
-            { v: 1, cmd: "create", entries: [entry("u1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] },
+            mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
         );
         assert.equal(r4.status, 200, `recovery create must succeed (got ${r4.status}: ${r4.body.slice(0, 200)})`);
         assert.match(r4.header("x-bili-ack") ?? "", /^\d+,4$/);
@@ -169,7 +166,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.ok(!ids4.some((m) => m.startsWith("h_")), `recovery leaves no hash ids (got ${JSON.stringify(ids4)})`);
 
         // 6. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
-        const r5 = await post([wireMsg("user", "x")], { v: 1, cmd: "create", entries: [{ msg: { role: "user", content: "x" } }] });
+        const r5 = await post(mbody({ v: 1, cmd: "create", entries: [{ msg: { role: "user", content: "x" } }] }));
         assert.equal(r5.status, 400);
         assert.equal(r5.header("x-bili-env-fault"), "envelope_malformed");
     } finally {

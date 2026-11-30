@@ -63,7 +63,7 @@ interface EgressRecordSourceMsg {
     contentType?: unknown;
     text?: unknown;
 }
-import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
+import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
@@ -291,6 +291,43 @@ export async function prepareOpenai(
     // the pin-mode signal (stage 0 runs inside the try below).
     let s0PinMode: "full" | "incremental" | null = null;
     try {
+        // Plugin envelope (discussions/7978) — MINIMAL BODY (owner ruling
+        // 2026-11-30): an envelope session's body carries ONLY x_bili_env +
+        // model + generation scalars (+ x_bili_system) — NO vendor
+        // `messages`. The conversation arrives inside the envelope, so the
+        // envelope is parsed FIRST and the conversation spliced into
+        // `parsed` before openaiToCore: create = the entries themselves;
+        // append = the ledger's OWN rows up to and including the anchor
+        // (byte-exact — the client never re-ships old content) + the new
+        // tail. Legacy bodies (messages present) flow through untouched.
+        const env = envRaw !== undefined ? parseEnvelope(envRaw, sessionId) : undefined; // P1: malformed -> 400
+        if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
+            const st = getStore()?.egressOpLogStore();
+            let cores: BiliMessage[];
+            if (env.cmd === "create") {
+                cores = env.cores as unknown as BiliMessage[];
+            } else {
+                const view = st?.egressStateView(sessionId);
+                const anchorIdx = view === undefined ? -1 : view.findIndex((r) => r.msgid === env.anchorId);
+                if (view === undefined || anchorIdx < 0) {
+                    throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
+                }
+                const prefix = rebuildCoreFromLog(view.slice(0, anchorIdx + 1));
+                if (prefix === null) {
+                    throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
+                }
+                cores = [...prefix, ...(env.cores as unknown as BiliMessage[])];
+            }
+            const wire = hardenOpenaiAssistantContent(coreToOpenai(cores));
+            // The system block is host runtime state the ledger never stores
+            // (egress-serve.ts:40) — the minimal body rides it in
+            // x_bili_system, not in entries (entries are conversation rows).
+            const sysRaw = (parsed as Record<string, unknown>)["x_bili_system"];
+            if (typeof sysRaw === "string" && sysRaw.length > 0) wire.unshift({ role: "system", content: sysRaw });
+            (parsed as Record<string, unknown>).messages = wire;
+            delete (parsed as Record<string, unknown>)["x_bili_system"];
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${wire.length} wire message(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
         // Kernel 0.0.37 hoists the contiguous leading system/developer prefix
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
@@ -313,8 +350,7 @@ export async function prepareOpenai(
         //     ledger → 400 envelope_reanchor → the client re-creates.
         // Either way: P1 (malformed is a 400 fault, never a degrade) and
         // the replay fence (a fully-replayed append re-anchors).
-        if (envRaw !== undefined) {
-            const env = parseEnvelope(envRaw, sessionId); // P1: malformed -> 400, never degrade
+        if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
             if (env.cmd === "create") {
