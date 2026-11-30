@@ -1698,6 +1698,15 @@ const emergencyTruncateNode: PipelineNode = {
     // toolCallId, so both paths agree on what "protected" means.
     const protectedCallIds = collectProtectedToolCallIds(messages, ctx.config);
     const failedCompressCallIds = collectFailedCompressCallIds(messages, ctx.config);
+    // protectedLatestTools is a SEPARATE judgement: isMessageProtected does
+    // not consult it (the fold path calls isMessageLatestProtected on its
+    // own). Without this, the newest result of a cumulative-snapshot tool —
+    // the current working set the switch exists to keep visible — would be
+    // clipped by plain size order before any ordinary output.
+    const latest =
+      (ctx.config.protectedLatestTools?.length ?? 0) > 0
+        ? collectLatestProtected(messages, ctx.config)
+        : null;
     const protectedIds = new Set<string>();
     for (const message of messages) {
       if (
@@ -1706,7 +1715,8 @@ const emergencyTruncateNode: PipelineNode = {
           ctx.config,
           protectedCallIds,
           failedCompressCallIds,
-        )
+        ) ||
+        (latest !== null && isMessageLatestProtected(message, latest))
       ) {
         protectedIds.add(message.id);
       }
