@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
+import { EnvelopeClientState } from "./envelope-client.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
@@ -628,15 +629,11 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // Pure collection: the branch entries ARE the ids — no proof walker, no
 // all-or-nothing. A missing/unstable id simply keeps this session on the
 // legacy path (the envelope is a transport, never the only identity).
-const ENV_ACKS_MAX = 4096;
-/** sid -> the envelope tail the server last ACKED: the seq (server
- *  observation, log/dbg only — the client never echoes it) and the id of
- *  the last entry covered by the ack (the next append's ANCHOR). */
-const envAcks = new Map<string, { seq: number; lastId: string }>();
-const envSent = new Set<string>();
-/** sid -> id of the LAST entry of the envelope just attached — promoted
- *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
-const envLastSent = new Map<string, string>();
+// The state machine (ack tracking, create/append shaping, 400 recovery)
+// lives in ./envelope-client.ts so it is unit-testable without a live pi
+// process — this module keeps only the pi-branch extraction (entries) and
+// the wire-gate (openai only) around it.
+const envelopeClient = new EnvelopeClientState();
 
 /** The branch's message entries as {id, msg} in session order — undefined
  *  when the branch is unreadable or any message entry lacks a stable id
@@ -667,29 +664,73 @@ export function envelopeEntriesOf(ctx: Ctx): { id: string; msg: unknown }[] | un
  *  is still in the branch (anchorId + ONLY the newer entries — the anchor
  *  row's bytes stay in the server's ledger, never re-sent); create
  *  otherwise (fresh session, branch shrank — compaction/fork — no ack
- *  yet, or the acked id vanished from the branch). */
-function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): void {
+ *  yet, or the acked id vanished from the branch). Returns the body to
+ *  send: under the MINIMAL BODY (owner ruling 2026-11-30 — an envelope
+ *  session ships ONLY the envelope + model + generation scalars, never
+ *  the vendor `messages`) the whole payload is replaced; `undefined` =
+ *  legacy path, the original body goes out unchanged. */
+function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
-    if (sid === undefined || sid.length === 0) return;
-    if (detectWireFormat(payload) !== "openai") return;
+    if (sid === undefined || sid.length === 0) return undefined;
+    if (detectWireFormat(payload) !== "openai") return undefined;
     const entries = envelopeEntriesOf(ctx);
-    if (entries === undefined) return;
-    const ack = envAcks.get(sid);
-    const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
-    if (ack !== undefined && at > 0 && at < entries.length - 1) {
-        // Append form = { anchorId, entries: only the NEW tail }. The
-        // anchor is an id, not a re-sent row — the server looks it up in
-        // its own ledger (owner ruling 2026-11-30). A pure-new list would
-        // carry no proof of the prefix and could not pin (the 2×2
-        // algebra's contract).
-        const tail = entries.slice(at + 1);
-        payload["x_bili_env"] = { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
-        envLastSent.set(sid, tail[tail.length - 1].id);
-    } else {
-        payload["x_bili_env"] = { v: 1, cmd: "create", entries };
-        envLastSent.set(sid, entries[entries.length - 1].id);
+    if (entries === undefined) return undefined;
+    const env = envelopeClient.shape(sid, entries);
+    if (env === undefined) return undefined;
+    const sys = extractSystemContent(payload);
+    if (sys === "") return undefined; // exotic system — keep the full body
+    // The conversation now lives in env + the server's ledger; the vendor
+    // messages array is dead weight (and would leak client bytes into the
+    // request). Keep only the scalars the upstream call still needs.
+    const body: Record<string, unknown> = {};
+    for (const k of MINIMAL_BODY_KEYS) {
+        if (k in payload) body[k] = payload[k];
     }
-    envSent.add(sid);
+    if (sys !== undefined) body["x_bili_system"] = sys;
+    body["x_bili_env"] = env;
+    return body;
+}
+
+// Vendor keys a minimal envelope body keeps (upstream-call scalars).
+// Everything else — messages, tools, tool_choice, reasoning_* — is
+// dropped: the envelope + the server ledger own the conversation.
+const MINIMAL_BODY_KEYS = [
+    "model",
+    "stream",
+    "stream_options",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+    "n",
+    "user",
+    "logit_bias",
+    "response_format",
+] as const;
+
+// The leading system/developer block as plain text (string content, or a
+// pure-text parts array). undefined = no system block. "" = an exotic
+// system (tool-bearing etc.) the minimal body can't carry — the caller
+// then keeps the full body.
+function extractSystemContent(payload: Record<string, unknown>): string | undefined {
+    const msgs = payload["messages"];
+    if (!Array.isArray(msgs)) return undefined;
+    for (const m of msgs as Record<string, unknown>[]) {
+        if (m === null || typeof m !== "object" || Array.isArray(m)) continue;
+        const role = m["role"];
+        if (role !== "system" && role !== "developer") break; // leading block only
+        const c = m["content"];
+        if (typeof c === "string") return c;
+        if (Array.isArray(c) && c.length > 0 && c.every((p) => p !== null && typeof p === "object" && !Array.isArray(p) && (p as Record<string, unknown>)["type"] === "text" && typeof (p as Record<string, unknown>)["text"] === "string")) {
+            return (c as Record<string, unknown>[]).map((p) => p["text"] as string).join("");
+        }
+        return "";
+    }
+    return undefined;
 }
 
 /** Record (or reset) the ack from a response. Only consulted for the sid
@@ -697,18 +738,8 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): void {
  *  the state. 200 + well-formed ack → remember; anything else → forget
  *  (the next turn re-sends `create`, which converges the ledger). */
 function noteEnvelopeResponse(event: unknown, sid: string): void {
-    const lastId = envLastSent.get(sid);
-    if (!envSent.delete(sid) || lastId === undefined) return;
-    const status = (event as { status?: unknown }).status;
-    if (status !== 200) return; // 400 envelope_reanchor / any failure → create mode
-    const ack = (event as { headers?: Record<string, unknown> }).headers?.["x-bili-ack"];
-    if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) return; // gate off / record skipped → create mode
-    const seq = Number(ack.split(",")[0]);
-    if (Number.isInteger(seq) && seq > 0) envAcks.set(sid, { seq, lastId });
-    if (envAcks.size > ENV_ACKS_MAX) {
-        const oldest = envAcks.keys().next().value;
-        if (oldest !== undefined) envAcks.delete(oldest);
-    }
+    const e = event as { status?: unknown; headers?: Record<string, unknown> };
+    envelopeClient.noteResponse(sid, e.status, e.headers);
 }
 
 function stampMsgIdEnvelope(
@@ -2005,9 +2036,14 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // Plugin envelope (discussions/7978): ride the same outgoing
             // body the msgid stamp chose — the server strips the field
             // unconditionally and acts on it only under its egress gate.
+            // Minimal body: when the envelope attaches, the whole vendor
+            // body is replaced by {model, scalars, x_bili_system, x_bili_env}
+            // (owner ruling 2026-11-30 — no messages, no tools; triage is
+            // URL-path driven, the ledger owns the conversation).
             if (out !== null && typeof out === "object" && !Array.isArray(out)) {
                 try {
-                    attachEnvelope(out as Record<string, unknown>, ctx);
+                    const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
+                    if (replaced !== undefined) return replaced;
                 } catch {
                     // envelope is best-effort — a throw keeps the legacy path
                 }

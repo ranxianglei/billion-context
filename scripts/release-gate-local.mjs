@@ -206,6 +206,7 @@ const G = {
 
 const results = [];
 let proxyChild = null;
+let proxyPort = null;
 
 function record(lane, name, pass, evidence) {
   results.push({ lane, name, pass });
@@ -252,16 +253,70 @@ async function inferenceProbe(baseUrl, model, budgetMs) {
   }
 }
 
+/** PIDs listening on a TCP port (parses /proc/net/tcp{,6}; no lsof dep). */
+function portListeners(port) {
+  const hexport = String(port).toString(16).toUpperCase().padStart(4, "0");
+  const pids = new Set();
+  for (const f of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let txt;
+    try { txt = fs.readFileSync(f, "utf8"); } catch { continue; }
+    for (const line of txt.split("\n").slice(1)) {
+      const c = line.trim().split(/\s+/);
+      if (c.length < 10) continue;
+      if (!c[1].endsWith(":" + hexport) || c[3] !== "0A") continue; // LISTEN only
+      const inode = c[9];
+      for (const d of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(d)) continue;
+        let fds;
+        try { fds = fs.readdirSync(`/proc/${d}/fd`); } catch { continue; }
+        for (const fd of fds) {
+          let link;
+          try { link = fs.readlinkSync(`/proc/${d}/fd/${fd}`); } catch { continue; }
+          if (link === `socket:[${inode}]`) pids.add(Number(d));
+        }
+      }
+    }
+  }
+  return [...pids];
+}
+
 async function killProxy() {
   if (!proxyChild) return;
   const pid = proxyChild.pid;
+  const port = proxyPort;
   proxyChild = null;
   try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
   await sleep(1500);
   try { process.kill(-pid, "SIGKILL"); } catch {}
+  // Verify the port actually freed: the proxy's WORKER can outlive the
+  // process group (it detaches its own group), and a surviving listener
+  // makes the NEXT startProxy's health check pass against the OLD instance
+  // -> two proxies serve one session (split-brain, fold state diverges,
+  // turns drown in rescue folds and time out). Kill the actual listener,
+  // then poll until the port is gone.
+  for (let round = 0; round < 12; round++) {
+    if (port !== null && (await httpOk(`http://127.0.0.1:${port}/__bili/status`, 750))) {
+      for (const lpid of portListeners(port)) {
+        if (lpid === process.pid) continue;
+        try { process.kill(lpid, "SIGKILL"); } catch {}
+      }
+      await sleep(750);
+      continue;
+    }
+    return;
+  }
+  warn(`killProxy: port ${port} still serving after 12 kill rounds — old proxy survived (split-brain risk)`);
 }
 
 async function startProxy(ctx) {
+  // Refuse to start over a stale listener: the health poll below would pass
+  // against the OLD proxy and the lane would run two instances on one
+  // session (observed split-brain: 'committed by BOTH this instance and
+  // another instance' — folds invisible across instances, last writer wins).
+  if (await httpOk(`http://127.0.0.1:${ctx.port}/__bili/status`, 750)) {
+    throw new Error(`proxy port ${ctx.port} already serving — killProxy did not free it; refusing to double-start (split-brain guard)`);
+  }
+  proxyPort = ctx.port;
   const out = fs.openSync(ctx.proxyLog, "a");
   const child = spawn(
     process.execPath,
@@ -387,13 +442,17 @@ async function main() {
     BILI_UPSTREAM_FIRST_BYTE_MS: "120000",
   };
 
-  const biliConfigFor = (window) =>
+  // Rollout features for the current proxy config. --snapbase-full turns
+  // the plane on for the whole invocation; --envelope alone turns it on
+  // only for Lane E (pass ENVELOPE_ROLLOUT explicitly) so Lanes A/B keep
+  // measuring the baseline (plane-off) behavior.
+  const ENVELOPE_ROLLOUT = { egressPlane: true, pluginEnvelope: true };
+  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : null) =>
     fs.writeFileSync(
       biliConfig,
       JSON.stringify(
         {
           providers: {
-            // Lane A reads the corpus at the REAL window first: a fresh read
             // tool-result sits inside the protected recent zone, so an
             // oversized turn whose mass is all-recent is a #2847 fail-fast,
             // not a fold case. The gate then shrinks the route window
@@ -405,15 +464,17 @@ async function main() {
           },
           // Lane U reads `latest` from here (a dsh-managed proxy must NOT self-update in place).
           ...(verdaccioOk ? { update: { registry: G.verdaccio } } : {}),
-          // --snapbase-full: run the egress op-log plane fully ON for this
-          // gate invocation (rollout.features.egressPlane — the retired
-          // snapBase v2 key would be a silent no-op now). Absent flag = plane
-          // off (the shipped default), so a normal gate run is byte-identical
-          // to pre-plane. --envelope runs Lane E: the egress plane AND the
-          // plugin envelope rollout are ON for the whole invocation (the
-          // envelope is gated under egressPlane by design).
-          ...((G.snapbaseFull || G.envelope)
-            ? { rollout: { features: { egressPlane: true, ...(G.envelope ? { pluginEnvelope: true } : {}) } } }
+          // --snapbase-full: run the egress op-log plane fully ON for the
+          // WHOLE invocation (rollout.features.egressPlane — the retired
+          // snapBase v2 key would be a silent no-op now). Absent flag =
+          // plane off (the shipped default), so a normal gate run stays
+          // byte-identical to pre-plane. --envelope alone keeps Lanes A/B
+          // plane-off too (baseline-comparable): Lane E rewrites this file
+          // with egressPlane+pluginEnvelope ON and restarts the proxy for
+          // its own legs (the envelope is gated under egressPlane by
+          // design), and the final config is restored afterwards.
+          ...(features
+            ? { rollout: { features } }
             : {}),
         },
         null,
@@ -712,72 +773,183 @@ async function main() {
     }
 
     // ================= Lane E: plugin envelope (7978) ======================
+    // NOTE: this leg starts its OWN proxy on a fresh random port (not the
+    // A/B legs' proxy): the dsh-profile entry runs a STALE dist unless the
+    // profile node_modules is reinstalled, so a shared proxy would silently
+    // test old code. Reusing the A/B legs' scratch profile dir means the
+    // profile install below is already current for this run's tarball.
     // The single id protocol on the REAL model, with database assertions.
-    // Client lifetime note: dsh spawns a FRESH agent process per gate turn,
-    // so the client's in-memory ack state is lost between turns — every
-    // turn starts in create mode (which converges the ledger in one turn by
-    // design), while WITHIN a multi-round turn the client appends after the
-    // first 200 + x-bili-ack. Both legs are asserted below.
+    // Client: a scripted pi-wire envelope client (x-bili-plugin: pi +
+    // x-acp-session: <SID> -> the egress ledger key IS the SID). This is
+    // the reference client shape from discussions/7978: create on cold
+    // start, append only after a 200 + well-formed x-bili-ack, the ONLY
+    // recovery from a 400 envelope fault is re-creating the full branch.
+    // Real harness clients (pi via src/agent/pi.ts; dsh/opencode later)
+    // share the same state machine (EnvelopeClientState) — the wire shape
+    // and the ledger are what this lane pins.
     if (G.envelope && !G.skip.includes("e")) {
       log(`\n-- Lane E: plugin envelope (discussions/7978) — real model + DB assertions`);
       const dbPath = path.join(baseDir, "sessions", "index.db");
       const db = (sql) => dbQuery(dbPath, sql);
-      const savedSid = ctx.sessionId; // Lane A's session must stay untouched
-      ctx.sessionId = null; // e1 = a FRESH session (its ledger starts empty)
+      // /bili/<upstream>/ prefix = the profile provider route (same shape
+      // as the dsh profile's cordis provider): the URL carries the upstream,
+      // so the model-name route miss cannot leak to api.anthropic.com.
+      const apiUrl = `http://127.0.0.1:${port}/bili/${G.sglangUrl}/v1/chat/completions`;
+
+      // Scripted envelope client — mirrors EnvelopeClientState (pi.ts):
+      // create until a 200+x-bili-ack acks a non-first entry, then append
+      // the tail after the ack anchor; any 400 envelope fault (or missing
+      // ack) resets to create. Fresh instance = restarted client process
+      // (no in-memory ack memory).
+      const envClient = (sid, seed = []) => {
+        const entries = seed.map((e) => ({ ...e }));
+        let ackedId = null;
+        // Restarted clients inherit the seed's ids — the fresh counter must
+        // continue PAST them or new ids collide with seeded ones (duplicate
+        // -> 400 envelope_malformed on every re-create).
+        let n = seed.reduce((m, e) => Math.max(m, Number(String(e.id).replace(/\D/g, "")) || 0), 0);
+        // Wire contract (discussions/7978 v2): entries = [{id, msg:{role,content}}].
+        const wire = (list) => list.map((e) => ({ id: e.id, msg: { role: e.role, content: e.text } }));
+        const shape = () => {
+          const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
+          if (ackedId !== null && at > 0 && at < entries.length - 1) {
+            return { v: 1, cmd: "append", anchorId: ackedId, entries: wire(entries.slice(at + 1)) };
+          }
+          return { v: 1, cmd: "create", entries: wire(entries) };
+        };
+        let faultStreak = 0;
+        const post = async () => {
+          const env = shape();
+          const lastId = env.entries[env.entries.length - 1].id;
+          const resp = await fetch(apiUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
+            body: JSON.stringify({
+              // Minimal body (owner ruling 2026-11-30): envelope sessions
+              // ship ONLY ours — no vendor `messages` (the server reads the
+              // entries on create / its own ledger on append).
+              model: G.sglangModel,
+              stream: false,
+              x_bili_env: env,
+            }),
+            signal: AbortSignal.timeout(600_000), // fold-heavy turns (window shrink + preflight rescue folds) legitimately take minutes
+          });
+          const text = await resp.text();
+          if (resp.status === 400 && resp.headers.get("x-bili-env-fault")) {
+            // The ONLY recovery: re-create the full branch. Cap the streak —
+            // a persistently malformed create must fail the lane, not livelock.
+            if (++faultStreak > 3) throw new Error(`envelope fault 400 x${faultStreak} (${resp.headers.get("x-bili-env-fault")}): ${text.slice(0, 300)}`);
+            ackedId = null;
+            return post();
+          }
+          faultStreak = 0;
+          if (resp.status !== 200) throw new Error(`envelope HTTP ${resp.status}: ${text.slice(0, 200)}`);
+          const j = JSON.parse(text);
+          const out = j.choices?.[0]?.message?.content ?? "";
+          const ack = resp.headers.get("x-bili-ack");
+          if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+          return out;
+        };
+        const user = async (text) => { const id = `u${++n}`; entries.push({ id, role: "user", text }); return post(); };
+        const assistant = (text) => { const id = `a${++n}`; entries.push({ id, role: "assistant", text: text || "(no text)" }); };
+        return { entries, user, assistant };
+      };
+
+      // Corpus chunks — the same 13 windows Lane A's client reads (35-line
+      // chunks at 1, 36, 71, ... 421 of the 441-line corpus).
+      const corpusLines = fs.readFileSync(path.join(ctx.workDir, "corpus.md"), "utf8").split("\n");
+      const CHUNK = 35;
+      const offsets = [1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421];
+      const chunks = offsets.map((o) => corpusLines.slice(o - 1, o - 1 + CHUNK).join("\n"));
+
+      const SID = "gate-env-e1";
+      // Lane E turns the plane + envelope ON (Lanes A/B above ran
+      // plane-off so they stay baseline-comparable) and starts fresh.
+      biliConfigFor(G.bigWindow, ENVELOPE_ROLLOUT);
+      await killProxy();
+      if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
+
       const mE1 = mark();
-      const e1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.`, "e1");
-      const sid = e1.sessionId;
-      ctx.sessionId = sid;
-      record("E", "E1 turn completes (13 rounds: create + in-turn appends)", e1.ok, e1.ok ? "" : e1.why.slice(0, 160));
-      record("E", "S40 marker answered (the turn did real work)", has(e1.final, CODEWORDS[39]), `final="${e1.final.trim().slice(0, 80)}"`);
+      let e1ok = true, e1why = "", finalE1 = "";
+      let c1;
+      try {
+        c1 = envClient(SID);
+        const r0 = await c1.user("I am about to send you a 13-chunk document, one chunk per message. Until the 13th chunk arrives, reply with exactly: RC");
+        c1.assistant(r0);
+        for (let i = 0; i < 13; i++) {
+          const r = await c1.user(`Chunk ${i + 1} of 13:\n${chunks[i]}`);
+          c1.assistant(r);
+        }
+        finalE1 = await c1.user("All 13 chunks have been sent. Now reply with ONLY the TITLE line of section S40.");
+      } catch (err) {
+        e1ok = false;
+        e1why = String(err?.message ?? err).slice(0, 160);
+      }
       const sE1 = slice(mE1);
+      record("E", "E1 turn completes (15 requests: create + in-turn appends)", e1ok, e1ok ? "" : e1why);
+      record("E", "S40 marker answered (the turn did real work)", has(finalE1, CODEWORDS[39]), `final="${finalE1.trim().slice(0, 80)}"`);
       record("E", "envelope create seen server-side", /envelope: create entries=/.test(sE1), "");
       // In-turn appends are the ack proof: the client only ever appends
       // after a 200 + well-formed x-bili-ack, so an append line means the
       // ack flowed end-to-end through the real model path.
       record("E", "in-turn appends seen (ack flows client<-200+x-bili-ack->client)", /envelope: append anchor=/.test(sE1), "");
-      if (typeof sid !== "string" || !/^[0-9a-zA-Z-]+$/.test(sid)) {
-        record("E", "DB assertions skipped (no usable session id)", false, `sid=${String(sid)}`);
-      } else {
-        const ic1 = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
-        record("E", "DB: ledger recorded the client's rows (I ops)", ic1 !== null && ic1 !== "0", ic1 === null ? "db unreadable" : `I ops=${ic1}`);
-        record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}' AND substr(msgid,1,2)='h_'`) === "0", "");
-        const twin1a = db(`SELECT COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
-        const twin1b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}'`);
-        record("E", "DB: state/flow twin (one I per live rid)", twin1a !== null && twin1a === twin1b, `I-distinct-rids=${twin1a} state-rows=${twin1b}`);
-        const dup1 = db(`SELECT COUNT(*) - COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
-        record("E", "DB: rid issued exactly once (no re-issue)", dup1 === "0", dup1 === null ? "db unreadable" : `dup=${dup1}`);
-        record("E", "DB: zero U ops pre-fold (steady state appends only, no byte drift)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='U'`) === "0", "");
-        const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
+      const ic1 = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='I'`);
+      record("E", "DB: ledger recorded the client's rows (I ops)", ic1 !== null && ic1 !== "0", ic1 === null ? "db unreadable" : `I ops=${ic1}`);
+      record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
+      // Twin invariant: state rows == the I rows still LIVE (I minus D'd).
+      // The flow is append-only history — counting ALL I ops over-counts
+      // once a fold retires rows.
+      const liveI = () => db(`SELECT COUNT(DISTINCT f.rid) FROM egress_flow f WHERE f.session_id='${SID}' AND f.row_type='I' AND NOT EXISTS (SELECT 1 FROM egress_flow d WHERE d.session_id=f.session_id AND d.row_type='D' AND f.rid >= json_extract(d.payload,'$.start') AND f.rid <= json_extract(d.payload,'$.end'))`);
+      const twin1b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}'`);
+      const twin1a = liveI();
+      record("E", "DB: state/flow twin (one I per live rid)", twin1a !== null && twin1a === twin1b, `live-I=${twin1a} state-rows=${twin1b}`);
+      const dup1 = db(`SELECT COUNT(*) - COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${SID}' AND row_type='I'`);
+      record("E", "DB: rid issued exactly once (no re-issue)", dup1 === "0", dup1 === null ? "db unreadable" : `dup=${dup1}`);
+      record("E", "DB: zero U ops pre-fold (steady state appends only, no byte drift)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='U'`) === "0", "");
+      const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
 
-        // Shrink the window + RESTART the proxy (server-side restart leg): the
-        // ledger persists in the DB, so the next turn's anchor stays live and
-        // the numbering continues; the now-oversized corpus must fold.
-        biliConfigFor(G.smallWindow);
-        await killProxy();
-        if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
-        const mE2 = mark();
-        const e2 = await turn("Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with ONLY the TITLE line of section S07.", "e2");
-        const sE2 = slice(mE2);
-        record("E", "E2 turn completes after window shrink + proxy restart", e2.ok, e2.ok ? "" : e2.why.slice(0, 160));
-        record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
-        record("E", "S07 recalled from FOLDED context", has(e2.final, CODEWORDS[6]), `final="${e2.final.trim().slice(0, 80)}"`);
-        record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D'`) !== "0", "");
-
-        // E3: a fresh-process turn AFTER the fold — create must converge over
-        // the FOLDED ledger (retired rows gone, summary row live) without
-        // dying; this is the #7884-class guarantee: restart + compression can
-        // never wedge the numbering.
-        const e3 = await turn("Reply with exactly: OK", "e3");
-        record("E", "E3 turn completes post-fold (create converges over folded ledger)", e3.ok, e3.ok ? "" : e3.why.slice(0, 160));
-        const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
-        record("E", "DB: numbering continued after restart + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
-        record("E", "DB: still no h_ after fold (no silent degrade)", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}' AND substr(msgid,1,2)='h_'`) === "0", "");
-        const twin3a = db(`SELECT COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${sid}' AND row_type='I'`);
-        const twin3b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${sid}'`);
-        record("E", "DB: state/flow twin intact after fold", twin3a !== null && twin3a === twin3b, `I-distinct-rids=${twin3a} state-rows=${twin3b}`);
+      // Shrink the window + RESTART the proxy (server-side restart leg) and
+      // use a FRESH client instance (client-side restart leg: no in-memory
+      // ack memory -> create). The ledger persists in the DB, so numbering
+      // continues; the now-oversized history must fold.
+      biliConfigFor(G.smallWindow, ENVELOPE_ROLLOUT);
+      await killProxy();
+      if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
+      const mE2 = mark();
+      let e2ok = true, e2why = "", finalE2 = "";
+      let c2;
+      try {
+        c2 = envClient(SID, c1?.entries ?? []);
+        finalE2 = await c2.user("Without sending anything new, reply with ONLY the TITLE line of section S07. Do not re-send any chunk.");
+      } catch (err) {
+        e2ok = false;
+        e2why = String(err?.message ?? err).slice(0, 160);
       }
-      ctx.sessionId = savedSid; // restore Lane A's session for anything after
+      const sE2 = slice(mE2);
+      record("E", "E2 turn completes after window shrink + proxy + client restart", e2ok, e2ok ? "" : e2why);
+      record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
+      record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
+      record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
+
+      // E3: yet another fresh client AFTER the fold — create must converge
+      // over the FOLDED ledger (retired rows gone, summary row live) without
+      // dying; this is the #7884-class guarantee: restart + compression can
+      // never wedge the numbering.
+      let e3ok = true, e3why = "", finalE3 = "";
+      try {
+        const c3 = envClient(SID, c2?.entries ?? []);
+        finalE3 = await c3.user("Reply with exactly: OK");
+      } catch (err) {
+        e3ok = false;
+        e3why = String(err?.message ?? err).slice(0, 160);
+      }
+      record("E", "E3 turn completes post-fold (create converges over folded ledger)", e3ok, e3ok ? "" : e3why);
+      const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
+      record("E", "DB: numbering continued after restart + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
+      record("E", "DB: still no h_ after fold (no silent degrade)", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
+      const twin3a = liveI();
+      const twin3b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}'`);
+      record("E", "DB: state/flow twin intact after fold (state = live I rows; D'd rids retired)", twin3a !== null && twin3a === twin3b, `live-I=${twin3a} state-rows=${twin3b}`);
     } else if (!G.envelope) {
       log("\n-- Lane E: not requested (pass --envelope to run the plugin-envelope lane)");
     }

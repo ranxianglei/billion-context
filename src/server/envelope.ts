@@ -83,15 +83,47 @@ const ENV_MAX_ENTRIES = 8192;
  *  the client's raw `content`): a plain string content and a single
  *  text-part array collapse to the same bytes — otherwise the same entry
  *  recorded via create (`content`) and via the append wire (`text`) would
- *  differ byte-wise and every re-send churned the row (D+I). Arrays with
- *  non-text parts (image/tool) pass through untouched. */
-function canonicalEntryMsg(m: Record<string, unknown>): Record<string, unknown> {
+ *  differ byte-wise and every re-send churned the row (D+I).
+ *
+ *  `contentType: "text"` marks the row as an acp-kernel BiliMessage (the
+ *  shape openaiToCore produces): WITHOUT it, coreToOpenai silently drops
+ *  the row on any ledger→wire round trip (assistant rows read
+ *  m.contentType, user rows fall back to m.text) — the minimal-body
+ *  append splice AND egress-serve's rebuildOutboundFromLog both invert
+ *  ledger rows through coreToOpenai, so the stored bytes must carry it.
+ *  Non-text part arrays are REJECTED: the ledger stores one row per entry
+ *  id, the wire codecs split multi-part messages into part rows with their
+ *  own ids — such an entry can never round-trip back to its id. Text
+ *  entries are the protocol scope (discussions/7978).
+ */
+function canonicalEntryMsg(m: Record<string, unknown>, sessionId: string): Record<string, unknown> {
     const c = m.content;
-    if (typeof c === "string") return { ...m, text: c };
+    const rest = { ...m };
+    delete rest.content; // the canonical text is the record — keep one copy
+    if (typeof c === "string") return { ...rest, contentType: "text", text: c };
     if (Array.isArray(c) && c.length === 1 && c[0] !== null && typeof c[0] === "object" && (c[0] as { type?: unknown }).type === "text" && typeof (c[0] as { text?: unknown }).text === "string") {
-        return { ...m, text: (c[0] as { text: string }).text };
+        return { ...rest, contentType: "text", text: (c[0] as { text: string }).text };
     }
-    return { ...m };
+    // Non-text parts (image/tool_call arrays): the ledger stores ONE row per
+    // entry id, and the wire codecs (openaiToCore/coreToOpenai) split such a
+    // message into PART rows — a round trip would reshuffle ids. Reject
+    // instead of recording an un-invertible row (P1: fail the turn, never
+    // write what the ledger cannot serve back).
+    // Non-text part arrays (image/tool parts): the ledger stores ONE row per
+    // entry id, but the wire codecs (openaiToCore/coreToOpenai) split such a
+    // message into PART rows with their own ids — the entry id could never
+    // come back through a round trip. Reject instead of recording a row the
+    // ledger cannot serve back (P1: fail the turn, never write un-invertible
+    // bytes). Text entries are the protocol scope (discussions/7978).
+    if (Array.isArray(c)) reject(sessionId, "envelope_malformed", "entry content must be a string or a single text part (image/tool part arrays are not supported by the envelope)");
+    // Non-text part arrays (image/tool parts): the ledger stores ONE row per
+    // entry id, but the wire codecs (openaiToCore/coreToOpenai) split such a
+    // message into PART rows with their own ids — a round trip would
+    // reshuffle ids and the entry id could never come back. Reject instead
+    // of recording an un-invertible row (P1: fail the turn, never write what
+    // the ledger cannot serve back). Text entries are the protocol scope.
+    if (Array.isArray(c)) reject(sessionId, "envelope_malformed", "entry content with non-text parts is not supported (image/tool part arrays) — text entries only");
+    return { ...rest, contentType: "text", text: "" };
 }
 
 /** The reject class the lane catch rethrows and the server funnel maps to
@@ -146,11 +178,15 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
         if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
         const m = msg as Record<string, unknown>;
         if (typeof m.role !== "string" || !ENV_CORE_ROLES.has(m.role)) reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not a core role`);
+        // System/developer blocks are host runtime state the ledger never
+        // stores as a row — they ride the body field `x_bili_system`, never
+        // the entries (owner ruling 2026-11-30: entries = conversation rows).
+        if (m.role === "system" || m.role === "developer") reject(sessionId, "envelope_malformed", `entry ${i}: system rides x_bili_system, not entries`);
         ids.push(id);
         // The entry id IS the message identity — install it on the core so
         // the kernel, the pin and the op-log all see one id; the shape is
         // canonicalized (see canonicalEntryMsg) so re-sends are byte-stable.
-        cores.push(Object.assign({}, canonicalEntryMsg(m), { id }));
+        cores.push(Object.assign({}, canonicalEntryMsg(m, sessionId), { id }));
     }
     if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, cores };
