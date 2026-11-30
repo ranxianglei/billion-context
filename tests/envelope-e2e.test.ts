@@ -36,8 +36,8 @@ const entry = (id: string, role: "user" | "assistant", text: string) => ({ id, m
 test("envelope e2e: create → append → replay 400 → create recovery", async () => {
     const dir = mkdtempSync(join(tmpdir(), "envelope-e2e-"));
     test.after(() => {
+        _resetStoreForTest(); // close the index.db handle BEFORE rmSync — Windows cannot unlink an open sqlite file (EBUSY)
         rmSync(dir, { recursive: true, force: true });
-        _resetStoreForTest();
         for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "BILI_STORAGE_UNIFIED", "BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE"]) delete process.env[key];
     });
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
