@@ -79,7 +79,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     // caches) from the committed copy: regenerable, would bloat the repo.
     // Evidence (recorder/scenario/ledger/verdicts/turn captures) and bili's
     // own durable storage stay.
-    const JUNK = /^(dsh-home|profiles|npm-cache)(\/|$)|^xdg[\/](state|data|cache)[\/]pnpm([\/]|$)/;
+    // Also prune the hermetic MITM CA private key: throwaway per run, and a
+    // private key must never be committed (the public certs stay).
+    const JUNK = /^(dsh-home|profiles|npm-cache)(\/|$)|^xdg[\/](state|data|cache)[\/]pnpm([\/]|$)|root-ca-key\.pem$/;
     fs.cpSync(runDir, dest, { recursive: true, filter: (src) => !JUNK.test(path.relative(runDir, src)) });
     console.log(`report committed: ${dest}`);
   }

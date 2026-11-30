@@ -10,3 +10,6 @@ runs/*/npm-cache/
 runs/*/xdg/data/pnpm/
 runs/*/xdg/cache/
 runs/*/xdg/state/pnpm/
+# Hermetic MITM CA private key: throwaway per run, must never be committed
+# (the public certs root-ca.pem / combined-ca.pem stay for TLS verification).
+runs/*/xdg/data/billion-context/ca/root-ca-key.pem
