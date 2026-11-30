@@ -273,23 +273,6 @@ export interface RulesConfig {
   maxRuleChars?: number;
 }
 
-export interface CrushStrategyOverride {
-  /** Set false to disable this strategy even when crush is enabled. Default true. */
-  enabled?: boolean;
-  /** Tool-name patterns (glob suffix allowed) this strategy skips. */
-  excludeTools?: string[];
-}
-
-/** Deterministic tool-result compression ("crush") — tier 1 of the absorb
- *  gate (see crush.ts). Absent/disabled = feature off. */
-export interface CrushConfig {
-  enabled: boolean;
-  /** Minimum relative size reduction to accept a crushed result. In (0, 1]. */
-  minReduction: number;
-  /** Per-strategy toggles/exclusions keyed by plugin id (json-fold, code-trim, log-select, ...). */
-  strategies?: Record<string, CrushStrategyOverride>;
-}
-
 export interface CcrConfig {
   enabled: boolean;
   /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
@@ -412,9 +395,9 @@ export interface CompressionState {
   renderDeferredRefs?: string[];
   /** Fold-gated view latch (#3939 ⑤): post-transform view bytes per padded
    *  ref, replayed VERBATIM on quiet turns. The opt-in mid-history rewriters
-   *  (absorb-hide, crush, filter keepLastOnly) re-derive their output every
-   *  pass from state/context (absorb records growing, crush responding to
-   *  token pressure, keep-last-only demotions as new occurrences arrive) —
+   *  (absorb-hide, filter keepLastOnly) re-derive their output every
+   *  pass from state/context (absorb records growing, keep-last-only
+   *  demotions as new occurrences arrive) —
    *  without a latch each change flips OLD message bytes on an otherwise
    *  quiet turn (the #3805 prefix-cache breaker class). Structural, not
    *  per-feature: every transform output is latched at first application and
@@ -426,7 +409,7 @@ export interface CompressionState {
    *  transformed bytes; hidden=true = dropped from the view. Optional:
    *  absent until the first latched transform. */
   viewLatches?: Record<string, ViewLatchEntry>;
-  /** #3939 ⑤: digest of the transform-relevant config slices (absorb/crush/
+  /** #3939 ⑤: digest of the transform-relevant config slices (absorb/
    *  message-filters). A config edit is a user action boundary — matching
    *  ①'s fold/refold/user-action rule, the latch releases when the digest
    *  changes so enabling a transform applies on the next turn (one rewrite
@@ -648,8 +631,6 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
-  /** Deterministic tool-result compression, tier 1 of the absorb gate (see crush.ts). Requires absorb enabled. */
-  crush?: CrushConfig;
   /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
   ccr?: CcrConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;
@@ -708,6 +689,22 @@ export interface CompressibleRange {
    *  has no index gap and the index check alone would let mergeRangesToThreshold
    *  bridge back into one doomed span bracketing the dead ref. */
   noMergeBefore?: boolean;
+  /** buildCompressibleRanges sets this when the gap immediately before this
+   *  range is SPAN-SAFE: composed exclusively of members the apply side
+   *  tolerates INSIDE a spanning fold — protected-tool exchanges
+   *  (config.protectedTools / always-protected list, carved by
+   *  filterProtectedToolMessages, "Bug 39") and integrity-withdrawn members
+   *  (the fold gate withdraws them again at apply; they stay visible, #564
+   *  reverse-split semantics). mergeRangesToThreshold bridges across such
+   *  gaps so sub-gate islands can accumulate to minCompressRange instead of
+   *  all dying below it (production 2026-11-09: a mega-turn with a protected
+   *  exchange every ~4 rounds fragmented every island to 3-5K chars,
+   *  mergeRangesToThreshold dropped them all → recommendedRanges=[] → the
+   *  host's emergency lane fell back to irreversible physical pruning while
+   *  the host's four-bucket diagnostic still showed 84 "collectible"
+   *  messages). Hard gaps (blocks, carriers, media, dead refs, unrefed
+   *  messages, soft zone) never set this — they keep splitting ranges. */
+  bridgeableGapBefore?: boolean;
 }
 
 export interface ProtectedRange {
