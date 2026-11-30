@@ -15,6 +15,7 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { retireBlocks } from "../src/block-ops.js";
+import { markBlockRestoredInline } from "../src/decompress.js";
 import { refToIndex } from "../src/refs.js";
 import type { CompressionState, CoreMessage } from "../src/types.js";
 
@@ -148,4 +149,39 @@ test("without the retire the same stretch stays advertised and applies", () => {
     config: config(),
   });
   assert.equal(applied.result.errors.length, 0, applied.result.errors.join("; "));
+});
+
+// Corner the original refold exception got wrong: a block that is BOTH retired
+// AND restoredInline (full-log host). The unit spanning it also consumes a
+// restored-inline neighbour, so evaluateRefold classifies it "refold" — the
+// shape the exception let through. But apply's retired guard runs BEFORE its
+// refold route (applySingleRange), so such a unit is guaranteed to be rejected:
+// advertising it is the #3236 violation this fix exists to remove.
+test("a retired+restoredInline block is not advertised either (no refold exception)", () => {
+  const { core, messages, state } = threeBlocks();
+  let s = markBlockRestoredInline(state, "b1").state;
+  s = markBlockRestoredInline(s, "b2").state;
+  retireBlocks(s, ["b2"]);
+  const retired = s.blocks.find((b) => b.blockId === "b2")!;
+  assert.equal(retired.retired, true);
+  assert.equal(retired.restoredInline, true);
+  const refs = retired.effectiveMessageIds
+    .map((id) => s.messageRefs.byRaw[id])
+    .filter((r): r is string => !!r)
+    .map((r) => refToIndex(r)!)
+    .sort((a, b) => a - b);
+  const lo = refs[0]!;
+  const hi = refs[refs.length - 1]!;
+  const ranges =
+    core.processTurn({ messages, state: s, config: config(), tokenCount: 9000, renderTags: "none" })
+      .nudge?.compressibleRanges ?? [];
+  for (const r of ranges) {
+    const a = refToIndex(r.startRef);
+    const b = refToIndex(r.endRef);
+    if (a === null || b === null) continue;
+    assert.ok(
+      !(a <= lo && b >= hi),
+      `advertised ${r.startRef}..${r.endRef} spans the retired+restoredInline block (m${lo}..m${hi}); apply's retired guard runs before its refold route, so it can only be rejected`,
+    );
+  }
 });
