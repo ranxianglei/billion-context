@@ -45,7 +45,7 @@ export const piBinOf = (ctx) => ctx.env("GATE_PI_BIN", "pi");
 export const piAgentDir = (ctx) => path.join(ctx.baseDir, "pi-agent");
 
 /** npm prefix holding the candidate install (proxy entry + D1 evidence). */
-export const piPkgRoot = (ctx) => path.join(ctx.baseDir, "pi-npm");
+const piPkgRoot = (ctx) => path.join(ctx.baseDir, "pi-npm");
 
 /** Zero-side-effect binary probe. */
 export function checkPi(bin) {
