@@ -25,6 +25,7 @@ import {
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
     fileStorageMysqlDsn,
+    egressPlaneGateOn,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
@@ -39,14 +40,13 @@ import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
-import { featureEnabled } from "./rollout.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
-import type { WireProtocol } from "./util.js";
-import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger.js";
+import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
+import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
 
 /**
  * On-disk persistence for proxy sessions.
@@ -227,7 +227,8 @@ interface PersistedSession {
         calibratedEstimate?: number;
         calibratedEstimateOrigin?: string;
         calibratedEstimateModel?: string;
-        calibrationRing?: { origin: string; model?: string; values: number[] };
+        calibratedEstimateProvenance?: string;
+        calibrationRing?: { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] };
         pendingFoldUsage?: boolean;
         lastLocalTextEstimate?: number;
         lastLocalTextEstimateOrigin?: string;
@@ -1425,11 +1426,11 @@ export class SessionStore {
                 // instead of a rollback through viewFor.
                 if (!importedNewer && dbAt !== null && payload.savedAt > dbAt) {
                     this.log("warn", `[persist] newer envelope for ${id} (savedAt ${payload.savedAt}) could not be imported — serving the envelope view, unified row kept at ${dbAt}`);
-                    return buildSession(payload);
+                    return this.withEgressUsageReplay(buildSession(payload));
                 }
-                return buildSession(viewToRecord(view));
+                return this.withEgressUsageReplay(buildSession(viewToRecord(view)));
             }
-            return buildSession(payload);
+            return this.withEgressUsageReplay(buildSession(payload));
         }
         return buildSession(payload);
     }
@@ -2028,6 +2029,41 @@ export class SessionStore {
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
         this.logColdLoad(id, "unified store", session, record.savedAt);
+        return this.withEgressUsageReplay(session);
+    }
+
+    /** Egress usage plane (8th egress table): a cold-loaded egress-on
+     *  session whose in-memory cache ledger is EMPTY (fresh process; a
+     *  7+1-table instance has no envelope ledger) is rebuilt from the
+     *  egress_usage event stream — the ledger's own recordCacheSample /
+     *  pushFold re-run, so the output is byte-identical to the live run
+     *  (modulo the documented seam-observation boundary). A restored
+     *  non-empty envelope ledger (legacy 19-table mode) wins over the
+     *  stream. Best-effort: a damaged stream starts an empty ledger with a
+     *  warn — the load never fails on analytics. */
+    private withEgressUsageReplay(session: Session): Session {
+        if (session.metadata?.["egressAuthority"] !== true) return session;
+        if (!cacheLedgerIsEmpty(session)) return session;
+        const st = this.egressOpLogStore();
+        if (!st) return session;
+        try {
+            const rows = st.egressUsageRows(session.id);
+            if (rows.length === 0) return session;
+            const events: Array<{ type: "M" | "S" | "F"; at: number; payload?: unknown }> = [];
+            for (const r of rows) {
+                let payload: unknown;
+                try {
+                    payload = r.rowType === "M" ? undefined : JSON.parse(r.payloadText);
+                } catch {
+                    continue;
+                }
+                events.push({ type: r.rowType, at: r.at, payload });
+            }
+            const n = rebuildCacheLedgerFromUsageEvents(session, events);
+            this.log("info", `[persist] rebuilt the cache ledger for ${session.id} from the egress_usage stream (${n.lines} line(s), ${n.folds} fold(s))`);
+        } catch (err) {
+            this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
+        }
         return session;
     }
 
@@ -2923,7 +2959,16 @@ export class SessionStore {
             id: cid,
             meta: structuredClone(parent.meta),
             stats: structuredClone(parent.stats),
-            metadata: { ...parent.metadata, derivedFromSessionId: sessionId },
+            metadata: (() => {
+                // The unreadable latch is a per-session failure state (ruling
+                // 7439-5): the parent's damaged log must not mark the fork as
+                // unreadable — the child got its own verbatim copy, and whether
+                // THAT is healthy is decided by the child's own first recovery
+                // walk.
+                const { egressFlowUnreadable: _dropped, ...rest } = parent.metadata;
+                void _dropped;
+                return { ...rest, derivedFromSessionId: sessionId };
+            })(),
             state: structuredClone(parent.state),
             blockContents: new Map([...(parent.blockContents ?? new Map()).entries()].map(([k, v]) => [k, structuredClone(v)])),
             lastMessages: parent.lastMessages ? structuredClone(parent.lastMessages) : undefined,
@@ -3402,7 +3447,7 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
-        return session.metadata?.["egressAuthority"] === true && featureEnabled("egressPlane");
+        return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
     }
 
     /** #3397 (PR #6326): durability-before-render — make a session's unified-index
@@ -4419,15 +4464,25 @@ function restoreCalibratedEstimate(v: unknown): number | undefined {
 // itself would admit (finite, within the plausibility band) and only the newest
 // window-size entries; anything else drops the ring wholesale so a malformed
 // file can neither teach a factor nor mask a fresh learning run on restart.
-function restoreCalibrationRing(v: unknown): { origin: string; model?: string; values: number[] } | undefined {
+// #5952: (value, provenance) pairs stay aligned through the filter + window
+// slice, so a restored ring's provenance verdict matches its values; a stored
+// provenance entry counts only on an exact "text-only-v1" match, and the key
+// is omitted entirely when no entry survives (legacy files keep their exact
+// restored shape).
+function restoreCalibrationRing(v: unknown): { origin: string; model?: string; values: number[]; provenances?: (string | undefined)[] } | undefined {
     if (!v || typeof v !== "object") return undefined;
-    const ring = v as { origin?: unknown; model?: unknown; values?: unknown };
+    const ring = v as { origin?: unknown; model?: unknown; values?: unknown; provenances?: unknown };
     if (typeof ring.origin !== "string" || ring.origin.length === 0) return undefined;
     if (!Array.isArray(ring.values)) return undefined;
-    const values = ring.values.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x >= CALIBRATION_SAMPLE_MIN && x <= CALIBRATION_SAMPLE_MAX);
-    const recent = values.slice(-CALIBRATION_SAMPLE_WINDOW);
+    const storedProvenances = Array.isArray(ring.provenances) ? ring.provenances : undefined;
+    const kept = ring.values
+        .map((x, i) => ({ value: x, provenance: storedProvenances?.[i] }))
+        .filter((e): e is { value: number; provenance: unknown } => typeof e.value === "number" && Number.isFinite(e.value) && e.value >= CALIBRATION_SAMPLE_MIN && e.value <= CALIBRATION_SAMPLE_MAX);
+    const recent = kept.slice(-CALIBRATION_SAMPLE_WINDOW);
+    if (recent.length === 0) return undefined;
+    const provenances = recent.map((e) => (e.provenance === CALIBRATION_PROVENANCE_TEXT_ONLY ? CALIBRATION_PROVENANCE_TEXT_ONLY : undefined));
     const model = typeof ring.model === "string" && ring.model.trim().length > 0 ? ring.model : undefined;
-    return recent.length > 0 ? { origin: ring.origin, ...(model === undefined ? {} : { model }), values: recent } : undefined;
+    return { origin: ring.origin, ...(model === undefined ? {} : { model }), values: recent.map((e) => e.value), ...(provenances.some((p) => p !== undefined) ? { provenances } : {}) };
 }
 
 function restoreBlockContents(entries: Iterable<readonly [string, unknown]>): Map<string, BlockContent> {
@@ -4520,6 +4575,10 @@ function buildSession(parsed: PersistedSession): Session {
             calibratedEstimate: restoreCalibratedEstimate(stats.calibratedEstimate),
             calibratedEstimateOrigin: typeof stats.calibratedEstimateOrigin === "string" && stats.calibratedEstimateOrigin.trim().length > 0 ? stats.calibratedEstimateOrigin : undefined,
             calibratedEstimateModel: typeof stats.calibratedEstimateModel === "string" && stats.calibratedEstimateModel.trim().length > 0 ? stats.calibratedEstimateModel : undefined,
+            // #5952: restored on an exact "text-only-v1" match only, like the
+            // ring's provenance entries — a stale mixed-modal multiplier must
+            // not survive a restart wearing a provenance it never earned.
+            calibratedEstimateProvenance: stats.calibratedEstimateProvenance === CALIBRATION_PROVENANCE_TEXT_ONLY ? CALIBRATION_PROVENANCE_TEXT_ONLY : undefined,
             calibrationRing: restoreCalibrationRing(stats.calibrationRing),
             // Intentionally NOT restored (#2129 triage): pendingFoldUsage is set at
             // compress execution and consumed only as a log-suffix attribution by the
