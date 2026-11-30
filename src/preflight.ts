@@ -822,6 +822,51 @@ function mergeSubMinimumFragments(
     return out;
 }
 
+// #8002: coalesce CONSECUTIVE nominations into ONE summarization span.
+//
+// The fold budget is denominated in calls (MAX_SUMMARY_CALLS_PER_PREFLIGHT,
+// scaled by the overshoot ratio, capped at 2x), which implicitly assumes each
+// call reclaims ~window/16 tokens. A summary call costs roughly the same wall
+// clock whether it folds 3K or 64K tokens (#2682), so on a history made of many
+// SHORT messages — every tool loop with small outputs — the walk spends the
+// whole budget on ~2-3K ranges and reclaims a fraction of the deficit:
+// measured 3 MB / 1600 messages against a 384K window, 32 calls, 81.8K of a
+// 394K deficit (10.4%), 2.0-2.5 s with a 1 ms upstream, then "payload still
+// over window" and the session's one-shot fold is spent.
+//
+// Merging adjacent nominations makes the per-call reclaim match what the budget
+// already assumes, without touching the call cap, the one-shot gate, the
+// deadline or the futility math: everything downstream (splitChunks,
+// snapToUsableBounds, the applyCompression preview) sees one ordinary range.
+//
+// Adjacency is by ref number (refs are minted in wire order), plus the same
+// dispatch tier (#2682: a zone range must never be pulled into an old fold),
+// not skipped, and the accumulated mass staying under capTokens.
+export function coalesceAdjacentRanges<T extends { startRef: string; endRef: string; tokens?: number }>(
+    ordered: readonly T[],
+    startIndex: number,
+    capTokens: number,
+    opts: { sameTier?: (a: T, b: T) => boolean; skip?: (r: T) => boolean } = {},
+): { endIndex: number; tokens: number } {
+    const first = ordered[startIndex];
+    if (first === undefined) return { endIndex: startIndex, tokens: 0 };
+    let tokens = first.tokens ?? 0;
+    let endIndex = startIndex;
+    if (capTokens <= 0) return { endIndex, tokens };
+    while (endIndex + 1 < ordered.length) {
+        const cur = ordered[endIndex]!;
+        const next = ordered[endIndex + 1]!;
+        if (refNum(next.startRef) !== refNum(cur.endRef) + 1) break;
+        if (opts.skip?.(next)) break;
+        if (opts.sameTier && !opts.sameTier(first, next)) break;
+        const add = next.tokens ?? 0;
+        if (tokens + add > capTokens) break;
+        tokens += add;
+        endIndex += 1;
+    }
+    return { endIndex, tokens };
+}
+
 // minUnits: never close a chunk below this many countText units while more
 // messages remain — a chunk under config.compress.minCompressRange chars is
 // rejected by applyCompression, so such a chunk would waste a whole round.
@@ -3314,6 +3359,10 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // #4224: emergency digests are CPU-only (zero upstream calls), so the
         // LLM-path "one fold per round" cap wastes hundreds of rounds.
         const maxFoldsPerRound = emergencyFold ? Infinity : 1;
+        // #8002: nominations absorbed into a coalesced span — handled by that
+        // span's commit, so the walk must not spend a second call on them.
+        const mergedInto = new Set<string>();
+        let coalesceLogged = false;
         for (let oi = 0; oi < ordered.length && appliedThisRound < maxFoldsPerRound && !poolQueueDrop; oi++) {
             const range = ordered[oi];
             if (decisionTokens < textTarget) break;
@@ -3323,7 +3372,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             }
             if (budgetHit) break;
             const skipKey = `${range.startRef}:${range.endRef}`;
-            if (skipSet.has(skipKey)) continue;
+            if (skipSet.has(skipKey) || mergedInto.has(skipKey)) continue;
             // #2832: dead-probe verdict with the canary spent — no range in this
             // walk can fold (they all share the same dead model path), so stop
             // the walk with the actionable detail instead of probing again.
@@ -3383,6 +3432,29 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 triedKeys.add(skipKey);
                 rangesTried += 1;
             }
+            // #8002: fold CONSECUTIVE nominations into this one call. On a
+            // many-short-messages history the walk otherwise spends its whole
+            // call budget on ~2-3K ranges and reclaims a fraction of the
+            // deficit (see coalesceAdjacentRanges for the measurement).
+            const mergeCap = Math.max(MIN_CHUNK_TOKENS, Math.floor(limit / MAX_SUMMARY_CALLS_PER_PREFLIGHT));
+            const merged = coalesceAdjacentRanges(ordered, oi, mergeCap, {
+                sameTier: (a, b) => tierOf(a) === tierOf(b),
+                skip: (r) => skipSet.has(`${r.startRef}:${r.endRef}`) || mergedInto.has(`${r.startRef}:${r.endRef}`),
+            });
+            const absorbed: string[] = [];
+            let spanEndIdx = endIdx;
+            if (merged.endIndex > oi) {
+                const mergedEndRef = ordered[merged.endIndex]!.endRef;
+                const mergedEndIdx = refToIdx.get(mergedEndRef);
+                if (mergedEndIdx !== undefined && mergedEndIdx > endIdx) {
+                    spanEndIdx = mergedEndIdx;
+                    for (let mi = oi + 1; mi <= merged.endIndex; mi++) absorbed.push(`${ordered[mi]!.startRef}:${ordered[mi]!.endRef}`);
+                    if (!coalesceLogged) {
+                        coalesceLogged = true;
+                        deps.log("info", `[preflight] coalesced ${absorbed.length + 1} consecutive nomination(s) into one call (${range.startRef}–${mergedEndRef}, cap ~${mergeCap} tok/span)`);
+                    }
+                }
+            }
             // minUnits only in the char regime: with the optimistic token budget a
             // sub-minimum chunk is already rare, and keeping minUnits = 0 there
             // preserves the historical packing exactly.
@@ -3394,7 +3466,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // exactly those cases. Bounded by the per-regime call budget below.
             // #4740: floor in both regimes — see the batch nomination comment.
             // Sub-floor fragments were guaranteed-rejected previews, not packing.
-            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, endIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
+            const spans: Array<[number, number]> = mergeSubMinimumFragments(messages, splitChunks(messages, startIdx, spanEndIdx, budget, baselineKnown ? 0 : minChars, countText), minChars, coveredIdx).slice().reverse();
             while (spans.length > 0) {
                 if (decisionTokens < textTarget) break;
                 if (deps.signal?.aborted) {
@@ -3717,6 +3789,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     break;
                 }
                 commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
+                for (const key of absorbed) mergedInto.add(key);
                 break;
             }
             if (appliedThisRound >= maxFoldsPerRound) break;
