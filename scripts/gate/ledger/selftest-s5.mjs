@@ -15,6 +15,7 @@
 // Exit 0 = all green.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildLedger } from "./ledger.mjs";
@@ -113,7 +114,7 @@ const scenS5 = [
   { t: T(3, 12), kind: "run-end" },
 ];
 
-const tmp = fs.mkdtempSync("/home/dog/tmp/bili-ledger-selftest-s5-");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ledger-selftest-s5-"));
 const recFile = path.join(tmp, "upstream.jsonl");
 fs.writeFileSync(recFile, CALLS.flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
 const biliFile = path.join(tmp, "bili.log");
