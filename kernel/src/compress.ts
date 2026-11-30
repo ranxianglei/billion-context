@@ -16,7 +16,6 @@ import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyCrushToMessages } from "./crush.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
@@ -49,6 +48,9 @@ import {
   buildCompressibleRanges,
   mergeRangesToThreshold,
   screenRecommendedUnits,
+  warnScreenDrop,
+  consoleWarnSink,
+  type WarnSink,
 } from "./recommend.js";
 import {
   runPipeline,
@@ -74,6 +76,16 @@ import type {
 
 export interface Ports {
   countTokens?: (text: string) => number;
+  /** #7791: durable sink for the kernel's own mid-turn diagnostics (screen
+   *  funnel drops, config-validation warnings). The kernel stays I/O-free, so
+   *  it used to reach the outside world through `console.warn` — and hosts
+   *  that EMBED the kernel inside an interactive agent process (pi/omp/dsh
+   *  inline lanes) have that console write land on the host TUI terminal,
+   *  appending kernel diagnostics to the input-box line (#2827/#5706/#5940
+   *  are the same defect class from other sources). Hosts now inject a sink
+   *  and route these lines into their own durable log. Omitted = legacy
+   *  `console.warn` (CLI hosts, tests) — byte-identical to pre-#7791 output. */
+  warn?: (message: string) => void;
   /** #4313 (toggle, PR #5236): enable immutable message timestamps — first-
    *  sight stamp minting into state.tsStamps and the <acp> tag's time
    *  attribute on the render node. Default false: neither runs, so a
@@ -286,7 +298,10 @@ function coveringBlockIds(
 // Block-ID-boundary advice is only actionable when tier distillation is ready;
 // emitting it otherwise sends the model to retry bN..bM ranges that cannot
 // fire yet (the misleading hint behind ranxianglei/billion-context-pi#470).
-function tierActionHint(config: Config, state: CompressionState): string {
+// Exported so the uncompressed status view (report.ts) can advertise the
+// byte-identical tier-distillation action the nudge and the compress
+// failure receipts use — one wording, every surface.
+export function tierActionHint(config: Config, state: CompressionState): string {
   if (!config.tiers.enabled) return "";
   // #5765: retired blocks are excluded from distillation targets — a hint
   // spanning one would point the model at a range apply refuses (#5765 guard
@@ -341,6 +356,10 @@ function applyRefolds(input: {
 
 export function createCore(ports: Ports = {}): CompressionCore {
   const countTokens = ports.countTokens ?? defaultCountTokens;
+  // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
+  // interactive agent process inject their durable-log writer here; everything
+  // else keeps the byte-identical `console.warn` behavior.
+  const warn: WarnSink = ports.warn ?? consoleWarnSink;
   // #4313 toggle: single gate for both pipeline nodes (stamp + render);
   // captured once per core so every lane built from this core agrees.
   const timestampsOn = ports.timestamps === true;
@@ -729,12 +748,18 @@ export function createCore(ports: Ports = {}): CompressionCore {
         foldCandidates.push(spec);
       }
       const lengthFailures: string[] = [];
+      // #6730: track the DIRECTION of each length failure so the remediation
+      // text below points the same way the validation failed (grow for
+      // too-short/empty, shrink for too-long) instead of one generic "shorten
+      // to fit its cap" that is backwards for the too-short case.
+      const failureKinds = new Set<SummaryLengthKind>();
       const minLen = input.config.compress.minSummaryLength;
       if (foldCandidates.length === 1) {
         const solo = foldCandidates[0]!;
         try {
           validateSummaryLength(solo, input.config.compress);
         } catch (error) {
+          if (isSummaryLengthError(error)) failureKinds.add(error.kind);
           lengthFailures.push(
             rangeError(
               solo,
@@ -747,6 +772,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
           try {
             validateSummaryLength(spec, input.config.compress, { skipMin: true });
           } catch (error) {
+            if (isSummaryLengthError(error)) failureKinds.add(error.kind);
             lengthFailures.push(
               rangeError(
                 spec,
@@ -761,6 +787,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
             0,
           );
           if (total < minLen) {
+            failureKinds.add("tooShort");
             lengthFailures.push(
               `Batch summary too short (${total} chars across ${foldCandidates.length} ranges, min ${minLen}). The combined summaries must capture the compressed content's key information.`,
             );
@@ -778,7 +805,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
             blocksCreated: 0,
             tokensCompressed: 0,
             errors: [
-              `Batch rejected before folding any range — ${lengthFailures.length} of ${input.ranges.length} requested range(s) failed summary-length validation: ${lengthFailures.join(" | ")}. Nothing was folded, so no prefix was rewritten. Fix it one way or the other and resend: shorten or split each offending range's summary to fit its cap, then resend the whole batch; or drop the offending range(s) and resend only the rest that validate.`,
+              `Batch rejected before folding any range — ${lengthFailures.length} of ${input.ranges.length} requested range(s) failed summary-length validation: ${lengthFailures.join(" | ")}. Nothing was folded, so no prefix was rewritten. ${lengthRemediation(failureKinds)}`,
               ...classificationErrors,
             ],
             warnings: [],
@@ -857,9 +884,25 @@ export function createCore(ports: Ports = {}): CompressionCore {
       warnings.push(...resolution.resolved.snappedBoundaries);
       const note = resolution.resolved.reversedNote;
       if (note) notes.push(note);
+      // A clamped endpoint landed on a real message but the REQUESTED ref was
+      // never allocated in this session — it will be minted for an unrelated
+      // later message, so persisting it as the block's recorded span aliases
+      // that future message. Record the effective (anchored) ref instead;
+      // error attribution below keeps the original spec so the model sees its
+      // own range in any failure text.
+      const resolved = resolution.resolved;
+      const effectiveSpec =
+        resolved.effectiveStartRef !== undefined ||
+        resolved.effectiveEndRef !== undefined
+          ? {
+              ...spec,
+              startRef: resolved.effectiveStartRef ?? spec.startRef,
+              endRef: resolved.effectiveEndRef ?? spec.endRef,
+            }
+          : spec;
       try {
         const outcome = applySingleRange({
-          spec,
+          spec: effectiveSpec,
           messages: input.messages,
           state,
           runId: runIdOf(),
@@ -981,8 +1024,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state.renderDeferredRefs = undefined;
       // #3939 ⑤: the latch refresh rides the fold's own history rewrite —
       // the next pass re-latches every visible message's transform output
-      // fresh (absorb hides apply, crush re-evaluates under the new pressure,
-      // keep-last-only demotions land).
+      // fresh (absorb hides apply, keep-last-only demotions land).
       state.viewLatches = undefined;
     }
 
@@ -1006,7 +1048,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function processTurn(input: ProcessTurnInput): ProcessTurnResult {
     const configErrors = validateConfig(input.config);
     if (configErrors.length > 0) {
-      console.warn(
+      warn(
         `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
@@ -1133,12 +1175,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
       preTransformSnapshotNode,
       ccrStoreNode,
       absorbHideNode,
-      crushNode,
       absorbPromptNode,
       filterNode,
       hideCompressCallsNode,
       viewLatchNode,
-      recommendNode,
+      createRecommendNode(warn),
       nudgeNode,
       emergencyTruncateNode,
     ];
@@ -1382,33 +1423,6 @@ const absorbPromptNode: PipelineNode = {
   },
 };
 
-// Tier 1 of the two-tier absorb gate: deterministic compression of eligible
-// oversized tool results. Runs after absorb-hide (already-absorbed pairs are
-// gone) and before absorb-prompt, which then re-decides on post-crush sizes —
-// results crushed below minToolTokens stop triggering model round-trips.
-const crushNode: PipelineNode = {
-  name: "crush",
-  enabled: (_io, ctx) =>
-    ctx.config.crush?.enabled === true && ctx.config.absorb?.enabled === true,
-  run(io, ctx) {
-    const applied = applyCrushToMessages(
-      io.messages,
-      ctx.config,
-      ctx.tokenCount,
-      ctx.countTokens,
-    );
-    return {
-      ...io,
-      messages: applied.messages,
-      effects: {
-        ...io.effects,
-        crushCount: applied.crushedCount,
-        crushDistilledCount: applied.distilledCount,
-      },
-    };
-  },
-};
-
 const filterNode: PipelineNode = {
   name: "filter",
   enabled: (_io, ctx) =>
@@ -1451,7 +1465,7 @@ const hideCompressCallsNode: PipelineNode = {
   },
 };
 
-const recommendNode: PipelineNode = {
+const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
   run(io, ctx) {
     const protectedRefs = computeProtectedRefs(
@@ -1481,16 +1495,43 @@ const recommendNode: PipelineNode = {
     // alone passed turns whose partners sit in another advertised unit, so
     // every submission of such a range threw (permanent advertise/reject
     // loop in production).
+    const mergedUnits = mergeRangesToThreshold(
+      contextRanges.compressible,
+      ctx.config.compress.minCompressRange,
+    );
     const recommendedRanges = screenRecommendedUnits(
-      mergeRangesToThreshold(
-        contextRanges.compressible,
-        ctx.config.compress.minCompressRange,
-      ),
+      mergedUnits,
       screenArray,
       io.state,
       ctx.config,
       computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
+      warn,
     );
+    // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
+    // the "nothing compressible" level — segments exist and hold messages, but
+    // every island dies at the merge gate or the screen, and the host only
+    // sees recommendedRanges=[] while its own message-level diagnostic still
+    // counts collectible material ("collectible>0 yet ranges=0" was
+    // undiagnosable from the host side for a full night). Warn (budgeted)
+    // with the stage-by-stage numbers so the killing stage is named directly.
+    // #7791: only an UNEXPLAINED zeroing is a diagnostic. When no segment clears
+    // the merge gate there is nothing to advertise and "host sees no-ranges" is
+    // the correct, everyday outcome of a short conversation — warning there made
+    // every ordinary turn of every short session emit an [acp-kernel] line (the
+    // field report: the pi TUI printed it several times per user turn). The
+    // incident this channel exists for is the opposite shape: units that DID
+    // clear the gate and then died at the screen.
+    if (mergedUnits.length > 0 && recommendedRanges.length === 0) {
+      const segMsgs = contextRanges.compressible.reduce((s, r) => s + r.count, 0);
+      const minChars = ctx.config.compress.minCompressRange;
+      const subGate = contextRanges.compressible.filter(
+        (r) => (r.chars ?? r.tokens * 4) < minChars,
+      ).length;
+      warnScreenDrop(
+        warn,
+        `funnel zeroed with material present: segments=${contextRanges.compressible.length} (${segMsgs} msgs, ${subGate} below ${minChars}-char merge gate) → ${mergedUnits.length} merged unit(s) cleared the gate but died at screen; host sees no-ranges`,
+      );
+    }
     const recommendation: Recommendation = {
       contextRanges,
       recommendedRanges,
@@ -1498,7 +1539,7 @@ const recommendNode: PipelineNode = {
     };
     return { ...io, effects: { ...io.effects, recommendation } };
   },
-};
+});
 
 const nudgeNode: PipelineNode = {
   name: "nudge-inject",
@@ -1805,11 +1846,32 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
         noop: true,
       };
     }
+    // #7596: the integrity withdrawal (a visible tool-call must keep its
+    // reasoning run and its results) removed EVERY message of this fresh fold
+    // — the range sits astride the protected-zone boundary and the kernel
+    // keeps the whole turn intact rather than folding a split turn. Before
+    // this the fatal threw and the ATOMIC batch contract rolled back sibling
+    // ranges that would have folded fine; the model re-sent the same batch
+    // (full context re-read every time) until the breaker fired. Like the
+    // zone fatal above it is now a legal no-op: siblings still fold, and the
+    // warning points the model at older ranges instead of a guaranteed
+    // re-failure. Merge split fatals never carry `degradable` and still throw.
+    if (projection.fatal.kind === "split" && projection.fatal.degradable) {
+      const highest = highestUsedIndex(input.state.messageRefs);
+      return {
+        tokens: 0,
+        warnings: [
+          `Range ${input.spec.startRef}..${input.spec.endRef} folded nothing — the integrity gate keeps every visible tool call's reasoning run and its results together, and folding this range would split that turn at the protected-zone boundary, so the range was withdrawn in full instead of split. Nothing failed; do not resend this range as-is — it cannot fold until the whole turn ages out of the protected zone. Session highest allocated ref is ${highest > 0 ? indexToRef(highest) : "none"} — target older ranges only.`,
+        ],
+        noop: true,
+      };
+    }
     throw projection.fatal.error;
   }
   const {
     filteredIds,
     consumedBlockIds,
+    boundaryKeptBlockIds,
     effectiveMessageIds,
     outputTier,
     isBlockBoundary,
@@ -1900,8 +1962,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     // The wording must NOT claim same-batch involvement: the pre-existing
     // straddling case lands here too, with no block created in this batch.
     const allCovered =
-      effectiveMessageIds.size > 0 &&
-      [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id));
+      (effectiveMessageIds.size > 0 &&
+        [...effectiveMessageIds].every((id) => input.preExistingCoverage.has(id))) ||
+      // #7770: the auto-split may have emptied effectiveMessageIds by stripping
+      // the kept higher-tier block's coverage — that range IS the "already
+      // covered by active block(s)" class, not "protected or filtered".
+      (effectiveMessageIds.size === 0 && boundaryKeptBlockIds.length > 0);
     return {
       tokens: 0,
       warnings: [
@@ -2043,6 +2109,49 @@ function validateCompressionRange(input: SingleRangeInput): void {
   // nothing left to fold.
 }
 
+// #6730: the three direction-distinct summary-length failures. The batch
+// rejection message must advise in the SAME direction as the failure that
+// fired — a "too short" summary must be told to GROW, never "shorten to fit
+// its cap". The old single generic string said "shorten or split ... to fit
+// its cap" for EVERY length failure, so a too-short summary got advice that
+// made it shorter, and the model retried into a guaranteed-fail loop (full
+// context re-read each time) until the circuit breaker fired.
+type SummaryLengthKind = "empty" | "tooShort" | "tooLong";
+
+// The guarded-file subset (verif/subset-guard.ts) excludes class declarations
+// and non-NEWABLE `new` targets, so this is a plain-Error factory plus a type
+// guard instead of a class — same shape and messages, no class.
+type SummaryLengthError = Error & { kind: SummaryLengthKind };
+
+function summaryLengthError(kind: SummaryLengthKind, message: string): SummaryLengthError {
+  const error = new Error(message) as SummaryLengthError;
+  error.name = "SummaryLengthError";
+  error.kind = kind;
+  return error;
+}
+
+function isSummaryLengthError(error: unknown): error is SummaryLengthError {
+  if (!(error instanceof Error) || error.name !== "SummaryLengthError") return false;
+  const kind = (error as SummaryLengthError).kind;
+  return kind === "empty" || kind === "tooShort" || kind === "tooLong";
+}
+
+/** Build the batch-rejection remediation text from the set of failure
+ *  directions actually present. Each direction gets advice pointing the SAME
+ *  way its validation failed; the "drop the range" exit is always offered. */
+function lengthRemediation(kinds: Set<SummaryLengthKind>): string {
+  const parts: string[] = [];
+  if (kinds.has("tooShort") || kinds.has("empty")) {
+    parts.push(
+      "expand each too-short/empty summary until it reaches its minimum — write out the key information the range actually contains (do NOT shorten it)",
+    );
+  }
+  if (kinds.has("tooLong")) {
+    parts.push("shorten or split each too-long summary to fit its cap");
+  }
+  return `Fix it and resend the whole batch: ${parts.join("; and ")}; or drop the offending range(s) and resend only the rest that validate.`;
+}
+
 function validateSummaryLength(
   spec: { summary: string; summaryMaxChars?: number },
   cfg: Config["compress"],
@@ -2051,7 +2160,8 @@ function validateSummaryLength(
   const summary = spec.summary?.trim() ?? "";
 
   if (summary.length === 0) {
-    throw new Error(
+    throw summaryLengthError(
+      "empty",
       "Summary is empty — provide a meaningful summary of the compressed range.",
     );
   }
@@ -2063,14 +2173,16 @@ function validateSummaryLength(
     cfg.minSummaryLength > 0 &&
     summary.length < cfg.minSummaryLength
   ) {
-    throw new Error(
+    throw summaryLengthError(
+      "tooShort",
       `Summary too short (${summary.length} chars, min ${cfg.minSummaryLength}). The summary must capture the compressed range's key information.`,
     );
   }
 
   const effectiveMax = spec.summaryMaxChars ?? cfg.maxSummaryLength;
   if (effectiveMax > 0 && summary.length > effectiveMax) {
-    throw new Error(
+    throw summaryLengthError(
+      "tooLong",
       `Summary too long (${summary.length} chars, max ${effectiveMax}). Strip noise — keep critical paths, decisions, errors, and code references. Or pass summaryMaxChars to increase the limit — don't lose critical info just to fit.`,
     );
   }
