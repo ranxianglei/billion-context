@@ -12,13 +12,13 @@ The key design principle: **the model writes the summaries; this library orchest
 
 - **Decoupling**: the original plugin is tightly coupled to OpenCode's hook system, making the algorithm hard to test and reuse.
 - **Multi-host**: one core, multiple thin adapters (OpenCode, Pi, or any agent).
-- **License clarity**: an independent reimplementation that shares **no source code** with its inspiration, opencode-dynamic-context-pruning (DCP, AGPL-3.0). Released under the permissive MIT license. See the [License](#license) section for the full provenance statement.
+- **License clarity**: an independent reimplementation that shares **no source code** with its inspiration, opencode-dynamic-context-pruning (DCP, AGPL-3.0). Released under MIT plus one additional attribution term. See the [License](#license) section for the full provenance statement.
 
 ## Mental model
 
 ```
-processTurn({ messages, state }) → { messages, state, nudge? }    // like zip(data)→data, but stateful state passed in/out
-applyCompression({ call, state }) → { state, result }             // call.summary is produced externally by the model
+processTurn({ messages, state, config, tokenCount }) → { messages, state, nudge?, contentStore, terminalEscape?, truncationSkipped? }
+applyCompression({ ranges, messages, state, config }) → { state, result }   // each range.summary is produced externally by the model
 ```
 
 The core is **stateless with respect to storage**: state is an explicit input and output of every call. The host persists state between turns however it likes.
@@ -37,9 +37,10 @@ const state = createInitialState();
 const config = defaultConfig(200000); // modelContextLimit (positional); optional overrides as 2nd arg
 
 // processTurn runs the canonical node pipeline every turn:
-// reconcile-live-ids → assign-refs → sync-blocks → prune → ccr-store →
-// absorb-hide → crush → absorb-prompt → filter → hide-compress-calls →
-// recommend → nudge-inject → emergency-truncate → render-refs
+// reconcile-live-ids → stamp-timestamps → assign-refs → sync-blocks → prune →
+// pre-transform-snapshot → ccr-store → absorb-hide → absorb-prompt → filter →
+// hide-compress-calls → view-latch → recommend → nudge-inject →
+// emergency-truncate → render-refs (omitted when renderTags is "none")
 const {
   messages,
   state: nextState,
@@ -68,30 +69,32 @@ core.status(compressed, tokenCount, config); // context-usage report
 
 #### `renderTags` — host-side rendering strategy
 
-`processTurn` always assigns a ref (e.g. `m00005`) to **every** mapped message,
-including tool calls — that ref map is the anchor the model cites inside
-`compress` calls. What varies is whether the `<acp>` tag is also **injected into
-message text**. Pick the strategy that matches how your host consumes the
-output:
+`processTurn` assigns a ref (e.g. `m00005`) to every mapped message, including
+tool calls — that ref map is the anchor the model cites inside `compress`
+calls. Messages that are protected or carry unrecoverable media get the internal
+`BLOCKED` sentinel and no visible tag; refs deferred by a migration also render
+untagged until the next fold. What varies is whether the `<acp>` tag is
+injected into message text. Pick the strategy that matches how your host
+consumes the output:
 
 ```ts
-import { processTurn, type RenderStrategy } from "acp-kernel";
+import { createCore, type RenderStrategy } from "acp-kernel";
 
-type RenderStrategy = "all" | "text-only" | "text-plus-tool-result" | "none";
+const core = createCore();
 
-// default: every mapped message gets a visible <acp> tag.
+// default: every ref-mapped message gets a visible <acp> tag (BLOCKED refs skipped).
 // Use for in-process hosts (pai-acp / billion-context-pi) where the LLM
 // reads the tag to identify compress ranges.
-processTurn({ messages, state, config, tokenCount });
+core.processTurn({ messages, state, config, tokenCount });
 
 // proxy mode: tag user/assistant text, but leave tool-call args and tool
 // results pristine (a <acp> tag inside {"command":"echo"} corrupts the JSON).
 // Refs are still assigned to every message; only text rendering is selective.
-processTurn({ messages, state, config, tokenCount, renderTags: "text-only" });
+core.processTurn({ messages, state, config, tokenCount, renderTags: "text-only" });
 
 // host reads the ref map directly and never wants tags in the text.
 // processTurn honors this by omitting the render-refs node entirely.
-processTurn({ messages, state, config, tokenCount, renderTags: "none" });
+core.processTurn({ messages, state, config, tokenCount, renderTags: "none" });
 ```
 
 `renderTags` is optional and defaults to `"all"`, so existing call sites keep
@@ -146,7 +149,7 @@ friendly):
 
 ```
 📦 [acp-stored #m00423 · shell output · 4,213 tok] `npm run build`
-   → acp_retrieve("m000423") returns the full text
+   → acp_retrieve("m00423") returns the full text
 ```
 
 Contract guarantees:
@@ -168,12 +171,13 @@ Contract guarantees:
   there is nothing to strip after the request. Legacy `acp_retrieved_*`
   messages (persisted by older hosts) are still recognized and excluded from
   refs and block coverage for round-trip safety.
-- **Bounded re-inflation.** Retrieving never re-inflates the conversation by
-  more than `ccr.retrieveInlineTokens` (default 4000): the inline branch
-  returns the framed original as the tool result, and anything larger is
-  exported to `<exportDir>/<ref>.txt` (deterministic per ref, idempotent
-  rewrites) with the tool result carrying a pointer the model pages through
-  with its own file-read tool (offset/limit).
+- **Bounded re-inflation.** When the host passes `exportDir`, retrieving
+  never re-inflates the conversation by more than `ccr.retrieveInlineTokens`
+  (default 4000): the inline branch returns the framed original as the tool
+  result, and anything larger is exported to `<exportDir>/<ref>.txt`
+  (deterministic per ref, idempotent rewrites) with the tool result carrying a
+  pointer the model pages through with its own file-read tool (offset/limit).
+  Without `exportDir`, the full original is inlined into the tool result.
 - **Untrusted, never privileged.** The tool result labels the payload as
   untrusted data and wraps it in `<acp-retrieved ref="…">…</acp-retrieved>`
   (a closing tag inside the body is neutralized); the export pointer carries
@@ -208,7 +212,6 @@ live-recomputed tags, use `renderVisibleRefs` directly.
 | `truncateLargeToolOutputs`                                                               | Emergency context-threshold-gated truncation of large visible tool outputs (last-resort safety valve; summaries are never touched)                                                                                                                                                                                     |
 | `hideConsumedCompressCalls`                                                              | Hide historical compress tool-calls whose block is inactive                                                                                                                                                                                                                                                            |
 | `buildStatusReport` / `buildRecap`                                                       | Context-usage report + block recap                                                                                                                                                                                                                                                                                     |
-| `mergeMarkedBlocks` / `collectOldGenBlocks`                                              | Batch merge old-gen blocks into one summary                                                                                                                                                                                                                                                                            |
 | `rebuildCompressionState`                                                                | Fork-recovery: replay historical compress calls                                                                                                                                                                                                                                                                        |
 | `MessageContentStore` / `storeLargeResults` / `retrieveByRef` / `storeCoveredOriginals`  | CCR content store: per-session, content-addressed dedup of tool-result originals + on-demand retrieval (see "CCR" above)                                                                                                                                                                                               |
 | `applyMessageFilters`                                                                    | Pluggable message-filter framework                                                                                                                                                                                                                                                                                     |
@@ -267,39 +270,10 @@ Named, swappable surface configurations layered on top of the primitives above:
 The nudge system tells the model _when_ to compress. It implements:
 
 - **First-sight mass bypass** (#194): a session that arrives with ready compressible mass ≥ threshold gets its first nudge without waiting for new growth, provided usage ≥ `nudge.minContextLimitPct`. Steady-state nudges are gated on growth/token-mass, not percentage (#379).
-- **Growth-gating**: a repeat nudge requires positive growth since the baseline (prevents re-firing every turn). `"strong"` force relaxes this.
+- **Growth-gating**: a repeat nudge requires growth since the baseline of at least `max(20000, 0.45 × growth step)` — 22,500 tokens with the default 50,000 step — which prevents re-firing every turn.
 - **Tier-distillation triggers**: when active tier-1 blocks pile up past `tiers.tier2Trigger`, emit a tier-2 distillation nudge; tier-3 analogously. Block COUNT is not a need signal, so the count path defaults OFF (`tier2Trigger: 1000`, `tier3Trigger: 2000`) — no usage gate: token-mass paths (T1 ≥ growth step, T2/T3 ≥ 1.5× growth step by default) and the T1 growth path are the need signal and fire ungated (#379, supersedes the #237/#238 usage band). Each token-mass trigger can be pinned independently via `nudge.tierGrowthTokens.{t1,t2,t3}`; every unset tier keeps its derived default, so absent config decides identically (#2376).
 - **Compressible-range computation**: reports the actual compressible ranges (excluding covered + preserved-recent messages) so the model knows what to target.
 - **Baseline reset on compress**: `applyCompression` clears the growth baseline on success, preventing the feedback-loop bug where the nudge re-fires post-compress.
-
-### Tool-result crush gate
-
-Deterministic first tier of the two-tier absorb gate. When a tool result qualifies as an absorb candidate and context pressure is on, the `crush` node (between `absorb-hide` and `absorb-prompt`) re-evaluates it **in view** with pure, deterministic strategies before the absorb-prompt decision runs:
-
-- **skip** — below `absorb.minToolTokens` or under `absorb.contextThresholdPct`; bytes untouched.
-- **crushed** — deterministic compression brought it under `minToolTokens`; no model round-trip. The wire carries the crushed payload (e.g. `__acp_crush` rows/identical-run envelopes for JSON, lossless — decodes back to an equal JSON document).
-- **distill** — still over (or uncrushable); forwarded to the `[ACP absorb]` prompt path, carrying the crushed payload when crushing succeeded.
-
-Built-in strategies form an ordered plugin registry (hosts can add/replace/disable via `registerCrushPlugin` / config):
-
-| Strategy     | Kind | Lossy | What it does                                                                                                                                                                                                                     |
-| ------------ | ---- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `json-fold`  | json | no    | constant-field hoisting + identical row/run collapse into annotated envelopes                                                                                                                                                    |
-| `code-trim`  | code | yes   | comment/docstring elision behind a string-literal-aware scanner; template literals and assigned triple-quoted strings survive verbatim; unterminated constructs fail open                                                        |
-| `log-select` | log  | yes   | level-classified line selection; **every distinct ERROR/FAIL line survives verbatim** (kernel-enforced invariant — output dropping one is rejected); warnings deduped, stack frames collapsed, honest `[N lines omitted]` footer |
-
-Kernel-enforced guarantees: dispatch guards keep each payload kind on its own strategies; plugins must be pure and deterministic (same payload + config ⇒ same bytes, prefix-cache friendly); any throw, sub-`minReduction` result, or invariant violation fails open to the next candidate or pass-through. **Default off** (`crush.enabled: false`) and requires `absorb.enabled: true`; when disabled the pipeline is byte-identical to pre-crush behavior.
-
-```json
-"crush": {
-  "enabled": false,
-  "minReduction": 0.1,
-  "strategies": {
-    "json-fold": { "enabled": false },
-    "code-trim": { "excludeTools": ["bash"] }
-  }
-}
-```
 
 ## Wire codec (`acp-kernel/wire`)
 
@@ -316,9 +290,9 @@ to decide between message-level and wire-level surgery.
 
 ## Status
 
-✅ **Engine complete** — 23 source modules, full suite green (`npm test`), typecheck + build clean. 3-tier compression, growth-gated nudges, emergency truncation, fork-recovery, batch merge, composable node pipeline. Ready for adapter authoring.
+✅ **Engine complete** — 85 source files (49 top-level), full suite green (`npm test`), typecheck + build clean. 3-tier compression, growth-gated nudges, emergency truncation, fork-recovery, composable node pipeline. Ready for adapter authoring.
 
-> **Protected tool messages:** protected tool calls (per `config.protectedTools`) and their paired tool-results are hard-excluded from compression — they are dropped from the compressible set and from the new block's `effectiveMessageIds`, so they stay fully visible and are never folded into a summary. This matches opencode-acp's Bug 39 fix. The soft-protected recent zone (`preserveRecentMessages` / last user message) is handled separately: messages there are excluded from the range but do not fail it (an entirely-protected range fails with a clear error).
+> **Protected tool messages:** protected tool calls (per `config.protectedTools`) and their paired tool-results are hard-excluded from compression — they are dropped from the compressible set and from the new block's `effectiveMessageIds`, so they stay fully visible and are never folded into a summary. This matches opencode-acp's Bug 39 fix. The soft-protected recent zone (`preserveRecentMessages` / last user message) is handled separately: messages there are excluded from the range but do not fail it; a range entirely inside the protected zone is a legal no-op (warning plus `noop: true`).
 
 ## Attribution requirement (one term on top of MIT)
 
