@@ -165,6 +165,27 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4.includes(id), `ledger holds ${id} after recovery (got ${JSON.stringify(ids4)})`);
         assert.ok(!ids4.some((m) => m.startsWith("h_")), `recovery leaves no hash ids (got ${JSON.stringify(ids4)})`);
 
+        // 5b. WIRE EVIDENCE — eg_debug's ids plane tracked the envelope channel
+        //     (discussions/7978): identity only (cmd + anchorId + entry count),
+        //     never folded into the header JSON, plus the matching x-bili-ack.
+        {
+            const db = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const rows = (db.prepare("SELECT ids FROM eg_debug WHERE session_id = ? ORDER BY id").all(SID) as { ids: string }[]).map((r) => JSON.parse(r.ids) as Record<string, unknown>);
+                assert.ok(rows.length >= 3, `eg_debug recorded the forwarded envelope turns (got ${rows.length} rows)`); // the two 400 faults never forward, so no rows
+                const creates = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "create");
+                const appends = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "append");
+                assert.ok(creates.length >= 2, `ids plane saw the create envelopes (got ${creates.length})`);
+                assert.ok(appends.length >= 1, `ids plane saw the append envelopes (got ${appends.length})`);
+                const firstCreate = creates[0]!["body.x_bili_env"] as Record<string, unknown>;
+                assert.equal(firstCreate["entries"], 1, "create identity records the entry count");
+                assert.ok(appends.every((r) => typeof (r["body.x_bili_env"] as Record<string, unknown>)["anchorId"] === "string"), "append identity records the anchorId");
+                assert.ok(rows.some((r) => typeof r["resp.x-bili-ack"] === "string"), "the matching x-bili-ack fence is recorded");
+            } finally {
+                db.close();
+            }
+        }
+
         // 6. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
         const r5 = await post(mbody({ v: 1, cmd: "create", entries: [{ msg: { role: "user", content: "x" } }] }));
         assert.equal(r5.status, 400);
