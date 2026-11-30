@@ -1365,17 +1365,6 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         // the orphaned block, and KEPT its content for derived decompress.
         const session = getSession(sessionId);
         const reaps = conflictEventsOf(session).filter((e) => e.kind === "orphan-reap");
-        if (reaps.length === 0) {
-            const blocks = session.state?.blocks ?? [];
-            console.log(`DBG ${wire}: state.blocks=`, JSON.stringify(blocks.map((b) => ({ id: b.blockId, ids: (b.effectiveMessageIds ?? []).slice(0, 8), n: (b.effectiveMessageIds ?? []).length }))));
-            const cov = session.metadata["foldCoverageByBlock"] as Record<string, { p?: number; r?: number; t?: number; e?: number; z?: number } | undefined> | undefined;
-            for (const b of blocks) {
-                const c = cov?.[String(b.blockId)];
-                const ids = b.effectiveMessageIds ?? [];
-                console.log(`DBG ${wire}: ${b.blockId} cov=${JSON.stringify(c)} sample=${JSON.stringify(ids.slice(0, 4))}`);
-            }
-            console.log(`DBG ${wire}: epoch=${JSON.stringify(session.metadata["foldEpochConfirmPending"])} driftEsc=${JSON.stringify(session.metadata["foldDriftEscalated"])} majorityLossNoted=${JSON.stringify(session.metadata["foldMajorityLossNoted"])} shapeNoted=${JSON.stringify(session.metadata["foldShapeChurnNoted"])}`);
-        }
         assert.ok(reaps.length > 0, `${wire}: orphan-reap conflict event recorded (#2695)`);
         const reapedIds = reaps.flatMap((e) => e.detail.match(/\[([^\]]+)\]/)?.[1]?.split(", ") ?? []);
         assert.ok(reapedIds.length > 0, `${wire}: orphan-reap detail names the reaped blocks (got: ${reaps[0]?.detail})`);
