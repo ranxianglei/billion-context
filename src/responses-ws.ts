@@ -9,7 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
-import { markCodexWsReplayTransport, markWsLaneTransport, withFetchTransport } from "./fetch-transport.js";
+import { markCodexWsReplayTransport, withFetchTransport, type FetchTransport } from "./fetch-transport.js";
 import { isCodexHost } from "./codex-compact.js";
 import { normalizeCodexResponsesEgressItem, normalizeCodexWsReplayInput } from "./codex-ws-replay.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
@@ -63,7 +63,7 @@ function releaseUpstreamWatchdog(response: Response, release: () => void): Respo
  *  exchange got, so callers can route by MECHANISM instead of parsing a generic
  *  message. close_code=1009 with receivedEvents=0 is the size-rejection signature
  *  (the gateway answered our frame); anything else keeps the legacy treatment. */
-export class ResponsesWsUpstreamError extends Error {
+class ResponsesWsUpstreamError extends Error {
     constructor(
         message: string,
         readonly closeCode: number | "none",
@@ -73,6 +73,23 @@ export class ResponsesWsUpstreamError extends Error {
         super(message);
         this.name = "ResponsesWsUpstreamError";
     }
+}
+
+/** Walk the cause chain for a typed WS oversize rejection: close 1009 with ZERO events
+ *  received is a size verdict on our frame — NOT endpoint death and NOT a stream drop.
+ *  Any other close code / any received events / close_code none are deliberately not
+ *  matched (they must keep their existing circuit/alert treatment). Lives with the
+ *  error type (moved from egress-shed.ts when the auto image-shed was removed, #7693).
+ */
+export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError | undefined {
+    let cur: unknown = error;
+    for (let hop = 0; cur !== null && typeof cur === "object" && hop < 4; hop++) {
+        if (cur instanceof ResponsesWsUpstreamError && cur.closeCode === 1009 && cur.receivedEvents === 0) {
+            return cur;
+        }
+        cur = (cur as { cause?: unknown }).cause;
+    }
+    return undefined;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -485,7 +502,8 @@ export class ResponsesWsUpstream {
             let send = 0;
             const encoder = new TextEncoder();
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
-            // bytes, not tokens, so this number is what the ws-byte-shed ladder targets.
+            // bytes, not tokens; the number is the diagnosis anchor for oversized-frame
+            // rejections (close 1009).
             const sendCreate = (payload: JsonObject): void => {
                 const frameText = JSON.stringify({ ...payload, ...egressTransportFields, type: "response.create" });
                 this.log("info", `upstream send mode=${payload.previous_response_id === undefined ? "full" : "delta"} bytes=${Buffer.byteLength(frameText)}`);
@@ -946,9 +964,11 @@ export class ResponsesWsSession implements WsBridgeSession {
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
         this.active = res;
-        // markWsLaneTransport (#3701 Finding 1): the egress-shed byte budget keys on
-        // this tag — managed HTTP transports (dsh-inline) stay out of the shed.
-        const transport = markWsLaneTransport((url, options) => this.transport.fetch(url, options));
+        // Install the WS-backed fetch as the request transport so the relay's
+        // fetchWithTimeout lands here (lane routing, #3701). Tag the Codex WS
+        // lane so its replay compatibility is not applied to generic Responses
+        // clients, plugins, or regular HTTP requests.
+        const transport: FetchTransport = (url, options) => this.transport.fetch(url, options);
         if (this.codexReplay) markCodexWsReplayTransport(transport);
         void withFetchTransport(transport, async () => {
             try {

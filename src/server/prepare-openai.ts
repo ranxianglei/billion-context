@@ -42,12 +42,12 @@ import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
-import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { applyImageRescalePass } from "../image-rescale.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudge, emergencyNudgeArmed } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
@@ -63,7 +63,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -318,6 +318,13 @@ export async function prepareOpenai(
             incomingSeqs,
             incomingTailIds,
             pluginMode,
+            // Identity consolidation (discussions/7591): egress-on sessions
+            // carry no conversations row — the in-memory metadata field is
+            // the row's source of truth, use it instead of the store lookup.
+            // Predicate mirrors the row write verbatim (ingest.ts namespace =
+            // the pluginAgent when a non-empty string, else "proxy") so the
+            // two cannot drift apart.
+            convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             wpHit,
             log,
         });
@@ -390,7 +397,15 @@ export async function prepareOpenai(
         // re-mints #3752); only the live tail keeps the client's bytes.
         // No-op returns `msgs` when the lane is inactive/degraded.
         // reconcileFoldCoverage below still observes the CLIENT view.
-        const renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        // #7439 follow-up (C6), re-cut 2026-11-29 (discussions/7903 follow-up):
+        // LIVE RID STAMP — the outbound messages carry the exact message
+        // numbers the egress log will give their rows (the system row takes
+        // sentinel rid 0, so live minted numbers and the cold rebuild's
+        // m + rid are one space from the very first turn — no restart
+        // re-tagging, no foreign-tag drift). Same reference when the plane
+        // is off or nothing changes.
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -592,6 +607,20 @@ export async function prepareOpenai(
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
+        // #B3: resolveEgressAuthority (above) upserted the egress identity row
+        // BEFORE this derived-title block, so a fresh session's turn-1 title
+        // was stored as null and only landed on the next turn (the upsert runs
+        // per turn; a single-turn egress-on session then listed with a NULL
+        // title). Re-upsert now that session.meta.title is set. egressArmed
+        // excludes title-gen side requests, so this is a no-op there.
+        if (egressArmed && session.meta.title) {
+            try {
+                const st = getStore().egressOpLogStore();
+                st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
+            } catch (err) {
+                log("warn", `[${sessionId}] egress: turn-1 title re-upsert failed (best-effort): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
+            }
+        }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
         // #3004: a tier-1 arm that would route through the model-decided gate.
         // Two post-gate facts hang off it: the label (PENDING until the gate
@@ -610,7 +639,7 @@ export async function prepareOpenai(
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudge(turn.nudge, undefined, loopConfig.compress.minCompressRange);
+        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
         // #3482 Step 2.5: the ONE nudge gate (lane-decisions). No compaction trigger
         // and no intercept health window on this wire — those differences are
         // explicit inputs on the responses lane. The standalone `shouldInject`
@@ -625,7 +654,7 @@ export async function prepareOpenai(
             breakerArmed: compressBreakerArmed(session),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
             growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor)),
+            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct)),
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -695,7 +724,7 @@ export async function prepareOpenai(
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
         openaiOutboundSystem = sysParts.join("\n\n");
-        if (!isTitleGen && featureEnabled("egressPlane") && !(egressArmed && !egressSwapApplied)) {
+        if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
             if (st) {
                 try {
@@ -707,6 +736,7 @@ export async function prepareOpenai(
                         conversation: egressMessages,
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
+                        blockLedger: egressBlockLedgerFor(session),
                     });
                     const reb = rebuildOutboundFromLog(view);
                     if (reb !== null) {
@@ -953,7 +983,7 @@ export async function prepareOpenai(
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
     // against; from turn 2 the armed gate is fully enforced again).
-    if (!isTitleGen && featureEnabled("egressPlane") && !egressServedFromLog && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
+    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -965,13 +995,19 @@ export async function prepareOpenai(
                     conversation: egressRecordSource ?? (processedMessages.length > 0 ? processedMessages : originalMessages),
                     systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
+                    blockLedger: egressBlockLedgerFor(session),
                 });
             }
         } catch (err) {
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {
-                log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — self-heals next turn): ${String(err)}`);
+                // Honest wording (2026-11-28, incident #7884 follow-up): a
+                // corrupt log point does NOT self-heal by itself — the same
+                // batch is re-derived every turn and refuses every turn,
+                // so the log simply stops advancing until the point is
+                // repaired (rebuild from the flow, or a fresh session).
+                log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — the log will NOT advance until the corruption is repaired; this turn serves the last healthy base): ${String(err)}`);
             }
         }
     }
@@ -981,7 +1017,7 @@ export async function prepareOpenai(
     // identity rate the swap will rely on (rollout egressPlane, default 0;
     // reads the hydrated flow view — on a bootstrap turn that is the view
     // the record above just wrote, i.e. an exact self-compare).
-    if (!isTitleGen && featureEnabled("egressPlane") && !egressServedFromLog) {
+    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog) {
         try {
             const st = getStore().egressOpLogStore();
             const view = egressBaseRows ?? (st ? st.egressStateView(sessionId) : undefined);
