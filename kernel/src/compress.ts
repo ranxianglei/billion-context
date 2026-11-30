@@ -18,7 +18,7 @@ import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
-import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
+import type { ApplyRetrieveResult, CcrEffect, RetrieveOptions } from "./ccr.js";
 import type { EmergencyTruncateLatchEntry } from "./types.js";
 import { createContentStore } from "./content-store.js";
 import type { MessageContentStore } from "./content-store.js";
@@ -101,7 +101,11 @@ export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
    *  original plus the wire-safe injection pair (see ccr.ts). */
-  retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
+  retrieve(
+    store: MessageContentStore,
+    ref: string,
+    opts?: RetrieveOptions,
+  ): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
   defaultNodes(): PipelineNode[];
   decompress(
@@ -1114,7 +1118,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function retrieve(
     store: MessageContentStore,
     ref: string,
-    opts?: { exportDir?: string; inlineTokenLimit?: number },
+    opts?: RetrieveOptions,
   ): ApplyRetrieveResult {
     return applyRetrieve({ store, ref, ...opts });
   }
