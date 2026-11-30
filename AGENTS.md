@@ -314,6 +314,7 @@ Commit convention: `feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `release
 - **Duplicate screening first.** Search open AND closed issues/PRs for the same fix before implementing; if one exists, link it — don't start parallel work.
 - **One issue = one scope.** Split extra findings into separate issues/PRs; never bundle unrelated changes or mass whitespace/reformatting.
 - **Open a PR, never just push a branch.** A bare branch is not a deliverable.
+- **Close/fix object rule (CI-enforced, #7973, owner ruling 2026-11-29).** Every PR must carry at least one GitHub closing reference IN ITS BODY — `Closes #NNN` / `Fixes #NNN` / `Resolves #NNN` (bare number = this repo, `OWNER/REPO#NNN` = cross-repo) or a full issue/PR URL. A PR that cannot name the issue it closes cannot be traced back to a complaint or request, so CI job `close-object-guard` fails it (一律失败, drafts included). Exactly two carve-outs: (a) release-family branches (`*_release-v*`, `*_release-kernel-v*`, `bugfix-release/*`, `bugfix-v*`, `bugfix`, `backport/carry-*` — same list as `version-guard`); (b) the body carries a `no-close-object: <reason>` line — for PRs that genuinely have no issue to close (infra, docs sync); the reason must be real (a human reviews it) and the line stays in the merged description.
 
 ### 7.2 Review Discipline
 

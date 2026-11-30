@@ -106,7 +106,7 @@ The invariant that pays for all of it: **every read the serving path needs is as
 | `storage.unified` (full/shadow) | — | **Prerequisite.** SQLite lane only; the op log lives in the unified store. No unified store ⇒ the plane has nowhere to write and stays inert. |
 | `pluginLaneServerHistory` | 100 | The **pin**: server history + msgid identity. Without a pin, `egressAuthority` never arms — the plane silently idles. |
 | `pluginMsgIdIncremental` | 100 | Steady-state tail form of the pin channel (requires `pluginLaneServerHistory`). |
-| `pluginFullResendWatermark` | 100 | Fastpath optimization of the same family (skip re-parsing the verified identical prefix). |
+| `pluginFullResendWatermark` | 0 (default off since 2026-11-29, #7960) | Fastpath optimization of the same family (skip re-parsing the verified identical prefix). |
 | `snapshotRender` (D-lane) | 0 | **NOT egress.** Server-render for *unarmed* plugin sessions; egress-on turns bypass it by construction (`src/server/snapshot-render.ts`: `if (deps.pluginMode) return clientMsgs`). Retirement trigger conditions: [deprecations.md](./deprecations.md). |
 | `pluginIncrementalTurns` | 0 | Not egress at all — a client opt-in wire protocol (#3248). |
 
