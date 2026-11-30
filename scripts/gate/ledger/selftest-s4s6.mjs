@@ -4,12 +4,15 @@
 // network): synthetic recorder/bili.log/scenario evidence shaped exactly like
 // the two drivers emit it is pushed through ledger.mjs → assert.mjs and the
 // scenario-bound bits are checked — B4 (restart → cache recovery), B6
-// (wire-switch → cache recovery), H5 (still dead code → skip), plus the match
-// sets (which cells each driver claims). Also unit-checks the driver-side
+// (wire-switch → cache recovery), H5 (restart byte-stability: the live
+// block-shaped storage files must carry identical sha256 in every
+// storage-snapshot — pass on stable, fail on drift), plus the match sets
+// (which cells each driver claims). Also unit-checks the driver-side
 // storageDigest helper (the H5 data prep).
 //
 // Usage: node scripts/gate/ledger/selftest-s4s6.mjs   (Exit 0 = all green.)
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -46,6 +49,16 @@ const call = (seq, tMin, tSec, prompt, cached, { tools = true, ms = 1000, path: 
 
 const AM = "/v1/messages"; // target wire for the S6 cell (dsh-IC-AM-S6-CB)
 
+// H5 storage fixture: one block-shaped file inside the "sessions" storage
+// root — mirrors the S4 driver's storageDigest over ctx.storageRoots
+// (r = root basename, p = relpath, h = sha256).
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-s4s6-selftest-"));
+const storageDir = path.join(tmp, "storage", "sessions");
+fs.mkdirSync(storageDir, { recursive: true });
+fs.writeFileSync(path.join(storageDir, "blk.json"), JSON.stringify({ blockId: "b1", summary: "acp-compress block: folded t1 reads" }) + "\n");
+const blkH = crypto.createHash("sha256").update(fs.readFileSync(path.join(storageDir, "blk.json"))).digest("hex");
+const snapFiles = (h = blkH) => [{ r: "sessions", p: "blk.json", s: 100, m: 1, h }];
+
 // -- S4: shape mirrors drivers/s4-dsh.mjs run(). `high` = post-last-restart
 //    calls recover the cache (≥50%); false = they stay cold (<50%). --------
 const s4Scenario = [
@@ -55,17 +68,17 @@ const s4Scenario = [
   { t: T(0, 10), kind: "turn-start", label: "t1", turn: 1, expectNoFold: true },
   { t: T(0, 50), kind: "final", label: "t1", text: "TITLE: GATE-MARK-S40-KYRATHE", expected: ["KYRATHE"], recalled: true },
   { t: T(1, 0), kind: "proxy-restart", window: 16384 },
-  { t: T(1, 0), kind: "storage-snapshot", n: 1, note: "baseline", digest: "aaaa", files: [{ r: "sessions", p: "s.json", s: 100, m: 1, h: "aa" }], totalBytes: 100 },
+  { t: T(1, 0), kind: "storage-snapshot", n: 1, note: "baseline", digest: "aaaa", files: snapFiles(), totalBytes: 100 },
   { t: T(1, 5), kind: "turn-start", label: "t2", turn: 2, expectFold: true },
   { t: T(1, 30), kind: "final", label: "t2", text: "TITLE: GATE-MARK-S07-QUIMERA", expected: ["QUIMERA"], recalled: true },
   { t: T(2, 0), kind: "restart", signal: "SIGTERM", n: 1 },
   { t: T(2, 0), kind: "proxy-resumed", n: 1, signal: "SIGTERM", oldPid: 100, newPid: 200 },
-  { t: T(2, 0), kind: "storage-snapshot", n: 2, note: "post SIGTERM", digest: "aaaa", files: [{ r: "sessions", p: "s.json", s: 100, m: 1, h: "aa" }], totalBytes: 100 },
+  { t: T(2, 0), kind: "storage-snapshot", n: 2, note: "post SIGTERM", digest: "aaaa", files: snapFiles(), totalBytes: 100 },
   { t: T(2, 10), kind: "turn-start", label: "t3", turn: 3, expectFold: false },
   { t: T(2, 30), kind: "final", label: "t3", text: "TITLE: GATE-MARK-S07-QUIMERA\nTITLE: GATE-MARK-S40-KYRATHE", expected: ["QUIMERA", "KYRATHE"], recalled: true },
   { t: T(3, 0), kind: "restart", signal: "SIGKILL", n: 2 },
   { t: T(3, 0), kind: "proxy-resumed", n: 2, signal: "SIGKILL", oldPid: 200, newPid: 300 },
-  { t: T(3, 0), kind: "storage-snapshot", n: 3, note: "post SIGKILL", digest: "aaaa", files: [{ r: "sessions", p: "s.json", s: 100, m: 1, h: "aa" }], totalBytes: 100 },
+  { t: T(3, 0), kind: "storage-snapshot", n: 3, note: "post SIGKILL", digest: "aaaa", files: snapFiles(), totalBytes: 100 },
   { t: T(3, 10), kind: "turn-start", label: "t4", turn: 4, expectFold: false },
   { t: T(3, 30), kind: "final", label: "t4", text: "TITLE: GATE-MARK-S07-QUIMERA\nTITLE: GATE-MARK-S40-KYRATHE", expected: ["QUIMERA", "KYRATHE"], recalled: true },
   { t: T(4, 0), kind: "clean-round", n: 3, note: "control" },
@@ -75,7 +88,7 @@ const s4Scenario = [
   { t: T(5, 20), kind: "final", label: "t6", text: "TITLE: GATE-MARK-S40-KYRATHE", expected: ["KYRATHE"], recalled: true },
   { t: T(6, 0), kind: "turn-start", label: "t7", turn: 7, expectFold: false },
   { t: T(6, 20), kind: "final", label: "t7", text: "OK", expected: ["OK"], recalled: true },
-  { t: T(6, 30), kind: "storage-snapshot", n: 4, note: "post clean", digest: "aaaa", files: [{ r: "sessions", p: "s.json", s: 100, m: 1, h: "aa" }], totalBytes: 100 },
+  { t: T(6, 30), kind: "storage-snapshot", n: 4, note: "post clean", digest: "aaaa", files: snapFiles(), totalBytes: 100 },
   { t: T(6, 40), kind: "run-end" },
 ];
 // The last restart is n:2 (09:03:00). B4's steady window = the calls after it
@@ -144,16 +157,11 @@ const s6Bililog = [
   `${T(1, 15)} [info] [sess=pfa-test] [acp-compress-obs] shrink 40% this-fold (~4000/10000 tok)`,
 ].join("\n") + "\n";
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-s4s6-selftest-"));
-const storageDir = path.join(tmp, "storage", "sessions");
-fs.mkdirSync(storageDir, { recursive: true });
-fs.writeFileSync(path.join(storageDir, "blk.json"), JSON.stringify({ blockId: "b1", summary: "acp-compress block: folded t1 reads" }) + "\n");
-
 const run = (scenario, cellId, recCalls, bililog) => {
   const biliFile = path.join(tmp, "bili.log");
   fs.writeFileSync(biliFile, bililog);
   const ledger = buildLedger({ recorder: recCalls.flatMap((c) => [c.req, c.resp]), bililog: biliFile, scenario, cell: cellId });
-  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: path.join(tmp, "storage"), scenario });
+  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir, scenario });
 };
 
 // --------------------------------------------------------------- match sets --
@@ -170,13 +178,22 @@ ok(s6set.every((c) => !c.na && c.ew !== c.doorShape && c.c === "CB" && c.door !=
 console.log("S4 green (restart SIGTERM/SIGKILL + post-restart recovery ≥50%):");
 const s4g = run(s4Scenario, "dsh-IC-IC-S4-CA", s4Calls(true), s4Bililog);
 ok(s4g.layers.B.B4.status === "pass", "B4 = pass", `got ${s4g.layers.B.B4.status} ${JSON.stringify(s4g.layers.B.B4.value ?? {})}`);
-ok(s4g.layers.H.H5.status === "skip", "H5 = skip (assert.mjs dead code — S4 driver not yet wired)", `got ${s4g.layers.H.H5.status}`);
+ok(s4g.layers.H.H5.status === "pass" && s4g.layers.H.H5.value?.blockFiles === 1,
+  "H5 = pass (block file byte-stable across 4 storage snapshots)", `got ${s4g.layers.H.H5.status} ${JSON.stringify(s4g.layers.H.H5.value ?? {})}`);
 ok(s4g.layers.D.D6.status === "pass", "D6 = pass (dual-codeword recall recorded)", `got ${s4g.layers.D.D6.status} ${JSON.stringify(s4g.layers.D.D6.value ?? {})}`);
 ok(s4g.layers.A.A2.status === "pass", "A2 = pass (fold fired in the expectFold turn)", `got ${s4g.layers.A.A2.status}`);
 
 console.log("S4 red (kill -9 then cache stays <50%):");
 const s4r = run(s4Scenario, "dsh-IC-IC-S4-CA", s4Calls(false), s4Bililog);
 ok(s4r.layers.B.B4.status === "fail", "B4 = fail", `got ${s4r.layers.B.B4.status} ${JSON.stringify(s4r.layers.B.B4.value ?? {})}`);
+
+console.log("S4 drift (block file sha changes between restart rounds):");
+const s4d = run(
+  s4Scenario.map((e) => (e.kind === "storage-snapshot" && e.n === 2
+    ? { ...e, files: snapFiles("f".repeat(64)) } : e)),
+  "dsh-IC-IC-S4-CA", s4Calls(true), s4Bililog);
+ok(s4d.layers.H.H5.status === "fail" && s4d.layers.H.H5.value?.drift?.[0]?.why === "sha differs across restart rounds",
+  "H5 = fail (block file sha drift across restart rounds)", JSON.stringify(s4d.layers.H.H5.value ?? {}));
 
 // ----------------------------------------------------------- S6 assertions --
 console.log("S6 green (two wire-switch + post-switch recovery ≥50%):");
