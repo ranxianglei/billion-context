@@ -569,6 +569,27 @@ elif SCENARIO == "load-sidecar":
 elif SCENARIO == "spawn-fail":
     install_sidecar(True)
     mod.register(ctx)
+elif SCENARIO == "attach-external-no-instance":
+    # #8002: Python twin of the attach-only gate in src/launcher.ts — attachExternal=true
+    # with no attachable instance must NOT spawn (spawn-broken hosts die on the shim's
+    # stdin write). The fake proxy script writes proof if it is ever spawned.
+    proof_bytes = (b'require("fs").writeFileSync(require("path").join(process.env.XDG_STATE_HOME, '
+                   b'"billion-context", "spawn-proof.json"), "1");\n')
+    script = os.path.join(BASE, "proxy.cjs")
+    with open(script, "wb") as f:
+        f.write(proof_bytes)
+    with open(os.path.join(PLUGIN_DIR, "bili.json"), "w") as f:
+        json.dump({"proxyScript": script, "nodePath": os.environ["BC_NODE"]}, f)
+    os.environ["BILI_NATIVE_ATTACH_EXTERNAL"] = "1"
+    mod.BOOTSTRAP_BUDGET_S = 0.5
+    mod.BOOTSTRAP_RETRY_BACKOFF_S = (0.1, 0.1, 0.1)
+    mod.FIRST_REQUEST_WAIT_S = 1.0
+    mod.register(ctx)
+    thread = mod._state.get("thread")
+    if thread is not None:
+        thread.join(10)
+    out["state_after_attach_gate"] = (mod._state.get("bootstrap") or {}).get("state")
+    out["attach_gate_spawned"] = os.path.exists(os.path.join(os.environ["XDG_STATE_HOME"], "billion-context", "spawn-proof.json"))
 elif SCENARIO == "slow-boot-ready":
     # Cold start: the host's load deadline only bounds register(); the proxy keeps booting on the
     # background thread. Readiness is the MANIFEST (not a TCP connect), and the release is
@@ -1353,6 +1374,8 @@ interface DriverOut {
     death_warnings?: string[];
     own_claim_lane?: string | null;
     spawn_proof?: { started?: boolean; lane?: string } | null;
+    state_after_attach_gate?: string;
+    attach_gate_spawned?: boolean;
     foreign_marker_kept?: boolean;
     state_after_foreign?: string;
     mode_same_lane?: string;
@@ -1837,6 +1860,14 @@ describe("python plugin runtime (subprocess)", () => {
         assert.deepEqual(out!.tools_registered, []);
         assert.equal(out!.env_https_proxy, null);
         assert.equal(out!.marker_left, false);
+    });
+
+    test("attach-only: attachExternal with no attachable instance refuses the spawn (spawn-broken hosts, #8002)", () => {
+        if (!PY) return;
+        const { out, err } = runDriver("attach-external-no-instance");
+        assert.ok(out, err);
+        assert.equal(out!.attach_gate_spawned, false, "no spawn attempt — on a spawn-broken host the shim's stdin write would kill the engine");
+        assert.equal(out!.state_after_attach_gate, "failed", "the lane degrades to direct traffic and keeps retrying on its backoff");
     });
 
     // Cold start: Hermes abandons the plugin context after its 10s load deadline and drops every
