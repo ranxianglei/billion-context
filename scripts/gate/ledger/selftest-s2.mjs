@@ -160,15 +160,13 @@ console.log("case 1: warm second upstream → expect B5 pass:");
 const { ledger: L, verdict: g } = run(scenBase, CALLS);
 
 // Ledger capture of the fork/lineage evidence (regexes must have fired).
-// PINNED GAP: ledger.mjs blindly Number()-coerces every pattern field — the
-// fork regex's parent pfa ID ("pfa-…") is not numeric and collapses to NaN
-// (null in JSON), so the parent identity is captured-but-destroyed. If
-// mainline fixes the coercion in ledger.mjs, restore a
-// `fork.parentPfa === "pfa-0a1b2c3d"` check here instead of the null pin.
+// RE-PINNED 2026-12-01: mainline fixed the blind Number() coercion in
+// ledger.mjs (fork's parentPfa stays a string), so the pin is now the
+// positive identity check.
 const fork = L.find((r) => r.kind === "fork");
 ok(!!fork && fork.t === T(1, 45), "ledger captures the fork event (lineage=forked of …)", JSON.stringify(fork ?? null));
-ok(fork && (fork.parentPfa === null || Number.isNaN(fork.parentPfa)),
-  "fork.parentPfa destroyed (PINNED GAP: blind Number() coercion in ledger.mjs → NaN, rendered null in JSON)",
+ok(fork && fork.parentPfa === "pfa-0a1b2c3d",
+  "fork.parentPfa preserved as string (ledger.mjs no longer Number()-coerces the fork capture)",
   String(fork?.parentPfa));
 ok(L.some((r) => r.kind === "adoption"), "ledger captures [fork-adoption] event");
 ok(L.some((r) => r.kind === "demote"), "ledger captures demote-to-untrusted event");
@@ -183,12 +181,14 @@ ok(g.layers.D.D6.status === "pass", "D6 = pass (S07+S40 markers recalled across 
 ok(g.layers.B.B5.status === "pass" && g.layers.B.B5.value?.hitPct >= 75,
   "B5 = pass (post-switch steady cache ≥75%)", `got ${g.layers.B.B5.status} ${JSON.stringify(g.layers.B.B5.value ?? {})}`);
 
-// Pinned CURRENT gap semantics (assert.mjs is not scenario-gated for S2):
-// a single-fold S2 run trips A3's "folds ≥ 2", and B2's steady window has no
-// post-switch warm-up exclusion, so the two cold t3 calls count as low hits.
-// If mainline fixes either, UPDATE THESE PINS deliberately.
-ok(g.layers.A.A3.status === "fail", "A3 = fail (PINNED GAP: A layer not scenario-gated — single-fold S2 run vs 'folds ≥ 2')", g.layers.A.A3.detail);
-ok(g.layers.B.B2.status === "fail", "B2 = fail (PINNED GAP: no post-switch warm-up exclusion — 2 cold t3 calls count as low hits)", JSON.stringify(g.layers.B.B2.value ?? {}));
+// RE-PINNED 2026-12-01 (mainline fixes landed in 0a4be686):
+// - B2's steady window now excludes the two post-switch warm-up calls, so the
+//   cold t3 calls no longer count as low hits → B2 = pass.
+// - overall aggregates only this cell's owned bits (layersForCell), so the
+//   A3 diagnostic fail (A3 is not an S2-owned bit) does not sink overall.
+ok(g.layers.B.B2.status === "pass", "B2 = pass (post-switch warm-up excluded from the steady window)", JSON.stringify(g.layers.B.B2.value ?? {}));
+ok(g.layers.A.A3.status === "fail", "A3 = fail (diagnostic — single-fold S2 run vs 'folds ≥ 2'; not an S2-owned bit)");
+ok(g.overall === "pass", "overall = pass (owned-bits aggregation: A3 diagnostic does not sink overall)", g.overall);
 
 // ---- case 2: cold second upstream → B5 fail ----------------------------------
 console.log("case 2: cold second upstream → expect B5 fail, overall fail:");
