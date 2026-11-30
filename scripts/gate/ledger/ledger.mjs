@@ -49,7 +49,7 @@ function readJsonl(file) {
  * usage.cached_tokens (SGLang /v1 shape). Returns null when the tail has
  * no usage (legal — some calls report none; assertions skip them).
  */
-export function extractUsage(tail) {
+function extractUsage(tail) {
   if (!tail) return null;
   const s = String(tail);
   let usage = null;

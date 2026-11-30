@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { log, warn, sh, EnvBlocked, inferenceProbe } from "../cell-core.mjs";
 
 /** egress wire axis value → cordis provider api (the 4 egress protocols). */
-export const EW_API = {
+const EW_API = {
   IC: "openai-completions",
   IR: "openai-responses",
   AM: "anthropic-messages",

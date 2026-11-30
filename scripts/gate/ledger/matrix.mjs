@@ -24,14 +24,14 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPORTS_DIR = path.resolve(HERE, "..", "..", "..", "gate-reports");
-export const MATRIX_DIR = path.join(REPORTS_DIR, "matrix");
+const MATRIX_DIR = path.join(REPORTS_DIR, "matrix");
 
 export function loadMatrix() {
   const read = (f) => JSON.parse(fs.readFileSync(path.join(MATRIX_DIR, f), "utf8"));
   return { axes: read("axes.json"), na: read("na-rules.json"), layers: read("layers.json") };
 }
 
-export function doorsFor(host) {
+function doorsFor(host) {
   // A "door" = an ingress wire the host can speak; extraDoors add activation
   // variants (e.g. dsh PRX proxy mode, IC-shaped) as separate doors.
   const doors = host.ingressWires.map((w) => ({ id: w, shape: w }));

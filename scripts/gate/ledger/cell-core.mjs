@@ -46,7 +46,7 @@ export function freePort() {
     s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
   });
 }
-export async function waitPort(port, ms = 30_000) {
+async function waitPort(port, ms = 30_000) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
     const ok = await new Promise((res) => {
