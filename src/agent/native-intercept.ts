@@ -862,17 +862,6 @@ function unattributedOversizeRefusal(url: string): Response {
     return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed", message, retryable: false } }), { status: 422, headers });
 }
 
-/** #5686: local refusal for a MARKER-DECISIVE dsh native-compaction summarize
- *  call on a path about to degrade to a DIRECT send (no usable proxy right
- *  now). Forwarding would let the summarization checkpoint land upstream and
- *  dsh frame it into a checkpoint that DURABLY SHADOWS the session's raw
- *  history — irreversible compression-substrate loss (#1729 doctrine); "
- *  either compress, or refuse" leaves refusal as the only legal outcome here
- *  (#3651). Distinct from the server's refusal (which needs the session
- *  ledger): this fires where no bili instance answered at all. Protocol-
- *  shaped like oversizeRefusal so the host treats it as a policy refusal of
- *  ONE request; dsh logs 'step compaction failed' and continues the turn. */
-
 /** #8051: local refusal when the HOST ITSELF is tearing down — its service
  *  context that carries session identity is disposed (host quit / self-update
  *  / runtime rebuild). Distinct from every other refusal: size is irrelevant,
@@ -890,6 +879,17 @@ function hostDyingRefusal(url: string): Response {
     }
     return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_host_dying_refusal", message, retryable: false } }), { status: 422, headers });
 }
+
+/** #5686: local refusal for a MARKER-DECISIVE dsh native-compaction summarize
+ *  call on a path about to degrade to a DIRECT send (no usable proxy right
+ *  now). Forwarding would let the summarization checkpoint land upstream and
+ *  dsh frame it into a checkpoint that DURABLY SHADOWS the session's raw
+ *  history — irreversible compression-substrate loss (#1729 doctrine); "
+ *  either compress, or refuse" leaves refusal as the only legal outcome here
+ *  (#3651). Distinct from the server's refusal (which needs the session
+ *  ledger): this fires where no bili instance answered at all. Protocol-
+ *  shaped like oversizeRefusal so the host treats it as a policy refusal of
+ *  ONE request; dsh logs 'step compaction failed' and continues the turn. */
 function compactionDirectRefusal(url: string): Response {
     const message =
         "billion-context refused this request locally: it is a dsh native-compaction summarize call (final user message starts with the COMPACTION_INSTRUCTION directive), and no usable bili proxy was available at this moment \u2014 sending it directly to the provider would make the summarization checkpoint land durably and shadow this conversation's raw history, destroying bili's compression base (#1729/#5686). This ONE compaction attempt fails; dsh continues the turn normally. Restore or start the bili proxy (or restart the host) so the next compaction can run under bili.";
