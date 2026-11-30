@@ -37,6 +37,7 @@ import {
     egressFork,
     egressFlowWalkBack,
     egressStateRead,
+    egressRebuildState,
     EgressStateCorruptError,
     EGRESS_SYSTEM_MSGID,
     diffEgressView,
@@ -631,6 +632,55 @@ test("fork: whole-table copy — the child inherits the parent number space and 
         const none = egressFork(H.db, "stranger", C);
         assert.equal(none, 0, "fork from a session without egress rows is a no-op");
         assert.throws(() => egressFork(H.db, P, P), /conflicting fork lineage/);
+    } finally {
+        close(H);
+    }
+});
+
+test("system row: rid 0 update replays and sys_in survives rebuild (#8057)", () => {
+    const H = open();
+    try {
+        const S = "sess-sys";
+        const sysInOf = (s: string) =>
+            (H.db.prepare("SELECT sys_in FROM egress_state WHERE session_id = ? AND msgid = ?").get(s, EGRESS_SYSTEM_MSGID) as { sys_in: string | null }).sys_in;
+        // the write path accepts a system U at the sentinel rid 0 and the
+        // live projection carries the new raw input
+        egressStateAppend(H.db, S, [
+            { type: "I", rid: 0, msgid: EGRESS_SYSTEM_MSGID, after: null, tokens: 1, typeTag: "text", bytes: "assembled A", sysIn: "raw A" },
+        ], 1_000);
+        egressStateAppend(H.db, S, [
+            { type: "U", rid: 0, msgid: EGRESS_SYSTEM_MSGID, bytes: "assembled B", sysIn: "raw B" },
+        ], 2_000);
+        assert.equal(sysInOf(S), "raw B", "live projection holds the latest raw input");
+        // replay must accept the same rid 0 update (it used to throw
+        // "update at op_seq=2 has no row id" and walk-back rolled the
+        // healthy prefix back to seq 1)
+        const at2 = egressStateAt(H.db, S, 2);
+        assert.equal(at2[0].bytes, "assembled B");
+        assert.equal(at2[0].sysIn, "raw B", "replay retains the supplied raw input");
+        assert.equal(egressFlowWalkBack(H.db, S)?.seq, 2, "walk-back keeps the healthy prefix");
+        // a U that omits sysIn preserves the prior raw input, and a full
+        // rebuild from the flow keeps it too (materialize used to write
+        // NULL, losing the raw input on recovery)
+        egressStateAppend(H.db, S, [
+            { type: "U", rid: 0, msgid: EGRESS_SYSTEM_MSGID, bytes: "assembled C" },
+        ], 3_000);
+        egressRebuildState(H.db, S);
+        assert.equal(sysInOf(S), "raw B", "rebuild preserves the prior raw input when a U omits sysIn");
+        assert.equal(egressStateView(H.db, S)[0].sysIn, "raw B");
+        // insert-only history: rebuild keeps the insert's raw input
+        const S2 = "sess-sys-insert-only";
+        egressStateAppend(H.db, S2, [
+            { type: "I", rid: 0, msgid: EGRESS_SYSTEM_MSGID, after: null, tokens: 1, typeTag: "text", bytes: "assembled A", sysIn: "raw A" },
+        ], 1_000);
+        egressRebuildState(H.db, S2);
+        assert.equal(sysInOf(S2), "raw A", "rebuild after only the insert keeps sys_in");
+        // rid 0 stays reserved for the system sentinel: a rid 0 update
+        // naming any other msgid is still corruption
+        const S3 = "sess-sys-bad";
+        plant(H, S3, { type: "I", rid: 0, msgid: EGRESS_SYSTEM_MSGID, after: null, tokens: 1, typeTag: "text", bytes: "assembled A" }, 1, 1_000);
+        plant(H, S3, { type: "U", rid: 0, msgid: "not-the-system-row", bytes: "x" }, 2, 2_000);
+        assert.throws(() => egressStateAt(H.db, S3, 2), /has no row id/);
     } finally {
         close(H);
     }
