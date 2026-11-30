@@ -15,7 +15,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { loadMatrix, layersForCell } from "./matrix.mjs";
 
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > -1 ? process.argv[i + 1] : d; };
 
@@ -43,17 +45,26 @@ function turnStartOf(t, ledger) {
   return best ?? "pre";
 }
 
-/** Steady-state calls: everything except (a) the cold start (B8's domain) and
+/** Steady-state calls: everything except (a) the cold start (B8's domain),
  *  (b) the fold turns themselves — a fold turn's cache dynamics (cold
  *  post-fold round, partial growth hits) belong to the A layer's fold
- *  mechanics, not steady state. Real runs show the cache recovers on the
- *  FIRST call after a fold (98–99% measured), so a time-window warm-up would
- *  swallow a whole short run. */
+ *  mechanics, not steady state — and (c) the first two calls after a
+ *  model-switch / restart / wire-switch: those rounds hit a cold prefix on
+ *  the NEW side, which is expected (B4/B5/B6 own those windows explicitly).
+ *  Real runs show the cache recovers on the FIRST call after a fold
+ *  (98–99% measured), so a time-window warm-up would swallow a whole short
+ *  run. */
 function steadyCalls(ledger, b, cs) {
   cs = cs ?? calls(ledger).filter((c) => c.usage);
   if (!cs.length) return [];
   const foldTurns = new Set(folds(ledger).filter((f) => f.t).map((f) => turnStartOf(f.t, ledger)));
-  return cs.filter((c) => c !== cs[0] && !(c.t && foldTurns.has(turnStartOf(c.t, ledger))));
+  const warmup = new Set();
+  for (const e of ledger) {
+    if ((e.kind !== "model-switch" && e.kind !== "restart" && e.kind !== "wire-switch") || !e.t) continue;
+    let n = 0;
+    for (const c of cs) if (c.t && c.t > e.t) { if (n < 2) warmup.add(c); n++; }
+  }
+  return cs.filter((c) => c !== cs[0] && !warmup.has(c) && !(c.t && foldTurns.has(turnStartOf(c.t, ledger))));
 }
 
 // ---------------------------------------------------------------- layers ---
@@ -86,12 +97,27 @@ function evalB(ledger, b, cell) {
     hitSource = "bililog-cacheReport";
   }
   const first = cs[0];
-  out.B8 = {
-    status: (first.usage.hitPct ?? 0) <= (b.thresholds.B8.maxColdCachedPct ?? 5)
-      ? "pass" : "fail",
-    value: { hitSource, hitPct: first.usage.hitPct },
-    detail: "new-session first call should be cold",
-  };
+  // B8's precondition is a COLD model server. Consecutive cells on a shared
+  // upstream legitimately share the boilerplate prefix (server radix cache),
+  // so a warm first call is environment contamination, not a bili defect —
+  // unless the gate flushed the model cache first (cache-flush scenario
+  // event). When the flush failed, B8 records the measurement and degrades
+  // to collect instead of faking a red.
+  const flush = ledger.find((r) => r.kind === "cache-flush");
+  if (flush && !flush.ok) {
+    out.B8 = {
+      status: "collect",
+      value: { hitSource, hitPct: first.usage.hitPct, flushFailed: flush.detail },
+      detail: "cold-start precondition not met (model cache flush failed) — cross-cell prefix sharing is not a bili verdict",
+    };
+  } else {
+    out.B8 = {
+      status: (first.usage.hitPct ?? 0) <= (b.thresholds.B8.maxColdCachedPct ?? 5)
+        ? "pass" : "fail",
+      value: { hitSource, hitPct: first.usage.hitPct },
+      detail: "new-session first call should be cold",
+    };
+  }
   const steady = steadyCalls(ledger, b, cs);
   if (steady.length >= 2) {
     const hits = steady.map((c) => c.usage.hitPct ?? 0);
@@ -276,9 +302,47 @@ function evalH(ledger, b, cell, storageDir) {
     ? { status: blob ? "pass" : "fail", value: { blocksInStorage: blob } }
     : { status: "skip", detail: "no folds this run" };
   out.H2 = blob ? { status: "collect", value: { note: "decompress byte-stability needs the storage reader API — wired in the H category build" } } : { status: "skip" };
-  out.H5 = ledger.some((r) => r.kind === "restart")
-    ? { status: "skip", detail: "S4 driver not built yet" }
-    : { status: "skip", detail: "S4-only" };
+  // H5: repeated restart ⇒ fold blocks byte-stable (resume from disk, zero
+  // U-op). The S4 driver emits one storage-snapshot per kill round with a
+  // per-file sha256 ({r: root basename, p: relpath, s, m, h}). A file counts
+  // as "block-shaped" when its LIVE content carries fold markers (same test
+  // as H1); session logs may legitimately grow across resume rounds
+  // (append-only), so only block-shaped files are locked.
+  const snaps = ledger.filter((r) => r.kind === "storage-snapshot")
+    .sort((a, b) => (a.n ?? 0) - (b.n ?? 0));
+  if (ledger.some((r) => r.kind === "restart") && snaps.length >= 2 && storageDir) {
+    const blockPaths = new Map(); // `${root}/${rel}` -> live sha256
+    const walkBlocks = (root) => {
+      const st = (d) => {
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+          const p = path.join(d, e.name);
+          if (e.isDirectory()) { st(p); continue; }
+          let stat; try { stat = fs.statSync(p); } catch { return; }
+          if (stat.size > 20 * 1024 * 1024) return;
+          let s; try { s = fs.readFileSync(p, "utf8"); } catch { return; }
+          if (/acp-compress|blockId|"b\d{1,4}"/.test(s))
+            blockPaths.set(`${path.basename(root)}/${path.relative(root, p)}`,
+              crypto.createHash("sha256").update(s).digest("hex"));
+        }
+      };
+      st(root);
+    };
+    for (const d of String(storageDir).split(",").map((x) => x.trim()).filter(Boolean))
+      if (fs.existsSync(d)) try { walkBlocks(d); } catch {}
+    const drift = [];
+    for (const key of blockPaths.keys()) {
+      const hs = snaps.map((sn) => (sn.files ?? []).find((f) => `${f.r}/${f.p}` === key)?.h ?? null);
+      if (hs.some((h) => h == null)) drift.push({ key, why: "missing from a snapshot" });
+      else if (new Set(hs).size > 1) drift.push({ key, why: "sha differs across restart rounds", hs });
+    }
+    out.H5 = drift.length
+      ? { status: "fail", value: { snapshots: snaps.length, blockFiles: blockPaths.size, drift } }
+      : { status: "pass", value: { snapshots: snaps.length, blockFiles: blockPaths.size } };
+  } else {
+    out.H5 = { status: "skip", detail: ledger.some((r) => r.kind === "restart")
+      ? (storageDir ? `fewer than 2 storage snapshots (${snaps.length})` : "no storage roots given")
+      : "S4-only" };
+  }
   return out;
 }
 function scanForBlocks(storageDir) {
@@ -331,6 +395,8 @@ const round = (x) => Math.round(x * 10) / 10;
 
 export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
   const b = baseline;
+  let owned = null;
+  try { owned = new Set(layersForCell(cell, loadMatrix())); } catch { owned = null; }
   const layers = {
     D: evalD(ledger, cell, scenario),
     A: evalA(ledger, b, cell),
@@ -338,12 +404,19 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
     G: evalG(ledger, b, cell),
     H: evalH(ledger, b, cell, storageDir),
   };
-  const all = Object.values(layers).flatMap((layer) => Object.values(layer).map((v) => v.status));
+  const all = Object.entries(layers).flatMap(([ln, bits]) => Object.entries(bits))
+    // Overall = aggregation over the bits this cell OWNS (layers.json
+    // assignment). Bits from non-applicable scenarios are computed as
+    // diagnostics only — e.g. A3 demands two folds and a single-fold S2 cell
+    // must not turn red on it. Red must mean "this cell regressed".
+    .filter(([id]) => !owned || owned.has(id))
+    .map(([, v]) => v.status);
   const overall = all.includes("fail") ? "fail" : all.includes("warn") ? "warn" : "pass";
   return {
     cell: cell.id,
     ts: new Date().toISOString(),
     overall,
+    enforcedBits: owned?.size ?? null,
     layers,
     summary: {
       calls: calls(ledger).length,

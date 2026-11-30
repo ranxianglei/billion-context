@@ -6,7 +6,7 @@
 //   1. upstream recorder JSONL (scripts/gate/upstream-recorder.mjs): one
 //      {tag:"req"} + {tag:"resp"} line pair per egress call — request shape
 //      (wire truth: which outbound wire bili actually used), usage /
-//      cached_tokens extracted from the recorded response tail, latency ms.
+//      cached_tokens extracted from the recorded response body tail, latency ms.
 //   2. bili.log: fold / nudge / preflight / cache-report / fork events.
 //   3. scenario events (written by the cell runner): turn boundaries, window
 //      shrinks, restarts, model switches, expected recall markers + finals.
@@ -42,37 +42,56 @@ function readJsonl(file) {
 }
 
 /**
- * Extract usage from a recorder response tail. SGLang/OpenAI non-stream:
- * JSON body with `usage`; SSE stream: usage arrives in the final
- * `data:` chunk when stream_options.request_usage is set. cached_tokens
- * lives in usage.prompt_tokens_details.cached_tokens (OpenAI shape) or
- * usage.cached_tokens (SGLang /v1 shape). Returns null when the tail has
- * no usage (legal — some calls report none; assertions skip them).
+ * Extract usage from a recorder response body tail. The four egress wires
+ * report it in four shapes (all observed on the 8299 sglang build):
+ *   IC (openai chat)   usage.prompt_tokens / prompt_tokens_details.cached_tokens
+ *   IR (responses)     usage.input_tokens / input_tokens_details.cached_tokens
+ *   AM (anthropic SSE) input in message_start (message.usage.input_tokens,
+ *                      cache_read_input_tokens), output in message_delta
+ *   GA (google)        usageMetadata.prompt_token_count / cached_content_token_count
+ * SSE streams may split usage across chunks (AM) → collect every usage object
+ * in the tail and merge. Returns null when no prompt size is recoverable
+ * (legal — assertions then fall back to bili.log cache reports).
  */
 function extractUsage(tail) {
   if (!tail) return null;
   const s = String(tail);
-  let usage = null;
-  try { usage = JSON.parse(s).usage ?? null; } catch {}
-  if (!usage) {
-    // SSE tail: scan the last data: chunk that carries usage.
-    const lines = s.split("\n").filter((l) => l.startsWith("data:"));
-    for (let i = lines.length - 1; i >= 0; i--) {
+  const found = [];
+  try {
+    const o = JSON.parse(s);
+    const u = o?.usage ?? o?.message?.usage ?? (o?.usageMetadata ? o : null);
+    if (u) found.push(u);
+  } catch {}
+  if (!found.length) {
+    for (const l of s.split("\n")) {
+      if (!l.startsWith("data:")) continue;
       try {
-        const o = JSON.parse(lines[i].slice(5).trim());
-        if (o?.usage) { usage = o.usage; break; }
+        const o = JSON.parse(l.slice(5).trim());
+        const u = o?.usage ?? o?.message?.usage;
+        if (u) found.push(u);
       } catch {}
     }
   }
-  if (!usage || typeof usage.prompt_tokens !== "number") return null;
-  const cached =
-    usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0;
+  let prompt = null, completion = null, total = null, cached = null;
+  for (const u of found) {
+    prompt ??= u.prompt_tokens ?? u.input_tokens ?? u.prompt_token_count ?? null;
+    completion ??= u.completion_tokens ?? u.output_tokens ?? null;
+    total ??= u.total_tokens ?? null;
+    cached ??= u.prompt_tokens_details?.cached_tokens
+      ?? u.input_tokens_details?.cached_tokens
+      ?? u.cache_read_input_tokens
+      ?? u.cached_content_token_count
+      ?? u.cached_tokens
+      ?? null;
+  }
+  if (prompt === null) return null;
+  cached = cached ?? 0;
   return {
-    promptTokens: usage.prompt_tokens,
-    completionTokens: usage.completion_tokens ?? 0,
-    totalTokens: usage.total_tokens ?? 0,
+    promptTokens: prompt,
+    completionTokens: completion ?? 0,
+    totalTokens: total ?? 0,
     cachedTokens: cached,
-    hitPct: usage.prompt_tokens > 0 ? (cached / usage.prompt_tokens) * 100 : null,
+    hitPct: prompt > 0 ? (cached / prompt) * 100 : null,
   };
 }
 
@@ -122,7 +141,9 @@ export function buildLedger({ recorder, bililog, scenario, cell }) {
           ms: r.ms, respBytes: r.bytes, status: r.status,
           hasTools: Array.isArray(req.body?.tools) && req.body.tools.length > 0,
           promptChars: estimatePromptChars(req.body),
-          usage: extractUsage(r.tail),
+          // The recorder stores the 256KiB rolling body tail under `body`
+          // (older synthetic fixtures may use `tail` — accept both).
+          usage: extractUsage(r.body ?? r.tail),
         });
       }
     }
@@ -136,7 +157,10 @@ export function buildLedger({ recorder, bililog, scenario, cell }) {
         const m = p.re.exec(line);
         if (!m) continue;
         const ev = { t: parseTime(line), kind: p.kind };
-        if (p.field) ev[p.field] = Number(m[1]);
+        // Numeric fields (shrinkPct/activeBlocks/hitPct) become numbers;
+        // parentPfa is an identity string — Number() would destroy it to
+        // NaN (null in JSON) and break the lineage evidence chain.
+        if (p.field) ev[p.field] = p.kind === "fork" ? m[1] : Number(m[1]);
         put(ev);
         break; // one event kind per line
       }

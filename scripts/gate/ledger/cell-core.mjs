@@ -275,8 +275,8 @@ export async function createCtx({ cell, G, baseDir }) {
   ctx.markBlocked = (why) => {
     scen({ kind: "run-start", cell: cell.id, model: G.sglangModel, blocked: why });
     const layers = {};
-    for (const [layer, ids] of Object.entries(layersForCell(cell)))
-      layers[layer] = Object.fromEntries(ids.map((id) => [id, { status: "blocked", detail: why }]));
+    for (const id of layersForCell(cell))
+      (layers[id[0]] ??= {})[id] = { status: "blocked", detail: why };
     const verdicts = { cell: cell.id, ts: new Date().toISOString(), overall: "blocked", layers, summary: { calls: 0, folds: 0 } };
     fs.writeFileSync(path.join(baseDir, "verdicts.json"), JSON.stringify(verdicts, null, 2));
     const r = sh(NODE, [path.join(HERE, "report.mjs"), "--verdicts", path.join(baseDir, "verdicts.json"), "--run-dir", baseDir], { timeout: 120_000, check: false });

@@ -60,8 +60,10 @@ const CALLS = [
   { t: [2, 8, 9], ms: 1000, prompt: 4000, cached: 3500 },
   { t: [3, 1, 2], ms: 1000, prompt: 5000, cached: 4950 },
 ].map((c, i) => ({
+  // Real recorder resp lines carry the body under "body" (ledger.mjs reads
+  // r.body ?? r.tail); call 0 keeps "tail" to pin that compat path.
   req: { seq: i + 1, tag: "req", t: T(0, c.t[0], c.t[1]), method: "POST", path: "/v1/chat/completions", headers: {}, body: { model: "test", messages: [{ role: "user", content: "x".repeat(c.prompt * 3) }], tools: [{ type: "function", function: { name: "read" } }] } },
-  resp: { seq: i + 1, tag: "resp", t: T(0, c.t[0], c.t[2]), status: 200, ms: c.ms, bytes: 100, tail: usage(c.prompt, c.cached) },
+  resp: { seq: i + 1, tag: "resp", t: T(0, c.t[0], c.t[2]), status: 200, ms: c.ms, bytes: 100, ...(i === 0 ? { tail: usage(c.prompt, c.cached) } : { body: usage(c.prompt, c.cached) }) },
 }));
 const BILILOG = [
   `${T(0, 0, 5)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 0% (0/100 tok)`,
@@ -79,6 +81,7 @@ const BILILOG = [
 const scenBase = [
   { t: T(0, 0, 0), kind: "run-start", cell: "dsh-IC-IC-S0-CA", config: { egressPlane: false }, model: "test", version: "0.0.0-test" },
   { t: T(0, 0, 0.5), kind: "install-check", realCopy: true, version: "0.0.0-test" },
+  { t: T(0, 0, 8), kind: "cache-flush", ok: true },
   { t: T(0, 0, 10), kind: "turn-start", label: "t1", expectNoFold: true },
   { t: T(0, 0, 20), kind: "final", label: "t1", text: "TITLE: GATE-MARK-S40-KYRATHE", expected: ["KYRATHE"], recalled: true },
   { t: T(0, 1, 0), kind: "proxy-restart", from: 262144, to: 16384 },
@@ -108,11 +111,13 @@ const run = (scenario, cellId, rec = recFile) => {
   const ledger = buildLedger({ recorder: readScen(rec), bililog: biliFile, scenario, cell: cellId });
   return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: path.join(tmp, "storage"), scenario });
 };
-// Recorder variant with NO usage in response tails — forces the B layer onto
-// the bili.log cacheReport fallback path (real sglang runs do exactly this).
+// Recorder variant with NO usage in response bodies — forces the B layer onto
+// the bili.log cacheReport fallback path (upstreams that don't echo usage,
+// e.g. some relays; sglang itself does echo it).
+const NU_BODY = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}";
 const recFileNU = path.join(tmp, "upstream-nousage.jsonl");
 fs.writeFileSync(recFileNU,
-  CALLS.map((c) => ({ req: c.req, resp: { ...c.resp, tail: "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}" } }))
+  CALLS.map((c) => ({ req: c.req, resp: { ...c.resp, body: NU_BODY, tail: undefined } }))
     .flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
 
 // ---- case 1: green S0 -------------------------------------------------------
@@ -145,8 +150,9 @@ ok(w.layers.B.B7.status === "fail", "B7 = fail (regression-first: 撤回未实�
 ok(w.overall === "fail", "overall = fail", w.overall);
 
 // ---- case 4: bililog cacheReport fallback (no usage on the wire) -------------
-// Real sglang runs surface no usage in the recorded tail; the B layer must
-// still judge from bili.log "cache hit N%" reports.
+// Upstreams that don't echo usage in the response body (some relays) leave
+// the B layer blind on the wire — it must still judge from bili.log
+// "cache hit N%" reports.
 console.log("case 4: no usage on wire → B layer judges from bili.log fallback:");
 const nu = run(scenBase, "dsh-IC-IC-S0-CA", recFileNU);
 ok(nu.layers.B.B8.status === "pass", "B8 = pass (fallback cold report 0%)", nu.layers.B.B8.status);
@@ -155,6 +161,22 @@ ok(nu.layers.B.B1.status === "pass" && nu.layers.B.B1.value?.hitSource === "bili
 ok(nu.layers.B.B2.status === "pass", "B2 = pass (fallback, no non-growth low hits)", nu.layers.B.B2.status);
 ok(nu.layers.B.B3.status === "pass", "B3 = pass", nu.layers.B.B3.status);
 ok(nu.overall === "pass", "overall = pass", nu.overall);
+
+// ---- case 5: model cache flush failed → B8 precondition not met -----------
+// Consecutive cells on a shared upstream share the boilerplate prefix, so a
+// warm first call is environment contamination — not a bili verdict — unless
+// the gate could flush the model cache first. Flush failed + first call warm
+// (30% > 5% cold ceiling): B8 must record the measurement and collect.
+console.log("case 5: flush failed + warm first call → B8 collect, overall pass:");
+const recFileWarm = path.join(tmp, "upstream-warm.jsonl");
+fs.writeFileSync(recFileWarm,
+  CALLS.map((c, i) => ({ req: c.req, resp: { ...c.resp, ...(i === 0 ? { body: usage(100, 30), tail: undefined } : {}) } }))
+    .flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
+const scenFlushBad = scenBase.map((e) => (e.kind === "cache-flush" ? { ...e, ok: false, detail: "HTTP 400 Flush cache failed." } : e));
+const fl = run(scenFlushBad, "dsh-IC-IC-S0-CA", recFileWarm);
+ok(fl.layers.B.B8.status === "collect", "B8 = collect (cold-start precondition not met)", fl.layers.B.B8.status);
+ok(fl.layers.B.B8.value?.hitPct === 30, "B8 records the measured warm value", JSON.stringify(fl.layers.B.B8.value ?? {}));
+ok(fl.overall === "pass", "overall = pass (no faked red)", fl.overall);
 
 // ---- report rendering smoke --------------------------------------------------
 console.log("report rendering:");

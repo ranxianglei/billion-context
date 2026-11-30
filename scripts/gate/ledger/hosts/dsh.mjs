@@ -90,6 +90,12 @@ export async function materialize(ctx) {
 export function writeConfig(ctx, { window, ew, model }) {
   const api = EW_API[ew];
   if (!api) throw new Error(`no cordis api for egress wire ${ew}`);
+  // dsh's client SDKs append different paths to the base URL per wire: the
+  // openai chat/responses clients append /chat/completions, /responses to a
+  // base that already ends in /v1; the anthropic SDK appends /v1/messages and
+  // the google SDK appends /v1beta/models/... to the BARE upstream root.
+  // Wrong suffix = double /v1/v1 → 404 upstream (observed on the AM wire).
+  const baseSuffix = ew === "AM" || ew === "GA" ? "" : "/v1";
   fs.writeFileSync(ctx.biliConfig, JSON.stringify({
     providers: { [ctx.REC_URL]: { models: { [model]: { context: window, output: window === ctx.G.bigWindow ? 32768 : 4096 } } } },
     ...(ctx.egressPlane ? { rollout: { features: { egressPlane: true } } } : {}),
@@ -104,7 +110,7 @@ export function writeConfig(ctx, { window, ew, model }) {
     "    providers:",
     "      bili-gate:",
     "        apiKeyEnv: BILI_GATE_KEY",
-    `        baseURL: http://127.0.0.1:${ctx.port}/bili/${ctx.REC_URL}/v1`,
+    `        baseURL: http://127.0.0.1:${ctx.port}/bili/${ctx.REC_URL}${baseSuffix}`,
     `        api: ${api}`,
     "        models:",
     `          - id: "${model}"`,

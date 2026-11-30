@@ -19,8 +19,11 @@ export const meta = {
   foldExpectation: "fold",
 };
 
+// door — not doorShape — identifies the PRX proxy door: its doorShape is
+// "IC", so a doorShape comparison would be a no-op guard and the PRX
+// diagonal cells would be silently claimed by this plugin-lane driver.
 export const match = (cell) =>
-  cell.host === "dsh" && cell.s === "S0" && cell.doorShape !== "PRX" && cell.ew === cell.doorShape;
+  cell.host === "dsh" && cell.s === "S0" && cell.door !== "PRX" && cell.ew === cell.doorShape;
 
 export async function run(ctx) {
   const { G, cell, workDir } = ctx;

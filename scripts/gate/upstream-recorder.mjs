@@ -26,13 +26,22 @@ const target = new URL(TARGET);
 // — requests whose body `model` field matches a key go to that target,
 // everything else falls through to the default. Unmatched = default, never
 // a hard error (a mistyped switch must look like a switch, not a crash).
+// A route value may carry a TRAILING PATH ("m2=http://… /chat/completions")
+// that REWRITES the forwarded request path — needed for relays that serve
+// the egress endpoints without the /v1 prefix the egress SDKs dial.
 const routes = new Map();
 for (const part of String(process.env.RECORDER_ROUTE || "").split(";")) {
   const i = part.indexOf("=");
   if (i > 0) {
     const m = part.slice(0, i).trim();
-    const u = part.slice(i + 1).trim();
-    if (m && /^https?:\/\//.test(u)) routes.set(m, new URL(u));
+    const spec = part.slice(i + 1).trim();
+    const sp = spec.lastIndexOf(" ");
+    const u = sp > 0 ? spec.slice(0, sp) : spec;
+    const p = sp > 0 ? spec.slice(sp + 1).trim() : null;
+    if (m && /^https?:\/\//.test(u)) {
+      const url = new URL(u);
+      routes.set(m, { url, path: p && p.startsWith("/") ? p : null });
+    }
   }
 }
 
@@ -63,7 +72,12 @@ const server = http.createServer((req, res) => {
     let parsed = null;
     try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = null; }
     const model = typeof parsed?.model === "string" ? parsed.model : undefined;
-    const upTarget = (model && routes.get(model)) || target;
+    const route = (model && routes.get(model)) || null;
+    const upTarget = route ? route.url : target;
+    const qIdx = req.url.indexOf("?");
+    const upPath = route?.path
+      ? route.path + (qIdx > -1 ? req.url.slice(qIdx) : "")
+      : (upTarget.pathname === "/" ? "" : upTarget.pathname.replace(/\/$/, "")) + req.url;
     const rec = {
       seq: my,
       tag: "req",
@@ -84,7 +98,7 @@ const server = http.createServer((req, res) => {
         hostname: upTarget.hostname,
         port: upTarget.port || 80,
         method: req.method,
-        path: (upTarget.pathname === "/" ? "" : upTarget.pathname.replace(/\/$/, "")) + req.url,
+        path: upPath,
         headers: { ...upstreamHeaders, host: upTarget.host },
       },
       (upRes) => {
