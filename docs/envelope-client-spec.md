@@ -67,6 +67,13 @@ sessions ship ONLY our fields — no vendor `messages`):
   System content is host runtime state the ledger never stores (the ledger
   is conversation rows only), so it rides its own field — never as an
   `entries` row (system entries are a malformed 400).
+- **Text entries only (v1 scope).** Each `msg.content` is a string or a
+  single-text-part array. Part arrays carrying non-text parts (image, tool)
+  are a malformed 400: one entry id owns exactly one ledger row, but the
+  wire codecs split a multi-part message into part rows with their own ids —
+  such an entry could never be rebuilt from its own id. Hosts whose branches
+  contain non-text entries must not attach the envelope (stay on the legacy
+  path); the pi reference integration does exactly that.
 
 Headers:
 
