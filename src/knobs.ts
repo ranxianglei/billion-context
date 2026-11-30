@@ -293,8 +293,6 @@ export function mitmHandshakeTimeoutMs(): number {
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
-const DEFAULT_WS_OUTBOUND_BYTES = 10 * 1024 * 1024;
-const DEFAULT_HTTP_OUTBOUND_BYTES = 10 * 1024 * 1024;
 // #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
 // 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
 // lanes (opencode/dsh re-send the ENTIRE raw ledger every turn and bili folds it)
@@ -330,32 +328,6 @@ export function limitsDecodedBytes(): number {
 export function limitsOutboundBytes(): number {
     const v = tInt("BILI_OUTBOUND_BODY_BYTES", loadConfigFile().network?.outboundBodyBytes);
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_OUTBOUND_BYTES;
-}
-
-/** BILI_WS_OUTBOUND_BYTES > network.wsOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  WebSocket lane (#3701): above it, older non-protected images are archived/downscaled from
- *  the OUTBOUND COPY before sending, because the observed WS gateway rejects oversized frames
- *  with close 1009 and zero events regardless of token usage. The default sits below the
- *  smallest failing observation (16.1 MiB) with margin, above the smallest success (11.5 MiB);
- *  it is a bili-side budget, not a proven upstream limit. 0 disables the pre-send shed
- *  (legacy send-as-is). The HTTP lane is unaffected: its hard refusal cap stays
- *  network.outboundBodyBytes. */
-export function limitsWsOutboundBytes(): number {
-    const v = tInt("BILI_WS_OUTBOUND_BYTES", loadConfigFile().network?.wsOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_WS_OUTBOUND_BYTES;
-}
-
-/** BILI_HTTP_OUTBOUND_BYTES > network.httpOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  plain/proxy/pi-native HTTP relay lane (#3909): above it, older non-protected images are shed from
- *  the OUTBOUND COPY before sending, because an image-dense session can carry tens of MiB of base64
- *  that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space
- *  folding stays below its trigger. Applies only when no managed transport is installed; the WS lane
- *  uses network.wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never
- *  shed (#3701 Finding 1). 0 disables the pre-send shed (legacy send-as-is). The hard refusal cap
- *  stays network.outboundBodyBytes. */
-export function limitsHttpOutboundBytes(): number {
-    const v = tInt("BILI_HTTP_OUTBOUND_BYTES", loadConfigFile().network?.httpOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_HTTP_OUTBOUND_BYTES;
 }
 
 /** BILI_INGEST_BODY_BYTES > network.ingestBodyBytes > 0 (disabled). Cost band for

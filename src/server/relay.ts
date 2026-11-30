@@ -30,16 +30,14 @@ import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { findRoute, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { extractWsOversizeError, formatMiB, shedEgressIfOverBudget, shedWireImages, shedWireImagesToCount, type ShedStats, type ShedWireImagesResult } from "../egress-shed.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { currentFetchTransport } from "../fetch-transport.js";
-import { refForItemBytes } from "../image-rescale.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
-import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, limitsWsOutboundBytes, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
@@ -50,6 +48,7 @@ import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
+import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
 import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
@@ -214,18 +213,21 @@ function armFailureShrink(prepared: Prepared, log: (level: string, msg: string) 
     }
 }
 
-/** #3701: user-visible diagnosis for an unrecoverable WS size rejection — names the
- *  exact bytes, why shedding could not fit, and the current budget for context.
- *  Deliberately does NOT suggest raising the budget: the gateway just proved it
- *  rejects this size, so a bigger budget would only send the fat frame again.
- *  #4601: `why` overrides the derived reason when shedding was never ATTEMPTED
- *  (e.g. a verbatim-passthrough body that shedWireImages cannot parse) — claiming
- *  "no sheddable images" there was a lie about work that was not done. */
-function wsOversizeDiagnosis(sentBytes: number, stats: ShedStats | undefined, budget: number, why?: string): string {
-    const realWhy = why ?? (!stats || (!stats.archived && !stats.downscaled)
-        ? "no sheddable images outside the protected recent messages"
-        : `shedding removed ${formatMiB(Math.max(0, sentBytes - stats.finalBytes))} MiB but the remainder is protected recent content`);
-    return `WS upstream rejected the ${formatMiB(sentBytes)} MiB request with close 1009 (zero events received) and the payload cannot be reduced further (${why}). Trim older images/history so the frame fits under the wire limit (current pre-send budget: ${budget > 0 ? `${formatMiB(budget)} MiB` : "disabled"} — network.wsOutboundBytes / BILI_WS_OUTBOUND_BYTES).`;
+/** #3701/#4601: user-visible diagnosis for a WS size rejection — names the exact
+ *  bytes sent so the user can see WHAT is too big. #7693: the auto image-shed
+ *  backstop was removed, so the proxy no longer rewrites or re-sends the frame;
+ *  the diagnosis tells the user to trim older images/history and retry.
+ *  #4601: a verbatim-passthrough body carries no JSON wire to inspect — say so
+ *  honestly instead of claiming work that was never attempted. */
+function wsOversizeDiagnosis(sentBytes: number, wireBody: string | Buffer): string {
+    const shape = typeof wireBody === "string" ? "" : "; the body is not a JSON wire body (verbatim passthrough)";
+    return `WS upstream rejected the ${formatMiB(sentBytes)} MiB request with close 1009 (zero events received) — the frame is too big for the gateway's wire limit${shape}. Trim older images/history and retry; the proxy does not rewrite the payload for you.`;
+}
+
+// #4601: one decimal so a megabyte-scale body cannot round back to "0.0 MiB"
+// (a Buffer passthrough body used to report zero).
+function formatMiB(bytes: number): string {
+    return (bytes / 1024 / 1024).toFixed(1);
 }
 
 // #3434: upstream accepted the request then sent no bytes — the log shows
@@ -934,47 +936,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     } catch { /* evidence table — never throw into the request path */ }
     const dispatcher = proxyDispatcher(proxyUrl);
-    // #3701/#3909: lane-keyed soft byte budget — shed older images from the OUTBOUND COPY
-    // before signing, so an oversized body never reaches the upstream (the WS gateway
-    // answers close 1009 with zero events, edge runtimes 503 on raw-byte limits, and no
-    // retry can fix a size rejection without a smaller payload). Runs only above the
-    // budget of the lane actually riding the request: network.wsOutboundBytes for a
-    // WS-tagged transport, network.httpOutboundBytes for the plain/proxy/pi-native relay
-    // (no transport installed); managed non-WS transports pass through untouched
-    // (#3701 Finding 1).
+    // #7693: the auto image-shed byte-budget backstop was removed — the proxy no
+    // longer trims images from the outbound copy. An oversized frame reaches the
+    // upstream as-is and a size rejection answers with the size diagnosis (the
+    // close-1009 path below); trimming images is the user's job, not the proxy's.
     let outboundCopyRewritten = false;
-    if (prepared && !prepared.sidePassthrough && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof wireBody === "string") {
-        const shed = await shedEgressIfOverBudget(wireBody, prepared.protocol, { sessionId: prepared.session.id, session: prepared.session, log, phase: "pre-send" });
-        if (shed.body !== wireBody) {
-            outboundCopyRewritten = true;
-            // #564/#2627: an opaque egress shed can delete or synthesize items —
-            // provenance cannot survive rewritten bytes it did not observe.
-            invalidateSeparatorOwnership();
-        }
-        wireBody = shed.body;
-        // #4124: proactive per-prompt image-count cap — once this route PROVED a
-        // count wall via an upstream rejection (learned into stats.imageCountCaps),
-        // converge the outbound copy under it BEFORE send so the request never 400s
-        // on count again. Only acts when the count is over; under-cap bodies pass
-        // through byte-identical (deterministic walk → prefix-cache stable).
-        const imgOrigin = normalizeUpstreamOrigin(upstreamUrl);
-        const imgCap = imgOrigin !== undefined ? prepared.session.stats.imageCountCaps?.[imgOrigin] : undefined;
-        if (typeof imgCap === "number" && imgCap > 0) {
-            const sess = prepared.session;
-            const countShed = await shedWireImagesToCount(wireBody, prepared.protocol, imgCap - 1, {
-                resolveRef: (mt, b64) => refForItemBytes(sess, mt, b64),
-            });
-            if (countShed.stats.changed) {
-                outboundCopyRewritten = true;
-                // #564/#2627: image shed rewrites item content (and can drop whole
-                // items) outside the carrier graph — fail closed on provenance.
-                invalidateSeparatorOwnership();
-                sess.metadata.imageCountShed = { at: Date.now(), phase: "pre-send", cap: imgCap, archived: countShed.stats.archived };
-                log("info", `[${sess.id}] [image-count-shed] pre-send: archived ${countShed.stats.archived} oldest images to stay under the learned per-prompt cap ${imgCap} on this route (#4124) — originals stay in session storage`);
-                wireBody = countShed.body;
-            }
-        }
-    }
     // #1884: sign the FINAL wire body right before the send — everything
     // upstream of this point (prepare* injection, compat, steering) already
     // mutated it, so any inbound signature is stale here.
@@ -1149,9 +1115,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     if (prepared && prepared.protocol && req.method !== "GET" && req.method !== "HEAD" && typeof wireBody === "string") {
         // parsedBody (the pre-serialization object) avoids re-parsing the
         // whole wire body here; a body that fails to parse carries no image
-        // facts to learn — skip exactly like the old raw-probe miss. When a
-        // pre-send shed rewrote the bytes, though, the pre-shed object
-        // overcounts the images actually sent — count the final string then.
+        // facts to learn — skip exactly like the old raw-probe miss. When the
+        // egress transforms rewrote the bytes, though, the pre-rewrite object
+        // no longer describes the sent body — count the final string then.
         let nImages = 0;
         try {
             nImages = outboundCopyRewritten
@@ -1163,9 +1129,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const msgs = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
             noteForwardedImageFacts(prepared.session, {
                 nImages,
-                // Overhead against the SENT bytes: parsedBody is the pre-shed memo and
-                // would drift from wireBody once an egress shed rewrites the body; when
-                // nothing was rewritten, measuring the serialized bytes is exactly what
+                // Overhead against the SENT bytes: parsedBody drifts from wireBody
+                // once an egress transform rewrites the body; when nothing was
+                // rewritten, measuring the serialized bytes is exactly what
                 // pre-#5131 measured — one fewer branch, identical value.
                 textSide: estimateCoreMessages(msgs) + estimateWireOverhead(prepared.protocol, wireBody),
                 host: upstreamHost(learnUpstream),
@@ -1352,10 +1318,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
     }
     let upstreamResult: Awaited<ReturnType<typeof fetchWithTimeout>>;
-    // #3701: the catch below replaces upstreamResult on a shrunken resend; capture the
-    // FIRST attempt's timer handle separately because upstreamResult may never have been
-    // assigned by the time a send failure lands in the catch.
-    let firstAttemptClear: (() => void) | undefined;
     try {
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
         const fetchPromise = fetchWithCodexCatalogCache(signal => fetchWithTransportRetry(upstreamUrl, init, undefined, signal, (info) => {
@@ -1364,7 +1326,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
         try {
             upstreamResult = await fetchPromise;
-            firstAttemptClear = upstreamResult.clearTimer;
         } finally {
             clearTimeout(firstByteTimer);
         }
@@ -1396,72 +1357,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         // #3701: close 1009 with ZERO events received is a verdict on our frame SIZE, not
         // on endpoint health — the same gateway answers smaller frames fine. Deliberately
         // NOT counted as an alert/circuit failure (legacy behavior bricked a healthy
-        // endpoint over one oversized session; behavior change, see PR notes). Arm the
-        // token-space shrink for visibility, then try ONE bounded byte-shrink resend that
-        // must be strictly smaller than what was just rejected.
+        // endpoint over one oversized session). #7693: the byte-shrink resend is gone —
+        // the proxy no longer rewrites the payload; arm the token-space shrink for
+        // visibility and answer with the size diagnosis.
         recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
 
         if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);
         if (prepared && prepared.attachedRetrievals && prepared.attachedRetrievals.length > 0) dropRetrievals(prepared.session, prepared.attachedRetrievals.map((i) => i.ref), "upstream network failure");
         // #4601: a non-string (verbatim passthrough) body was reported as 0.0 MiB — measure it.
         const sentBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
-        const budget = limitsWsOutboundBytes();
-        const target = Math.min(sentBytes * 0.85, budget > 0 ? budget : Number.MAX_SAFE_INTEGER);
-        if (prepared === null || prepared === undefined || prepared.sidePassthrough || prepared.protocol === undefined || typeof wireBody !== "string" || sentBytes <= 0 || !res.writable || res.writableEnded || res.destroyed) {
-            releaseUpstreamThrottleProbe(throttleProbeToken);
-            throw new Error(wsOversizeDiagnosis(sentBytes, undefined, budget, typeof wireBody !== "string" ? "the body is not a JSON wire body (verbatim passthrough) — image shedding cannot apply" : undefined));
-        }
-        const shedSession = prepared.session;
-        let shedResult: ShedWireImagesResult;
-        try {
-            shedResult = await shedWireImages(wireBody, prepared.protocol, target, { resolveRef: (mt, b64) => refForItemBytes(shedSession, mt, b64) });
-        } catch (error) {
-            releaseUpstreamThrottleProbe(throttleProbeToken);
-            throw error;
-        }
-        const { body: shrunk, stats } = shedResult;
-        if (!stats.changed || stats.finalBytes >= sentBytes) {
-            releaseUpstreamThrottleProbe(throttleProbeToken);
-            throw new Error(wsOversizeDiagnosis(sentBytes, stats, budget));
-        }
-        log("info", `[${prepared.session.id}] [ws-byte-shed] upstream closed 1009 with zero events at ${formatMiB(sentBytes)} MiB — shed to ${formatMiB(stats.finalBytes)} MiB (archived=${stats.archived} downscaled=${stats.downscaled}), resending once within this request`);
-        try {
-            const shrunkWire = scrubLoneSurrogatesOnWire(shrunk);
-            const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(shrunkWire) }, undefined, clientAbort.signal);
-            if (retried.response.ok) {
-                firstAttemptClear?.();
-                wireBody = shrunkWire;
-                upstreamResult = retried;
-                prepared.session.metadata.wsByteShed = { at: Date.now(), phase: "post-1009", fromBytes: sentBytes, toBytes: stats.finalBytes, archived: stats.archived, downscaled: stats.downscaled };
-                markDirty(prepared.session);
-                log("info", `[${prepared.session.id}] [ws-byte-shed] 1009 recovered: shrunken resend accepted within the same request (${formatMiB(sentBytes)} -> ${formatMiB(stats.finalBytes)} MiB)`);
-            } else {
-                let retryErrText: string | null = null;
-                if (retried.response.body) {
-                    try {
-                        retryErrText = (await readStreamToBuffer(retried.response.body)).toString("utf8");
-                    } catch {
-                        retryErrText = null;
-                    }
-                }
-                // Answer with the retry's own verdict, not the lost first frame (#1195 shape).
-                firstAttemptClear?.();
-                upstreamResult = {
-                    response: new Response(retryErrText ?? "", {
-                        status: retried.response.status,
-                        statusText: retried.response.statusText,
-                        headers: new Headers(retried.response.headers),
-                    }),
-                    clearTimer: retried.clearTimer,
-                    stopIdleTimer: retried.stopIdleTimer,
-                };
-                log("warn", `[${prepared.session.id}] [ws-byte-shed] shrunken resend still rejected (HTTP ${retried.response.status}); passing the retry response through`);
-            }
-        } catch (retryErr) {
-            log("warn", `[${prepared?.session.id ?? "unknown"}] [ws-byte-shed] shrunken resend failed: ${formatUpstreamError(retryErr, upstreamUrl, proxyUrl, skippedProxy)}`);
-            releaseUpstreamThrottleProbe(throttleProbeToken);
-            throw new Error(wsOversizeDiagnosis(sentBytes, stats, budget), { cause: retryErr });
-        }
+        releaseUpstreamThrottleProbe(throttleProbeToken);
+        throw new Error(wsOversizeDiagnosis(sentBytes, wireBody));
     }
     // #552 learn-on-failure: a converting upstream that rejects a role (codex
     // ≥0.153 sends "developer"; vLLM/SGLang-style backends answer 400
@@ -1628,15 +1534,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             } catch {
                 strippedPckBody = null;
             }
-            // #4124: a 400 whose body names a CONTENT wall (image-count or
-            // token/context overflow) exonerates prompt_cache_key by inspection —
+            // #4124: a 400 whose body names a token/context overflow wall
+            // exonerates prompt_cache_key by inspection —
             // the key-less re-send can only fail identically, and in the field it
             // hit a secondary byte-wall 413 instead (#4124 turn 44). Skip the
             // probe; the overflow paths below own this error.
             const pckInspection = strippedPckBody !== null ? inspectContextOverflow(400, pckErrText) : null;
-            const contentWall = pckInspection !== null && (pckInspection.isOverflow || pckInspection.imageCountCap !== undefined);
+            const contentWall = pckInspection !== null && pckInspection.isOverflow;
             if (contentWall) {
-                log("debug", `[${prepared.session.id}] [pck] 400 names a content wall (${pckInspection!.imageCountCap !== undefined ? `image count > ${pckInspection!.imageCountCap}` : "context overflow"}) — prompt_cache_key exonerated by inspection, A/B probe skipped (#4124)`);
+                log("debug", `[${prepared.session.id}] [pck] 400 names a context-overflow wall — prompt_cache_key exonerated by inspection, A/B probe skipped (#4124)`);
             }
             if (strippedPckBody !== null && !contentWall) {
                 let retried: Awaited<ReturnType<typeof fetchWithTimeout>> | null = null;
@@ -1937,66 +1843,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 stopIdleTimer: upstreamResult.stopIdleTimer,
             };
             const overflowInfo = inspectContextOverflow(upstreamResult.response.status, overflowText);
-            if (overflowInfo.imageCountCap !== undefined && prepared!.protocol && typeof wireBody === "string") {
-                // #4124: image-COUNT wall — a different dimension than the token
-                // overflow below; armOverflowShrink must NOT run (its no-window
-                // branch would arm a bogus token-space shrink at the payload
-                // estimate). Learn the cap per-origin, converge the outbound copy
-                // to cap−1 with the count-shed machinery, and re-send ONCE within
-                // this same request. An unchanged body (nothing archivable), a
-                // Buffer body (raw passthrough bytes), or a missing protocol falls
-                // through to the verbatim passthrough below, which still learns
-                // the cap there.
-                const s = prepared!.session;
-                const imgOrigin = normalizeUpstreamOrigin(upstreamUrl);
-                if (imgOrigin !== undefined) {
-                    const caps = s.stats.imageCountCaps ?? {};
-                    caps[imgOrigin] = overflowInfo.imageCountCap;
-                    s.stats.imageCountCaps = caps;
-                    markDirty(s);
-                }
-                const target = Math.max(0, overflowInfo.imageCountCap - 1);
-                const countShed = await shedWireImagesToCount(wireBody, prepared!.protocol, target, {
-                    resolveRef: (mt, b64) => refForItemBytes(s, mt, b64),
-                });
-                if (!countShed.stats.changed) {
-                    log("warn", `[${s.id}] image-count overflow (upstream cap ${overflowInfo.imageCountCap}, request carried ${overflowInfo.imageCountSeen ?? "?"}) — nothing archivable in the outbound copy (images sit in exempt tool outputs?) — passing the rejection through (#4124)`);
-                } else {
-                    try {
-                        s.metadata.imageCountShed = { at: Date.now(), phase: "same-request-retry", cap: overflowInfo.imageCountCap, archived: countShed.stats.archived };
-                        const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(countShed.body) }, undefined, clientAbort.signal);
-                        if (retried.response.ok) {
-                            upstreamResult.clearTimer();
-                            wireBody = countShed.body; // track the accepted re-send as the wire base
-                            upstreamResult = retried;
-                            log("info", `[${s.id}] image-count overflow (upstream cap ${overflowInfo.imageCountCap}${overflowInfo.imageCountSeen !== undefined ? `, request carried ${overflowInfo.imageCountSeen}` : ""}) — archived ${countShed.stats.archived} oldest images, re-sent within the same request, upstream accepted (#4124)`);
-                        } else {
-                            let retryErrText: string | null = null;
-                            if (retried.response.body) {
-                                try {
-                                    retryErrText = (await readStreamToBuffer(retried.response.body)).toString("utf8");
-                                } catch {
-                                    retryErrText = null;
-                                }
-                            }
-                            // Answer with the retry's own verdict, not the stale first 400.
-                            upstreamResult.clearTimer();
-                            upstreamResult = {
-                                response: new Response(retryErrText ?? "", {
-                                    status: retried.response.status,
-                                    statusText: retried.response.statusText,
-                                    headers: new Headers(retried.response.headers),
-                                }),
-                                clearTimer: retried.clearTimer,
-                                stopIdleTimer: retried.stopIdleTimer,
-                            };
-                            log("warn", `[${s.id}] image-count overflow — converged to ${target} images but the re-send was still rejected (HTTP ${retried.response.status}; upstream counted ${overflowInfo.imageCountSeen ?? "?"}) — passing the retry verdict through (#4124)`);
-                        }
-                    } catch {
-                        // transport failure — the buffered original 400 answers below
-                    }
-                }
-            } else if (overflowInfo.isOverflow) {
+            if (overflowInfo.isOverflow) {
                 armOverflowShrink(overflowInfo);
                 // #3787 follow-up: a NUMBERLESS overflow states no window; the
                 // armed baseline (min of declared and the rejected payload's
@@ -2153,20 +2000,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const info = inspectContextOverflow(upstream.status, errText);
             if (info.isOverflow) {
                 armOverflowShrink(info);
-            } else if (info.imageCountCap !== undefined) {
-                // #4124: an image-count wall reached this path without the
-                // same-request rescue above (no refold hook / response not
-                // writable / no protocol) — still LEARN the cap per-origin so
-                // the next request on this route converges pre-send. Never arms
-                // the token-space shrink (a count is not tokens).
-                const imgOrigin = normalizeUpstreamOrigin(upstreamUrl);
-                if (imgOrigin !== undefined) {
-                    const caps = s.stats.imageCountCaps ?? {};
-                    caps[imgOrigin] = info.imageCountCap;
-                    s.stats.imageCountCaps = caps;
-                    markDirty(s);
-                }
-                log("warn", `[${s.id}] upstream image-count wall (cap ${info.imageCountCap}, request carried ${info.imageCountSeen ?? "?"}) — learned for pre-send convergence on this route; no token-space arm (#4124)`);
             } else if (isMarkerlessOverflowReject(upstream.status, errText)) {
                 // #4452: a 413 IS the payload-size verdict, yet this body carries no
                 // parseable marker, so bili's self-heal cannot engage from it — name that
