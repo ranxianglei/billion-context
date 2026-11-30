@@ -68,3 +68,35 @@ test("B4: a 7-table egress session appears in the web list (absent blocks table)
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
+
+test("#8061: legacy message readers return empty on a 7-table store (absent messages table)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "eg7-readers-"));
+    const store = openStore(dir);
+    try {
+        const st = store.egressOpLogStore()!;
+        const sid = "eg7-session-2";
+        const now = 1_000_000;
+        st.ensureEgressIdentity({
+            sessionId: sid, parentSessionId: null, protocol: "openai", label: "cli",
+            title: "eg7 readers", hostTitle: null, namespace: "proxy", origin: null,
+            createdAt: now, updatedAt: now, metaJson: "{}", metadataJson: "{}",
+        });
+        recordEgressTurn({
+            store: st, sessionId: sid, prev: undefined,
+            conversation: [core("u0", "user", "hello", 0), core("a0", "assistant", "hi", 1)],
+            systemText: "sys", nowMs: now,
+        });
+
+        // KDD #25: the fork/read path reaches these readers on a store whose
+        // legacy group (including `messages`) was never created. They must
+        // degrade to "no data" like their guarded siblings, not throw
+        // "no such table: messages" out of the fork endpoint.
+        assert.deepEqual(st.messagesForIds(sid, ["u0"], true), []);
+        assert.deepEqual(st.messageContentByRefNums(sid, [1]), []);
+        assert.deepEqual(st.messageContentByMsgIds(sid, ["u0"]), []);
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});

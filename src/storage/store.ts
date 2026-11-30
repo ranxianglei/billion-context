@@ -3322,6 +3322,7 @@ export class UnifiedStore {
      *  for turn-key derivation. Content bytes resolved via CAS; rows whose
      *  blob is gone are skipped. Read-only. */
     messagesForIds(sessionId: string, msgIds: readonly string[], includeNeighbors: boolean): { seq: number; msgId: string; content: string }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const CHUNK = 500;
         const rows = new Map<number, { seq: number; msgId: string; contentHash: string }>();
@@ -3372,6 +3373,7 @@ export class UnifiedStore {
      *  come back absent; retired rows (rewound/undo history) stay excluded,
      *  matching every other view-lane reader. */
     messageContentByRefNums(sessionId: string, refNums: readonly number[]): MessageRefContentRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (refNums.length === 0) return [];
         const nums = [...new Set(refNums)];
         const CHUNK = 500;
@@ -3397,6 +3399,7 @@ export class UnifiedStore {
      *  ids come back absent and retired rows stay excluded, exactly like the
      *  ref-number sibling. */
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
         const CHUNK = 500;
