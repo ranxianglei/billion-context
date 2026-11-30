@@ -24,7 +24,7 @@ import { wireProbe, runSteps } from "./dsh.mjs";
 export { wireProbe, runSteps };
 
 /** egress wire axis value → codex `wire_api` (the 2 codex doors). */
-export const WIRE_API = { IR: "responses", IC: "chat" };
+const WIRE_API = { IR: "responses", IC: "chat" };
 
 export function checkCodex() {
   return sh(env("GATE_CODEX_BIN", "codex"), ["--version"], { check: false }).status === 0;
