@@ -4,6 +4,7 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { retireBlocks } from "../src/block-ops.js";
+import { markBlockRestoredInline } from "../src/decompress.js";
 import type { Config, CompressionState, CoreMessage } from "../src/types.js";
 
 // #8014: after a block is retired (acp_retire / blockOps.enabled), the
@@ -195,4 +196,43 @@ test("#8014 control: the same stretch is still advertised when nothing is retire
 
   // And it applies cleanly (b2 is active, so consuming it is legal).
   assertAdvertisedApplyCleanly(scenario, "control");
+});
+
+// Corner (ported from the parallel #8014 PR's suite): a block that is BOTH
+// retired AND restoredInline. The unit spanning it also consumes the
+// restored-inline neighbour b1, so evaluateRefold classifies it "refold" —
+// the exact shape a refold carve-out in the screen would have kept
+// advertised. But apply's retired guard runs BEFORE its refold route
+// (applySingleRange), so such a unit is a guaranteed rejection and must not
+// be advertised.
+test("#8014 corner: a retired+restoredInline block is not advertised either (no refold exception)", () => {
+  const scenario = buildScenario(false);
+  const { state, messages, cfg, core } = scenario;
+  let s = markBlockRestoredInline(state, "b1").state;
+  s = markBlockRestoredInline(s, "b2").state;
+  const outcome = retireBlocks(s, ["b2"]);
+  assert.deepEqual(outcome.applied, ["b2"], "b2 retires");
+  const retired = s.blocks.find((b) => b.blockId === "b2")!;
+  assert.equal(retired.retired, true);
+  assert.equal(retired.restoredInline, true);
+  const ref = (id: string) => s.messageRefs.byRaw[id]!;
+  const b2Lo = ref("id7");
+  const b2Hi = ref("id11");
+
+  const processed = core.processTurn({
+    messages,
+    state: s,
+    config: cfg,
+    tokenCount: 9000,
+    renderTags: "none",
+  });
+  const ranges = processed.nudge?.compressibleRanges ?? [];
+  const spanning = ranges.filter((r) => coversStretch(r, b2Lo, b2Hi));
+  assert.equal(
+    spanning.length,
+    0,
+    `corner: no advertised unit may span the retired+restoredInline block b2 (${b2Lo}..${b2Hi}), got: ${spanning
+      .map((r) => `${r.startRef}..${r.endRef}`)
+      .join(", ")}`,
+  );
 });
