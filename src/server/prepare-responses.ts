@@ -629,10 +629,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             if (forgedSummaries.length > 0) log("debug", `[${sessionId}] [inject] ${forgedSummaries.length} captured summary block(s) re-injected into developer message`);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput, devContent, projection.headRole ?? "developer");
         }
-        // #4789: observe the FINAL outbound array on every round — in plugin lanes the
-        // proxy injects nothing (injectTools=false), so the host-declared surface must
-        // be read off toolsOut itself (parsed.tools when the proxy does not inject).
-        noteBiliToolSurface(session, outboundBiliSurface(toolsOut, retrieveToolName(session)), { sessionId, log });
+        // #4789: observe the FINAL outbound array on every non-compaction-trigger round —
+        // in plugin lanes the proxy injects nothing (injectTools=false), so the
+        // host-declared surface must be read off toolsOut itself (parsed.tools when the
+        // proxy does not inject). Compaction-trigger rounds skip the proxy injection by
+        // design, so their tools array reads as empty — skip them to avoid a phantom flip
+        // (same edge the openai/google lanes guard with !isTitleGen).
+        if (!isCompactionTrigger) noteBiliToolSurface(session, outboundBiliSurface(toolsOut, retrieveToolName(session)), { sessionId, log });
         if (sysNotes.length > 0) {
             const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                 ? [{ type: "message", role: "user", content: rebuiltInput }]
