@@ -66,35 +66,41 @@ function tablesOf(db: Db): string[] {
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
 const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
+// #7976: eg_debug is the unconditional wire-evidence table — created in BOTH
+// modes (idempotent, no legacy shapes), so it joins every table-count
+// assertion below (fresh eg db = 9, legacy/converged = 21).
+const EG_DEBUG_TABLE = "eg_debug";
+const FRESH_EG_TABLES = [EG_DEBUG_TABLE, ...EG_CORE_TABLES]; // sorted: "eg_debug" < "egress_*"
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 9 tables incl. shared eg_debug;
+// convergence back to 21)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 8 core+egress tables + shared eg_debug; a legacy open converges the 12 back in", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db, { legacyTables: false });
-        assert.deepEqual(tablesOf(db), EG_CORE_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
+        assert.deepEqual(tablesOf(db), FRESH_EG_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
         // Convergence: the same file reopened with the gate ON (egressPlane
         // flipped off) must get the 12 legacy tables back in one probe pass.
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length + 1, `exactly 21 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database carries the 12 legacy + 8 core + shared eg_debug (21 tables)", () => {
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 21, `legacy fresh db keeps all 21 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -380,7 +386,7 @@ test("A6 (dual gate): eg mode keeps prefix-affinity memory-only (no kv row, no f
 
 const SAVED_PLANE = process.env.BILI_ROLLOUT_EGRESS_PLANE;
 
-async function harness(plane: string): Promise<{ dir: string; store: SessionStore; base: string; origin: string; close: () => Promise<void> }> {
+async function harness(plane: string, { debug = false, log = false, status = 200 } = {}): Promise<{ dir: string; store: SessionStore; base: string; origin: string; close: () => Promise<void> }> {
     const dir = mkdtempSync(join(testRoot, "b-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = plane;
@@ -394,7 +400,11 @@ async function harness(plane: string): Promise<{ dir: string; store: SessionStor
     const upstream = http.createServer((req, res) => {
         req.on("data", () => {});
         req.on("end", () => {
-            res.writeHead(200, { "content-type": "application/json" });
+            res.writeHead(status, { "content-type": "application/json", "set-cookie": "fixture=1" });
+            if (status >= 400) {
+                res.end(JSON.stringify({ error: { message: "fixture rejected request" } }));
+                return;
+            }
             res.end(JSON.stringify({ id: "chat_test", object: "chat.completion", model: MODEL, choices: [{ index: 0, message: { role: "assistant", content: "answer" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
         });
     });
@@ -403,7 +413,7 @@ async function harness(plane: string): Promise<{ dir: string; store: SessionStor
     const addr = upstream.address();
     assert(addr && typeof addr === "object");
     const upstreamUrl = `http://127.0.0.1:${addr.port}`;
-    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { [MODEL]: { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: false, injectNudge: false, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100 }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
+    const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { [MODEL]: { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: false, injectNudge: false, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100 }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log, debug, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
     const paddr = proxy.address();
     assert(paddr && typeof paddr === "object");
@@ -426,13 +436,13 @@ async function harness(plane: string): Promise<{ dir: string; store: SessionStor
 const m = (role: "user" | "assistant", i: number) => ({ role, content: `message-${i} ${"x".repeat(32)}-${i}` });
 const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), m("assistant", 4), m("user", 5)];
 
-async function turn(base: string, convId: string, messages: unknown[]): Promise<void> {
+async function turn(base: string, convId: string, messages: unknown[], expectedStatus = 200): Promise<void> {
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
         body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages, biliMsgIds: messages.map((_, i) => `${convId}-id-${i}`) }),
     });
-    assert.equal(res.status, 200, `turn ${convId}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+    assert.equal(res.status, expectedStatus, `turn ${convId}: ${res.status} ${(await res.text()).slice(0, 300)}`);
 }
 
 /** The egress record lands at the debounced SAVE — wait for two quiet flushes
@@ -447,7 +457,35 @@ function readOnlyDb(p: string): InstanceType<typeof DatabaseSync> {
     return new DatabaseSync(p, { readOnly: true });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, identity row first request, no big kv blobs", async () => {
+for (const options of [{ debug: false, status: 200 }, { debug: false, status: 422 }, { debug: true, status: 200 }]) {
+    test(`eg_debug records HTTP ${options.status} and filtered response headers with debug=${options.debug}`, async () => {
+        const h = await harness("1", { ...options, log: true });
+        let headerLogCount = 0;
+        setLogCapture((_level, message) => {
+            if (message.includes("← upstream response headers:")) headerLogCount++;
+        });
+        try {
+            await turn(h.base, "evidence", HISTORY.slice(0, 3), options.status);
+            assert.equal(headerLogCount, options.debug ? 1 : 0, "only verbose mode emits the response header log");
+            const db = readOnlyDb(join(h.dir, "sessions", "index.db"));
+            try {
+                const rows = db.prepare("SELECT status, resp_headers FROM eg_debug WHERE session_id = ?").all("evidence");
+                assert.equal(rows.length, 1, "the response completes the original request row");
+                assert.equal(rows[0].status, options.status, JSON.stringify(rows[0]));
+                assert.ok(typeof rows[0].resp_headers === "string");
+                const headers = JSON.parse(rows[0].resp_headers);
+                assert.equal(headers["content-type"], "application/json");
+                assert.equal(headers["set-cookie"], "<masked 9 chars>");
+                assert.equal(headers.connection, undefined);
+            } finally { db.close(); }
+        } finally {
+            setLogCapture(null);
+            await h.close();
+        }
+    });
+}
+
+test("B1: fresh eg-mode database after a real pinned lane — exactly the 8 core+egress + shared eg_debug tables, identity row first request, no big kv blobs", async () => {
     const h = await harness("1");
     try {
         // --- the identity row lands with the FIRST request (before any flush)
@@ -471,7 +509,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly 8 tables, 
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, EG_CORE_TABLES, `fresh eg db after real traffic has exactly the 8 core+egress tables (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, FRESH_EG_TABLES, `fresh eg db after real traffic has exactly the 8 core+egress + shared eg_debug tables (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)
