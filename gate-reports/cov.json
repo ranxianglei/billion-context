@@ -22,7 +22,7 @@
         "A8": "skip"
       },
       "B": {
-        "B8": "fail",
+        "B8": "collect",
         "B1": "pass",
         "B2": "pass",
         "B3": "pass",
@@ -43,8 +43,8 @@
         "H5": "skip"
       }
     },
-    "lastRun": "2026-11-30T19:05:34.755Z",
-    "lastOverall": "fail"
+    "lastRun": "2026-11-30T20:17:35.606Z",
+    "lastOverall": "pass"
   },
   "dsh-IR-IR-S0-CA": {
     "layers": {
@@ -174,7 +174,7 @@
         "H2": "blocked"
       }
     },
-    "lastRun": "2026-11-30T18:16:12.320Z",
+    "lastRun": "2026-11-30T20:14:29.015Z",
     "lastOverall": "blocked"
   },
   "dsh-IC-IC-S0-CB": {
@@ -411,5 +411,2968 @@
     },
     "lastRun": "2026-11-30T19:57:34.924Z",
     "lastOverall": "fail"
+  },
+  "dsh-IC-GA-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.234Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.272Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.314Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.355Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.391Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.430Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.469Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.507Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.544Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.583Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.620Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IC-GA-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.660Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.697Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.738Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.775Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.811Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.849Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.890Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.930Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:26.966Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.006Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.045Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.083Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-IR-GA-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.123Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.160Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.196Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.233Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.273Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.314Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.353Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.389Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.427Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.469Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.508Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.543Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-AM-GA-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.583Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.618Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.658Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.695Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.736Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.775Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.811Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.852Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.889Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.930Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:27.971Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.007Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IC-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.047Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.085Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.125Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.167Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.208Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.247Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.288Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.329Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.367Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.403Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.438Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.479Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-IR-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.520Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.558Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.596Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.635Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.673Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.715Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.755Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.792Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.826Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.864Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.900Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.938Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-AM-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:28.978Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.055Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.093Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.130Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.167Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.202Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.241Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.280Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.317Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.353Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.391Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-GA-GA-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.427Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S0-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.467Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S0-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A1": "blocked",
+        "A2": "blocked",
+        "A3": "blocked",
+        "A7": "blocked",
+        "A9": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H1": "blocked",
+        "H2": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.503Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S1-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.536Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S2-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.576Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S2-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B5": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.615Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S3-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.655Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S3-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B7": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.692Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S4-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.727Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S4-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B4": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked",
+        "H5": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.766Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S5-CA": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.807Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S5-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "A": {
+        "A4": "blocked",
+        "A5": "blocked",
+        "A6": "blocked",
+        "A8": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.843Z",
+    "lastOverall": "blocked"
+  },
+  "dsh-PRX-GA-S6-CB": {
+    "layers": {
+      "D": {
+        "D2": "blocked",
+        "D3": "blocked",
+        "D4": "blocked",
+        "D5": "blocked",
+        "D6": "blocked",
+        "D7": "blocked"
+      },
+      "B": {
+        "B1": "blocked",
+        "B2": "blocked",
+        "B3": "blocked",
+        "B8": "blocked",
+        "B6": "blocked"
+      },
+      "G": {
+        "G1": "blocked",
+        "G2": "blocked"
+      },
+      "H": {
+        "H3": "blocked",
+        "H4": "blocked"
+      }
+    },
+    "lastRun": "2026-11-30T20:14:29.878Z",
+    "lastOverall": "blocked"
   }
 }

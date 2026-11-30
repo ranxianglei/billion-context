@@ -265,8 +265,18 @@ function lastTurnStartBefore(t, ledger) {
 
 function evalG(ledger, b, cell) {
   const out = {};
+  const base = b.perf?.[cell.id];
   const ms = calls(ledger).map((c) => c.ms).filter((x) => x != null);
-  out.G1 = { status: "collect", value: ms.length ? { p50: p50(ms), p95: [...ms].sort((a, x) => a - x)[Math.floor(ms.length * 0.95)], max: Math.max(...ms), n: ms.length } : null };
+  const meas = ms.length ? { p50: p50(ms), p95: [...ms].sort((a, x) => a - x)[Math.floor(ms.length * 0.95)], max: Math.max(...ms), n: ms.length } : null;
+  // G1: overall latency vs the per-cell baseline (perf section of
+  // baseline.json, built by perf-baseline.mjs). No baseline yet -> collect
+  // (regression-first: measure before gating).
+  const m1 = b.thresholds.G1.margin ?? 1.2;
+  if (base && meas) {
+    const over = [["p50", base.p50_ms], ["p95", base.p95_ms], ["max", base.max_ms]].filter(([, lim]) => lim != null);
+    const bad = over.filter(([k, lim]) => meas[k] > lim * m1);
+    out.G1 = { status: bad.length ? "fail" : "pass", value: { ...meas, margin: m1, baseline: { p50_ms: base.p50_ms, p95_ms: base.p95_ms, max_ms: base.max_ms, measured_at: base.measured_at }, exceeded: bad.map(([k, lim]) => `${k}=${meas[k]} > ${Math.round(lim * m1)}`) }, detail: bad.length ? "performance regression vs baseline" : "within baseline*margin" };
+  } else out.G1 = { status: "collect", value: meas };
   const buckets = b.thresholds.G2.buckets;
   const per = Object.fromEntries(buckets.map((bk) => [bk, []]));
   for (const c of calls(ledger)) {
@@ -275,7 +285,14 @@ function evalG(ledger, b, cell) {
     const bk = pt <= 8192 ? "<=8k" : pt <= 16384 ? "8-16k" : pt <= 32768 ? "16-32k" : pt <= 65536 ? "32-64k" : ">64k";
     per[bk].push(c.ms);
   }
-  out.G2 = { status: "collect", value: Object.fromEntries(Object.entries(per).filter(([, v]) => v.length).map(([k, v]) => [k, { p50: p50(v), n: v.length }])) };
+  const g2meas = Object.fromEntries(Object.entries(per).filter(([, v]) => v.length).map(([k, v]) => [k, { p50: p50(v), n: v.length }]));
+  // G2: latency shape as the session grows (per prompt-size bucket) vs
+  // baseline. Buckets present in neither run are ignored.
+  const m2 = b.thresholds.G2.margin ?? 1.2;
+  if (base?.buckets) {
+    const bad = Object.entries(g2meas).filter(([k, v]) => base.buckets[k] != null && v.p50 > base.buckets[k] * m2);
+    out.G2 = { status: bad.length ? "fail" : "pass", value: { ...g2meas, margin: m2, baselineBuckets: base.buckets, measuredAt: base.measured_at, exceeded: bad.map(([k, v]) => `${k} p50=${v.p50} > ${Math.round(base.buckets[k] * m2)}`) }, detail: bad.length ? "bucket latency regression vs baseline" : "within baseline*margin" };
+  } else out.G2 = { status: "collect", value: g2meas };
   return out;
 }
 

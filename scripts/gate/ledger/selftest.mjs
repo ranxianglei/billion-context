@@ -178,6 +178,22 @@ ok(fl.layers.B.B8.status === "collect", "B8 = collect (cold-start precondition n
 ok(fl.layers.B.B8.value?.hitPct === 30, "B8 records the measured warm value", JSON.stringify(fl.layers.B.B8.value ?? {}));
 ok(fl.overall === "pass", "overall = pass (no faked red)", fl.overall);
 
+// ---- case 6: performance baseline — G1/G2 enforce once a perf entry exists --
+// baseline.json's `perf` section is built by perf-baseline.mjs (median across
+// runs). With an entry, G1/G2 switch collect → enforce (margin per
+// thresholds.G*.margin). Synthetic ledger timings are small, so a huge
+// baseline must pass and a tiny one must fail with an `exceeded` list.
+console.log("case 6: perf baseline present → G1/G2 enforce (pass + fail paths):");
+const perfCell = "dsh-IC-IC-S0-CA";
+const perfBase = (lo) => ({ ...baseline, perf: { [perfCell]: { p50_ms: lo ? 1 : 1e9, p95_ms: lo ? 1 : 1e9, max_ms: lo ? 1 : 1e9, buckets: { "<=8k": lo ? 1 : 1e9 }, measured_at: "2026-12-01" } } });
+const ledgerP = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: perfCell });
+const cellP = { id: perfCell, s: "S0", c: "CA" };
+const vBig = evaluate({ ledger: ledgerP, cell: cellP, baseline: perfBase(false), storageDir: path.join(tmp, "storage"), scenario: scenBase });
+ok(vBig.layers.G.G1.status === "pass" && vBig.layers.G.G2.status === "pass", "huge baseline → G1+G2 pass", `${vBig.layers.G.G1.status}/${vBig.layers.G.G2.status}`);
+const vTiny = evaluate({ ledger: ledgerP, cell: cellP, baseline: perfBase(true), storageDir: path.join(tmp, "storage"), scenario: scenBase });
+ok(vTiny.layers.G.G1.status === "fail" && (vTiny.layers.G.G1.value?.exceeded ?? []).length > 0, "tiny baseline → G1 fail with exceeded list", `${vTiny.layers.G.G1.status} ${JSON.stringify(vTiny.layers.G.G1.value?.exceeded ?? [])}`);
+ok(vTiny.layers.G.G2.status === "fail", "tiny baseline → G2 fail", vTiny.layers.G.G2.status);
+
 // ---- report rendering smoke --------------------------------------------------
 console.log("report rendering:");
 const sum = renderSummary(g);

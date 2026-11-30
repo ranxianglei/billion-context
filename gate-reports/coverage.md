@@ -23,7 +23,7 @@
 | dsh-IC-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
 | dsh-IC-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
 | dsh-IC-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
-| dsh-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ❌ |
+| dsh-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
 | dsh-IC-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
 | dsh-IC-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
 | dsh-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
@@ -606,205 +606,205 @@
 | dsh-IC-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-IC-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IC-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-IC-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-IC-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-IC-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-IC-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-IC-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-IC-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-IC-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-IC-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-IC-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-IC-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-IC-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-IC-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-IC-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-IC-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-IC-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-IC-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IC-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IC-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-IC-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-IC-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-IC-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-IC-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-IC-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-IC-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-IC-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-IC-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-IC-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-IC-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-IC-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-IC-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IC-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IC-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IC-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IC-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-IC-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IC-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-IC-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-IC-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-IC-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-IC-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-IC-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-IC-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-IC-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-IC-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-IC-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-IC-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-IC-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-IC-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-IC-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-IC-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-IC-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-IC-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-IC-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-IC-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-IC-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-IC-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-IC-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-IC-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-IC-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-IC-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-IC-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-IC-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-IC-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-IC-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-IC-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-IC-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-IC-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IC-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IC-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IC-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IC-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-IC-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IC-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-IR-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IR-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IR-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1402,205 +1402,205 @@
 | dsh-IR-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-IR-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IR-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-IR-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-IR-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-IR-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-IR-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-IR-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-IR-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-IR-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-IR-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-IR-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-IR-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-IR-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-IR-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-IR-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-IR-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-IR-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-IR-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IR-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-IR-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-IR-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-IR-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-IR-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-IR-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-IR-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-IR-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-IR-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-IR-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-IR-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-IR-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-IR-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-IR-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-IR-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-IR-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-IR-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-IR-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-IR-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-IR-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-IR-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-IR-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-IR-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-IR-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-IR-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-IR-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-IR-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-IR-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-IR-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-IR-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-IR-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-IR-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-IR-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-IR-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-IR-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-IR-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-IR-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-IR-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-IR-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-IR-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-IR-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-IR-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-IR-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-IR-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-IR-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-IR-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-IR-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-IR-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-IR-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-IR-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-IR-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-IR-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-IR-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-IR-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-IR-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-IR-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-IR-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-AM-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-AM-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-AM-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2198,802 +2198,802 @@
 | dsh-AM-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-AM-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-AM-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-AM-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-AM-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-AM-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-AM-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-AM-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-AM-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-AM-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-AM-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-AM-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-AM-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-AM-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-AM-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-AM-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-AM-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-AM-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-AM-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-AM-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-AM-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-AM-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-AM-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-AM-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-AM-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-AM-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-AM-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-AM-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-AM-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-AM-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-AM-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-AM-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-AM-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-AM-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-IC-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-IC-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-IC-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-IC-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-IC-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-IC-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-IC-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-IC-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-IC-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-IC-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-IC-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-IC-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-IC-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-IC-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-IC-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-IC-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-IC-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-IC-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IC-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IC-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IC-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IC-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-GA-IC-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IC-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-IR-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-IR-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-IR-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-IR-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-IR-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-IR-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-IR-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-IR-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-IR-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-IR-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-IR-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-IR-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-IR-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-IR-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-IR-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-IR-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-IR-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-IR-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-IR-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-IR-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-IR-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-IR-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-IR-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-IR-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-IR-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-IR-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-IR-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-IR-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-GA-IR-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-IR-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-AM-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-AM-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-AM-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-AM-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-AM-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-AM-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-AM-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-AM-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-AM-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-AM-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-AM-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-AM-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-AM-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-AM-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-AM-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-AM-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-AM-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-AM-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-AM-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-AM-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-AM-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-AM-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-AM-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-AM-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-AM-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-AM-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-AM-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-AM-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-GA-AM-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-AM-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-AM-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-AM-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-AM-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-AM-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-AM-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-AM-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-AM-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-AM-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-AM-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-AM-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-AM-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-AM-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-AM-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-AM-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-AM-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-AM-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-AM-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-AM-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-AM-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-AM-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-AM-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-AM-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-AM-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-AM-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-AM-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-AM-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-AM-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-AM-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-AM-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-AM-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-AM-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-AM-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-AM-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-AM-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-AM-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-AM-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-AM-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-AM-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-AM-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-AM-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-AM-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-IC-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-IC-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-IC-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-IC-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-IC-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-IC-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-IC-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-IC-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-IC-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-IC-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-IC-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-IC-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-IC-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-IC-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-IC-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-IC-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-IC-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-IC-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IC-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IC-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IC-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IC-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-GA-IC-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IC-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-IR-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-IR-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-IR-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-IR-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-IR-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-IR-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-IR-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-IR-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-IR-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-IR-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-IR-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-IR-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-IR-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-IR-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-IR-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-IR-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-IR-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-IR-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-IR-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-IR-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-IR-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-IR-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-IR-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-IR-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-IR-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-IR-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-IR-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-IR-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-GA-IR-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-IR-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-AM-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-AM-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-AM-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-AM-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-AM-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-AM-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-AM-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-AM-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-AM-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-AM-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-AM-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-AM-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-AM-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-AM-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-AM-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-AM-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-AM-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-AM-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-AM-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-AM-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-AM-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-AM-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-AM-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-AM-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-AM-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-AM-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-AM-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-AM-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-GA-AM-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -3015,184 +3015,184 @@
 | dsh-GA-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | dsh-GA-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
-| dsh-GA-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-GA-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-GA-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-GA-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-GA-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-GA-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-GA-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-GA-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-GA-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-GA-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-GA-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-GA-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-GA-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-GA-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-GA-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-GA-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-GA-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-GA-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-GA-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-GA-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-GA-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-GA-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-GA-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-GA-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-GA-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-GA-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-GA-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-GA-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-GA-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-GA-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-GA-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-GA-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-GA-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-GA-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-GA-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-GA-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-GA-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-GA-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-GA-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-GA-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-GA-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-GA-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-GA-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-GA-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-GA-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-GA-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-GA-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-GA-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-GA-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-GA-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-GA-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-GA-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-GA-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-GA-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-GA-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-GA-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-GA-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-GA-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-GA-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-PRX-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3790,205 +3790,205 @@
 | dsh-PRX-AM-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
 | dsh-PRX-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-PRX-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-PRX-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-PRX-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-PRX-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-PRX-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-PRX-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-PRX-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| dsh-PRX-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| dsh-PRX-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| dsh-PRX-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| dsh-PRX-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| dsh-PRX-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| dsh-PRX-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| dsh-PRX-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-PRX-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⬜ |
-| dsh-PRX-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-PRX-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⬜ |
-| dsh-PRX-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-PRX-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-PRX-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| dsh-PRX-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| dsh-PRX-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-PRX-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-PRX-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-PRX-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-PRX-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
-| dsh-PRX-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⬜ |
-| dsh-PRX-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⬜ |
-| dsh-PRX-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⬜ |
-| dsh-PRX-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-PRX-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-PRX-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-PRX-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-PRX-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-PRX-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-PRX-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-PRX-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-PRX-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-PRX-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-PRX-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-PRX-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-PRX-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-PRX-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-PRX-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-PRX-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
+| dsh-PRX-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-PRX-GA-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-PRX-GA-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-PRX-GA-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-PRX-GA-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-PRX-GA-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-PRX-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-PRX-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| dsh-PRX-GA-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| dsh-PRX-GA-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| dsh-PRX-GA-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| dsh-PRX-GA-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| dsh-PRX-GA-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| dsh-PRX-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-PRX-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S1-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S1-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S1-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S1-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S1-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S2-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S2-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S2-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S2-CA | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-PRX-GA-S2-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S2-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S2-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S2-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S2-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S2-CB | B5 (切模型后新上游缓存预热（新上游稳态 hit% ≥) | ⛔ |
+| dsh-PRX-GA-S2-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S2-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S3-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S3-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S3-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S3-CA | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-PRX-GA-S3-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S3-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S3-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S3-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S3-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S3-CB | B7 (回退后缓存不永久塌方（回退后 N 轮内 hit%) | ⛔ |
+| dsh-PRX-GA-S3-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S3-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-PRX-GA-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-PRX-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⛔ |
+| dsh-PRX-GA-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-PRX-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-PRX-GA-S5-CA | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-PRX-GA-S5-CA | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-PRX-GA-S5-CA | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-PRX-GA-S5-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S5-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S5-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S5-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S5-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S5-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
+| dsh-PRX-GA-S5-CB | A5 (不出现该压不压（超阈值后 N 轮内必 fold）) | ⛔ |
+| dsh-PRX-GA-S5-CB | A6 (压缩报错可恢复（注入失败路径后后续轮次正常，不崩) | ⛔ |
+| dsh-PRX-GA-S5-CB | A8 (不自作主张压缩（低上下文、无 nudge/pre) | ⛔ |
+| dsh-PRX-GA-S5-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S5-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S5-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S5-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S5-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S5-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| dsh-PRX-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| dsh-PRX-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| dsh-PRX-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| dsh-PRX-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| dsh-PRX-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| dsh-PRX-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| dsh-PRX-GA-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| dsh-PRX-GA-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| dsh-PRX-GA-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| dsh-PRX-GA-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⛔ |
+| dsh-PRX-GA-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| dsh-PRX-GA-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| dsh-PRX-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| dsh-PRX-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 
 ### pi（3 门 × 4 出站 × 7 场景 × 2 配置，有效 144 格）
 
@@ -10409,4 +10409,4 @@
 | amp (ext3) | 8 | 0 |
 | kiro (ext3) | 8 | 0 |
 
-**格级点亮: 70/165 已跑断言位**（全矩阵有效格 824：主流 624 + 扩展 200）。
+**格级点亮: 70/1736 已跑断言位**（全矩阵有效格 824：主流 624 + 扩展 200）。

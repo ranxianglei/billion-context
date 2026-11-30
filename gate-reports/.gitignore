@@ -10,3 +10,6 @@ runs/*/npm-cache/
 runs/*/xdg/data/pnpm/
 runs/*/xdg/cache/
 runs/*/xdg/state/pnpm/
+# nightly gate: 小 TSV 报告留档, 大日志不入库
+nightly/*.log
+nightly/cron.log
