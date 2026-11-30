@@ -17,6 +17,12 @@
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
+// The CI storage baseline (tests/preload-storage-baseline.mjs) pins
+// BILI_STORAGE_UNIFIED=legacy; this suite needs the unified store OPEN in full
+// mode for the egress op-log store, so pin it explicitly (relying on the
+// production "full" default passes locally but breaks on the CI baseline —
+// the #4011 lesson).
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 // Deliberately NO BILI_TEST_FORCE_FULL_DDL — the production 7-table shape.
 import { test } from "node:test";
