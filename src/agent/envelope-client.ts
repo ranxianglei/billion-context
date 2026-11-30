@@ -3,13 +3,19 @@
 // module so the state machine is unit-testable (the pi extension itself is
 // only reachable through a live pi process).
 //
-// The client sends its canonical branch (core entries + stable source ids)
-// in the body under `x_bili_env`; the server aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<branch count>").
+// The client ships its wire elements (one entry per non-system wire
+// element; ids proven by the lane walker in pi.ts) in the body under
+// `x_bili_env`; the server re-canonicalizes, aligns against the egress
+// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<element count>").
 //
-// Pure collection: the branch entries ARE the ids — no proof walker, no
-// all-or-nothing. A missing/unstable id simply keeps the session on the
-// legacy path (the envelope is a transport, never the only identity).
+// Recovery: after any failed turn the previous ack is FORGOTTEN (next turn
+// re-sends `create`, which converges the ledger). ONE escape from that
+// loop: a 400 + `x-bili-env-fault: envelope_malformed` means the PAYLOAD
+// ITSELF is unacceptable (client/server version skew, an uncarriable
+// shape) — re-creating would 400 forever (the 2026-11-30 field livelock),
+// so the session is permanently disabled for the envelope and falls to the
+// legacy full-resend. `envelope_reanchor` stays recoverable (ledger drift,
+// a fresh create re-anchors).
 
 export interface EnvEntry {
     id: string;
@@ -37,6 +43,10 @@ export class EnvelopeClientState {
     /** sid -> id of the LAST entry of the envelope just attached — promoted
      *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
     private lastSent = new Map<string, string>();
+    /** sids the server rejected as `envelope_malformed` — permanently on
+     *  the legacy path for this process (a re-create would 400 forever).
+     *  Capped like the other maps. */
+    private disabled = new Set<string>();
 
     constructor(private ackCap = 4096) {}
 
@@ -59,6 +69,7 @@ export class EnvelopeClientState {
      * acked id vanished from the branch). */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
+        if (this.disabled.has(sid)) return undefined; // malformed 400 — legacy full-resend, permanently
         const ack = this.acks.get(sid);
         const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
         if (ack !== undefined && at > 0 && at < entries.length - 1) {
@@ -78,11 +89,25 @@ export class EnvelopeClientState {
      *  FORGET the previous ack (the next turn re-sends `create`, which
      *  converges the ledger). Forgetting matters: a stale anchor kept after
      *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. */
+     *  loop forever — create is the ONLY recovery path. EXCEPT a
+     *  400 + x-bili-env-fault: envelope_malformed, where even re-creating
+     *  loops (the payload itself is unacceptable — version skew,
+     *  uncarriable shape): the sid is disabled, the session stays on the
+     *  legacy path. */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
         const lastId = this.lastSent.get(sid);
         if (!this.sent.delete(sid) || lastId === undefined) return;
-        if (status !== 200) { this.acks.delete(sid); return; } // 400 envelope_reanchor / any failure → create mode
+        if (status !== 200) {
+            if (status === 400 && headers?.["x-bili-env-fault"] === "envelope_malformed") {
+                this.disabled.add(sid);
+                if (this.disabled.size > this.ackCap) {
+                    const oldest = this.disabled.keys().next().value;
+                    if (oldest !== undefined) this.disabled.delete(oldest);
+                }
+            }
+            this.acks.delete(sid); // 400 envelope_reanchor / any failure → create mode
+            return;
+        }
         const ack = headers?.["x-bili-ack"];
         if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
         const seq = Number(ack.split(",")[0]);

@@ -56,6 +56,7 @@ import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { envelopeLaneGuard } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -87,6 +88,9 @@ export async function prepareAnthropic(
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingMsgSeqs = (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
+    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
+    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the

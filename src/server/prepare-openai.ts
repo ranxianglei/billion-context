@@ -8,7 +8,7 @@ import type { ProxyOptions } from "../config.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
@@ -309,43 +309,58 @@ export async function prepareOpenai(
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
-        // Plugin envelope (discussions/7978) — MINIMAL BODY (owner ruling
-        // 2026-11-30): an envelope session's body carries ONLY x_bili_env +
-        // model + generation scalars (+ x_bili_system) — NO vendor
-        // `messages`. The conversation arrives inside the envelope, so the
-        // envelope is parsed FIRST and the conversation spliced into
-        // `parsed` before openaiToCore: create = the entries themselves;
-        // append = the ledger's OWN rows up to and including the anchor
-        // (byte-exact — the client never re-ships old content) + the new
+        // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
+        // ruling 2026-11-30): an envelope session's body carries ONLY
+        // x_bili_env + model + generation scalars (+ x_bili_system) — NO
+        // vendor `messages`. Entries are OpenAI WIRE messages (the exact
+        // elements the client would have shipped in `messages`, each with
+        // its client-stable element id — tool_calls / parts / reasoning
+        // all ride; the kernel splits an element into core rows and the
+        // stage-0 pin derives the sibling #pN ids). The conversation is
+        // spliced at the WIRE level and then flows through the normal
+        // openaiToCore below: create = the entries themselves; append =
+        // the ledger's OWN rows up to and including the anchor (rebuilt
+        // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelope(envRaw, sessionId) : undefined; // P1: malformed -> 400
         if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        // Set when the minimal-body splice runs (element counts for the
+        // pin block below; a full-body append keeps the legacy loose check).
+        let envSpliced: { prefixEls: number } | undefined;
         if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
-            const st = getStore()?.egressOpLogStore();
-            let cores: BiliMessage[];
+            // The system block is host runtime state the ledger never
+            // stores (egress-serve.ts:40) — the minimal body rides it in
+            // x_bili_system, not in entries (entries are conversation rows).
+            const sysRaw = (parsed as Record<string, unknown>)["x_bili_system"];
+            const sysWire: unknown[] = typeof sysRaw === "string" && sysRaw.length > 0 ? [{ role: "system", content: sysRaw }] : [];
+            delete (parsed as Record<string, unknown>)["x_bili_system"];
+            let wire: unknown[];
             if (env.cmd === "create") {
-                cores = env.cores as unknown as BiliMessage[];
+                wire = [...sysWire, ...env.entries.map((e) => e.msg)];
             } else {
+                const st = getStore()?.egressOpLogStore();
                 const view = st?.egressStateView(sessionId);
-                const anchorIdx = view === undefined ? -1 : view.findIndex((r) => r.msgid === env.anchorId);
-                if (view === undefined || anchorIdx < 0) {
+                // The anchor ELEMENT's rows are CONSECUTIVE and share the
+                // element msgid (Path A part-rows) — the prefix must span
+                // ALL of them: last occurrence, not first.
+                let anchorLast = -1;
+                if (view !== undefined) {
+                    for (let i = 0; i < view.length; i++) if (view[i]!.msgid === env.anchorId) anchorLast = i;
+                }
+                if (view === undefined || anchorLast < 0) {
                     throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
                 }
-                const prefix = rebuildCoreFromLog(view.slice(0, anchorIdx + 1));
+                const prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
                 if (prefix === null) {
                     throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
                 }
-                cores = [...prefix, ...(env.cores as unknown as BiliMessage[])];
+                const prefixWire = hardenOpenaiAssistantContent(coreToOpenai(prefix));
+                const pg = wirePinGroups(prefix);
+                envSpliced = { prefixEls: pg !== null ? pg.size : prefix.length };
+                wire = [...sysWire, ...prefixWire, ...env.entries.map((e) => e.msg)];
             }
-            const wire = hardenOpenaiAssistantContent(coreToOpenai(cores));
-            // The system block is host runtime state the ledger never stores
-            // (egress-serve.ts:40) — the minimal body rides it in
-            // x_bili_system, not in entries (entries are conversation rows).
-            const sysRaw = (parsed as Record<string, unknown>)["x_bili_system"];
-            if (typeof sysRaw === "string" && sysRaw.length > 0) wire.unshift({ role: "system", content: sysRaw });
             (parsed as Record<string, unknown>).messages = wire;
-            delete (parsed as Record<string, unknown>)["x_bili_system"];
-            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${wire.length} wire message(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${wire.length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
         // Kernel 0.0.37 hoists the contiguous leading system/developer prefix
         // OUT of the fold space: system content is host runtime state and
@@ -353,17 +368,18 @@ export async function prepareOpenai(
         // otherwise the proxy would forward payloads without any system.
         const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed);
         let msgs = converted.msgs;
-        // Plugin envelope (discussions/7978): the single id protocol.
-        //   create — entries = the FULL branch: the envelope's core entries
-        //     REPLACE the wire messages for the kernel and the ledger (the
-        //     authoritative copy — it carries the source ids), and the ids
-        //     become the positional pin list for every row.
-        //   append — anchorId (id of the last-acked entry — an id, NOT a
-        //     re-sent row: the server owns that row in its ledger, owner
-        //     ruling 2026-11-30) + entries = ONLY the new tail: the wire
-        //     `messages` stay the conversation (the client always sends
-        //     the full context in the body) and the ids ride stage 0's
-        //     anchored algebra as a tail-ids declaration — the older rows
+        // Plugin envelope (discussions/7978, v5): the single id protocol.
+        //   create — entries = the FULL branch at ELEMENT granularity: the
+        //     ids align against the wire-element groups of the converted
+        //     view — stage 0 dual-modes them (per-core when 1:1, wire form
+        //     via applyWireMsgIdPin when an element split into N core rows;
+        //     the sibling #pN ids are derived, same scheme as the legacy
+        //     pinned lanes). The msgs stay the kernel-canonicalized cores —
+        //     the client's bytes are never stored.
+        //   append — anchorId (id of the last-acked element — an id, NOT a
+        //     re-sent row: the server owns those rows in its ledger) +
+        //     entries = ONLY the new tail: the ids ride stage 0's
+        //     tail-ids declaration as [anchor, ...tail] — the older rows
         //     keep their ledger ids, the new tail takes the envelope ids
         //     (one-round convergence). Anchor missing from the live
         //     ledger → 400 envelope_reanchor → the client re-creates.
@@ -372,23 +388,34 @@ export async function prepareOpenai(
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
+            const g = wirePinGroups(msgs);
+            const elCount = g !== null ? g.size : msgs.length;
             if (env.cmd === "create") {
-                if (env.ids.length !== msgs.length) {
-                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${msgs.length} wire message(s)`);
+                if (env.ids.length !== elCount) {
+                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${elCount} wire element(s) — an entry produced no cores`);
                 }
-                msgs = env.cores as unknown as typeof msgs;
                 incomingMsgIds = env.ids;
-                log("info", `[${sessionId}] envelope: create entries=${env.ids.length} — ids pinned positionally`);
+                log("info", `[${sessionId}] envelope: create entries=${env.ids.length} element(s) — ids pinned positionally`);
             } else {
-                if (env.ids.length > msgs.length) {
-                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${msgs.length} wire message(s)`);
+                if (envSpliced !== undefined) {
+                    // Minimal body: the spliced view is ledger-prefix +
+                    // tail, so the entry count must EXACTLY cover the tail
+                    // (a dropped entry would mis-pin the tail ids).
+                    const tailEls = elCount - envSpliced.prefixEls;
+                    if (env.ids.length !== tailEls) {
+                        throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — an entry produced no cores`);
+                    }
+                } else if (env.ids.length > elCount) {
+                    // Full-body append (compat client): the tail-ids
+                    // declaration aligns by id, so the count is a ceiling.
+                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
                 }
                 // The tail-ids declaration is [anchor, ...new tail]: the 2×2
                 // algebra pins the anchor id at its ledger position (the
                 // prefix proof — the anchor's BYTES are not re-sent, only
                 // its id) and the new tail takes the envelope ids.
                 incomingTailIds = [env.anchorId!, ...env.ids];
-                log("info", `[${sessionId}] envelope: append anchor=${env.anchorId} tail=${env.ids.length} — ids anchored at the tail`);
+                log("info", `[${sessionId}] envelope: append anchor=${env.anchorId} tail=${env.ids.length} element(s) — ids anchored at the tail`);
             }
         }
         // #5874 2×2: stamp the M2 seqs carrier onto the converted array

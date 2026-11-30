@@ -796,39 +796,103 @@ async function main() {
       // so the model-name route miss cannot leak to api.anthropic.com.
       const apiUrl = `http://127.0.0.1:${port}/bili/${G.sglangUrl}/v1/chat/completions`;
 
-      // Scripted envelope client — mirrors EnvelopeClientState (pi.ts):
+      // Per-request DB verification (owner 2026-11-30, requirement ⑤):
+      // alignment is checked after EVERY request, not just at the end —
+      //   - egress_state element ids == the client's branch ids, exact and
+      //     ordered, one-not-more one-not-less (pre-fold); post-fold the only
+      //     allowed deviation is retired rows + the fold-summary carrier
+      //     (state must be the branch's surviving tail);
+      //   - zero U ops (convergence is via reanchor/create — never in-place
+      //     byte drift);
+      //   - egress_debug ids plane: body.x_bili_env {cmd, anchorId?, entries}
+      //     and resp.x-bili-ack "<seq>,<count>" match what was actually sent
+      //     (count = live non-system element count).
+      const stateRows = (sid) => (db(`SELECT msgid FROM egress_state WHERE session_id='${sid}' ORDER BY rid`) ?? "").split("\n").filter(Boolean);
+      const stateElements = (sid, dropSummary) => {
+        const out = [];
+        for (const m of stateRows(sid)) {
+          if (m === "egress-system") continue;
+          if (dropSummary && m.startsWith("acp_summary_")) continue;
+          if (out[out.length - 1] !== m) out.push(m); // Path A: part rows share the element msgid
+        }
+        return out;
+      };
+      const foldedSid = (sid) => db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D'`) !== "0";
+      const perReqCheck = (sid, sentIds, sentCount, envCmd, anchorId, checks) => {
+        const problems = [];
+        const isFolded = foldedSid(sid);
+        const els = stateElements(sid, true);
+        if (!isFolded) {
+          if (JSON.stringify(els) !== JSON.stringify(sentIds))
+            problems.push(`state elements ${JSON.stringify(els)} != branch ids ${JSON.stringify(sentIds)}`);
+        } else if (els.length > sentIds.length || !els.every((x, i) => x === sentIds[sentIds.length - els.length + i]))
+          problems.push(`post-fold state ${JSON.stringify(els)} is not the branch's surviving tail`);
+        const u = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='U'`);
+        if (u !== "0") problems.push(`U ops present (${u}) — envelope convergence must be reanchor/create, never in-place drift`);
+        const dbg = db(`SELECT ids FROM egress_debug WHERE session_id='${sid}' ORDER BY id DESC LIMIT 1`) ?? "";
+        if (!dbg) {
+          problems.push("egress_debug: no ids-plane row for this request");
+        } else {
+          let j = {};
+          try { j = JSON.parse(dbg); } catch { /* reported below */ }
+          const env = j["body.x_bili_env"];
+          const ack = j["resp.x-bili-ack"];
+          if (!env) problems.push("egress_debug ids: body.x_bili_env missing");
+          else {
+            if (env.cmd !== envCmd) problems.push(`egress_debug cmd ${env.cmd} != sent ${envCmd}`);
+            if (envCmd === "append" && env.anchorId !== anchorId) problems.push(`egress_debug anchorId ${env.anchorId} != sent ${anchorId}`);
+            if (env.entries !== sentCount) problems.push(`egress_debug entries ${env.entries} != sent ${sentCount}`);
+          }
+          const am = /^\d+,\d+$/.exec(String(ack ?? ""));
+          if (!am) problems.push("egress_debug ids: resp.x-bili-ack missing/malformed");
+          else {
+            const expectCount = isFolded ? stateElements(sid, false).length : sentIds.length;
+            if (Number(am[2]) !== expectCount) problems.push(`ack count ${am[2]} != live element count ${expectCount}`);
+          }
+        }
+        checks.n++;
+        if (problems.length) checks.fails.push(`req#${checks.n}: ${problems.join("; ")}`);
+        return problems;
+      };
+
+      // Scripted envelope client v5 — mirrors EnvelopeClientState (pi.ts):
       // create until a 200+x-bili-ack acks a non-first entry, then append
       // the tail after the ack anchor; any 400 envelope fault (or missing
       // ack) resets to create. Fresh instance = restarted client process
       // (no in-memory ack memory).
+      // Wire contract (discussions/7978 v5): entries are OpenAI WIRE messages
+      // — [{id, msg}] where msg is the wire element itself, agentic shapes
+      // included (v4's text-only entries 400'd on any real tool session).
+      // EVERY successful request runs perReqCheck() right after its response.
       const envClient = (sid, seed = []) => {
-        const entries = seed.map((e) => ({ ...e }));
+        const entries = seed.map((e) => ({ id: e.id, msg: { ...e.msg } }));
+        const checks = { n: 0, fails: [] };
         let ackedId = null;
         // Restarted clients inherit the seed's ids — the fresh counter must
         // continue PAST them or new ids collide with seeded ones (duplicate
         // -> 400 envelope_malformed on every re-create).
         let n = seed.reduce((m, e) => Math.max(m, Number(String(e.id).replace(/\D/g, "")) || 0), 0);
-        // Wire contract (discussions/7978 v2): entries = [{id, msg:{role,content}}].
-        const wire = (list) => list.map((e) => ({ id: e.id, msg: { role: e.role, content: e.text } }));
         const shape = () => {
           const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
-          if (ackedId !== null && at > 0 && at < entries.length - 1) {
-            return { v: 1, cmd: "append", anchorId: ackedId, entries: wire(entries.slice(at + 1)) };
-          }
-          return { v: 1, cmd: "create", entries: wire(entries) };
+          if (ackedId !== null && at > 0 && at < entries.length - 1)
+            return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
+          return { v: 1, cmd: "create", entries: entries.slice() };
         };
         let faultStreak = 0;
-        const post = async () => {
+        const post = async (url = apiUrl, model = G.sglangModel) => {
           const env = shape();
-          const lastId = env.entries[env.entries.length - 1].id;
-          const resp = await fetch(apiUrl, {
+          const sentIds = entries.map((e) => e.id);
+          const lastId = sentIds[sentIds.length - 1];
+          const resp = await fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
             body: JSON.stringify({
               // Minimal body (owner ruling 2026-11-30): envelope sessions
               // ship ONLY ours — no vendor `messages` (the server reads the
-              // entries on create / its own ledger on append).
-              model: G.sglangModel,
+              // entries on create / its own ledger on append). An agentic
+              // host would additionally ride its capability surface
+              // (tools/tool_choice/parallel_tool_calls) here.
+              model,
               stream: false,
               x_bili_env: env,
             }),
@@ -840,7 +904,7 @@ async function main() {
             // a persistently malformed create must fail the lane, not livelock.
             if (++faultStreak > 3) throw new Error(`envelope fault 400 x${faultStreak} (${resp.headers.get("x-bili-env-fault")}): ${text.slice(0, 300)}`);
             ackedId = null;
-            return post();
+            return post(url, model);
           }
           faultStreak = 0;
           if (resp.status !== 200) throw new Error(`envelope HTTP ${resp.status}: ${text.slice(0, 200)}`);
@@ -848,12 +912,27 @@ async function main() {
           const out = j.choices?.[0]?.message?.content ?? "";
           const ack = resp.headers.get("x-bili-ack");
           if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+          // Per-request DB verification: aligned after EVERY request.
+          perReqCheck(sid, sentIds, env.entries.length, env.cmd, env.anchorId, checks);
           return out;
         };
-        const user = async (text) => { const id = `u${++n}`; entries.push({ id, role: "user", text }); return post(); };
-        const assistant = (text) => { const id = `a${++n}`; entries.push({ id, role: "assistant", text: text || "(no text)" }); };
-        return { entries, user, assistant };
+        const push = (msg) => { const id = `${String(msg.role)[0]}${++n}`; entries.push({ id, msg }); return id; };
+        const user = async (text, url, model) => { push({ role: "user", content: text }); return post(url, model); };
+        const assistant = (text) => push({ role: "assistant", content: text || "(no text)" });
+        // Agentic history (the shape v4 could not carry): one wire element
+        // with reasoning + text + a tool_call (several ledger cores under ONE
+        // client id), followed by the tool-result element.
+        const toolExchange = (text, reasoning, toolName, args, result) => {
+          const tcId = `call_${++n}`;
+          push({ role: "assistant", content: text || "…", reasoning_content: reasoning || "", tool_calls: [{ id: tcId, type: "function", function: { name: toolName, arguments: JSON.stringify(args ?? {}) } }] });
+          push({ role: "tool", tool_call_id: tcId, content: result || "" });
+        };
+        return { entries, checks, user, assistant, toolExchange };
       };
+      // The relay (18081) serves the OpenAI endpoint at the ROOT
+      // /chat/completions (no /v1) — same shape Lane B's dsh profile uses
+      // (baseURL /bili/${G.relayUrl}, client appends /chat/completions).
+      const apiUrl2 = `http://127.0.0.1:${port}/bili/${G.relayUrl}/chat/completions`;
 
       // Corpus chunks — the same 13 windows Lane A's client reads (35-line
       // chunks at 1, 36, 71, ... 421 of the 441-line corpus).
@@ -879,6 +958,12 @@ async function main() {
         for (let i = 0; i < 13; i++) {
           const r = await c1.user(`Chunk ${i + 1} of 13:\n${chunks[i]}`);
           c1.assistant(r);
+          // One scripted AGENTIC exchange mid-stream (v5's reason to exist):
+          // an assistant element with reasoning + text + tool_call (several
+          // ledger cores under ONE client id) + the tool result. v4 rejected
+          // these entries with 400 envelope_malformed — a real pi/dsh session
+          // is full of exactly this shape.
+          if (i === 2) c1.toolExchange("Chunk 3 logged.", "indexing chunk 3 against the section map", "log_chunk", { n: 3 }, "chunk 3 indexed");
         }
         finalE1 = await c1.user("All 13 chunks have been sent. Now reply with ONLY the TITLE line of section S40.");
       } catch (err) {
@@ -893,6 +978,7 @@ async function main() {
       // after a 200 + well-formed x-bili-ack, so an append line means the
       // ack flowed end-to-end through the real model path.
       record("E", "in-turn appends seen (ack flows client<-200+x-bili-ack->client)", /envelope: append anchor=/.test(sE1), "");
+      record("E", "per-request DB alignment pre-fold (state==branch exact+ordered, zero U, egress_debug ids plane)", e1ok && c1.checks.fails.length === 0, c1.checks.fails[0] ?? `${c1.checks.n} requests checked`);
       const ic1 = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='I'`);
       record("E", "DB: ledger recorded the client's rows (I ops)", ic1 !== null && ic1 !== "0", ic1 === null ? "db unreadable" : `I ops=${ic1}`);
       record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
@@ -930,26 +1016,75 @@ async function main() {
       record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
       record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
       record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
+      record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, egress_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? `${c2.checks.n} requests checked`);
+
+      // RESTART #2 (owner ⑦: repeated restarts, not just the first).
+      await killProxy();
+      if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg 3)"));
 
       // E3: yet another fresh client AFTER the fold — create must converge
       // over the FOLDED ledger (retired rows gone, summary row live) without
       // dying; this is the #7884-class guarantee: restart + compression can
       // never wedge the numbering.
       let e3ok = true, e3why = "", finalE3 = "";
+      let c3;
       try {
-        const c3 = envClient(SID, c2?.entries ?? []);
+        c3 = envClient(SID, c2?.entries ?? []);
         finalE3 = await c3.user("Reply with exactly: OK");
       } catch (err) {
         e3ok = false;
         e3why = String(err?.message ?? err).slice(0, 160);
       }
       record("E", "E3 turn completes post-fold (create converges over folded ledger)", e3ok, e3ok ? "" : e3why);
+      record("E", "E3 per-request DB alignment", e3ok && c3.checks.fails.length === 0, c3?.checks.fails[0] ?? `${c3?.checks.n ?? 0} requests checked`);
+
+      // RESTART #3 + E4: a full in-turn create→APPEND cycle on the folded
+      // ledger — post-fold in-turn appends must also align per-request.
+      await killProxy();
+      if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg 4)"));
+      let e4ok = true, e4why = "", finalE4 = "";
+      let c4;
+      try {
+        c4 = envClient(SID, c3?.entries ?? c2?.entries ?? []);
+        const rE4 = await c4.user("Reply with exactly: OK");
+        c4.assistant(rE4);
+        finalE4 = await c4.user("Reply with exactly: FINE");
+      } catch (err) {
+        e4ok = false;
+        e4why = String(err?.message ?? err).slice(0, 160);
+      }
+      record("E", "E4 create→append pair completes after the THIRD restart (post-fold in-turn append)", e4ok && /FINE/.test(finalE4), e4ok ? `final="${finalE4.trim().slice(0, 40)}"` : e4why);
+      record("E", "E4 post-fold in-turn append aligned per-request", e4ok && c4.checks.fails.length === 0, c4?.checks.fails[0] ?? `${c4?.checks.n ?? 0} requests checked`);
+
       const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
-      record("E", "DB: numbering continued after restart + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
+      record("E", "DB: numbering continued after 3 restarts + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
       record("E", "DB: still no h_ after fold (no silent degrade)", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
       const twin3a = liveI();
       const twin3b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}'`);
       record("E", "DB: state/flow twin intact after fold (state = live I rows; D'd rids retired)", twin3a !== null && twin3a === twin3b, `live-I=${twin3a} state-rows=${twin3b}`);
+
+      // E5: multi-model (owner: 多个模型 比如 glm-5.2) — the same protocol on
+      // a SECOND upstream (the glm relay). Fresh session: create, an agentic
+      // exchange, then an in-turn append; per-request alignment on every one.
+      if (relayOk) {
+        const SID5 = "gate-env-e5";
+        let e5ok = true, e5why = "", finalE5 = "";
+        let c5;
+        try {
+          c5 = envClient(SID5);
+          const rE5 = await c5.user(`You are model ${G.relayModel}. Reply with exactly: RM`, apiUrl2, G.relayModel);
+          c5.assistant(rE5);
+          c5.toolExchange("Relay echo checked.", "verifying the relay echo", "echo", { word: "RM" }, "RM");
+          finalE5 = await c5.user("Reply with exactly: RM2", apiUrl2, G.relayModel);
+        } catch (err) {
+          e5ok = false;
+          e5why = String(err?.message ?? err).slice(0, 160);
+        }
+        record("E", `multi-model: envelope create + agentic append on ${G.relayModel} (second upstream)`, e5ok && /RM2/.test(finalE5), e5ok ? `final="${finalE5.trim().slice(0, 40)}"` : e5why);
+        record("E", "multi-model per-request DB alignment", e5ok && c5.checks.fails.length === 0, c5?.checks.fails[0] ?? `${c5?.checks.n ?? 0} requests checked`);
+      } else {
+        record("E", "multi-model leg skipped (relay upstream not available)", true, G.relayUrl);
+      }
     } else if (!G.envelope) {
       log("\n-- Lane E: not requested (pass --envelope to run the plugin-envelope lane)");
     }

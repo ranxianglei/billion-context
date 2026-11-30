@@ -623,53 +623,61 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
 // visible). Gated by bodyProxyVisible so a blind-tunneled request is never
 // stamped (#1403).
 export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForTest, stampMsgIdEnvelope as _stampMsgIdEnvelopeForTest };
-// ── Plugin envelope (discussions/7978) — the single id protocol ──────────
-// The client sends its canonical branch (core entries + stable source ids)
-// in the body under `x_bili_env`; the server aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<branch count>").
-// Pure collection: the branch entries ARE the ids — no proof walker, no
-// all-or-nothing. A missing/unstable id simply keeps this session on the
-// legacy path (the envelope is a transport, never the only identity).
-// The state machine (ack tracking, create/append shaping, 400 recovery)
-// lives in ./envelope-client.ts so it is unit-testable without a live pi
-// process — this module keeps only the pi-branch extraction (entries) and
-// the wire-gate (openai only) around it.
+// ── Plugin envelope v2 (discussions/7978, 2026-11-30 v5) ─────────────────
+// The client ships its WIRE elements under `x_bili_env` (one entry per
+// non-system wire ELEMENT — a multi-part user message or an assistant
+// tool-call bundle is ONE element); the ids come from the SAME proof walker
+// the legacy full-resend stamp uses (resolveEnvelopeIdsForFullResend), so a
+// mispaired session falls to the legacy path before the minimal body is
+// ever built. The server re-canonicalizes (openaiToCore) and aligns against
+// its egress ledger, acking the tail in `x-bili-ack` ("<op_seq>,<element
+// count>"). The state machine (ack tracking, create/append shaping,
+// malformed-disable / reanchor-recover) lives in ./envelope-client.ts
+// (unit-testable without a live pi process); this module keeps the wire
+// extraction + the openai-only gate around it.
 const envelopeClient = new EnvelopeClientState();
 
-/** The branch's message entries as {id, msg} in session order — undefined
- *  when the branch is unreadable or any message entry lacks a stable id
- *  (fail toward legacy, never toward a misaligned list). */
-export function envelopeEntriesOf(ctx: Ctx): { id: string; msg: unknown }[] | undefined {
-    let branch: unknown;
-    try {
-        branch = ctx.sessionManager?.getBranch?.();
-    } catch {
-        branch = undefined;
+/** The OUTBOUND body's non-system wire elements as {id, msg}, 1:1 with
+ *  `payload.messages` minus the leading system/developer run. The ids come
+ *  from the same proof walker the legacy full-resend stamp uses
+ *  (resolveEnvelopeIdsForFullResend — element-aligned: one id per wire
+ *  element, multi-part/tool-call bundles included), so a drifted branch or
+ *  an exotic shape bails to undefined (legacy path) before any envelope is
+ *  built. `msg` is the wire element verbatim: the server re-canonicalizes
+ *  it (openaiToCore), the ledger rows are server-owned. */
+export function envelopeWireEntriesOf(
+    payload: Record<string, unknown>,
+    ctx: Ctx,
+): { id: string; msg: Record<string, unknown> }[] | undefined {
+    const ids = resolveEnvelopeIdsForFullResend(payload, ctx);
+    if (ids === undefined) return undefined;
+    const msgs = payload["messages"];
+    if (!Array.isArray(msgs)) return undefined;
+    let lead = 0;
+    while (lead < (msgs as unknown[]).length) {
+        const m = (msgs as unknown[])[lead];
+        const role = m !== null && typeof m === "object" && !Array.isArray(m)
+            ? (m as Record<string, unknown>)["role"]
+            : undefined;
+        if (role !== "system" && role !== "developer") break;
+        lead += 1;
     }
-    if (!Array.isArray(branch)) return undefined;
-    const out: { id: string; msg: unknown }[] = [];
-    for (const entry of branch) {
-        if (entry === null || typeof entry !== "object" || (entry as { type?: unknown }).type !== "message") continue;
-        const id = (entry as { id?: unknown }).id;
-        const msg = (entry as { message?: unknown }).message;
-        if (typeof id !== "string" || id.length === 0) return undefined;
-        if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return undefined;
-        if (typeof (msg as { role?: unknown }).role !== "string") return undefined;
-        out.push({ id, msg });
-    }
-    return out.length > 0 ? out : undefined;
+    const wire = (msgs as Record<string, unknown>[]).slice(lead);
+    if (wire.length === 0 || ids.length !== wire.length) return undefined;
+    return wire.map((msg, i) => ({ id: ids[i], msg }));
 }
 
 /** Attach x_bili_env to the outbound body (openai wire only — the server
  *  speaks the envelope on that lane in v1). append when the last-acked id
- *  is still in the branch (anchorId + ONLY the newer entries — the anchor
- *  row's bytes stay in the server's ledger, never re-sent); create
+ *  is still in the branch (anchorId + ONLY the newer elements — the anchor
+ *  rows' bytes stay in the server's ledger, never re-sent); create
  *  otherwise (fresh session, branch shrank — compaction/fork — no ack
  *  yet, or the acked id vanished from the branch). Returns the body to
  *  send: under the MINIMAL BODY (owner ruling 2026-11-30 — an envelope
- *  session ships ONLY the envelope + model + generation scalars, never
- *  the vendor `messages`) the whole payload is replaced; `undefined` =
- *  legacy path, the original body goes out unchanged. */
+ *  session ships ONLY the envelope + model + generation scalars + the
+ *  model's capability surface, never the vendor `messages`) the whole
+ *  payload is replaced; `undefined` = legacy path, the original body goes
+ *  out unchanged. */
 function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
@@ -684,7 +692,7 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
     // pluginEnvelope absent from the config).
     if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
     if (detectWireFormat(payload) !== "openai") return undefined;
-    const entries = envelopeEntriesOf(ctx);
+    const entries = envelopeWireEntriesOf(payload, ctx);
     if (entries === undefined) return undefined;
     const env = envelopeClient.shape(sid, entries);
     if (env === undefined) return undefined;
@@ -704,9 +712,12 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
 
 export { attachEnvelope as _attachEnvelopeForTest };
 
-// Vendor keys a minimal envelope body keeps (upstream-call scalars).
-// Everything else — messages, tools, tool_choice, reasoning_* — is
-// dropped: the envelope + the server ledger own the conversation.
+// Vendor keys a minimal envelope body keeps (upstream-call scalars + the
+// model's capability surface). Everything else — messages, reasoning_* —
+// is dropped: the envelope + the server ledger own the conversation.
+// tools / tool_choice / parallel_tool_calls ARE host state, not
+// conversation (v5 ruling 2026-11-30 — an agentic turn is dead without the
+// tool schemas, same justification as x_bili_system).
 const MINIMAL_BODY_KEYS = [
     "model",
     "stream",
@@ -723,6 +734,9 @@ const MINIMAL_BODY_KEYS = [
     "user",
     "logit_bias",
     "response_format",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
 ] as const;
 
 // The leading system/developer block as plain text (string content, or a

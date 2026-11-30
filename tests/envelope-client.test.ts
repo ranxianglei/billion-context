@@ -150,3 +150,67 @@ test("empty branch / empty sid -> nothing to send", () => {
     assert.equal(c.shape("s1", []), undefined);
     assert.equal(c.shape("", [E("u1")]), undefined);
 });
+
+// ── v5 (2026-11-30): the livelock escape ──────────────────────────────────
+// A 400 + x-bili-env-fault: envelope_malformed means the PAYLOAD itself is
+// unacceptable (client/server version skew, an uncarriable shape). Re-creating
+// would 400 forever — the session is permanently disabled for the envelope
+// and the legacy full-resend lane takes over.
+
+test("400 + envelope_malformed permanently disables the sid (livelock escape)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
+    c.shape("s1", [...branch, E("u3")]);
+    c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
+    // no more envelopes for this sid — ever (the legacy lane owns it now)
+    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")]), undefined);
+    // even a fresh 200 + ack cannot re-enable it (a re-skew loop would restart)
+    c.noteResponse("s1", 200, { "x-bili-ack": "4,4" });
+    assert.equal(c.shape("s1", [...branch, E("u5")]), undefined);
+});
+
+test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload fault)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
+    c.shape("s1", [...branch, E("u3")]);
+    c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_reanchor" });
+    const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
+    assert.equal(env?.cmd, "create", "reanchor recovery = one create — the session keeps the envelope");
+});
+
+test("400 without a fault header stays recoverable (upstream error, not a payload fault)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 400, {});
+    const env = c.shape("s1", [...branch, E("u2")]);
+    assert.equal(env?.cmd, "create");
+});
+
+test("the disable is per-sid — other sessions keep the envelope", () => {
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
+    c.shape("s2", [E("u1")]);
+    const env = c.shape("s2", [E("u1"), E("u2")]);
+    assert.equal(env?.cmd, "create", "s2 was never disabled");
+    assert.equal(c.shape("s1", [E("u1"), E("u2")]), undefined, "s1 stays disabled");
+});
+
+test("the disable table is bounded like the others (oldest evicted past the cap)", () => {
+    const c = new EnvelopeClientState(2);
+    const disable = (sid: string) => {
+        c.shape(sid, [E("u1")]);
+        c.noteResponse(sid, 400, { "x-bili-env-fault": "envelope_malformed" });
+    };
+    disable("s1");
+    disable("s2");
+    disable("s3"); // evicts s1 — its late skew 400 aged out of the process
+    const env = c.shape("s1", [E("u1"), E("u2")]);
+    assert.equal(env?.cmd, "create"); // s1 is alive again (a re-skew would re-disable it)
+    assert.equal(c.shape("s3", [E("u1"), E("u2")]), undefined, "s3 stays disabled");
+});

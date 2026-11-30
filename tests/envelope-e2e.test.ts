@@ -19,6 +19,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
+import { wireElementIds } from "../src/msgid-pin.ts";
 
 const MODEL = "gpt-test";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1"; // mixed egress/legacy control DB
@@ -107,6 +108,34 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
                 db.close();
             }
         };
+        // v5 element-granular view — the same collapse buildAck uses: Path A
+        // part rows share the element msgid across consecutive rows.
+        const stateElements = (): string[] => wireElementIds(stateMsgids().filter((m) => m !== "egress-system"));
+        const maxFlowSeq = (): number => {
+            const db = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const r = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(SID) as { m: number };
+                return r.m;
+            } finally {
+                db.close();
+            }
+        };
+        const flowOpsSince = (seq: number): string[] => {
+            const db = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                return (db.prepare("SELECT row_type FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(SID, seq) as { row_type: string }[]).map((r) => r.row_type);
+            } finally {
+                db.close();
+            }
+        };
+        const stateParts = (msgid: string): (string | null)[] => {
+            const db = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                return (db.prepare("SELECT part_id FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_id: string | null }[]).map((r) => r.part_id);
+            } finally {
+                db.close();
+            }
+        };
 
         // 1. CREATE — first turn of a stamped session.
         const r1 = await post(mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] }));
@@ -186,10 +215,99 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
             }
         }
 
-        // 6. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
+        // 6. AGENTIC TURN (v5) — one assistant element carrying reasoning +
+        //    text + tool_calls splits into THREE core rows under one ELEMENT
+        //    id (siblings #pN, the same scheme the pinned lanes use). The
+        //    per-request asserts (owner 2026-11-30): the ledger's element
+        //    list must equal the client's branch ids EXACTLY, one-not-more
+        //    one-not-less, right after THIS request — not just at the end.
+        //    (ids are session-unique, never re-issued — the branch only grows)
+        const seqBefore = maxFlowSeq();
+        const r6 = await post(
+            mbody({
+                v: 1,
+                cmd: "append",
+                anchorId: "u3",
+                entries: [
+                    {
+                        id: "a4",
+                        msg: {
+                            role: "assistant",
+                            content: "I'll read it.",
+                            reasoning_content: "thinking...",
+                            tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{\"path\":\"x\"}" } }],
+                        },
+                    },
+                    { id: "t1", msg: { role: "tool", tool_call_id: "call_1", content: "file body" } },
+                    { id: "u4", msg: { role: "user", content: "again" } },
+                    { id: "a5", msg: { role: "assistant", content: "done" } },
+                ],
+            }),
+        );
+        assert.equal(r6.status, 200, `the agentic append must succeed (got ${r6.status}: ${r6.body.slice(0, 200)})`);
+        assert.match(r6.header("x-bili-ack") ?? "", /^\d+,8$/, "the ack counts ELEMENTS (8), not cores (10)");
+        await settle();
+        assert.deepEqual(
+            stateElements(),
+            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5"],
+            `per-request exact alignment: ledger elements === client branch ids (got ${JSON.stringify(stateElements())})`,
+        );
+        assert.equal(stateParts("a4").length, 3, `the split element has three core rows (got ${JSON.stringify(stateParts("a4"))})`);
+        assert.ok(
+            stateParts("a4").filter((p) => p !== null && p !== "a4").sort().join(",") === "a4#p1,a4#p2",
+            `sibling cores carry the derived #pN ids (got ${JSON.stringify(stateParts("a4"))})`,
+        );
+        const ops6 = flowOpsSince(seqBefore);
+        assert.ok(ops6.length > 0, "the append recorded ops");
+        assert.ok(ops6.every((op) => op === "I"), `an append only INSERTS — zero U ops (got ${JSON.stringify(ops6)})`);
+        const db6 = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            const all = db6.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
+            assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `no hash ids in msgid or part_id (got ${JSON.stringify(all)})`);
+        } finally {
+            db6.close();
+        }
+
+        // 6b. PER-REQUEST ALIGNMENT ON A FOLLOW-UP APPEND — the contract is
+        //     "after every request", not only at the end.
+        const seqBefore2 = maxFlowSeq();
+        const r6b = await post(
+            mbody({ v: 1, cmd: "append", anchorId: "a5", entries: [{ id: "u6", msg: { role: "user", content: "and again" } }] }),
+        );
+        assert.equal(r6b.status, 200, `the follow-up append must succeed (got ${r6b.status}: ${r6b.body.slice(0, 200)})`);
+        await settle();
+        assert.deepEqual(stateElements(), ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
+        assert.ok(flowOpsSince(seqBefore2).every((op) => op === "I"), "still zero U ops on append");
+
+        // 7. LANE GUARD — x_bili_env on a non-openai lane is stripped and a
+        //    hard 400 (the gate-e1416 field mode: a message-less minimal
+        //    body relayed verbatim upstream is an undiagnosable 400 from the
+        //    model, never from the proxy).
+        for (const path of ["/v1/messages", "/v1/responses"]) {
+            const resp = await fetch(`${base}${path}`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
+                body: JSON.stringify(mbody({ v: 1, cmd: "append", anchorId: "u4", entries: [{ id: "z1", msg: { role: "user", content: "x" } }] })),
+                signal: AbortSignal.timeout(30_000),
+            });
+            const text = await resp.text();
+            assert.equal(resp.status, 400, `x_bili_env on ${path} must 400 (got ${resp.status}: ${text.slice(0, 200)})`);
+            assert.equal(resp.headers.get("x-bili-env-fault"), "envelope_malformed");
+            assert.ok(text.includes("OpenAI lane"), `the fault names the openai-only scope (got ${text.slice(0, 200)})`);
+        }
+
+        // 8. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
         const r5 = await post(mbody({ v: 1, cmd: "create", entries: [{ msg: { role: "user", content: "x" } }] }));
         assert.equal(r5.status, 400);
         assert.equal(r5.header("x-bili-env-fault"), "envelope_malformed");
+
+        // 9. VERSION SKEW — a v4 core-shaped entry ({text}, no `content`) is
+        //    a 400 malformed: the client's state machine disables the session
+        //    and the legacy full-resend lane takes over (self-healing skew,
+        //    the livelock escape).
+        const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
+        assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
+        assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();
