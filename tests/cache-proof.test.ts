@@ -1226,11 +1226,9 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         assert.ok(decimIdx > 0, `${wire}: decimation body captured`);
         // 3) regrow: enough turns to deterministically cross the threshold
         //    and let the fresh fold's round-2 settle (FOLD-B needs a body
-        //    AFTER the round-2). One turn longer than the historical 9:
-        //    the when-not-to-compress gate (~+1.8KB/body) shifts the whole
-        //    re-arm schedule one body later, so the zombie's reap streak
-        //    (3 majority-absent passes, #2695) needs one extra pass to
-        //    complete inside the scripted window.
+        //    AFTER the round-2). Loop length unchanged from master — the
+        //    when-not-to-compress gate (+1.8KB/body) shifted the fold landing
+        //    one body, which only required the settle bound below to go +1.
         for (let t = 13; t < 22; t++) {
             pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, 6));
             await send(t, false);
