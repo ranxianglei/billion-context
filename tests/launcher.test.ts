@@ -8235,7 +8235,7 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(inst, undefined, "incompatible candidate stays skipped");
-        // #8007: the per-poll info skip stays file-only (#3200), but the NEW
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
         // one-shot actionable stale-instance warn rides the visible channel
         // (failure-path console.error, like #5103 / gate refusals — #3404
         // keeps those visible). Assert the two channels separately.
@@ -8247,7 +8247,7 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);
 
         // explicit debug: one controlled stderr copy, same head format as the
-        // legacy teeLog line, file record still written. #8007: the actionable
+        // legacy teeLog line, file record still written. #8006: the actionable
         // warn also fires on the visible channel (fresh bring-up), so reset the
         // capture and assert the debug copy of the per-poll info separately.
         stderrWrites.length = 0;
@@ -8322,7 +8322,7 @@ test("ensureProxyRunning non-debug: incompatible candidate skipped silently, rea
         );
         assert.equal(spawned, 1, "no attach target → fresh proxy spawned");
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(handle.origin), `origin: ${handle.origin}`);
-        // #8007: the per-poll info skip stays file-only (#3200), but the NEW
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
         // one-shot actionable stale-instance warn rides the visible channel
         // (failure-path console.error, like #5103 / gate refusals — #3404
         // keeps those visible). Assert the two channels separately.

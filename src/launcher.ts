@@ -4411,7 +4411,7 @@ function pickAttachable(
         }
         if (incompatible !== undefined) {
             diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`);
-            // #8007: a different-build (older/unknown) instance is still serving.
+            // #8006: a different-build (older/unknown) instance is still serving.
             // After an in-place upgrade the old process keeps its port and the
             // client's base URL keeps pointing at it, so traffic is served by
             // stale bytes while the new process runs beside it (#7995). The

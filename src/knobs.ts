@@ -144,7 +144,7 @@ const THROTTLE_429_MAX_CONSECUTIVE = 5;
 const THROTTLE_429_BASE_DELAY_MS = 2_000;
 const THROTTLE_429_MAX_DELAY_MS = 30_000;
 
-/** The egress 429 governor's effective state AND which layer set it (#8007):
+/** The egress 429 governor's effective state AND which layer set it (#8006):
  *  env BILI_THROTTLE_429 > file network.throttle429Enabled > default (off).
  *  Single source of truth for both the boolean and its provenance, so the
  *  /__bili/status field can never drift from the value the governor actually
@@ -169,7 +169,7 @@ export function throttle429Enabled(): boolean {
     return throttle429Resolution().enabled;
 }
 
-/** #8007: which layer set the egress 429 governor — "env" (BILI_THROTTLE_429),
+/** #8006: which layer set the egress 429 governor — "env" (BILI_THROTTLE_429),
  *  "file" (network.throttle429Enabled), or "default" (neither; off). Mirrors
  *  throttle429Enabled()'s precedence exactly (shared resolution, no drift). */
 export function throttle429Source(): "env" | "file" | "default" {
