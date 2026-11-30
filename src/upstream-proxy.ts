@@ -5,7 +5,7 @@ import { Pool, ProxyAgent } from "undici";
 import type { ProviderRoutes } from "./config.js";
 import { log as loggerLog } from "./logger.js";
 import { maskHostInText, maskHostPortForDisplay, maskUrlForLog, maskIpsInText, maskUrlsInText, redactSecretsInText } from "./log-mask.js";
-import { upstreamTimeoutMs } from "./fetch-util.js";
+import { autoSelectFamilyAttemptTimeoutMs, upstreamTimeoutMs } from "./fetch-util.js";
 import { classifyUpstreamFailure, hintWithSkippedProxy, isTlsTrustCode, redactProxyUrl, tlsTrustRemediation, type SkippedProxyInfo, type UpstreamFailureDetail } from "./upstream-fail.js";
 import { upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import { proxyKeepAliveMaxMs as knobProxyKeepAliveMaxMs } from "./knobs.js";
@@ -429,9 +429,13 @@ export function proxyDispatcher(proxyUrl: string | undefined, timeoutMs?: number
         };
         // ProxyAgent builds separate connectors for the proxy and the tunneled
         // target; its internal connector replaces a top-level connect option.
-        // Apply the configured merged trust to both TLS legs (#3776).
+        // Apply the configured merged trust to both TLS legs (#3776). The proxy
+        // leg is the only address-selecting connect in the proxied path (the
+        // tunneled target leg rides the established socket), so the Happy
+        // Eyeballs per-attempt budget goes on proxyTls (#8065).
         const ca = upstreamExtraCa();
-        const withTls = ca ? { ...base, requestTls: { ca }, proxyTls: { ca } } : base;
+        const proxyTls = { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) };
+        const withTls = { ...base, proxyTls, ...(ca ? { requestTls: { ca } } : {}) };
         agent = ka > 0
             ? new ProxyAgent({ ...withTls, keepAliveTimeout: ka, keepAliveMaxTimeout: ka })
             : new ProxyAgent(withTls);
