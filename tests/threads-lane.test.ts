@@ -318,7 +318,10 @@ for (const reloadMirror of [false, true]) {
 
 test("threads lane: plugin mode keeps ownership of its compression", async () => {
     process.env.BILI_ROLLOUT_ANTHROPIC_THREADS_REFORGE = "1";
-    const h = await harness("full", { window: 5000, pluginHeader: "pi" });
+    // window 6000 (was 5000): the compress-prompt sections (philosophy +
+    // when-not-to-compress gate + how-to-compress) add ~450 tokens of system
+    // content to every request; 5000 left the turn over the preflight window.
+    const h = await harness("full", { window: 6000, pluginHeader: "pi" });
     const sid = "threads-plugin-owned";
     try {
         await h.post(createBody([
