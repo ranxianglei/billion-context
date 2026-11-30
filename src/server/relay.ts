@@ -1941,17 +1941,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (UPSTREAM_HOP_HEADERS.has(lower) || RESPONSE_ONLY_STRIP_HEADERS.has(lower) || respConnNamed.has(lower)) return;
         respHeaders[k] = v;
     });
-    if (opts.debug) {
+    if (opts.debug || egDebugRowId > 0) {
         const respLog: Record<string, string> = {};
-        upstream.headers.forEach((v, k) => {
-            const lower = k.toLowerCase();
-            if (UPSTREAM_HOP_HEADERS.has(lower) || RESPONSE_ONLY_STRIP_HEADERS.has(lower) || respConnNamed.has(lower)) return;
+        for (const [k, v] of Object.entries(respHeaders)) {
             const masked = maskHeaderForLog(k, v);
             respLog[k] = masked.length > 300 ? masked.slice(0, 300) + "..." : masked;
-        });
-        log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${JSON.stringify(respLog)}`);
+        }
+        const responseHeaderJson = JSON.stringify(respLog);
+        if (opts.debug) log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${responseHeaderJson}`);
         if (egDebugRowId > 0) {
-            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, JSON.stringify(respLog)); } catch { /* evidence table */ }
+            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, responseHeaderJson); } catch { /* evidence table */ }
         }
     }
     if (rawBase) {
