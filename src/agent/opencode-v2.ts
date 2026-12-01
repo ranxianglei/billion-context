@@ -89,13 +89,21 @@ export interface V2HttpRequestEvent {
     response?: Response;
 }
 
+interface V2ToolContext {
+    sessionID: string;
+    // opencode 2.x passes `id`: the tool-call id of the model stream's call, the
+    // same id the host resends as `tool_calls[].id`. Forwarded so the server
+    // keys the fold block on it and drops the redundant inline anchor (#7478).
+    id?: string;
+}
+
 interface V2ToolEditor {
     add(tool: {
         name: string;
         description?: string;
         input: unknown;
         options?: { namespace?: string; permission?: string; codemode?: boolean; pinned?: boolean };
-        execute: (input: Record<string, unknown>, ctx: { sessionID: string }) => Promise<{ content: string }>;
+        execute: (input: Record<string, unknown>, ctx: V2ToolContext) => Promise<{ content: string }>;
     }): void;
 }
 
@@ -493,7 +501,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("warn", "[native-client]", "[bili-opencode] WebSocket handshake hook unavailable; Responses WebSocket traffic is not intercepted by this host");
         }
 
-        const makeToolExecutor = (toolName: string): ((input: Record<string, unknown>, c: { sessionID: string }) => Promise<{ content: string }>) => async (args, tctx) => {
+        const makeToolExecutor = (toolName: string): ((input: Record<string, unknown>, c: V2ToolContext) => Promise<{ content: string }>) => async (args, tctx) => {
             if (pluginDisabled()) return { content: "bili: disabled (BILLION_CONTEXT_PLUGIN=0)" };
             const base = state.proxyBase ?? proxyBaseFromEnv();
             if (!base) return { content: "bili: no proxy detected (launch opencode through `bili opencode`, or point the provider baseURL at the bili proxy)" };
@@ -504,7 +512,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     const panel = status?.["panel"];
                     if (typeof panel === "string" && panel.length > 0) return { content: panel };
                 }
-                const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true);
+                const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true, tctx.id);
                 // #2204: the V2 tool shape carries no error flag — a business failure rides the "[decompress FAILED:" receipt text the model reads.
                 return { content: result.text };
             } catch (err) {
