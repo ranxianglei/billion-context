@@ -104,12 +104,24 @@ const server = http.createServer((req, res) => {
       (upRes) => {
         res.writeHead(upRes.statusCode, upRes.headers);
         let bytes = 0;
-        // Keep a capped 256KiB rolling tail of the response body: usage /
-        // cached_tokens live in the FINAL chunk, and Lane R's cache-hit
-        // assertions read them from the recorded tail.
+        // Keep a capped 16KiB HEAD + 256KiB rolling TAIL of the response
+        // body. TAIL: usage / cached_tokens live in the FINAL chunk for JSON
+        // and Anthropic message_delta SSE events. HEAD: Anthropic
+        // message_start (the INPUT usage) lives in the FIRST event of an SSE
+        // stream — a pure tail dropped it for long generations (>256KiB
+        // streams, e.g. a 309s verbose reply) and the ledger recorded
+        // usage=null for those calls (batch D dsh-AM-AM-S0-CA t5). Both
+        // halves stay parseable by the line scanners; the truncation marker
+        // is not an SSE data line.
+        const head = [];
+        let headLen = 0;
         const tail = [];
         let tailLen = 0;
         const push = (c) => {
+          if (headLen < 16384) {
+            head.push(c.slice(0, 16384 - headLen));
+            headLen += Math.min(c.length, 16384 - headLen);
+          }
           tail.push(c);
           tailLen += c.length;
           while (tailLen > 262144 && tail[0]) {
@@ -123,7 +135,11 @@ const server = http.createServer((req, res) => {
           recordLine({
             seq: my, tag: "resp", t: new Date().toISOString(), status: upRes.statusCode,
             ms: Date.now() - myStart, bytes,
-            body: Buffer.concat(tail).toString("utf8").slice(-262144),
+            body: (() => {
+              const h = Buffer.concat(head).toString("utf8");
+              const t = Buffer.concat(tail).toString("utf8").slice(-262144);
+              return bytes > 262144 ? h + "\n<<<recorder: middle truncated >>>\n" + t : t;
+            })(),
           });
         });
       },
@@ -138,5 +154,8 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  process.stdout.write(`upstream-recorder listening on 127.0.0.1:${PORT} -> ${TARGET} (log ${OUT})\n`);
+  // stderr: cell-core pipes the recorder's stdout straight into OUT, so a
+  // stdout banner would land inside the JSONL artifact (ledger tolerates it,
+  // but the file must stay pure).
+  process.stderr.write(`upstream-recorder listening on 127.0.0.1:${PORT} -> ${TARGET} (log ${OUT})\n`);
 });
