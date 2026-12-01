@@ -905,8 +905,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`
-    // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
-    // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
+    // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
+    // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
+    // / x-bili-branch-
     // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
     // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
     // count) plus its x-bili-ack reply header. Never folded into the header
