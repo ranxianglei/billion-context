@@ -1,5 +1,5 @@
 import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
-import { imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
+import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
 import type { ServerResponse } from "node:http";
@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
+import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -76,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -177,6 +178,21 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+// #7497: line-format compress args header — "m00150–m0220 optional topic" per
+// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
+// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
+// normalizeLineRef): anchored at line start, m/b refs, the separator set the
+// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
+// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
+// makes `^` match the start of EACH line (the kernel applies it to one entry's
+// head at a time; here we scan the whole content string for all range blocks).
+const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+function normalizeLineRef(raw: string): string {
+    const lower = raw.toLowerCase();
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
 /** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
 export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
     const blocks = new Map<string, typeof session.state.blocks>();
@@ -190,11 +206,30 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const calls = new Map<string, Set<string>>();
     const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
     for (const message of messages) {
-        if (message.contentType !== "tool-call" || message.toolName !== "compress" || !message.toolCallId) continue;
+        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
         try {
             const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            for (const range of Array.isArray(args?.content) ? args.content : [args]) {
-                if (!range || typeof range.startId !== "string" || typeof range.endId !== "string") continue;
+            const ranges: Array<{ startId: string; endId: string }> = [];
+            if (Array.isArray(args?.content)) {
+                for (const range of args.content) {
+                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
+                        ranges.push({ startId: range.startId, endId: range.endId });
+                    }
+                }
+            } else if (typeof args?.content === "string") {
+                // #7497: line format — content is a plain string of line blocks
+                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
+                // header line (aligned with the kernel's parseLineEntry surface).
+                // Previously this fell through to the flat {startId,endId} branch
+                // and matched nothing, so line-format plugin_ blocks were never
+                // reconciled and the kernel judged their re-sent carriers orphans.
+                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
+                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
+                }
+            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
+                ranges.push({ startId: args.startId, endId: args.endId });
+            }
+            for (const range of ranges) {
                 const key = JSON.stringify([range.startId, range.endId]);
                 if (!blocks.has(key)) continue;
                 const ids = calls.get(key) ?? new Set<string>();
@@ -387,6 +422,13 @@ let conversationsDirty = false;
 
 function writeConversationsFile(): void {
     if (!conversationsDirty) return;
+    // KDD #25 (discussions/7735): an egress-on instance does NOT persist the
+    // conversationId→session route table (56 KB kv blob + legacy file) — the
+    // in-memory table keeps serving THIS process; after a restart,
+    // self-binding clients (cid == sid, e.g. pi) re-resolve via their native
+    // session id and the rest re-bind on their next model request
+    // ("有问题再说" — owner ruling 2026-11-25).
+    if (egressPlaneGateOn()) return;
     try {
         const obj: Record<string, ConversationEntry> = {};
         for (const [k, v] of conversations) obj[k] = v;
@@ -491,6 +533,12 @@ export function loadConversations(): void {
 export async function hydratePluginConversationsUnified(): Promise<void> {
     const store = kvStore();
     if (convKvReady || !store) return;
+    // KDD #25 (discussions/7735): in egress mode the routing table stays
+    // memory-only — the plugin lane is one-to-one and a restart simply waits
+    // for the next model request to repopulate (its existing miss behavior).
+    // Skipping the store entirely keeps the retired blob out of an eg
+    // database (writeConversationsFile is gated the same way).
+    if (egressPlaneGateOn()) return;
     try {
         let raw: unknown;
         try {
@@ -2617,7 +2665,16 @@ export async function handlePluginTool(
             // (rememberPluginMessages), so a racing tool call sees a consistent
             // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
-            const messages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+            const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+            // #7439 follow-up (C6): egress-on sessions number their live
+            // messages in the op log (the renumbered citation space — the
+            // system row holds 0). Stamp
+            // that space onto the fold's cores BEFORE the kernel runs — the
+            // same way the four wire lanes stamp their processTurn input.
+            // The kernel attests a fold block's startSeq/endSeq only from
+            // cores that carry ledgerSeq; without this, a plugin-channel fold
+            // on an egress-on session lands an unattested block ([-1,-1]).
+            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -2634,7 +2691,7 @@ export async function handlePluginTool(
                 // registered into new blocks' coverage and read back as
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? mem.original : undefined,
+                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
