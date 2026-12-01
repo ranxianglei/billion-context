@@ -114,9 +114,9 @@ fs.mkdirSync(storageDir, { recursive: true });
 fs.writeFileSync(path.join(storageDir, "blk.json"), JSON.stringify({ blockId: "b1", summary: "acp-compress block: folded t1 reads" }) + "\n");
 
 const readScen = (f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-const run = (scenario, cellId, rec = recFile) => {
+const run = (scenario, cellId, rec = recFile, base = baseline) => {
   const ledger = buildLedger({ recorder: readScen(rec), bililog: biliFile, scenario, cell: cellId });
-  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: path.join(tmp, "storage"), scenario });
+  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline: base, storageDir: path.join(tmp, "storage"), scenario });
 };
 // Recorder variant with NO usage in response bodies — forces the B layer onto
 // the bili.log cacheReport fallback path (upstreams that don't echo usage,
@@ -128,8 +128,11 @@ fs.writeFileSync(recFileNU,
     .flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
 
 // ---- case 1: green S0 -------------------------------------------------------
+// no-perf-baseline green path (G1/G2 collect); case 6 covers the enforce path
+// with its own perfBase. Strip the seeded perf section so case 1 stays
+// independent of which cells carry a baseline entry.
 console.log("case 1: green S0 run → expect overall pass:");
-const g = run(scenBase, "dsh-IC-IC-S0-CA");
+const g = run(scenBase, "dsh-IC-IC-S0-CA", recFile, { ...baseline, perf: {} });
 const expect = {
   D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass" },
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
