@@ -511,15 +511,6 @@ export type Session = {
         provenCompletionWallOrigin?: string;
         /** Model on the rejected request that stated the proof. */
         provenCompletionWallModel?: string;
-        /** #4124: per-origin learned per-prompt image-count caps, from upstream
-         *  rejections ("Too many images in request: N > M"). Key =
-         *  normalizeUpstreamOrigin(url) — the same origin stamping as the token
-         *  overflow arm (#2313), because the cap belongs to the ROUTE, not the
-         *  session. Separate from overflowArmTokens by construction: that channel
-         *  rejects sub-1000 numbers and drives TOKEN-space shrink; an image cap
-         *  is a count. Persisted with the session; no TTL — a stale (too low) cap
-         *  can only over-shed, never under-shed. */
-        imageCountCaps?: Record<string, number>;
         /** Tokens compressed THIS turn whose fold has not yet materialized in
          *  an upstream usage report (the post-compress re-request re-sends the
          *  UNFOLDED history for prefix-cache reasons, so its usage report

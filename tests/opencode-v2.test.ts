@@ -17,8 +17,8 @@ const EXPECTED_TOOLS = [...ACP_TOOLS_OPENAI.map((t) => t.function.name), ABSORB_
 const LONG_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
 const LONG_REPORT = Array.from({ length: 200 }, (_, i) => `report line ${String(i + 1).padStart(3, "0")}: ${"y".repeat(38)}`).join("\n");
 
-function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }>; compacts: string[]; close: () => Promise<void> }> {
-    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }> = [];
+function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
+    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }> = [];
     const compacts: string[] = [];
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
@@ -26,7 +26,7 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             let body = "";
             req.on("data", (c) => (body += c));
             req.on("end", () => {
-                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown };
+                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown; toolCallId?: string };
                 toolCalls.push(data);
                 res.writeHead(200, { "content-type": "application/json" });
                 if (data.tool === "acp_status") {
@@ -92,7 +92,7 @@ interface FakeAddedTool {
     description?: string;
     input: unknown;
     options?: Record<string, unknown>;
-    execute: (input: Record<string, unknown>, ctx: { sessionID: string }) => Promise<{ content: string }>;
+    execute: (input: Record<string, unknown>, ctx: { sessionID: string; id?: string }) => Promise<{ content: string }>;
 }
 
 interface FakeAddedCommand {
@@ -348,6 +348,35 @@ test("v2 setup: kill switch stays inert even with /bili/ URL + proxy env", async
                 const out = await fake.addedTools.find((t) => t.name === "compress")!.execute({ content: [] }, { sessionID: "s1" });
                 assert.match(out.content, /disabled \(BILLION_CONTEXT_PLUGIN=0\)/);
                 assert.equal(proxy.toolCalls.length, 0);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#7478: v2 tool executor forwards the host's tool-call id (ctx.id) and omits it when the host passes none", async () => {
+    const proxy = await startFakeProxyV2();
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const compress = fake.addedTools.find((t) => t.name === "compress")!;
+                // opencode 2.x hands execute `{ sessionID, agent, messageID, id, progress }`;
+                // `id` is the model stream's tool-call id (what the host resends as tool_calls[].id).
+                await compress.execute({ content: "m00001–m00002 topic\nsummary" }, { sessionID: "ses_v2_id", id: "call_v2_1" });
+                await compress.execute({ content: "m00003–m00004 topic\nsummary" }, { sessionID: "ses_v2_id" });
+                // direction 1: the host's id arrives on the wire
+                assert.equal(proxy.toolCalls.at(-2)?.toolCallId, "call_v2_1");
+                assert.equal(proxy.toolCalls.at(-2)?.conversationId, "ses_v2_id");
+                assert.equal(proxy.toolCalls.at(-2)?.tool, "compress");
+                assert.equal(proxy.toolCalls.at(-2)?.nativeCaller, true);
+                // direction 2: no id in the ctx → no toolCallId key (no empty-string noise)
+                assert.equal(proxy.toolCalls.at(-1)?.tool, "compress");
+                assert.equal("toolCallId" in (proxy.toolCalls.at(-1) ?? {}), false);
             } finally {
                 cleanup();
             }
