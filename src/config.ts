@@ -11,12 +11,14 @@ import { resolveOutputHeadroomCap, type WireProtocol } from "./util.js";
 import { DEFAULT_MITM_DOMAINS, matchesAnyMitmDomain } from "./mitm-domains.js";
 
 import { parseCompatRoles } from "./compat-roles.js";
+import { parseModelEndpointPatterns, type ModelEndpointPattern } from "./model-endpoints.js";
 import { parseCompatDropFields } from "./compat-drop.js";
 import type { ImageBillingMode } from "./image-tokens.js";
 import type { ReasoningGuardConfig } from "./reasoning-guard.js";
 import type { OutputSteeringConfig } from "./output-steering.js";
 import { parseExternalSummaryChain, type ExternalSummaryChain, validSummaryCredentialName } from "./external-summary-settings.js";
 import { parseBillingSettings, setBillingOverrides } from "./billing.js";
+import { parseEgressTransformEntries, type EgressTransformEntry } from "./egress-transforms.js";
 
 export function safeReadJson(path: string): unknown {
     try {
@@ -262,6 +264,33 @@ export type CompressSettings = {
      *  level wins PER FIELD across global → provider → model, like every
      *  other compress field. */
     minPressureBenefitTokens?: number;
+    /** Phantom-pressure guard: when the decision meter for this round is a
+     *  LOCAL ESTIMATE rather than a billing sample (the host passed no usage
+     *  report — e.g. right after an aborted turn or a short cache TTL that
+     *  voided sample delivery), the pressure band (usage ≥ maxContextLimit /
+     *  emergency threshold) defers its nudge one round instead of firing
+     *  EMERGENCY/OVER-LIMIT rewrites off a char-bound reading that
+     *  structurally runs ~3x billed. The very next request carries a fresh
+     *  billing report, so deferring costs at most one round; the hard
+     *  overflow backstops stay armed either way. Billed readings keep
+     *  byte-identical behavior and non-pressure tiers are unaffected.
+     *  Default true; set false to restore estimate-driven pressure injection.
+     *  Maps to kernel `nudge.requireUsageSampleForPressure`. Deepest level
+     *  wins PER FIELD, like every other compress field. */
+    requireUsageSampleForPressure?: boolean;
+    /** #5865 estimate-hold backstop: how many CONSECUTIVE rounds with an
+     *  estimate-grade meter reading (no billing sample) may hold the
+     *  pressure-band injection before it falls back to firing on the estimate
+     *  anyway. Bounds the #5860 phantom-pressure hold so an upstream that
+     *  NEVER reports usage (anonymous zero-baseline / silent-backend sessions,
+     *  where the local estimate is the only pressure signal) cannot starve its
+     *  automatic compression forever. Default 2 (covers the aborted-turn +
+     *  follow-up ghost windows while capping starvation at two missed rounds);
+     *  0 disables the hold entirely. Maps to kernel
+     *  `nudge.maxEstimateHoldRounds`; only consulted while
+     *  requireUsageSampleForPressure is on. Deepest level wins PER FIELD, like
+     *  every other compress field. */
+    maxEstimateHoldRounds?: number;
     /** Per-tier nudge growth thresholds in tokens (#2376): independent token
       *  trigger sizes for the T1/T2/T3 mass paths, e.g. keep T1 aggressive for
       *  long tasks while letting T2 distill earlier/later. Each UNSET tier
@@ -286,6 +315,47 @@ export type CompressSettings = {
     /** #2228: output budget (tokens) of the decision side call. Default 200
      *  (same ceiling class as SIDE_REQUEST_MAX_TOKENS). Must be > 0. */
     nudgeDecisionMaxTokens?: number;
+    /** #5683: forbid UNPROMPTED model-initiated compression. When true at some
+     *  level, a compress call is refused unless a compression nudge actually
+     *  reached the model in the current turn (post-gate delivery fact: the
+     *  round's nudgeOutcome was "injected" — advisory, decide-directive and
+     *  emergency injections all arm it; loop rounds within the same turn keep
+     *  the arm, the next un-nudged turn disarms). Refusal sends the model an
+     *  error receipt instead of folding. bili's own overflow backstop folds
+     *  (preflight/auto-fold, no model call involved) are exempt — availability
+     *  is unaffected. Host-only (not passed to the kernel); off unless
+     *  explicitly enabled at some level. Deepest level wins PER FIELD across
+     *  global → provider → model, like every other compress field. */
+    requireNudge?: boolean;
+    /** #5683: forbid OUT-OF-BOUNDS model-initiated compression. When true at
+     *  some level, every submitted range must stay within what bili currently
+     *  recommends folding — the same live compressible set the nudge text and
+     *  acp_status show (this request's prepare-time offer when present, else a
+     *  live recompute; viable + dead-ref + minCompressRange filters). Judgment
+     *  is by COVERAGE, not equality: subdividing a recommended span into
+     *  smaller chunks passes, and messages already folded into active blocks
+     *  (refolds updating an existing summary) are exempt. A range carrying any
+     *  other live message is refused whole with an error receipt naming the
+     *  offending span(s). Host-only; off unless explicitly enabled at some
+     *  level. Deepest level wins PER FIELD across global → provider → model. */
+    requireRecommendation?: boolean;
+    /** #7318: the model-visible "fold more" recommendation in the SUCCESS
+     *  compress receipt — the remaining-offer range list (with the one-call
+     *  hint) after a partial fold, and the "Uncovered history remains" audit
+     *  note, which fires at most once per nudge-injection cycle (#6522). When
+     *  false or absent (DEFAULT) the success receipt carries no fold
+     *  recommendation at all: only the verbatim "No compressible ranges
+     *  remain" stop signal when the offer is genuinely exhausted (and honest
+     *  silence while material uncovered mass remains, #4331). Off by default
+     *  because per-receipt re-recommendation drove models into endless fold
+     *  loops against explicit user stop requests (#7318: 200+ folds in one
+     *  night; #6522/#5872 same family), each fold rewriting the context
+     *  prefix and re-billing the prompt-cache tail. The per-turn growth nudge
+     *  (KDD #8, `compress.injectNudge`) is a separate channel and is NOT
+     *  affected by this knob. Host-only (never passed to the kernel); opt-in.
+     *  Deepest level wins PER FIELD across global → provider → model, like
+     *  every other compress field. */
+    postComPressTail?: boolean;
     /** Trailing messages never offered for compression
      *  (kernel `preserveRecentMessages`). */
     preserveRecentMessages?: number;
@@ -336,8 +406,13 @@ export type CompressSettings = {
      *  mcp catalog, agents-md baseline, runtime-context snapshot), so the
      *  same pattern machinery governs them: `"durable/*"` keeps the LATEST
      *  instance of every carrier (all four are cumulative snapshots — the
-     *  older catalogs/baselines fold away). Default when nothing is
-     *  configured: `durable/*` latest-per-identity in
+     *  older catalogs/baselines fold away). The agents-md carrier is the one
+     *  exception to "one identity per carrier": its mid-session REVISIONS
+     *  (`Updated|Additional instructions from:` / `Instructions removed:`)
+     *  project to `durable/agents-md-update/<path>` so a revision can never
+     *  demote the multi-file baseline it does not fully carry — latest-per-
+     *  path there means "the newest revision of EACH touched file" (#2447).
+     *  Default when nothing is configured: `durable/*` latest-per-identity in
      *  `protectedLatestTools` (pi-reference single-live-copy semantics —
      *  skill/MCP visibility can never be lost, superseded snapshots
      *  fold). */
@@ -362,12 +437,26 @@ export type CompressSettings = {
      *  Default: none — opt in per client/agent, since tool names are
      *  client-specific. */
     protectedTools?: string[];
+    /** User-message text substrings that are NEVER compressed (kernel
+     *  `Config.isMessageProtected` hook). Built for long-lived agent sessions:
+     *  the current task prompt is often NOT the last user message (tool-result
+     *  / image user messages follow it), so the kernel's last-user protection
+     *  does not cover it. Once folded, a stale earlier user message can remain
+     *  as the only raw user turn and the model may resume that old task.
+     *  Hosts mark the current task with a stable literal (e.g. "【本轮消息】")
+     *  and list it here. Matching is literal substring on user-role text
+     *  messages; empty array is rejected; deepest level wins, whole-array
+     *  replace. */
+    protectedUserPatterns?: string[];
     /* (durable virtual paths) any pattern whose first path segment is
      *  `durable` takes over the whole durable policy for that lane
      *  (whole-identity takeover): bili attaches only the identity
      *  classifier and injects NO default — e.g. `"durable/agents-md"`
      *  protects just the workspace baseline while skill/mcp catalogs fold
-     *  normally. Unregistered lanes get no projection at all. */
+     *  normally. Note the agents-md revisions carry their own identity, so
+     *  that exact pattern leaves them foldable; add
+     *  `"durable/agents-md-update/*"` (or use `"durable/*"`) to keep the
+     *  whole family. Unregistered lanes get no projection at all. */
     /** Tool-name patterns EXCLUDED from the soft-protected recent zone —
      *  matching tool results inside the recent zone become compressible
      *  immediately instead of aging out first (kernel
@@ -491,6 +580,18 @@ export type CompressSettings = {
          *  old behavior of marking any result ≥ minToolTokens. */
         mediaOnly?: boolean;
     };
+    /** [#5765] Block-lifecycle tools (kernel `Config.blockOps`,
+     *  acp-kernel >= 0.0.194): acp_retire / acp_restore move compressed
+     *  blocks out of (back into) the resident view; acp_rewrite replaces a
+     *  block's stored summary with supplied text. When `enabled` the three
+     *  tools are advertised, injected and prompted for; when off (default)
+     *  they are absent from every surface and a stray call gets a
+     *  "not enabled" receipt. Off unless explicitly enabled at some level.
+     *  Merged sub-field-wise across the three levels like `absorb`. */
+    blockOps?: {
+        /** Enable the block-lifecycle tools for this scope. Absent/false = off. */
+        enabled?: boolean;
+    };
     /** [#1097] Kernel CCR content store (kernel `Config.ccr`, acp-kernel
      *  0.0.84). When `enabled`, oversized tool results (>= minToolTokens) are
      *  ID-referenced at arrival by the kernel's ccr-store node (prune →
@@ -558,6 +659,11 @@ export type CompressSettings = {
         /** A closed turn's reasoning run must exceed this many chars to be
          *  dropped (default 2048). */
         threshold?: number;
+        /** (#7144 follow-up) Also drop the reasoning of ANY closed round in
+         *  the protected tail, not only compress turns — those rounds leave
+         *  the window (and their reasoning) at the next fold anyway. The
+         *  in-flight round is never touched. Default: false. */
+        tail?: boolean;
     };
     /** [#739] Opt-in guard against gpt-5.x/gpt-6.x "lattice" reasoning truncation
      *  (reasoning stops at exactly base*n+offset tokens, default 518n-2 -> 516,
@@ -604,25 +710,33 @@ export type CompressSettings = {
      *  Real edits never match (normalized text differs) and honestly
      *  re-enter the wire unfolded, exactly as before. */
     reconcile?: "off" | "warn" | "repair";
-    /** EXPERIMENTAL view transform A (default OFF): move a still-visible
-     *  compress call/result pair from its original tail-adjacent position to
-     *  its own fold point, so resent history ends "[folded region] – [pair] –
-     *  [protected messages]" instead of a tool exchange at the very end (which
-     *  weak-attention models read as a fresh command). Purely view-side — refs
-     *  and state are untouched; identical layout is recomputed every turn.
-     *  Env BILI_COMPRESS_AT_FOLD_POINT wins over every level;
-     *  applyCompressSettings resolves it per request. Maps to kernel
-     *  Config.compressAtFoldPoint (acp-kernel >= 0.0.177). */
-    compressAtFoldPoint?: boolean;
-    /** Second opt-in riding on compressAtFoldPoint (default OFF): also drop
-     *  the contiguous run of UNSIGNED reasoning cores immediately preceding a
-     *  relocated pair at the moment of repositioning (the turn's think about
-     *  the fold itself). Both switches must be set for anything to be dropped,
-     *  and the host additionally refuses any core carrying a wire signature or
-     *  running under strict reasoning-echo (#1658/#684 doctrine). Env
-     *  BILI_COMPRESS_AT_FOLD_POINT_CLEAR_THINKING wins over every level.
-     *  Maps to kernel Config.compressAtFoldPointClearThinking. */
-    compressAtFoldPointClearThinking?: boolean;
+    /** #7666: degenerate-terminal-turn retry budget and nudge wording. When a
+     *  turn reaches its terminal with nothing usable (tag-echo emptying, bare
+     *  announcement, draft tail), the pipe re-issues the same request with a
+     *  TRANSIENT continuation nudge appended as a trailing user turn — the nudge
+     *  never touches session state, so it is neither persisted nor replayed on
+     *  the client's next request. Merged sub-field-wise across the three levels
+     *  like `absorb` (per-model wording differences are the point).
+     *  - `maxAttempts` (default 1, integer 0..5): how many nudge re-issues one
+     *    turn may spend. 0 = OFF — a degenerate terminal passes through as an
+     *    empty completed turn with no retry and no in-band error (the #5897
+     *    opt-out without an env var). 1 = pre-#7666 behavior byte-for-byte.
+     *    The degenerate budget is INDEPENDENT of the zero-byte-cut re-issue
+     *    (#2171): each keeps its own one-shot, so a turn may now spend one of
+     *    each. On exhaustion the chat lane emits the #870 in-band error naming
+     *    the attempts spent; the responses lane passes the turn through.
+     *  - `nudges` (optional, 1..8 non-empty strings): nudge sentence list —
+     *    attempt i sends nudges[i], cycling when the list is shorter than
+     *    maxAttempts. Absent = built-in list (src/degenerate-retry.ts).
+     *    Cost note: the nudge is appended at the tail, so the prefix cache still
+     *    hits — each extra attempt costs roughly one generation, not one
+     *    full-context read. */
+    degenerateRetry?: {
+        /** Max nudge re-issues per turn. Integer 0..5; absent = 1. */
+        maxAttempts?: number;
+        /** Nudge sentence list; the i-th attempt uses the i-th sentence. */
+        nudges?: string[];
+    };
 };
 /** #5079: governs every prompt_cache_key BILI ITSELF writes to an egress body
  *  (chat-wire conversation-id stamping, Responses-wire identity injection).
@@ -672,13 +786,33 @@ const CONTEXT_LIMIT_TABLE: Array<{ match: RegExp; limit: number }> = [
 // MODEL, and testing the full id first lets the provider segment hijack the
 // match ("Kimi/glm-5" → ^kimi 200K instead of ^glm-5 1M; "deepseek/
 // deepseek-r1" skips the specific ^deepseek-(r1|v3|ocr) rule because of the
-// "/" and falls to broad ^deepseek 1M — #2074). The full id remains the
-// FALLBACK for tails carrying no family signal whose provider segment does
-// ("qwen/qwq-32b").
+// "/" and falls to broad ^deepseek 1M — #2074). Custom-provider gateways go
+// one layer deeper still: "vendor/region:model" ids ("liuyue/cn:
+// deepseek-v4.1-flash" — #5907), where even the basename carries a namespace
+// prefix before the colon. Every root therefore ALSO yields its tail after
+// the LAST colon as a candidate, tested strictly AFTER the un-stripped root:
+// the tail is the last-resort model-part form, and a tag-shaped suffix
+// ("gpt-5:o3-preview" → "o3-preview") could false-match an unrelated family
+// rule if it were tested first. The full id remains the FALLBACK for tails
+// carrying no family signal whose provider segment does ("qwen/qwq-32b").
 function modelRoots(model: string): string[] {
+    const roots: string[] = [];
+    const push = (root: string): void => {
+        if (root.length > 0 && !roots.includes(root)) roots.push(root);
+    };
+    const colonTail = (root: string): string => {
+        const colon = root.lastIndexOf(":");
+        return colon >= 0 && colon < root.length - 1 ? root.slice(colon + 1) : "";
+    };
     const slash = model.lastIndexOf("/");
-    if (slash > 0 && slash < model.length - 1) return [model.slice(slash + 1), model];
-    return [model];
+    const basename = slash > 0 && slash < model.length - 1 ? model.slice(slash + 1) : model;
+    push(basename);
+    push(colonTail(basename));
+    if (basename !== model) {
+        push(model);
+        push(colonTail(model));
+    }
+    return roots;
 }
 
 export function lookupContextLimit(model: string | undefined): number | undefined {
@@ -889,10 +1023,16 @@ export type ProxyOptions = {
     upstream: string;
     /** #4571: set by the inline lane at boot (startInlineEngine) — true when
      *  these options belong to the in-process engine instead of a spawned
-     *  proxy server. Display-only downstream (the status panel appends
-     *  " · inline"), never read for control flow. */
+     *  proxy server. Downstream: the status panel appends " · inline", and
+     *  #7791 picks the kernel's diagnostic sink (inline → bili.log only,
+     *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
+    /** #1295: declared custom-wire model endpoints — the single source of
+     *  truth feeding BOTH the protocol classifier (proxy side) and the fetch
+     *  claim (client side). Empty = built-in path tables only. Optional so
+     *  inline test fixtures stay terse; consumers treat absent as empty. */
+    modelEndpoints?: ModelEndpointPattern[];
     /** Named dialing recipes from the providers table (pi/opencode idiom) —
      *  referenced by `compress.externalSummary.targets` ("glm/glm-4.9-flash").
      *  Populated by loadOptions; optional so inline test fixtures (which
@@ -911,6 +1051,11 @@ export type ProxyOptions = {
      *  traffic (MCP/web) regains the user's shell proxy, while model egress
      *  keeps the clean-env direct semantics (e1c6c92). */
     auxProxyFallback?: ProxyFallbackOptions;
+    /** #6003 phase 2: user-registerable egress body-rewrite pipeline, parsed
+     *  from the top-level `egressTransforms` config array (file-only). Runs after
+     *  session processing and before v1Wrap/re-sign/fetch on every outbound path.
+     *  Empty/absent = no-op (zero regression). Refreshed on config reload. */
+    egressTransforms?: EgressTransformEntry[];
     modelContextLimit: number;
     kernelConfig: Config;
     /** Global-level compression settings (level 1) — the tuning fields from the
@@ -936,6 +1081,15 @@ export type ProxyOptions = {
      *  whose SDK cannot surface in-band errors. Env BILI_STREAM_ERROR_SHAPE
      *  wins over the file's compat.streamErrorShape. */
     streamErrorShape?: "protocol" | "completion";
+    /** #4913: how the plugin chat pipe terminates an EXHAUSTED degenerate-turn
+     *  retry — the second attempt after the continuation nudge (#732/#821)
+     *  also ended with no usable output (thinking/echo only, clean stop). "error"
+     *  (default) emits the #870 in-band stream error; "passthrough" passes the
+     *  empty turn through as a normal completion (pre-#870). Only the chat
+     *  pipe has this fatal branch — the proxy lane and the responses wire
+     *  already pass this condition through, so the knob is a no-op for them.
+     *  Env BILI_DEGENERATE_TURN wins over the file's compat.degenerateTurn. */
+    degenerateTurn?: "error" | "passthrough";
     /** Global-level image billing mode (#767); per-provider route entries
      *  override it, env BILI_IMAGE_BILLING overrides both. undefined = auto
      *  (= pixels for every host since #1843). */
@@ -1160,7 +1314,7 @@ function mitmTwinCovers(routes: ProviderRoutes, target: URL): boolean {
 /** #3632: on the CONNECT/MITM lane every lookup runs against a rewritten
  *  `mitm://<host>` URL (src/server.ts resolveUpstream), so a plain `https://`
  *  providers key can NEVER match MITM-lane traffic to its host. The scheme
- *  split is intentional (CONFIGURATION.md: one host can serve a login client
+ *  split is intentional (docs/configuration.md: one host can serve a login client
  *  over CONNECT and an API-key client over /bili/ with different settings),
  *  but a lone https:// entry on a MITM-whitelisted host sat silently inert
  *  until a per-request [window] fallback line much later — a 1M window
@@ -1612,6 +1766,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const namedProviders = loadNamedProviders(env);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
     warnCcrPluginDivergences(routes, fileConfig.compress);
+    const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
     const passthrough = passthroughState(env);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
     const biliProxy = nonEmpty(env.BILI_UPSTREAM_PROXY);
@@ -1696,6 +1851,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         upstream,
         auxProxyFallback,
         routes,
+        modelEndpoints,
         namedProviders,
         proxy,
         proxyMode,
@@ -1715,6 +1871,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         },
         compat: { roles: parseCompatRoles(fileConfig.compat?.roles) ?? {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
         streamErrorShape: parseStreamErrorShape(env.BILI_STREAM_ERROR_SHAPE ?? fileConfig.compat?.streamErrorShape),
+        degenerateTurn: parseDegenerateTurn(env.BILI_DEGENERATE_TURN ?? fileConfig.compat?.degenerateTurn),
         imageBilling: parseImageBilling(fileConfig.imageBilling),
         imageTokenCap: parseImageTokenCap(fileConfig.imageTokenCap),
         sessionHeader: env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session",
@@ -1754,6 +1911,10 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
         chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
         stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
+        // #6003 phase 2: file-only (not one of the six env categories); parsed +
+        // validated here so a malformed entry warns once at boot instead of at
+        // first request. Absent → [] → every call site short-circuits (no-op).
+        egressTransforms: parseEgressTransformEntries(fileConfig.egressTransforms),
     };
 }
 
@@ -1831,15 +1992,16 @@ export function resolveNonHttpProviders(env: NodeJS.ProcessEnv = process.env): s
  *  standalone package's DelegateConfig (billion-context-pi-subagents); the
  *  two renames vs the deprecated acp.json keys: `prompt` replaces
  *  `delegatePrompt`, and `debug` is scoped to the sub-agent subsystem (the
- *  top-level `debug` key stays the proxy's own). See CONFIGURATION.md. */
+ *  top-level `debug` key stays the proxy's own). See docs/configuration.md. */
 export interface PiSubagentsFileConfig {
     /** Master switch, default true. `false` (or the boolean shorthand
      *  `"pi": {"subagents": false}`) removes the three tools, the
      *  system-prompt section and the fleet shortcut (new session required). */
     enabled?: boolean;
-    /** Keep acp_delegate active even when a project-scope pi-subagents
-     *  install is detected (#415 stand-down). Default false. Env
-     *  PI_ACP_DELEGATE_FORCE_ENABLE=true/false wins over the file. */
+    /** Keep acp_delegate active even when a pi-subagents install at either
+     *  scope is detected (#415 stand-down, widened to user-scope in #5637).
+     *  Default false. Env PI_ACP_DELEGATE_FORCE_ENABLE=true/false wins over
+     *  the file. */
     forceEnable?: boolean;
     /** "separate" (default) — delegate tokens tracked in their own
      *  accumulator; "merged" — folded into the main session totals. */
@@ -1867,6 +2029,13 @@ export interface PiSubagentsFileConfig {
     /** "skip" (default) — suppress the completion notification when the
      *  model already read the result file; "always" — always inject. */
     notifyIfRead?: "skip" | "always";
+    /** Deliver acp_delegate notifications as a typed custom message carrying a
+     *  versioned details envelope (run identity + launch provenance) alongside
+     *  the SAME model-visible text, so third-party UIs tie a notice to its
+     *  launching turn without parsing prose (#5750). Default false — plain
+     *  user-message delivery, byte-identical to before; hosts without
+     *  ExtensionAPI.sendMessage fall back to the plain path automatically. */
+    notifyStructured?: boolean;
     /** TUI shortcut for the fleet inspector (default "ctrl+alt+d"); ""
      *  disables keyboard registration (/acp-fleet still works). */
     fleetShortcut?: string;
@@ -1913,6 +2082,9 @@ type FileConfig = {
     providersPath?: string;
     /** Inline providers, same shape as providers.json. */
     providers?: Record<string, unknown>;
+    /** #1295: declarable custom-wire model endpoints — one source feeding both
+     *  the client claim gate and the proxy protocol classifier. */
+    modelEndpointPatterns?: unknown;
     /** Global default upstream HTTP proxy (applied to all providers unless a
      *  per-URL `proxy` overrides it). `http://host:port`. */
     proxy?: string;
@@ -2035,7 +2207,7 @@ type FileConfig = {
      *  cache_control marks entirely (env BILI_NO_CACHE_CONTROL wins).
      *  `keepResponseId` (#2030): set `true` to preserve previous_response_id
      *  on rebuilt Responses requests (env ACP_KEEP_RESPONSE_ID=1 wins). */
-    compat?: { roles?: Record<string, string>; streamErrorShape?: string; dropFields?: string[]; noCacheControl?: boolean; keepResponseId?: boolean };
+    compat?: { roles?: Record<string, string>; streamErrorShape?: string; degenerateTurn?: string; dropFields?: string[]; noCacheControl?: boolean; keepResponseId?: boolean };
     /** Global image billing mode (#767): "auto" | "pixels" | "bytes".
      *  Per-provider `imageBilling` overrides it; env BILI_IMAGE_BILLING wins
      *  over both. See ProviderRoute.imageBilling. */
@@ -2066,8 +2238,16 @@ type FileConfig = {
      *  so `bili pi` keeps its launcher proxy. Opt OUT with `false` (or
      *  BILI_PI_INLINE=0/false/no/off) — restores attach/spawn. Resolved
      *  env > file > default; an explicit inline choice beats an announced
-     *  attach target. */
-     pi?: { subagents?: PiSubagentsFileConfig | boolean; inline?: boolean };
+     *  attach target.
+     *
+     *  `commands`: which of the bili pi-plugin slash commands to register —
+     *  "acp", "acp-cache", "acp-rule", "acp-fleet". Default ["acp",
+     *  "acp-cache"] keeps the status and cache-reconciliation entry points
+     *  while leaving the rarer acp-rule / acp-fleet off the completion list;
+     *  `[]` or `false` registers none; unknown names log a console warning
+     *  and are ignored. Takes effect on the next session (registration runs
+     *  once per session start). */
+     pi?: { subagents?: PiSubagentsFileConfig | boolean; inline?: boolean; commands?: readonly string[] | boolean };
     /** Built-in opencode-lane inline switch (#3278 port, OPT-IN — default
      *  stays the spawned proxy, per owner decision on #4687): run the
      *  opencode lane's compression IN-PROCESS — no proxy server spawned.
@@ -2145,6 +2325,11 @@ type FileConfig = {
      *  edits apply on the next restart, not mid-session. */
     storage?: {
         unified?: string;
+        /** NOTE: `storage.snapBase` (enabled/cohorts/cutEveryKUserTurns, the
+         *  #5874 v2 snapshot-base plane) was RETIRED before merge (bc51c9445,
+         *  ruling 7439) — replaced wholesale by the egress op-log plane,
+         *  switched by `rollout.features.egressPlane`. A leftover `snapBase`
+         *  key in your config is dead and ignored. */
         /** SQLite engine self-download (#2833): when unified storage is
          *  requested but neither builtin node:sqlite nor a host-installed
          *  better-sqlite3 exists, bili downloads a pinned N-API prebuilt at
@@ -2164,25 +2349,30 @@ type FileConfig = {
          *  wins. The proxy hot path stays on sqlite until the step-3 async
          *  swap; the boot notice names that boundary. */
         mysql?: { dsn?: string };
-        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope while
-         *  storage.unified is "full" — the SQLite index becomes the only
-         *  persistent copy (reads were already unified-first; boot enumerates
-         *  the index union). Ignored with a one-time warning under
+        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope AND
+         *  the per-session CCR content-store sidecar while storage.unified is
+         *  "full" — the SQLite index (session row + ccr mirror) becomes the
+         *  only persistent copy (reads were already unified-first; boot
+         *  enumerates the index union). Ignored with a one-time warning under
          *  shadow/legacy, where the JSON file remains the sole source of
          *  truth. Env BILI_STORAGE_JSON_WRITER wins; default "on". Rollback =
          *  unset (JSON writing resumes; index-only sessions keep loading via
          *  the boot union, and replicas/restore re-materialize envelopes). */
         jsonWriter?: string;
-        /** WAL reclamation cap for index.db-wal (#3250), in bytes: every
-         *  completed checkpoint truncates the WAL file back to this size.
-         *  NOT a per-session data quota — data lands in index.db as it is
-         *  written and the WAL only stages frames between checkpoints, so
-         *  session count/size does not scale this. Higher = rarer truncate
-         *  IO but more steady disk use and a longer crash-replay tail.
-         *  Env BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES wins; default
-         *  8388608 (8 MiB); a non-positive/non-integer value falls back to
-         *  the file/default tier. Applied when the store opens (lane boot) —
-         *  hot edits apply on the next restart. */
+        /** WAL reclamation cap for index.db-wal (#3250), in bytes. 0 (default,
+         *  #7674) = unlimited: the engine does NOT truncate the WAL file after
+         *  a checkpoint (it sits at its historical high-water mark; frames
+         *  still converge via the periodic/flush PASSIVE checkpoints) — the
+         *  pre-#7674 8 MiB default made the engine truncate the WAL internally
+         *  after every completed checkpoint, an implicit floor-reclaim that no
+         *  JS-side guard covers and that pulls the WAL out from under live peer
+         *  connections sharing the sessions dir (#2671) — the #7156 damage
+         *  shape. A POSITIVE value N: every completed checkpoint truncates the
+         *  WAL back to N. NOT a per-session data quota — data lands in index.db
+         *  as it is written. Env BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES wins;
+         *  a non-positive/non-integer value falls back to the file/default tier.
+         *  Applied when the store opens (lane boot) — hot edits apply on the
+         *  next restart. */
         walJournalSizeLimitBytes?: number;
         /** #3901/#3463: session retention window in days for the GC age
          *  sweep (archive + tombstone + CAS release). 0 disables; env
@@ -2195,6 +2385,13 @@ type FileConfig = {
     network?: {
         /** Upstream fetch timeout (was BILI_UPSTREAM_TIMEOUT_MS; default 720000). */
         upstreamTimeoutMs?: number;
+        /** First-byte budget for upstream fetches (BILI_UPSTREAM_FIRST_BYTE_MS; default
+         *  720000 = upstreamTimeoutMs). Bounds request-sent → first-response-byte separately
+         *  from the
+         *  streaming idle budget, so a wedged upstream that accepts requests but never
+         *  answers fails fast instead of silently eating the full 12-minute watchdog
+         *  while the client times out first (#5904). */
+        upstreamFirstByteMs?: number;
         /** Request watchdog budget (was BILI_REQUEST_WATCHDOG_MS; default 2× upstream timeout). */
         requestWatchdogMs?: number;
         /** Server keep-alive timeout (was BILI_KEEP_ALIVE_TIMEOUT_MS; default 5000). */
@@ -2207,14 +2404,25 @@ type FileConfig = {
         streamKeepAliveMs?: number;
         /** Preflight hold grace (was BILI_PREFLIGHT_HOLD_MS; default 30000). */
         preflightHoldMs?: number;
+        /** #2383 emergency digest fold — when the payload's foldable mass exceeds the LLM fold
+         *  path's coverage bound (16 rounds x 2 x 0.6 = 19.2x the window), every fold switches
+         *  from an LLM summary call to a CPU-only structural digest (per-message ref/role/size
+         *  plus a head fragment). DEFAULT OFF (owner decision 2026-11-22): to the downstream
+         *  model the digest is a hard truncation — originals stay restorable via decompress, but
+         *  the content is gone unless the client asks for it back. With the regime off, those
+         *  payloads run the LLM fold ladder instead and may exhaust its budget into a fail-fast
+         *  413. Env BILI_PREFLIGHT_EMERGENCY_DIGEST wins ("1"/"true" restores the #2383 regime). */
+        emergencyDigest?: boolean;
         /** Max replay attempts on transient upstream errors (was BILI_REPLAY_RETRY_MAX; default 3). */
         replayRetryMax?: number;
         /** Replay backoff base delay (was BILI_REPLAY_RETRY_BASE_MS; default 1500). */
         replayRetryBaseMs?: number;
-        /** Egress-side 429 throttle governor master switch (#4204; was env-only BILI_THROTTLE_429; default true).
-         *  After consecutive upstream 429s, further sends to that origin+credential are answered locally
-         *  (429 + Retry-After, then a terminal 424) instead of being forwarded, so host-driven retry loops
-         *  cannot pin a concurrency-style provider limit. false restores the legacy always-forward behavior. */
+        /** Egress-side 429 throttle governor master switch (#4204; was env-only BILI_THROTTLE_429; default false,
+         *  #6639/#5853). OFF by default: upstream 429s are forwarded to the client untouched — the host owns the
+         *  retry decision — and bili only logs a warn per observed 429. Set true for accounts where host-driven
+         *  retry loops would pin a shared concurrency-style provider limit: after consecutive upstream 429s,
+         *  further sends to that origin+credential are then answered locally (429 + Retry-After, then a terminal
+         *  424) instead of being forwarded. */
         throttle429Enabled?: boolean;
         /** Consecutive upstream 429s before the hold turns terminal — local 424 answers outside every known
          *  client-SDK retry set, so hosts stop re-driving (#4204; was env-only BILI_THROTTLE_429_MAX_CONSECUTIVE; default 5). */
@@ -2225,6 +2433,13 @@ type FileConfig = {
         /** 429-hold backoff ceiling in ms; also the probe cadence once the hold is terminal (#4204;
          *  was env-only BILI_THROTTLE_429_MAX_DELAY_MS; default 30000). */
         throttle429MaxDelayMs?: number;
+        /** Hold granularity for marker-less upstream 429s (#5199; env BILI_THROTTLE_429_SCOPE; default "credential").
+         *  "credential" — #5696's conservative default: any 429 without a recognized model marker holds the whole
+         *  origin+credential (every model, every session on it). "model" — hold only the send's request model, for
+         *  gateways fronting many independently-limited models behind one credential (LiteLLM/one-api/opencode.ai-style
+         *  relays); requests without an identifiable model remain credential-wide, and recognized KeyRing markers keep
+         *  their own semantics in both modes. */
+        throttle429Scope?: "credential" | "model";
         /** Per-compress shrink steering factor in (0,1] (was BILI_MAX_SHRINK_PER_COMPRESS; default unset). */
         maxShrinkPerCompress?: number;
         /** Outbound proxy keep-alive ceiling, 0 for one-shot (was BILI_PROXY_KEEPALIVE_MAX_MS; default 55000). */
@@ -2245,22 +2460,33 @@ type FileConfig = {
         decodedBodyBytes?: number;
         /** Per-request rebuilt-outbound byte budget forwarded upstream (#3128; default 5 GiB). Env BILI_OUTBOUND_BODY_BYTES wins. */
         outboundBodyBytes?: number;
-        /** Soft egress byte budget for the WebSocket lane (#3701; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending. Env BILI_WS_OUTBOUND_BYTES wins. */
-        wsOutboundBytes?: number;
-        /** Soft egress byte budget for the plain/proxy/pi-native HTTP relay lane (#3909; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending, because an image-dense session can carry tens of MiB of base64 that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space folding stays below its trigger. Applies only when no managed transport is installed (the spawned relay); the WS lane uses wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never shed here (#3701 Finding 1). Env BILI_HTTP_OUTBOUND_BYTES wins. */
-        httpOutboundBytes?: number;
         /** Extra root-CA PEM bundle trusted by bili's OWN outbound upstream fetch (#3776): for security
          *  software doing HTTPS/encrypted-connection scanning (Kaspersky, enterprise DLP) or a corporate
          *  MITM proxy whose re-signed upstream cert Node's default trust rejects with
          *  SELF_SIGNED_CERT_IN_CHAIN. MERGED with Node's built-in roots, never replacing them.
          *  Env BILI_CA_FILE wins. */
         caFile?: string;
+        /** #5000 item 2: per-upstream hard cap on the messages[] array length — a wire constraint no
+         *  byte/token estimate expresses (the 26,903-message #5000 session cleared every size gate and
+         *  died at the upstream). Per-UPSTREAM on purpose: default 0 = disabled; set it to your upstream's
+         *  known limit and over-count bodies get an actionable 413 (restart / rewind) instead of a
+         *  guaranteed upstream 400. Count only — it never folds. Env BILI_MAX_MESSAGES wins. */
+        maxMessages?: number;
+        /** #5794 item 2: cost band (decoded bytes) for the JSON.parse + normalization sweep AFTER
+         *  decode; when re-enabled, a body above it is refused with an actionable 413 before the
+         *  sweep, because any parseable body over 32 MiB is ≥ ~8M tokens — beyond every real model
+         *  window. DISABLED by default for all lanes (#7426): on the re-send lanes (opencode/dsh
+         *  re-send the entire raw ledger every turn and bili folds it) the raw inbound byte count
+         *  is not a valid "beyond model window" proxy. 0 = no ingest cap (the default); set a byte
+         *  value to re-enable. Env BILI_INGEST_BODY_BYTES wins. */
+        ingestBodyBytes?: number;
     };
     /** Session persistence knobs (#2030) — was BILI_PERSIST_* env-only. */
     persist?: {
         enabled?: boolean;
         zstd?: boolean;
         debounceMs?: number;
+        maxDelayMs?: number;
         tailTokens?: number;
         epermAlertThreshold?: number;
         epermAlertRepeatMs?: number;
@@ -2278,6 +2504,17 @@ type FileConfig = {
      *  from pool eviction. Surviving bytes re-materialize via narrow disk reads.
      *  Default: same value as `residentMaxBytes` above. */
     sessions?: {
+        /** Relocate the sessions directory (where index.db, session JSON and
+         *  the CCR content stores live) off a capacity-constrained drive —
+         *  e.g. a Windows C: that cannot hold a growing index.db — without
+         *  touching the shell environment. env BILI_SESSIONS_DIR wins (the
+         *  #2030 override tier); absent/invalid falls back to the XDG data
+         *  dir. Resolved in paths.sessionsDir() (the leaf every consumer
+         *  imports); a value pointing at an existing FILE refuses to start
+         *  loudly instead of silently falling back (that fallback would
+         *  recreate the disk-capacity failure). Hot edits apply on the next
+         *  restart, like every other path. */
+        dir?: string;
         max?: number;
         warmMax?: number;
         warmMaxBytes?: number;
@@ -2321,6 +2558,11 @@ type FileConfig = {
          *  oldest-first deletion when exceeded. Unset/0 = off (default). */
         maxTotalBytes?: number;
         maxAgeDays?: number;
+        /** Private log retention (bili.log): target wall-clock hours kept before
+         *  the hard byte budget trims the oldest sealed generation. Defaults 48 h
+         *  and 256 MiB; env BILI_LOG_RETENTION_HOURS / BILI_LOG_BUDGET_BYTES win. */
+        logRetentionHours?: number;
+        logBudgetBytes?: number;
     };
     /** Fake-completion fallback tuning (#2030) — was BILI_FAKE_COMPLETION_RETRIES / BILI_FAKE_BUF_CAP. */
     fakeCompletion?: { retries?: number; bufCapBytes?: number };
@@ -2355,6 +2597,13 @@ type FileConfig = {
     decompressTmpCap?: number;
     /** Image rescale egress pass on/off (#3400) — env BILI_IMAGE_RESCALE (default: on). */
     imageRescale?: boolean;
+    /** #6003 phase 2: user-registerable egress body-rewrite plugins. Each entry:
+     *  `{ id?, module, enabled?, priority?, match? }` where `module` is an ESM file
+     *  (relative paths resolve against this config file's directory) whose default
+     *  export is `{ id?, priority?, match?, timeoutMs?, transform(ctx) }`. File-only
+     *  (no env tier); hot-reloaded via POST /__bili/config/reload. See
+     *  docs/configuration.md "Egress transforms". */
+    egressTransforms?: unknown;
 };
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -2399,7 +2648,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
-    "pi", "storage", "security",
+    // #5706: FileConfig.opencode (opencode lane block, src/agent/opencode-native.ts).
+    "pi", "opencode", "storage", "security",
     // #4899: per-model billing prices (web panel pricing editor).
     "billing",
     // #2030 subsystem blocks:
@@ -2408,6 +2658,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "autoModeForge", "imageRescale", "guardrails",
     // #3376:
     "cacheKeepalive",
+    // #6003 phase 2: user-registerable egress body-rewrite pipeline.
+    "egressTransforms",
 ]);
 
 // Every field parseCompressSettings accepts — hint source for misplaced keys:
@@ -2415,19 +2667,20 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 // level down under "compress". Keep in sync with parseCompressSettings.
 const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
-    "nudgeGrowthTokens", "minPressureBenefitTokens", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
+    "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
+    "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens",
     "minCompressRange", "minCompressRangeChars",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
-    "acknowledgePromptsRisk", "absorb", "ccr", "search",
+    "acknowledgePromptsRisk", "absorb", "blockOps", "ccr", "search",
     "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
     "maxSummaryLength", "minSummaryLength",
-    // Experimental fold-point carrier relocation switches (view-only).
-    "compressAtFoldPoint", "compressAtFoldPointClearThinking",
+    // #7666: degenerate-terminal retry budget + nudge wording.
+    "degenerateRetry",
 ]);
 
 // Deduped per unique key set per process (same pattern as
@@ -2438,7 +2691,11 @@ const seenUnknownTopLevelKeySignatures = new Set<string>();
 export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
     // #3651: the removed top-level allowDshCompaction key gets its own deprecation
     // note (warnRemovedDshAllowKey) — exclude it here so it isn't named twice.
-    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction");
+    // #6132: the experimental fold-point relocation keys were REMOVED entirely
+    // (v1 #5471 + unreleased v2 #5949) — they parse nowhere and are inert at
+    // every level. Named here (not in the generic unknown-key warning) with
+    // the removal reason, like allowDshCompaction (#3651).
+    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
     if (unknown.length === 0) return;
     const signature = [...unknown].sort().join("\u0000");
     if (seenUnknownTopLevelKeySignatures.has(signature)) return;
@@ -2513,6 +2770,8 @@ export function loadConfigFile(): FileConfig {
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
             warnInertRemovedCompressKeys(obj);
+            warnInertRemovedCrushKey(obj);
+            warnInertRemovedNetworkKeys(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2659,6 +2918,26 @@ function warnInertStripImages(obj: Record<string, unknown>): void {
 }
 let seenInertStripImagesSignature = "";
 
+// #7693: the auto image-shed was REMOVED wholesale (owner ruling 2026-11-29 —
+// the shed machine was not good enough and ships deleted, to be redesigned). The
+// pre-send byte budgets network.wsOutboundBytes / network.httpOutboundBytes (+
+// BILI_WS_OUTBOUND_BYTES / BILI_HTTP_OUTBOUND_BYTES) existed ONLY to gate the shed,
+// so they parse nowhere now. Old configs that still set them get this one-time
+// inert notice instead of a silent no-op: an over-large frame now goes upstream
+// as-is and the proxy answers the upstream's own verdict (e.g. WS close 1009)
+// with a real-size diagnostic.
+const INERT_REMOVED_NETWORK_KEYS = ["wsOutboundBytes", "httpOutboundBytes"] as const;
+let seenInertRemovedNetworkKeysSignature = "";
+function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
+    const network = obj.network;
+    if (!network || typeof network !== "object" || Array.isArray(network)) return;
+    const hit = INERT_REMOVED_NETWORK_KEYS.filter((k) => (network as Record<string, unknown>)[k] !== undefined);
+    const sig = hit.join(",");
+    if (sig === "" || sig === seenInertRemovedNetworkKeysSignature) return;
+    seenInertRemovedNetworkKeysSignature = sig;
+    loggerLog("warn", `[acp-config] network.${hit.join("/network.")} is INERT — the auto image-shed was removed (#7693): oversized frames are no longer rewritten or re-sent, they go upstream as-is and the proxy reports the upstream's size verdict (e.g. WS close 1009) with a real-size diagnostic. Remove the key(s) from the config.`);
+}
+
 // #3344: compress.imageCompression was REMOVED wholesale (#3266, image
 // pre-compression + the image_full restore channel). Old configs that still set
 // it get a one-time inert notice instead of a silent no-op: the parse whitelist
@@ -2666,7 +2945,15 @@ let seenInertStripImagesSignature = "";
 // EVERY compress level it can appear (global / provider / model). (`absorb` was
 // removed by #3293 but REVIVED by #3402/#3422 — it parses again and is NOT inert.)
 // Dedup by dead-key path signature (#1815 style): re-warn when the set changes.
-const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression"] as const;
+// #6132 + #3266: removed `compress.*` keys that may still sit in old configs.
+// They parse nowhere and do nothing at any level — named once per distinct
+// shape (deduped like warnUnknownTopLevelKeys) with the removal reason.
+const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking"] as const;
+const INERT_REMOVED_COMPRESS_KEY_REASON: Record<(typeof INERT_REMOVED_COMPRESS_KEYS)[number], string> = {
+    imageCompression: "compress.imageCompression was removed and no longer does anything at any level (image pre-compression + image_full restore channel, #3266); images pass through byte-identical",
+    compressAtFoldPoint: "compress.compressAtFoldPoint (the experimental fold-point relocation, #5470) was removed in #6132 — the resent layout is the long-standing baseline and the flag no longer changes anything",
+    compressAtFoldPointClearThinking: "compress.compressAtFoldPointClearThinking (the companion opt-in of the removed fold-point relocation) was removed in #6132",
+};
 let seenInertRemovedCompressKeysSignature = "";
 function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
     const hits: string[] = [];
@@ -2676,6 +2963,9 @@ function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
             if ((block as Record<string, unknown>)[key] !== undefined) hits.push(`${pathPrefix}.${key}`);
         }
     };
+    for (const key of INERT_REMOVED_COMPRESS_KEYS) {
+        if (obj[key] !== undefined) hits.push(`top-level ${key}`);
+    }
     scanBlock(obj.compress, "compress");
     const providers = obj.providers;
     if (providers && typeof providers === "object" && !Array.isArray(providers)) {
@@ -2696,7 +2986,40 @@ function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
     const sig = hits.join(",");
     if (sig === "" || sig === seenInertRemovedCompressKeysSignature) return;
     seenInertRemovedCompressKeysSignature = sig;
-    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — compress.imageCompression was removed and no longer does anything at any level (image pre-compression + image_full restore channel, #3266). Remove it from the config; images pass through byte-identical.`);
+    const reasons = [...new Set(hits.map((h) => {
+        const key = h.split(".").pop();
+        return INERT_REMOVED_COMPRESS_KEY_REASON[key as keyof typeof INERT_REMOVED_COMPRESS_KEY_REASON] ?? `${h} was removed and is ignored`;
+    }))];
+    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — ${reasons.join("; ")}. Remove it from your config to silence this.`);
+}
+
+let seenInertRemovedCrushKey = false;
+/** The kernel crush tool-result rewriter (json-fold / code-trim / log-select,
+ *  default OFF since #354) was removed wholesale — `crush` in the config is
+ *  inert at every level and is ignored, with this one-time warning. */
+function warnInertRemovedCrushKey(obj: Record<string, unknown>): void {
+    if (seenInertRemovedCrushKey) return;
+    const hits: string[] = [];
+    if (obj.crush !== undefined) hits.push("top-level crush");
+    const providers = obj.providers;
+    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+            const p = entry as Record<string, unknown>;
+            if (p.crush !== undefined) hits.push(`providers["${url}"].crush`);
+            const models = p.models;
+            if (models && typeof models === "object" && !Array.isArray(models)) {
+                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
+                    if (mEntry && typeof mEntry === "object" && !Array.isArray(mEntry) && (mEntry as Record<string, unknown>).crush !== undefined) {
+                        hits.push(`providers["${url}"].models["${model}"].crush`);
+                    }
+                }
+            }
+        }
+    }
+    if (hits.length === 0) return;
+    seenInertRemovedCrushKey = true;
+    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — the kernel crush tool-result rewriter was removed (owner decision, model-facing byte churn) and no longer does anything. Remove it from your config to silence this.`);
 }
 
 function warnInertResignPassthrough(obj: Record<string, unknown>): void {
@@ -3074,6 +3397,10 @@ function parseStreamErrorShape(value: unknown): "protocol" | "completion" {
     return value === "completion" ? "completion" : "protocol";
 }
 
+function parseDegenerateTurn(value: unknown): "error" | "passthrough" {
+    return value === "passthrough" ? "passthrough" : "error";
+}
+
 export function parsePromptCacheRouting(value: string | undefined): PromptCacheRouting {
     // #5079: absent/unknown falls back to "disabled" (was "auto") — self-stamping is opt-in now;
     // explicit "auto" keeps its pre-#5079 meaning so existing configs migrate unchanged.
@@ -3175,16 +3502,14 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (typeof obj.nudgeModelDecided !== "boolean") ok = false;
         else out.nudgeModelDecided = obj.nudgeModelDecided;
     }
-    // Experimental fold-point relocation pair (see CompressSettings docs): plain
-    // booleans; absent = off. Without this, file-tier/panel values are silently
-    // dropped by the parser while env resolution still honors them.
-    for (const key of ["compressAtFoldPoint", "compressAtFoldPointClearThinking"] as const) {
+    // #5683: unprompted/out-of-bounds compression policy gates — plain booleans,
+    // off unless explicitly set (an explicit false at a deeper level disables).
+    // #7318: postComPressTail is the same species — plain boolean, off unless
+    // explicitly enabled (default-off recommendation surface).
+    for (const key of ["requireNudge", "requireRecommendation", "postComPressTail"] as const) {
         if (!(key in obj)) continue;
-        if (typeof obj[key] !== "boolean") {
-            ok = false;
-            continue;
-        }
-        out[key] = obj[key];
+        if (typeof obj[key] !== "boolean") ok = false;
+        else out[key] = obj[key];
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.
@@ -3193,11 +3518,25 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) ok = false;
         else out.minPressureBenefitTokens = Math.floor(v);
     }
+    if ("requireUsageSampleForPressure" in obj) {
+        if (typeof obj.requireUsageSampleForPressure !== "boolean") ok = false;
+        else out.requireUsageSampleForPressure = obj.requireUsageSampleForPressure;
+    }
+    if ("maxEstimateHoldRounds" in obj) {
+        const v = obj.maxEstimateHoldRounds;
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) ok = false;
+        else out.maxEstimateHoldRounds = Math.floor(v);
+    }
     for (const key of ["protectedLatestTools", "protectedTools"] as const) {
         if (!(key in obj) || obj[key] === undefined) continue;
         const v = obj[key];
         if (!Array.isArray(v) || v.length === 0 || v.some((x) => typeof x !== "string" || x.trim().length === 0)) ok = false;
         else (out as Record<string, unknown>)[key] = (v as string[]).map((x) => x.trim());
+    }
+    if ("protectedUserPatterns" in obj && obj.protectedUserPatterns !== undefined) {
+        const v = obj.protectedUserPatterns;
+        if (!Array.isArray(v) || v.length === 0 || v.some((x) => typeof x !== "string" || x.trim().length === 0)) ok = false;
+        else out.protectedUserPatterns = (v as string[]).map((x) => x.trim());
     }
     // neverPreserveRecentTools keeps the kernel semantics that an explicit
     // empty array is meaningful (excludes nothing — the #1198/#1277 escape
@@ -3274,6 +3613,45 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 }
             }
             if (ok) out.absorb = cleaned;
+        }
+    }
+    if ("degenerateRetry" in obj && obj.degenerateRetry !== undefined) {
+        const d = obj.degenerateRetry;
+        if (!d || typeof d !== "object" || Array.isArray(d)) {
+            ok = false;
+        } else {
+            const dobj = d as Record<string, unknown>;
+            const cleaned: NonNullable<CompressSettings["degenerateRetry"]> = {};
+            if ("maxAttempts" in dobj) {
+                const v = dobj.maxAttempts;
+                // #7666: 0 = off is meaningful, so stricter than takeNumber;
+                // 5 caps the UI/UX contract (each failed attempt still costs a
+                // full generation + ~15-30s of wall time before #870).
+                if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 5) ok = false;
+                else cleaned.maxAttempts = v;
+            }
+            if ("nudges" in dobj) {
+                const v = dobj.nudges;
+                if (!Array.isArray(v) || v.length < 1 || v.length > 8 || v.some((x) => typeof x !== "string" || x.trim().length === 0)) ok = false;
+                else cleaned.nudges = (v as string[]).map((s) => s.trim());
+            }
+            if (ok) out.degenerateRetry = Object.keys(cleaned).length > 0 ? cleaned : undefined;
+        }
+    }
+    if ("blockOps" in obj && obj.blockOps !== undefined) {
+        const b = obj.blockOps;
+        if (!b || typeof b !== "object" || Array.isArray(b)) {
+            ok = false;
+        } else {
+            const bo = b as Record<string, unknown>;
+            const cleaned: NonNullable<CompressSettings["blockOps"]> = {};
+            for (const key of ["enabled"] as const) {
+                if (!(key in bo)) continue;
+                const v = bo[key];
+                if (typeof v !== "boolean") { ok = false; continue; }
+                cleaned.enabled = v;
+            }
+            if (ok) out.blockOps = cleaned;
         }
     }
     if ("ccr" in obj && obj.ccr !== undefined) {

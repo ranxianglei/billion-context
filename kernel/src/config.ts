@@ -19,6 +19,13 @@ export function defaultConfig(
       minGrowthRatio: 0.45,
       emergencyThresholdPct: 0.95,
       tier2GrowthMultiplier: 1.5,
+      // Phantom-pressure guard ON by default: pressure-band injection waits
+      // for a usage-grade meter reading when the host reports one is absent.
+      requireUsageSampleForPressure: true,
+      // #5865 backstop bound: the wait above lasts at most this many
+      // consecutive estimate-grade rounds; a never-reporting upstream must not
+      // starve its pressure nudges forever (0 = no holding at all).
+      maxEstimateHoldRounds: 2,
     },
     promotionThreshold: 5,
     truncate: { threshold: 0.95, terminalEscapeAfter: 3 },
@@ -43,10 +50,6 @@ export function defaultConfig(
       contextThresholdPct: 0,
       excludeTools: [],
     },
-    crush: {
-      enabled: false,
-      minReduction: 0.1,
-    },
     ccr: {
       enabled: false,
       toolName: "acp_retrieve",
@@ -65,7 +68,6 @@ export function defaultConfig(
     absorb: overrides.absorb
       ? { ...base.absorb, ...overrides.absorb }
       : base.absorb,
-    crush: overrides.crush ? { ...base.crush, ...overrides.crush } : base.crush,
     ccr: overrides.ccr ? { ...base.ccr, ...overrides.ccr } : base.ccr,
   };
 }
@@ -165,35 +167,6 @@ export function validateConfig(config: Config): string[] {
         config.rules.maxRuleChars < 1)
     ) {
       errors.push("rules.maxRuleChars must be >= 1");
-    }
-  }
-  if (config.crush) {
-    if (
-      !Number.isFinite(config.crush.minReduction) ||
-      config.crush.minReduction <= 0 ||
-      config.crush.minReduction > 1
-    ) {
-      errors.push("crush.minReduction must be in (0, 1]");
-    }
-    if (config.crush.strategies) {
-      for (const [id, ov] of Object.entries(config.crush.strategies)) {
-        if (!ov || typeof ov !== "object" || Array.isArray(ov)) {
-          errors.push(`crush.strategies.${id} must be an object`);
-          continue;
-        }
-        if (ov.enabled !== undefined && typeof ov.enabled !== "boolean") {
-          errors.push(`crush.strategies.${id}.enabled must be a boolean`);
-        }
-        if (
-          ov.excludeTools !== undefined &&
-          (!Array.isArray(ov.excludeTools) ||
-            ov.excludeTools.some((t) => typeof t !== "string"))
-        ) {
-          errors.push(
-            `crush.strategies.${id}.excludeTools must be a string array`,
-          );
-        }
-      }
     }
   }
   if (config.ccr) {

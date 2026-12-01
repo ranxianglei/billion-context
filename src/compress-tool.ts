@@ -32,6 +32,18 @@ import {
     ACP_TOOLS_OPENAI,
     ACP_TOOLS_RESPONSES,
     ACP_READONLY_TOOLS_RESPONSES,
+    ACP_RETIRE_TOOL,
+    ACP_RESTORE_TOOL,
+    ACP_REWRITE_TOOL,
+    ACP_RETIRE_TOOL_OPENAI,
+    ACP_RESTORE_TOOL_OPENAI,
+    ACP_REWRITE_TOOL_OPENAI,
+    ACP_RETIRE_TOOL_RESPONSES,
+    ACP_RESTORE_TOOL_RESPONSES,
+    ACP_REWRITE_TOOL_RESPONSES,
+    ACP_RETIRE_TOOL_GOOGLE,
+    ACP_RESTORE_TOOL_GOOGLE,
+    ACP_REWRITE_TOOL_GOOGLE,
     ACP_TEXT_OPEN,
     ACP_TEXT_CLOSE,
     ACP_STATUS_OPEN,
@@ -43,6 +55,7 @@ import {
     buildCompressSystemPrompt,
     buildCompressHybridSystemPrompt,
     defaultPrompts,
+    WHEN_NOT_TO_COMPRESS,
     ACP_TOOL_NAMES,
     COMPRESS_TOOL_NAME,
 } from "acp-kernel";
@@ -123,18 +136,22 @@ export function buildAcpTagsOnlyPrompt(
     const p = prompts ?? defaultPrompts;
     const overrides: CompressPromptSections = { ...(sections ?? {}) };
     for (const key of NON_ACP_TAGS_SECTIONS[family]) overrides[key] = null;
-    // The builder joins [philosophy?, rules?, ...sections] with "\n\n" and a null
-    // override omits its element entirely, so everything after the lead prefix is
-    // exactly the acpTags section (kernel default or user override). Since #2335
-    // the two lead blocks are pack-overridable — lean nulls philosophy and swaps
-    // rules — so the prefix must be computed from the EFFECTIVE sections; the old
-    // hardcoded prompts.* prefix made the guard fail for any trimming pack and
-    // silently dropped the whole ACP-TAGS prompt (injectTool=false + lean). The
-    // startsWith guard still fails safe to "" (no injection) if the kernel ever
-    // changes the builder's structure instead of slicing garbage into every prompt.
+    // The builder joins [philosophy?, whenNotToCompress?, rules?, ...sections]
+    // with "\n\n" and a null override omits its element entirely, so everything
+    // after the lead prefix is exactly the acpTags section (kernel default or
+    // user override). Since #2335 the two lead blocks are pack-overridable —
+    // lean nulls philosophy and swaps rules — so the prefix must be computed
+    // from the EFFECTIVE sections; the old hardcoded prompts.* prefix made the
+    // guard fail for any trimming pack and silently dropped the whole ACP-TAGS
+    // prompt (injectTool=false + lean). The whenNotToCompress gate block (a
+    // kernel constant, not a prompts.* rule) sits between them. The
+    // startsWith guard still fails safe to "" (no injection) if the kernel
+    // ever changes the builder's structure instead of slicing garbage into
+    // every prompt.
     const lead: string[] = [];
     for (const eff of [
         effectiveLeadSection(overrides.philosophy, p.compressPhilosophy),
+        effectiveLeadSection(overrides.whenNotToCompress, WHEN_NOT_TO_COMPRESS),
         effectiveLeadSection(overrides.howToCompress, p.howToCompressRules),
     ]) if (eff !== null) lead.push(eff);
     const prefix = lead.length > 0 ? `${lead.join("\n\n")}\n\n` : "";
@@ -364,8 +381,17 @@ export function mcpBiliToolName(name: string): string {
  *  (#3403). */
 export const MCP_DIALECT_NOTE = "On this host the context-management tools are exposed under MCP-prefixed names: call `mcp__bili__compress` (not `compress`) — likewise `mcp__bili__decompress`, `mcp__bili__search_context`, `mcp__bili__acp_status`.";
 
-export function withMcpDialectNote(prompt: string, on: boolean): string {
-    return on ? `${prompt}\n\n${MCP_DIALECT_NOTE}` : prompt;
+// #5765: the block-ops clause is appended only when blockOps is enabled —
+// the note must never name a tool the outbound tool table doesn't carry
+// (same invariant as the tool arrays themselves).
+const MCP_DIALECT_NOTE_BLOCK_OPS = " The block-lifecycle tools are likewise prefixed: `mcp__bili__acp_retire`, `mcp__bili__acp_restore`, `mcp__bili__acp_rewrite`.";
+
+function mcpDialectNoteText(blockOpsOn: boolean): string {
+    return MCP_DIALECT_NOTE + (blockOpsOn ? MCP_DIALECT_NOTE_BLOCK_OPS : "");
+}
+
+export function withMcpDialectNote(prompt: string, on: boolean, blockOpsOn = false): string {
+    return on ? `${prompt}\n\n${mcpDialectNoteText(blockOpsOn)}` : prompt;
 }
 
 /** Note mode for one request: the harness is code-mode-shaped when the
@@ -396,6 +422,19 @@ export function absorbToolsFor(name: string) {
         openai: { type: "function" as const, function: { name, description: ABSORB_TOOL_OPENAI.function.description, parameters: ABSORB_TOOL_OPENAI.function.parameters } },
         responses: { type: "function" as const, name, description: ABSORB_TOOL_OPENAI.function.description, parameters: ABSORB_TOOL_OPENAI.function.parameters },
         google: { name, description: ABSORB_TOOL_GOOGLE.description, parameters: ABSORB_TOOL_GOOGLE.parameters },
+    };
+}
+
+// #5765: the block-lifecycle tools' four wire shapes, fixed names (no
+// toolName rename — one switch, no identity surface). Served by every
+// injection point (wire extras, plugin manifest) only when
+// config.blockOps.enabled — absent from the default arrays, same as absorb.
+export function blockOpsTools() {
+    return {
+        anthropic: [ACP_RETIRE_TOOL, ACP_RESTORE_TOOL, ACP_REWRITE_TOOL],
+        openai: [ACP_RETIRE_TOOL_OPENAI, ACP_RESTORE_TOOL_OPENAI, ACP_REWRITE_TOOL_OPENAI],
+        responses: [ACP_RETIRE_TOOL_RESPONSES, ACP_RESTORE_TOOL_RESPONSES, ACP_REWRITE_TOOL_RESPONSES],
+        google: [ACP_RETIRE_TOOL_GOOGLE, ACP_RESTORE_TOOL_GOOGLE, ACP_REWRITE_TOOL_GOOGLE],
     };
 }
 
@@ -527,8 +566,10 @@ export function normalizeCompressInput(input: unknown): unknown {
 // #4252 hole-closure (false-advertising audit, incident shape
 // {"content":"{\"startId\":\"m04707\",…}"}): post-narrowing, models whose
 // muscle memory says “content is JSON” encode a range OBJECT or ARRAY AS THE
-// STRING — exactly what the parameter description’s “a valid JSON string… a
-// JSON-encoded array as that string is also accepted” invites. Neither layer
+// STRING — the pre-2026-11-23 parameter descriptions advertised exactly this
+// (“a valid JSON string… a JSON-encoded array as that string is also
+// accepted”); the invitation was removed 2026-11-23 (session 01a2040e), but
+// muscle memory outlives prompts, so the salvage path stays. Neither layer
 // used to salvage it (object-typed content was wrapped; a STRING-typed content
 // only got line-form/flat treatment) ⇒ refused with kind=content-not-array.
 // Decode once and adopt only when the result is strictly ENTRIES-shaped:

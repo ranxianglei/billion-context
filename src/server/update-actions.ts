@@ -5,8 +5,9 @@
  * the updater, it only holds THIS process's UpdateOptions (registered once by
  * the CLI alongside startAutoUpdate — the SAME object the background loop
  * runs on) and exposes guarded actions on top of its existing exports:
- *   - a forced registry check   → checkForUpdate(opts, true)
- *   - a pinned-version install  → forceInstallVersion(v, dir, opts, "web-panel")
+ *   - a check-only registry pass → checkForUpdate(opts, false, true) (#4791):
+ *     full gate ladder, structured verdict, NO download/install
+ *   - a pinned-version install  → forceInstallVersion(v, dir, opts, "web-panel", "manual-web")
  *     (upgrade to a newer release OR rollback to an older one)
  * Each action carries one in-process dedupe flag so the panel cannot stack
  * concurrent runs — a second concurrent caller gets {ok:true, already:true}
@@ -14,7 +15,8 @@
  * (autoUpdate off, embedded use, tests) degrades to plain error strings;
  * nothing here throws into the HTTP handlers.
  */
-import { checkForUpdate, findInstallDir, forceInstallVersion, lastUpdateCheckTime, readDiskVersion, staleInstallStatus, type UpdateOptions } from "../update.js";
+import { checkForUpdate, findInstallDir, forceInstallVersion, isPrereleaseVersion, lastUpdateCheckTime, readDiskVersion, staleInstallStatus, type UpdateCheckOutcome, type UpdateOptions } from "../update.js";
+import { clearPin, formatPinUntil, parsePinDuration, readPin, resolvePinState, writePin } from "../update-pin.js";
 import { getUpdateVisibility } from "../update-notes.js";
 import { log as loggerLog } from "../logger.js";
 
@@ -43,6 +45,17 @@ interface UpdateStateSnapshotData {
     checking: boolean;
     /** True while a pinned install is in flight in this process. */
     installing: boolean;
+    /** #6804 local version pin (machine-level, `bili pin` / this tab's pin
+     *  control) + whether the installed version is a master temp build —
+     *  temp builds are check-only for auto-upgrade even without a pin. */
+    pin: {
+        active: boolean;
+        version?: string;
+        until?: number;
+        tempBuild: boolean;
+        /** #7806: git-ref provenance, present only for `bili install` pins. */
+        source?: { kind: "git"; ref: string; sha: string };
+    };
 }
 
 let registeredOpts: UpdateOptions | undefined;
@@ -67,19 +80,26 @@ function looksLikeSemver(v: string): boolean {
     return /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(v);
 }
 
-/** Force ONE registry check through the shared update options — same lock,
- *  throttle and proxy gates as the background loop (force=true skips the
- *  throttle window and advisory deferrals by design). A concurrent second
- *  call reports {ok:true, already:true}; network failures come back as
- *  {ok:false, error} — never a throw. */
-export async function triggerManualCheck(): Promise<{ ok: boolean; error?: string; already?: boolean }> {
+/** Run ONE check-only registry pass through the shared update options
+ *  (#4791): the full gate ladder runs with every safety gate armed — advisory
+ *  block/deferral, source-checkout guard, single-writer guard, remote policy —
+ *  but nothing downloads or installs. force stays FALSE so a gate reports its
+ *  verdict instead of being bypassed; only the pacing gates (throttle window,
+ *  install-failure backoff) are skipped, and the last-checked marker still
+ *  refreshes. The structured verdict ({status, latest?, candidate?, note?}) is
+ *  passed through for the panel; installs happen on /__bili/update/install.
+ *  A concurrent second call reports {ok:true, already:true}; failures come
+ *  back as {ok:false, error} — never a throw. */
+export async function triggerManualCheck(): Promise<{ ok: boolean; error?: string; already?: boolean; status?: UpdateCheckOutcome["status"]; latest?: string; candidate?: string; note?: string }> {
     const opts = registeredOpts;
     if (opts === undefined) return { ok: false, error: "self-update not wired in this process" };
     if (checking) return { ok: true, already: true };
     checking = true;
     try {
-        await checkForUpdate(opts, true);
-        return { ok: true };
+        const outcome = await checkForUpdate(opts, false, true);
+        if (outcome === undefined) return { ok: true };
+        if (outcome.status === "error") return { ok: false, error: outcome.note ?? "registry check failed" };
+        return { ok: true, ...outcome };
     } catch (e) {
         loggerLog("warn", `[update] manual web check failed: ${String(e)}`);
         return { ok: false, error: String(e) };
@@ -102,7 +122,7 @@ export async function installVersionAction(v: string): Promise<{ ok: boolean; er
         // Same resolution the background loop uses: explicit override wins
         // (test seam), otherwise walk up from the running module (#1628).
         const dir = opts.installDir ?? (await findInstallDir(opts.packageName));
-        const result = await forceInstallVersion(v, dir, opts, "web-panel");
+        const result = await forceInstallVersion(v, dir, opts, "web-panel", "manual-web");
         loggerLog(result.ok ? "info" : "warn", `[update] web panel install ${v}: ${result.ok ? "installed — restart the host to finish" : `failed (${result.error})`}`);
         return result;
     } catch (e) {
@@ -131,6 +151,11 @@ export async function updateStateSnapshot(runningVersion: string): Promise<Updat
         }
     }
     const lastCheckAt = await lastUpdateCheckTime();
+    // #6804: local pin state (resolvePinState self-sweeps expired/stale
+    // records) + the temp-build flag (pure computation from the version — a
+    // prerelease install is check-only for auto-upgrade even without a pin).
+    const installed = disk ?? runningVersion;
+    const pin = await resolvePinState(installed);
     return {
         running: runningVersion,
         ...(disk !== undefined ? { disk } : {}),
@@ -140,7 +165,65 @@ export async function updateStateSnapshot(runningVersion: string): Promise<Updat
         ...(lastCheckAt !== undefined ? { lastCheckAt } : {}),
         checking,
         installing,
+        pin: {
+            active: pin.kind === "active",
+            ...(pin.kind !== "none" ? { version: pin.pin.version, ...(pin.pin.until !== undefined ? { until: pin.pin.until } : {}) } : {}),
+            tempBuild: isPrereleaseVersion(installed),
+            // #7806: git-ref provenance (present only for `bili install` pins)
+            // so the panel can say WHAT dev build is installed, not just that
+            // it is held.
+            ...(pin.kind !== "none" && pin.pin.source !== undefined ? { source: pin.pin.source } : {}),
+        },
     };
+}
+
+/** Hold the INSTALLED version (#6804): write the machine-level pin state so
+ *  the auto-updater keeps checking + reporting but never installs. `durationText`
+ *  is the same duration vocabulary as `bili pin` ("1h"/"12h"/"1d"/"7d"/
+ *  "forever"); undefined/empty = indefinite. The pin target is the on-disk
+ *  version when detectable (that is what the updater compares against), else
+ *  the running version. An explicit panel install later still breaks through.
+ *  Never throws. */
+export async function pinCurrentAction(runningVersion: string, durationText?: string): Promise<{ ok: boolean; error?: string; version?: string; until?: number }> {
+    let version = runningVersion;
+    const opts = registeredOpts;
+    if (opts !== undefined) {
+        try {
+            const dir = opts.installDir ?? (await findInstallDir(opts.packageName));
+            if (dir !== undefined) version = (await readDiskVersion(dir)) ?? runningVersion;
+        } catch {
+            // keep the running version
+        }
+    }
+    const parsed = parsePinDuration(durationText);
+    if ("error" in parsed) return { ok: false, error: parsed.error };
+    const now = Date.now();
+    const until = parsed.ms !== undefined ? now + parsed.ms : undefined;
+    try {
+        // Keep the `bili install` git provenance when re-pinning the SAME
+        // version — dropping it would make the next same-ref install do a
+        // pointless rebuild instead of skipping (#7806 review).
+        const existing = await readPin();
+        const source = existing && existing.version === version ? existing.source : undefined;
+        await writePin({ v: 1, version, setAt: now, ...(until !== undefined ? { until } : {}), ...(source ? { source } : {}) });
+        loggerLog("info", `[update] web panel pinned ${version} ${formatPinUntil({ until })}`);
+        return { ok: true, version, ...(until !== undefined ? { until } : {}) };
+    } catch (e) {
+        loggerLog("warn", `[update] web panel pin failed: ${String(e)}`);
+        return { ok: false, error: String(e) };
+    }
+}
+
+/** Release the local pin (#6804). Never throws. */
+export async function clearPinAction(): Promise<{ ok: boolean; error?: string }> {
+    try {
+        const removed = await clearPin();
+        loggerLog("info", `[update] web panel pin ${removed ? "released" : "already clear"}`);
+        return { ok: true };
+    } catch (e) {
+        loggerLog("warn", `[update] web panel unpin failed: ${String(e)}`);
+        return { ok: false, error: String(e) };
+    }
 }
 
 /** Test seam: clear the registered options and both in-flight flags. */

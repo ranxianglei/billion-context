@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { PathLike } from "node:fs";
 import { rmrf } from "./tmp-rm.ts";
+import { acquireDistFixtureLock } from "./dist-fixture-lock.ts";
 import { supportsFileSymlink } from "./platform-capabilities.ts";
 type SymlinkKind = "dir" | "file" | "junction";
 import net from "node:net";
@@ -88,6 +89,7 @@ import {
     resolveNodeRuntime,
     probeNodeWrapperTarget,
     probeNodeMajor,
+    probeNodeIdentity,
     MIN_PROXY_NODE_MAJOR,
     stopProxy,
     stopProxyGuarded,
@@ -468,6 +470,7 @@ test("runLaunch pi: native -e plugin injected only when not installed", async ()
     // when running tests from a checkout without a prior build.
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const stubbed = !fs.existsSync(distAgent);
     if (stubbed) {
         fs.mkdirSync(path.dirname(distAgent), { recursive: true });
@@ -552,6 +555,7 @@ test("runLaunch pi: native -e plugin injected only when not installed", async ()
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (stubbed) fs.rmSync(distAgent, { force: true });
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -584,6 +588,7 @@ test("runLaunch pi #5428: -s posture override reaches the child env over a hosti
     // when running tests from a checkout without a prior build.
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const stubbed = !fs.existsSync(distAgent);
     if (stubbed) {
         fs.mkdirSync(path.dirname(distAgent), { recursive: true });
@@ -645,6 +650,7 @@ test("runLaunch pi #5428: -s posture override reaches the child env over a hosti
         if (prevInline === undefined) delete process.env.BILI_PI_INLINE;
         else process.env.BILI_PI_INLINE = prevInline;
         if (stubbed) fs.rmSync(distAgent, { force: true });
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -663,6 +669,7 @@ test("runLaunch pi #535: refuses launch when http rewrites needed and extension 
 
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const distBackup = `${distAgent}.bak-test`;
     const distExisted = fs.existsSync(distAgent);
     if (distExisted) fs.renameSync(distAgent, distBackup);
@@ -723,6 +730,7 @@ test("runLaunch pi #535: refuses launch when http rewrites needed and extension 
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (distExisted) fs.renameSync(distBackup, distAgent);
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -733,6 +741,8 @@ test("runLaunch omp #535: refuses launch when http rewrites needed and extension
     const prevUserProfile = process.env.USERPROFILE;
     const prevClientBin = process.env.BILI_CLIENT_BIN;
     const prevOmpDir = process.env.PI_CODING_AGENT_DIR;
+    const prevThreads = process.env.PI_ANTHROPIC_MESSAGE_THREADS;
+    delete process.env.PI_ANTHROPIC_MESSAGE_THREADS;
     process.env.HOME = home;
     if (prevUserProfile !== undefined) process.env.USERPROFILE = home;
     delete process.env.PI_CODING_AGENT_DIR;
@@ -749,9 +759,11 @@ test("runLaunch omp #535: refuses launch when http rewrites needed and extension
     if (distExisted) fs.renameSync(distAgent, distBackup);
 
     const clientArgsSeen: string[][] = [];
-    const spawnImpl: SpawnFn = (cmd, args) => {
+    let childEnv: NodeJS.ProcessEnv | undefined;
+    const spawnImpl: SpawnFn = (cmd, args, options) => {
         if (cmd === process.env.BILI_CLIENT_BIN) {
             clientArgsSeen.push([...args]);
+            childEnv = options.env;
             const child = makeFakeChild(0);
             const orig = child.on!.bind(child);
             (child as { on: SpawnChild["on"] }).on = (event, listener) => {
@@ -792,6 +804,8 @@ test("runLaunch omp #535: refuses launch when http rewrites needed and extension
         assert.ok(!clientArgsSeen[0].includes("-e"), "installed entry loads the plugin — no -e double load");
         assert.equal(fs.existsSync(`${ompHome}-bili`), false, "still no overlay dir");
         assert.deepEqual(exitCalls, [0]);
+        // #6088: OMP message threads would send only the newest message per turn
+        assert.equal(childEnv?.PI_ANTHROPIC_MESSAGE_THREADS, "0", "omp message threads defaulted off");
     } finally {
         process.exit = prevExit;
         if (prevClientBin === undefined) delete process.env.BILI_CLIENT_BIN;
@@ -801,6 +815,8 @@ test("runLaunch omp #535: refuses launch when http rewrites needed and extension
         else process.env.USERPROFILE = prevUserProfile;
         if (prevOmpDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevOmpDir;
+        if (prevThreads === undefined) delete process.env.PI_ANTHROPIC_MESSAGE_THREADS;
+        else process.env.PI_ANTHROPIC_MESSAGE_THREADS = prevThreads;
         if (distExisted) fs.renameSync(distBackup, distAgent);
         rmrf(home);
     }
@@ -864,6 +880,16 @@ test("runLaunch hermes #535: proxy env routing, no HERMES_HOME overlay, real con
             String(childEnv!.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")),
             "combined CA bundle exported (#1375)",
         );
+        // #6862: hermes' own toolchain children (git/uv/npm update runners, shell tasks) inherit
+        // HTTPS_PROXY and must not ride the lane for code/dependency hosts — the default NO_PROXY
+        // keeps loopback + those hosts direct. Model hosts are not listed, so model traffic still
+        // rides the lane.
+        assert.ok(
+            (childEnv!.NO_PROXY ?? "").includes("github.com") && (childEnv!.NO_PROXY ?? "").includes("pypi.org")
+                && (childEnv!.NO_PROXY ?? "").includes("127.0.0.1"),
+            "#6862: default NO_PROXY keeps loopback + non-model code/dependency hosts direct",
+        );
+        assert.equal(childEnv!.no_proxy, childEnv!.NO_PROXY, "lowercase NO_PROXY variant matches");
         assert.equal(childEnv!.HERMES_HOME, hermesHome, "user-set real home survives to the child");
         assert.equal(fs.existsSync(`${hermesHome}-bili`), false, "no hermes overlay dir");
         const after = fs.statSync(path.join(hermesHome, "config.yaml"));
@@ -901,6 +927,7 @@ test("runLaunch pi #535: refuses launch when ONLY https (hand-wrapped) rewrites 
 
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const distBackup = `${distAgent}.bak-test`;
     const distExisted = fs.existsSync(distAgent);
     if (distExisted) fs.renameSync(distAgent, distBackup);
@@ -918,6 +945,7 @@ test("runLaunch pi #535: refuses launch when ONLY https (hand-wrapped) rewrites 
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (distExisted) fs.renameSync(distBackup, distAgent);
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -1592,6 +1620,11 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
             },
             sleep: () => new Promise((r) => setTimeout(r, 0)),
             scriptPath: FP_SCRIPT,
+            // #7156: the mock "daemon" never really ran here — nothing is
+            // actually listening on 8787, so the second-writer gate must not
+            // wait out the drain grace for a process that is, for gate
+            // purposes, already gone.
+            isPidAlive: () => false,
         },
     );
     assert.equal(spawnCalls, 1, "self-managed proxy spawned instead of attaching to the unarmed lane'd daemon");
@@ -1602,31 +1635,38 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
 
 // #2877 flipped the default: an unarmed USER-ZONE daemon (manual `bili start`,
 // no lane) is no longer ridden by a LANEd launch — every agent converging on one
-// manual proxy was the bug (#2877). The hook now spawns its own session proxy.
-test("ensureProxyRunning: unarmed USER-ZONE daemon (manual `bili start`) is NOT ridden by default — spawns its own (#2877)", async () => {
+// manual proxy was the bug (#2877). Pre-#7675 the hook then spawned its own
+// session proxy, which in the field laddered to base+1 behind the live manual
+// daemon — a silent second writer over the shared store (#7156 class). #7675
+// closes that drift: the lane launch REFUSES with an actionable error instead
+// (the manual daemon's own port zone, or stop it); the explicit legacy policy
+// (attachPolicy=global-fallback) still rides it (next row).
+test("ensureProxyRunning: unarmed USER-ZONE daemon (manual `bili start`) is NOT ridden by default — the launch refuses instead of drifting a second writer (#2877 → #7675)", async () => {
     let spawnCalls = 0;
-    let childToken = "";
-    let spawned = false;
-    const handle = await ensureProxyRunning(
-        { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
-        {
-            spawnImpl: (_cmd, _args, options) => {
-                spawned = true;
-                childToken = options.env?.BILI_LAUNCH_TOKEN ?? "";
-                spawnCalls++;
-                return makeFakeChild(42505);
+    let err: unknown;
+    try {
+        await ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
+            {
+                spawnImpl: (_cmd, _args, options) => {
+                    spawnCalls++;
+                    return makeFakeChild(42505);
+                },
+                fetchImpl: async () => ({ ok: true }),
+                fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-1", watchdog: { armed: false } }),
+                readInstanceFile: () => recordedInstance({ instanceId: "manual-1" }),
+                registerWatcher: async () => "ok",
+                sleep: () => new Promise((r) => setTimeout(r, 0)),
+                scriptPath: FP_SCRIPT,
             },
-            fetchImpl: async () => ({ ok: true }),
-            fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-1", watchdog: { armed: false } }),
-            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "manual-1" })),
-            registerWatcher: async () => "ok",
-            sleep: () => new Promise((r) => setTimeout(r, 0)),
-            scriptPath: FP_SCRIPT,
-        },
-    );
-    assert.equal(spawnCalls, 1, "the manual user-zone daemon is no longer ridden by default (#2877)");
-    assert.ok(handle.child);
-    assert.equal(handle.attached, undefined);
+        );
+    } catch (e) {
+        err = e;
+    }
+    assert.equal(spawnCalls, 0, "no second writer may drift behind a live manual daemon (#7675)");
+    assert.ok(err instanceof Error && err.message.includes("refusing to spawn a second writer"),
+        `actionable refusal: ${err instanceof Error ? err.message : String(err)}`);
+    assert.ok(err instanceof Error && err.message.includes("no lane declared"), "the refusal names the holder's origin");
 });
 
 // The pre-#2877 behavior (ride the user-maintained daemon) is preserved behind
@@ -3697,6 +3737,62 @@ test("ensureProxyRunning: #3521 inherited launcher channels never reach the spaw
     }
 });
 
+test("ensureProxyRunning: a peer serving a DIFFERENT sessions dir is not rideable (#7861)", async () => {
+    const savedDir = process.env.BILI_SESSIONS_DIR;
+    const OURS = path.join(os.tmpdir(), `bili-7861-ours-${process.pid}`);
+    const THEIRS = path.join(os.tmpdir(), `bili-7861-theirs-${process.pid}`);
+    // Fixture pid for the fake spawned child — the post-spawn wait loop
+    // settles when the (injected) health report's pid equals the child pid;
+    // the spawned child's own record carries that same pid, exactly as a
+    // real child's handshake record would (a dead pid is fine here: the
+    // wait loop's stale check deliberately tolerates it).
+    const FAKE_CHILD_PID = 42781;
+    let liveInst: InstanceFile | undefined;
+    let spawns = 0;
+    const spawnImpl: SpawnFn = (_cmd, _args) => {
+        spawns++;
+        liveInst = recordedInstance({ pid: FAKE_CHILD_PID, sessionsDir: OURS });
+        return makeFakeChild(FAKE_CHILD_PID);
+    };
+    const deps = {
+        spawnImpl,
+        fetchImpl: async () => ({ ok: true }),
+        fetchHealthInfo: async () => ({ ok: true, instanceId: liveInst?.instanceId ?? "inst-1", pid: liveInst?.pid, watchdog: { armed: true } }),
+        readInstanceFile: () => liveInst,
+        sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+        scriptPath: FP_SCRIPT,
+    };
+    try {
+        process.env.BILI_SESSIONS_DIR = OURS;
+        await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 1, "first launch spawns");
+
+        // The repro: a same-build peer serving a DIFFERENT store (plain
+        // `bili pi` default dir vs a `-c eg` proxy) must not be ridden —
+        // riding would write this client's sessions into the other store.
+        liveInst = recordedInstance({ sessionsDir: THEIRS });
+        const h2 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "sessions-dir-mismatch forces a fresh spawn (spawns=1)");
+        assert.notEqual(h2.attached, true, "the foreign-store peer is not attached");
+
+        // ...a peer serving the SAME store still attaches...
+        liveInst = recordedInstance({ sessionsDir: OURS });
+        const h3 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "same sessions dir still attaches");
+        assert.equal(h3.attached, true);
+
+        // ...and a pre-#5046 peer that recorded no dir stays attachable
+        // (conservative: isolation cannot be claimed for old markers).
+        liveInst = recordedInstance();
+        const h4 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "peer without a recorded dir still attaches");
+        assert.equal(h4.attached, true);
+    } finally {
+        if (savedDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = savedDir;
+    }
+});
+
 test("parseOmpYaml: reads providers.<name>.baseUrl (skips non-matching)", () => {
     const yml = [
         "providers:",
@@ -4150,6 +4246,72 @@ test("parseHermesYaml: v12 dict base_url/url forms + base_url wins over api", ()
         "    base_url: http://fresh:1/v1",
     ].join("\n"));
     assert.equal(priority.providers.p?.api, "http://fresh:1/v1", "base_url beats api (hermes priority)");
+});
+
+test("parseHermesYaml: top-level base_url next to provider: is the stock config shape (#6022)", () => {
+    // Stock Hermes config: no providers map — provider + endpoint at the root.
+    const stock = parseHermesYaml([
+        "provider: nous",
+        "model: qwen3.8-27b",
+        'base_url: "https://inference-api.example.com/v1"',
+    ].join("\n"));
+    assert.equal(stock.providers.nous?.api, "https://inference-api.example.com/v1",
+        "top-level base_url attributes to the active provider");
+
+    // No provider name → synthetic entry; url/api key forms work too.
+    const unnamed = parseHermesYaml("url: https://u.example.com/v1\n");
+    assert.equal(unnamed.providers["top-level"]?.api, "https://u.example.com/v1");
+    const apiForm = parseHermesYaml("provider: p\napi: http://a:1/v1\n");
+    assert.equal(apiForm.providers.p?.api, "http://a:1/v1");
+
+    // Coexists with a providers map: keep BOTH hosts routable rather than
+    // guessing which shape wins (a missing whitelist entry = blind tunnel).
+    const mixed = parseHermesYaml([
+        "provider: alpha",
+        "providers:",
+        "  beta:",
+        "    base_url: https://beta.example.com/v1",
+        "base_url: https://alpha.example.com/v1",
+    ].join("\n"));
+    assert.equal(mixed.providers.beta?.api, "https://beta.example.com/v1");
+    assert.equal(mixed.providers.alpha?.api, "https://alpha.example.com/v1",
+        "active provider has no own entry → top-level URL lands under its name");
+
+    // Active provider DOES have an entry with a different URL: never overwrite.
+    const both = parseHermesYaml([
+        "provider: alpha",
+        "providers:",
+        "  alpha:",
+        "    base_url: https://map.example.com/v1",
+        "base_url: https://top.example.com/v1",
+    ].join("\n"));
+    assert.equal(both.providers.alpha?.api, "https://map.example.com/v1", "existing entry survives");
+    assert.equal(both.providers["top-level"]?.api, "https://top.example.com/v1");
+
+    // Same URL in both shapes → deduped to one entry.
+    const dup = parseHermesYaml([
+        "provider: alpha",
+        "providers:",
+        "  alpha:",
+        "    base_url: https://same.example.com/v1",
+        "base_url: https://same.example.com/v1",
+    ].join("\n"));
+    assert.deepEqual(Object.keys(dup.providers).sort(), ["alpha"]);
+});
+
+test("parseHermesYaml: quoted endpoint values survive (new URL() rejects quotes)", () => {
+    const q = parseHermesYaml([
+        "providers:",
+        "  bili:",
+        '    base_url: "http://127.0.0.1:8199/v1"',
+        "custom_providers:",
+        "  - name: sg",
+        "    url: 'http://s:1/v1'",
+        '  - api: "http://inline:1/v1"',
+    ].join("\n"));
+    assert.equal(q.providers.bili?.api, "http://127.0.0.1:8199/v1", "dict nested, double-quoted");
+    assert.equal(q.providers.sg?.api, "http://s:1/v1", "list nested, single-quoted");
+    assert.equal(q.providers["custom-1"]?.api, "http://inline:1/v1", "list inline, double-quoted");
 });
 
 test("readHermesConfig + resolveHermesHome", () => {
@@ -5098,6 +5260,117 @@ test("probeNodeWrapperTarget: a plain node reports its own execPath (#1887)", ()
     assert.ok(lower.endsWith("node") || lower.endsWith("node.exe"), `expected a node path, got ${out}`);
 });
 
+test("probeNodeIdentity: the running Node reports its own execPath and no electron version; missing executable yields undefined (#5663)", () => {
+    const id = probeNodeIdentity(process.execPath, { ...process.env });
+    assert.ok(id !== undefined, "expected an identity for the running node");
+    assert.equal(id!.execPath.toLowerCase(), process.execPath.toLowerCase());
+    assert.equal(id!.electron, undefined);
+    assert.equal(probeNodeIdentity("/definitely/not/a/node", { ...process.env }), undefined);
+});
+
+test("resolveNodeRuntime: an Electron-as-node shim named node is rejected although --version passes (#5663)", () => {
+    // The field failure: PATH's first `node` is another desktop app's
+    // ELECTRON_RUN_AS_NODE shim answering v24.x to --version. Pre-fix it was
+    // accepted and the daemon ran under a foreign bundle whose owner app holds
+    // no Local Network grant → every LAN upstream connect died EHOSTUNREACH.
+    const shim = "/opt/host/bin/node";
+    const env = { PATH: "/opt/host/bin" };
+    const exists = (p: string): boolean => p === shim;
+    const probeNodeStub = (): number | undefined => 24;
+    const probeIdentityStub = (): { execPath: string; electron?: string } | undefined => ({
+        execPath: "/Applications/Other App.app/Contents/MacOS/Other App",
+        electron: "33.0.0",
+    });
+    // Electron host: the shim is skipped, nothing else exists → host-binary fallback, NOT the shim
+    assert.equal(
+        resolveNodeRuntime(
+            "/Applications/Host App.app/Contents/MacOS/Host App",
+            env,
+            "darwin",
+            exists,
+            "33.0.0",
+            undefined,
+            probeNodeStub,
+            probeIdentityStub,
+        ),
+        "/Applications/Host App.app/Contents/MacOS/Host App",
+    );
+    // non-Electron host: nothing usable resolves → actionable throw, not a doomed spawn
+    assert.throws(
+        () => resolveNodeRuntime("/usr/bin/opencode", env, "linux", exists, undefined, undefined, probeNodeStub, probeIdentityStub),
+        /BILLION_CONTEXT_NODE/,
+    );
+});
+
+test("resolveNodeRuntime: scanning continues past a rejected Electron shim to a real Node later (#5663)", () => {
+    const shim = "C:/shims/node.exe";
+    const real = "C:/Program Files/nodejs/node.exe";
+    const exists = (p: string): boolean => p === shim || p === real;
+    const probeNodeStub = (): number | undefined => 24;
+    const probeIdentityStub = (c: string): { execPath: string; electron?: string } | undefined =>
+        c === shim
+            ? { execPath: "C:/Users/x/AppData/Local/Programs/OtherApp/OtherApp.exe", electron: "33.0.0" }
+            : { execPath: real };
+    assert.equal(
+        resolveNodeRuntime(
+            "C:/Users/x/AppData/Local/Programs/HostApp/HostApp.exe",
+            { PATH: "C:/shims;C:/Program Files/nodejs" },
+            "win32",
+            exists,
+            "33.0.0",
+            undefined,
+            probeNodeStub,
+            probeIdentityStub,
+        ),
+        real,
+    );
+});
+
+test("resolveNodeRuntime: an Electron-as-node shim of the HOST's own binary is accepted, like the sanctioned fallback (#5663)", () => {
+    const shim = "/opt/host/bin/node";
+    const host = "/Applications/Host App.app/Contents/MacOS/Host App";
+    const exists = (p: string): boolean => p === shim;
+    const probeIdentityStub = (): { execPath: string; electron?: string } | undefined => ({
+        execPath: host.toUpperCase().replace("HOST APP", "Host App"), // same file, case drift (APFS is case-insensitive)
+        electron: "33.0.0",
+    });
+    assert.equal(
+        resolveNodeRuntime(host, { PATH: "/opt/host/bin" }, "darwin", exists, "33.0.0", undefined, () => 24, probeIdentityStub),
+        shim,
+    );
+});
+
+test("resolveNodeRuntime: an unprovable identity keeps the pre-#5663 version-only verdict (fail-open)", () => {
+    const exotic = "/opt/host/bin/node";
+    const exists = (p: string): boolean => p === exotic;
+    // identity probe fails (timeout / non-JSON output) → old behavior stands
+    assert.equal(
+        resolveNodeRuntime("/usr/bin/opencode", { PATH: "/opt/host/bin" }, "linux", exists, undefined, undefined, () => 22, () => undefined),
+        exotic,
+    );
+});
+
+test("resolveNodeRuntime: a #1887 re-exec wrapper landing on real Node still passes the identity gate (#5663/#1887)", () => {
+    const wrapper = "C:/shims/node.exe";
+    const real = "C:/mise/installs/node-22.11.0/bin/node.exe";
+    const exists = (p: string): boolean => p === wrapper || p === real;
+    const probeIdentityStub = (c: string): { execPath: string; electron?: string } | undefined =>
+        c === real ? { execPath: real } : undefined;
+    assert.equal(
+        resolveNodeRuntime(
+            "C:/opencode/opencode.exe",
+            { PATH: "C:/shims" },
+            "win32",
+            exists,
+            undefined,
+            () => real,
+            () => 22,
+            probeIdentityStub,
+        ),
+        real,
+    );
+});
+
 test("ensureProxyRunning: spawns the resolved Node runtime, not blind process.execPath (#819)", async () => {
     let spawnedCmd: string | null = null;
     const spawnImpl: SpawnFn = (cmd) => {
@@ -5667,6 +5940,54 @@ test("runLaunch codex: old binary without --no-daemon launches unchanged (#1867)
         else process.env.ANTHROPIC_MODEL = prevAnthropicModel;
         if (prevAutoCompact === undefined) delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         else process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevAutoCompact;
+        rmrf(home);
+    }
+});
+
+test("runLaunch claude: the injected --mcp-config does not swallow a positional prompt", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-claude-prompt-"));
+    const prevHome = process.env.HOME;
+    const prevClientBin = process.env.BILI_CLIENT_BIN;
+    const prevPlugin = process.env.BILI_LAUNCHER_PLUGIN;
+    process.env.HOME = home;
+    delete process.env.BILI_LAUNCHER_PLUGIN;
+    const fakeClaude = path.join(home, process.platform === "win32" ? "fake-claude.exe" : "fake-claude");
+    fs.writeFileSync(fakeClaude, "");
+    process.env.BILI_CLIENT_BIN = fakeClaude;
+    const clientArgs: string[][] = [];
+    const spawnImpl: SpawnFn = (cmd, args) => {
+        if (cmd === fakeClaude) {
+            clientArgs.push([...(args ?? [])]);
+            const child = makeFakeChild(0);
+            const orig = child.on!.bind(child);
+            (child as { on: SpawnChild["on"] }).on = (event, listener) => {
+                orig(event, listener);
+                if (event === "exit") setTimeout(() => listener(0, null), 0);
+                return child;
+            };
+            return child;
+        }
+        return makeFakeChild(42422);
+    };
+    const prevExit = process.exit;
+    process.exit = (() => undefined) as typeof process.exit;
+    try {
+        await runLaunch(
+            { client: "claude", clientArgs: ["say hi", "-p"], overrides: {} },
+            { fetchImpl: async () => ({ ok: true }), fetchHealthInfo: async () => ({ ok: true, pid: lastFakeChildPid }), spawnImpl, sleep: () => Promise.resolve() },
+        );
+        assert.equal(clientArgs.length, 1);
+        const args = clientArgs[0]!;
+        // Claude Code's --mcp-config is variadic: a bare flag takes every following word as a config file.
+        assert.equal(args.includes("--mcp-config"), false, `bare --mcp-config would eat the prompt: ${JSON.stringify(args)}`);
+        assert.ok(args.some((a) => a.startsWith("--mcp-config=")), "bili's MCP config is still passed");
+        assert.ok(args.includes("say hi"));
+    } finally {
+        process.exit = prevExit;
+        process.env.HOME = prevHome;
+        if (prevClientBin === undefined) delete process.env.BILI_CLIENT_BIN;
+        else process.env.BILI_CLIENT_BIN = prevClientBin;
+        if (prevPlugin !== undefined) process.env.BILI_LAUNCHER_PLUGIN = prevPlugin;
         rmrf(home);
     }
 });
