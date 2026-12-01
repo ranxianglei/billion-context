@@ -91,6 +91,13 @@ export async function run(ctx) {
     c.scen({ kind: "proxy-resumed", n, to });
   };
 
+  // Initial big-window config + proxy up BEFORE t1 (same shape as s0-dsh/s4-dsh):
+  // without it, t1's dsh process finds no gate provider configured and falls
+  // back to the profile default (deepseek-official, no key) → instant turn
+  // error (batch D rc=5, all six S6 cells in 5-6s).
+  writeConfig(ctx, { window: G.bigWindow, ew: door, model });
+  if (!(await ctx.startProxy())) throw new Error("bili proxy did not come up (t1)");
+
   const failed = await runSteps(ctx, [
     { label: "t1", prompt: t1p, start: { turn: 1, expectNoFold: true }, expected: [CODEWORDS[39]] },
     { label: "shrink", action: shrink },

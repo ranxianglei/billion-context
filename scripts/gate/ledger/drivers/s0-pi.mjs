@@ -35,8 +35,10 @@ export async function run(ctx) {
   if (!checkPi(bin)) throw new EnvBlocked(`pi binary not available (${bin})`);
 
   // egress-wire preflight: this cell's EW must be servable by the model
-  const probe = wireProbe(G.sglangUrl, model, cell.ew, 60_000);
-  if (!probe.ok) throw new EnvBlocked(`upstream ${G.sglangUrl} cannot serve egress wire ${cell.ew}: ${probe.why}`);
+  // hosts/dsh.mjs wireProbe is async and returns a plain boolean (shared
+  // contract used by every other driver) — await it.
+  if (!(await wireProbe(G.sglangUrl, model, cell.ew, 60_000)))
+    throw new EnvBlocked(`upstream ${G.sglangUrl} cannot serve egress wire ${cell.ew}`);
   log(`wire preflight ${cell.ew} ok (in=${probe.in} out=${probe.out} tok)`);
 
   const corpus = buildCorpus(G.corpusTokens);
