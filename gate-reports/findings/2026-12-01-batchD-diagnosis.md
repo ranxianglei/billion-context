@@ -24,16 +24,27 @@ sessions fold repeatedly on no-content turns. Disposition: kept red +
 candidate product issue (fold hysteresis / threshold semantics) to be
 filed after S5/S6 data converges (open objective).
 
-### 1.2 IR-wire × reasoning-model: read-instruction non-compliance (S0/A2-A3/D6)
+### 1.2 Post-fold recall instruction flakiness (cross-wire, model behavior)
 Cells: `dsh-IR-IR-S0-CA` (D6 t5a DONE miss, A2 folds=1/2, A3),
-`dsh-IR-IR-S0-CB` (A1+A2+A3), and S5 `dsh-IR-IR-S5-CA` o1: after a 98%
-fold the model's answer dropped the KYRATHE codeword (D6 miss).
+`dsh-IR-IR-S0-CB` (A1+A2+A3); S5 resume batch: `dsh-IR-IR-S5-CA` o1
+missed the KYRATHE codeword after a 98% fold while `dsh-IR-IR-S5-CB`
+recalled it fine on the same scenario (flaky, not deterministic);
+`dsh-AM-AM-S5-CA` o1 final narrated the chunks just read ("Chunk 8 done
+(offset 246): S23 ... S25 GATE-MARK-S25-ROPHELI ...") instead of
+answering with the S40 title — an AM-wire variant of the same
+instruction non-compliance; `dsh-IC-IC-S5-CB` b7/l4 and
+`dsh-IR-IR-S5-CB` l4 returned whitespace-only finals (`"\n\n\n\n"`),
+the 8299 reasoning model's occasional empty-completion artifact
+(guarded now by the turnDsh single retry, `380d7bf8`).
 
-The responses wire plus this reasoning model does not reliably execute
-the 13-chunk read instruction and loses some recalled content after
-deep folds. Disposition: kept red (wire×model behavior matrix entry);
-P1 calibration of the driver shape for IR cells. Not a bili defect per
-se — but the matrix now *shows* the degradation, which is the point.
+Two distinct model behaviors, one gate signal: (a) the model does not
+reliably execute "answer with the exact title line" after deep folds on
+any wire (IR drops the codeword, AM narrates instead); (b) it
+occasionally returns an empty completion mid-batch. Neither is a bili
+defect — the proxy relayed and folded correctly in every case — but
+these reds are the matrix *showing* the recall degradation under load,
+which is exactly what the regression is for. Disposition: kept red;
+re-runs of the two CB cells queued with the retry in place.
 
 ### 1.3 Fork on egress-plane fresh store → 500 (issue #8061)
 All `*-S1-*` cells: `POST /__bili/replicas` → `500 no such table:
