@@ -185,6 +185,9 @@ const EGRESS_COMPRESS_LOGGED = new Set<string>();
 // retired carrier D's out of the view without its content ever leaving the
 // ledger (flow is append-only, the block snapshot keeps the content).
 const EGRESS_CARRIER_LOGGED = new Set<string>();
+/** #8098: D-gate fault-path diagnostic log (one line per distinct deletion
+ *  event; see the throw site in assertEgressOpsInvariants). */
+const EGRESS_FAULT_DIAG_LOGGED = new Set<string>();
 
 /** Parse a ledger row's bytes (normalized core JSON) — undefined on any
  *  parse failure (the row keeps its pre-#8098 behavior: no exemption). */
@@ -501,6 +504,19 @@ function assertEgressOpsInvariants(
                     loggerLog("warn", `[storage] egress session=${sessionId}: ledger row rid ${r.rid} (msgid ${r.msgid}) retired by part-trim — its element's other rows survive (volatile-part trimming, e.g. a stale reasoning row; NOT a message deletion)`);
                 }
                 continue;
+            }
+            // #8098 fault-path diagnostics: one line per distinct deletion
+            // event so an unclassified drop shape is classifiable from the
+            // log alone (the T3 e07d0ff8 incident dropped an element the six
+            // exemptions did not cover; this dump is what makes the next such
+            // event diagnosable without re-arming the session).
+            if (!EGRESS_FAULT_DIAG_LOGGED.has(`${sessionId}\u0001${r.rid}:${r.msgid}`)) {
+                if (EGRESS_FAULT_DIAG_LOGGED.size > 4096) EGRESS_FAULT_DIAG_LOGGED.clear();
+                EGRESS_FAULT_DIAG_LOGGED.add(`${sessionId}\u0001${r.rid}:${r.msgid}`);
+                loggerLog(
+                    "warn",
+                    `[diag] D-gate fault session=${sessionId} row=${r.rid ?? "?"}:${r.msgid}${r.partId ? `#${r.partId}` : ""} | next-view=[${next.map((n) => `${n.rid ?? "?"}:${n.msgid}${n.partId ? "#" + n.partId : ""}`).join(", ")}] | run=[${rows.map((x) => `${x.rid}:${x.msgid}`).join(", ")}]`,
+                );
             }
             throw new EgressInvariantFaultError(
                 `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)`,
