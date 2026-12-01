@@ -2106,8 +2106,17 @@ export type Prepared = {
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
-    envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
-    responsesTextProtocol?: boolean;
+     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+     /** #8100: the count of the CLIENT's original body msgid field
+      *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
+      *  the egress_debug ids plane. The field is stripped from the outbound
+      *  body during prepare (never forwarded upstream), so the relay cannot
+      *  regex it out of the wire; handle.ts hands the inbound count over here
+      *  (the value BEFORE any header/harvest stamping — a header-only client
+      *  leaves this undefined and is observed on its header channel instead).
+      *  Count only, no message payloads. */
+     inboundBodyMsgIdsCount?: number;
+     responsesTextProtocol?: boolean;
     resetAfterSuccess?: boolean;
     responsesProjection?: ResponsesProjection;
     anthropicSystem?: AnthropicRequestBody["system"];

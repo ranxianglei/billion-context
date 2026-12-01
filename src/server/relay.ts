@@ -920,10 +920,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const incHdrs = maskHeadersForLog(req.headers as Record<string, string>);
             const outHdrs = maskHeadersForLog(headers);
             const idsObj: Record<string, unknown> = {};
-            const bodyStr = typeof wireBody === "string" ? wireBody : "";
-            const m = bodyStr.match(/"x-bili-msg-ids"\s*:\s*\[([^\]]*)\]/);
-            if (m) idsObj["body.x-bili-msg-ids"] = m[1].split(",").filter((s) => s.trim() !== "").length;
-            else if (bodyStr.includes("\"x-bili-msg-ids\"")) idsObj["body.x-bili-msg-ids"] = "present-unparsed";
+            // Body msgid channel (`biliMsgIds`, MSG_IDS_BODY_FIELD): the field
+            // is stripped from the outbound body during prepare (never
+            // forwarded upstream), so it can NEVER be regexed out of the wire
+            // — handle.ts hands the inbound count over via
+            // Prepared.inboundBodyMsgIdsCount (the client's original value,
+            // before any header/harvest stamping). A header-only client leaves
+            // it undefined and is observed on its header channel instead.
+            // (#8100: the old regex sampled the HEADER name `x-bili-msg-ids`
+            // as if it were a body field and could never match — the body
+            // field is `biliMsgIds`.)
+            if (prepared?.inboundBodyMsgIdsCount !== undefined) idsObj["body.biliMsgIds"] = prepared.inboundBodyMsgIdsCount;
             const tail = req.headers["x-bili-pf-tail-ids"];
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
