@@ -10,6 +10,7 @@ bili gate 完整回归的报告与矩阵数据（设计见 discussion 8043，v2 
 - `coverage.md` — 自动生成，勿手改
 - `runs/` — 运行报告留档（baseline 报告提交入库；例行运行 .gitignore 掉，见下）
 - `nightly/` — 定时跑批（scripts/gate/nightly-gate.sh，crontab 每日 04:30）的小 TSV 报告留档；大日志 .gitignore 掉
+- `findings/` — 红格/阻塞/崩溃的诊断留档（每批次一份：单元格、证据、定性、处置；"保留红"条目是产品信号，见 2026-12-01-batchD-diagnosis.md）
 
 ## 工具（scripts/gate/ledger/）
 
