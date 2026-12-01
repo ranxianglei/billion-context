@@ -1758,6 +1758,44 @@ function rewriteBlocks(blocks: BlockLike[], claims: Map<string, string[]>): bool
     return touched;
 }
 
+/** #8095: per-message reanchoring can leave a tool-result inside a block
+ *  while its matching tool-call is unfolded (or in a different block). Strict
+ *  OpenAI-compatible upstreams reject the orphaned assistant.tool_calls with
+ *  a permanent 400 ("must be followed by tool messages responding to each
+ *  tool_call_id"). Enforce pair atomicity: a block must never hold a
+ *  tool-result whose tool-call is absent from the same block. */
+export function enforcePairAtomicity(blocks: BlockLike[], anchors: Record<string, FoldAnchor>, log?: (level: string, msg: string) => void): number {
+    let removed = 0;
+    for (const block of blocks) {
+        const lists = [block.effectiveMessageIds, block.directMessageIds] as (string[] | undefined)[];
+        for (const list of lists) {
+            if (list === undefined || list.length === 0) continue;
+            const toolCallIds = new Set<string>();
+            for (const id of list) {
+                const anchor = anchors[id];
+                if (anchor && anchor.c === "tool-call" && anchor.t) {
+                    toolCallIds.add(anchor.t);
+                }
+            }
+            const kept: string[] = [];
+            for (const id of list) {
+                const anchor = anchors[id];
+                if (anchor && anchor.c === "tool-result" && anchor.t && !toolCallIds.has(anchor.t)) {
+                    removed++;
+                    log?.("info", `[fold-reconcile] pair-atomicity: removed orphaned tool-result ${id} (toolCallId=${anchor.t}) from block ${block.blockId ?? "?"} — matching tool-call absent from block (#8095)`);
+                    continue;
+                }
+                kept.push(id);
+            }
+            if (kept.length !== list.length) {
+                list.length = kept.length;
+                for (let i = 0; i < kept.length; i++) list[i] = kept[i];
+            }
+        }
+    }
+    return removed;
+}
+
 export interface ReconcileOptions {
     mode?: FoldReconcileMode;
     sessionId?: string;
@@ -2445,6 +2483,9 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
 
     session.metadata[METADATA_ANCHORS] = nextAnchors;
     session.metadata[METADATA_ORDER] = nextOrder;
+    if (mode === "repair") {
+        enforcePairAtomicity(blocks, nextAnchors, opts.log);
+    }
     // The wire sites already schedule a save on every turn (state replacement
     // + markDirty); the metadata ride that existing save.
 
