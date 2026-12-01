@@ -1023,8 +1023,9 @@ export type ProxyOptions = {
     upstream: string;
     /** #4571: set by the inline lane at boot (startInlineEngine) — true when
      *  these options belong to the in-process engine instead of a spawned
-     *  proxy server. Display-only downstream (the status panel appends
-     *  " · inline"), never read for control flow. */
+     *  proxy server. Downstream: the status panel appends " · inline", and
+     *  #7791 picks the kernel's diagnostic sink (inline → bili.log only,
+     *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
     /** #1295: declared custom-wire model endpoints — the single source of
@@ -1080,6 +1081,15 @@ export type ProxyOptions = {
      *  whose SDK cannot surface in-band errors. Env BILI_STREAM_ERROR_SHAPE
      *  wins over the file's compat.streamErrorShape. */
     streamErrorShape?: "protocol" | "completion";
+    /** #4913: how the plugin chat pipe terminates an EXHAUSTED degenerate-turn
+     *  retry — the second attempt after the continuation nudge (#732/#821)
+     *  also ended with no usable output (thinking/echo only, clean stop). "error"
+     *  (default) emits the #870 in-band stream error; "passthrough" passes the
+     *  empty turn through as a normal completion (pre-#870). Only the chat
+     *  pipe has this fatal branch — the proxy lane and the responses wire
+     *  already pass this condition through, so the knob is a no-op for them.
+     *  Env BILI_DEGENERATE_TURN wins over the file's compat.degenerateTurn. */
+    degenerateTurn?: "error" | "passthrough";
     /** Global-level image billing mode (#767); per-provider route entries
      *  override it, env BILI_IMAGE_BILLING overrides both. undefined = auto
      *  (= pixels for every host since #1843). */
@@ -1863,6 +1873,7 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         },
         compat: { roles: parseCompatRoles(fileConfig.compat?.roles) ?? {}, dropFields: parseCompatDropFields(fileConfig.compat?.dropFields) ?? [] },
         streamErrorShape: parseStreamErrorShape(env.BILI_STREAM_ERROR_SHAPE ?? fileConfig.compat?.streamErrorShape),
+        degenerateTurn: parseDegenerateTurn(env.BILI_DEGENERATE_TURN ?? fileConfig.compat?.degenerateTurn),
         imageBilling: parseImageBilling(fileConfig.imageBilling),
         imageTokenCap: parseImageTokenCap(fileConfig.imageTokenCap),
         sessionHeader: env.ACP_SESSION_HEADER ?? fileConfig.sessionHeader ?? "x-acp-session",
@@ -2198,7 +2209,7 @@ type FileConfig = {
      *  cache_control marks entirely (env BILI_NO_CACHE_CONTROL wins).
      *  `keepResponseId` (#2030): set `true` to preserve previous_response_id
      *  on rebuilt Responses requests (env ACP_KEEP_RESPONSE_ID=1 wins). */
-    compat?: { roles?: Record<string, string>; streamErrorShape?: string; dropFields?: string[]; noCacheControl?: boolean; keepResponseId?: boolean };
+    compat?: { roles?: Record<string, string>; streamErrorShape?: string; degenerateTurn?: string; dropFields?: string[]; noCacheControl?: boolean; keepResponseId?: boolean };
     /** Global image billing mode (#767): "auto" | "pixels" | "bytes".
      *  Per-provider `imageBilling` overrides it; env BILI_IMAGE_BILLING wins
      *  over both. See ProviderRoute.imageBilling. */
@@ -2350,16 +2361,20 @@ type FileConfig = {
          *  unset (JSON writing resumes; index-only sessions keep loading via
          *  the boot union, and replicas/restore re-materialize envelopes). */
         jsonWriter?: string;
-        /** WAL reclamation cap for index.db-wal (#3250), in bytes: every
-         *  completed checkpoint truncates the WAL file back to this size.
-         *  NOT a per-session data quota — data lands in index.db as it is
-         *  written and the WAL only stages frames between checkpoints, so
-         *  session count/size does not scale this. Higher = rarer truncate
-         *  IO but more steady disk use and a longer crash-replay tail.
-         *  Env BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES wins; default
-         *  8388608 (8 MiB); a non-positive/non-integer value falls back to
-         *  the file/default tier. Applied when the store opens (lane boot) —
-         *  hot edits apply on the next restart. */
+        /** WAL reclamation cap for index.db-wal (#3250), in bytes. 0 (default,
+         *  #7674) = unlimited: the engine does NOT truncate the WAL file after
+         *  a checkpoint (it sits at its historical high-water mark; frames
+         *  still converge via the periodic/flush PASSIVE checkpoints) — the
+         *  pre-#7674 8 MiB default made the engine truncate the WAL internally
+         *  after every completed checkpoint, an implicit floor-reclaim that no
+         *  JS-side guard covers and that pulls the WAL out from under live peer
+         *  connections sharing the sessions dir (#2671) — the #7156 damage
+         *  shape. A POSITIVE value N: every completed checkpoint truncates the
+         *  WAL back to N. NOT a per-session data quota — data lands in index.db
+         *  as it is written. Env BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES wins;
+         *  a non-positive/non-integer value falls back to the file/default tier.
+         *  Applied when the store opens (lane boot) — hot edits apply on the
+         *  next restart. */
         walJournalSizeLimitBytes?: number;
         /** #3901/#3463: session retention window in days for the GC age
          *  sweep (archive + tombstone + CAS release). 0 disables; env
@@ -2447,10 +2462,6 @@ type FileConfig = {
         decodedBodyBytes?: number;
         /** Per-request rebuilt-outbound byte budget forwarded upstream (#3128; default 5 GiB). Env BILI_OUTBOUND_BODY_BYTES wins. */
         outboundBodyBytes?: number;
-        /** Soft egress byte budget for the WebSocket lane (#3701; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending. Env BILI_WS_OUTBOUND_BYTES wins. */
-        wsOutboundBytes?: number;
-        /** Soft egress byte budget for the plain/proxy/pi-native HTTP relay lane (#3909; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending, because an image-dense session can carry tens of MiB of base64 that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space folding stays below its trigger. Applies only when no managed transport is installed (the spawned relay); the WS lane uses wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never shed here (#3701 Finding 1). Env BILI_HTTP_OUTBOUND_BYTES wins. */
-        httpOutboundBytes?: number;
         /** Extra root-CA PEM bundle trusted by bili's OWN outbound upstream fetch (#3776): for security
          *  software doing HTTPS/encrypted-connection scanning (Kaspersky, enterprise DLP) or a corporate
          *  MITM proxy whose re-signed upstream cert Node's default trust rejects with
@@ -2495,6 +2506,17 @@ type FileConfig = {
      *  from pool eviction. Surviving bytes re-materialize via narrow disk reads.
      *  Default: same value as `residentMaxBytes` above. */
     sessions?: {
+        /** Relocate the sessions directory (where index.db, session JSON and
+         *  the CCR content stores live) off a capacity-constrained drive —
+         *  e.g. a Windows C: that cannot hold a growing index.db — without
+         *  touching the shell environment. env BILI_SESSIONS_DIR wins (the
+         *  #2030 override tier); absent/invalid falls back to the XDG data
+         *  dir. Resolved in paths.sessionsDir() (the leaf every consumer
+         *  imports); a value pointing at an existing FILE refuses to start
+         *  loudly instead of silently falling back (that fallback would
+         *  recreate the disk-capacity failure). Hot edits apply on the next
+         *  restart, like every other path. */
+        dir?: string;
         max?: number;
         warmMax?: number;
         warmMaxBytes?: number;
@@ -2750,6 +2772,8 @@ export function loadConfigFile(): FileConfig {
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
             warnInertRemovedCompressKeys(obj);
+            warnInertRemovedCrushKey(obj);
+            warnInertRemovedNetworkKeys(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2896,6 +2920,26 @@ function warnInertStripImages(obj: Record<string, unknown>): void {
 }
 let seenInertStripImagesSignature = "";
 
+// #7693: the auto image-shed was REMOVED wholesale (owner ruling 2026-11-29 —
+// the shed machine was not good enough and ships deleted, to be redesigned). The
+// pre-send byte budgets network.wsOutboundBytes / network.httpOutboundBytes (+
+// BILI_WS_OUTBOUND_BYTES / BILI_HTTP_OUTBOUND_BYTES) existed ONLY to gate the shed,
+// so they parse nowhere now. Old configs that still set them get this one-time
+// inert notice instead of a silent no-op: an over-large frame now goes upstream
+// as-is and the proxy answers the upstream's own verdict (e.g. WS close 1009)
+// with a real-size diagnostic.
+const INERT_REMOVED_NETWORK_KEYS = ["wsOutboundBytes", "httpOutboundBytes"] as const;
+let seenInertRemovedNetworkKeysSignature = "";
+function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
+    const network = obj.network;
+    if (!network || typeof network !== "object" || Array.isArray(network)) return;
+    const hit = INERT_REMOVED_NETWORK_KEYS.filter((k) => (network as Record<string, unknown>)[k] !== undefined);
+    const sig = hit.join(",");
+    if (sig === "" || sig === seenInertRemovedNetworkKeysSignature) return;
+    seenInertRemovedNetworkKeysSignature = sig;
+    loggerLog("warn", `[acp-config] network.${hit.join("/network.")} is INERT — the auto image-shed was removed (#7693): oversized frames are no longer rewritten or re-sent, they go upstream as-is and the proxy reports the upstream's size verdict (e.g. WS close 1009) with a real-size diagnostic. Remove the key(s) from the config.`);
+}
+
 // #3344: compress.imageCompression was REMOVED wholesale (#3266, image
 // pre-compression + the image_full restore channel). Old configs that still set
 // it get a one-time inert notice instead of a silent no-op: the parse whitelist
@@ -2949,6 +2993,35 @@ function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
         return INERT_REMOVED_COMPRESS_KEY_REASON[key as keyof typeof INERT_REMOVED_COMPRESS_KEY_REASON] ?? `${h} was removed and is ignored`;
     }))];
     loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — ${reasons.join("; ")}. Remove it from your config to silence this.`);
+}
+
+let seenInertRemovedCrushKey = false;
+/** The kernel crush tool-result rewriter (json-fold / code-trim / log-select,
+ *  default OFF since #354) was removed wholesale — `crush` in the config is
+ *  inert at every level and is ignored, with this one-time warning. */
+function warnInertRemovedCrushKey(obj: Record<string, unknown>): void {
+    if (seenInertRemovedCrushKey) return;
+    const hits: string[] = [];
+    if (obj.crush !== undefined) hits.push("top-level crush");
+    const providers = obj.providers;
+    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+            const p = entry as Record<string, unknown>;
+            if (p.crush !== undefined) hits.push(`providers["${url}"].crush`);
+            const models = p.models;
+            if (models && typeof models === "object" && !Array.isArray(models)) {
+                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
+                    if (mEntry && typeof mEntry === "object" && !Array.isArray(mEntry) && (mEntry as Record<string, unknown>).crush !== undefined) {
+                        hits.push(`providers["${url}"].models["${model}"].crush`);
+                    }
+                }
+            }
+        }
+    }
+    if (hits.length === 0) return;
+    seenInertRemovedCrushKey = true;
+    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — the kernel crush tool-result rewriter was removed (owner decision, model-facing byte churn) and no longer does anything. Remove it from your config to silence this.`);
 }
 
 function warnInertResignPassthrough(obj: Record<string, unknown>): void {
@@ -3324,6 +3397,10 @@ export function parseCacheKeepaliveSettings(v: unknown): CacheKeepaliveSettings 
 
 function parseStreamErrorShape(value: unknown): "protocol" | "completion" {
     return value === "completion" ? "completion" : "protocol";
+}
+
+function parseDegenerateTurn(value: unknown): "error" | "passthrough" {
+    return value === "passthrough" ? "passthrough" : "error";
 }
 
 export function parsePromptCacheRouting(value: string | undefined): PromptCacheRouting {

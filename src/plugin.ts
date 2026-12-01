@@ -1,5 +1,5 @@
 import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
-import { imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
+import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
 import type { ServerResponse } from "node:http";
@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
+import { rebuildCoreFromLog } from "./storage/egress-serve.js";
+import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -75,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -176,6 +178,21 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+// #7497: line-format compress args header — "m00150–m0220 optional topic" per
+// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
+// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
+// normalizeLineRef): anchored at line start, m/b refs, the separator set the
+// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
+// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
+// makes `^` match the start of EACH line (the kernel applies it to one entry's
+// head at a time; here we scan the whole content string for all range blocks).
+const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+function normalizeLineRef(raw: string): string {
+    const lower = raw.toLowerCase();
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
 /** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
 export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
     const blocks = new Map<string, typeof session.state.blocks>();
@@ -189,11 +206,30 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const calls = new Map<string, Set<string>>();
     const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
     for (const message of messages) {
-        if (message.contentType !== "tool-call" || message.toolName !== "compress" || !message.toolCallId) continue;
+        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
         try {
             const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            for (const range of Array.isArray(args?.content) ? args.content : [args]) {
-                if (!range || typeof range.startId !== "string" || typeof range.endId !== "string") continue;
+            const ranges: Array<{ startId: string; endId: string }> = [];
+            if (Array.isArray(args?.content)) {
+                for (const range of args.content) {
+                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
+                        ranges.push({ startId: range.startId, endId: range.endId });
+                    }
+                }
+            } else if (typeof args?.content === "string") {
+                // #7497: line format — content is a plain string of line blocks
+                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
+                // header line (aligned with the kernel's parseLineEntry surface).
+                // Previously this fell through to the flat {startId,endId} branch
+                // and matched nothing, so line-format plugin_ blocks were never
+                // reconciled and the kernel judged their re-sent carriers orphans.
+                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
+                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
+                }
+            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
+                ranges.push({ startId: args.startId, endId: args.endId });
+            }
+            for (const range of ranges) {
                 const key = JSON.stringify([range.startId, range.endId]);
                 if (!blocks.has(key)) continue;
                 const ids = calls.get(key) ?? new Set<string>();
@@ -386,6 +422,13 @@ let conversationsDirty = false;
 
 function writeConversationsFile(): void {
     if (!conversationsDirty) return;
+    // KDD #25 (discussions/7735): an egress-on instance does NOT persist the
+    // conversationId→session route table (56 KB kv blob + legacy file) — the
+    // in-memory table keeps serving THIS process; after a restart,
+    // self-binding clients (cid == sid, e.g. pi) re-resolve via their native
+    // session id and the rest re-bind on their next model request
+    // ("有问题再说" — owner ruling 2026-11-25).
+    if (egressPlaneGateOn()) return;
     try {
         const obj: Record<string, ConversationEntry> = {};
         for (const [k, v] of conversations) obj[k] = v;
@@ -490,6 +533,12 @@ export function loadConversations(): void {
 export async function hydratePluginConversationsUnified(): Promise<void> {
     const store = kvStore();
     if (convKvReady || !store) return;
+    // KDD #25 (discussions/7735): in egress mode the routing table stays
+    // memory-only — the plugin lane is one-to-one and a restart simply waits
+    // for the next model request to repopulate (its existing miss behavior).
+    // Skipping the store entirely keeps the retired blob out of an eg
+    // database (writeConversationsFile is gated the same way).
+    if (egressPlaneGateOn()) return;
     try {
         let raw: unknown;
         try {
@@ -1504,8 +1553,45 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     return out;
 }
 
+/** #7658 wiring 2: the egress op-log snapshot source. An egress-on
+ *  session's unified leg is frozen, so once the in-memory raw snapshot is
+ *  gone (dropOverCap under BILI_PUBLIC_SNAPSHOT_CAP_BYTES, or a cold
+ *  process whose reconstruction only sees the frozen-at-arm-point rows)
+ *  the flow is the ONLY place that still holds the full history — and it
+ *  is the content authority by ruling 7439-5, same source the lane serves
+ *  from. Last resort after the raw snapshot and the raw-tail
+ *  reconstruction, so sessions where those still work keep today's
+ *  behavior. */
+function egressOpLogSource(session: Session): CoreMessage[] | null {
+    if (session.metadata.egressAuthority !== true) return null;
+    const st = getStore().egressOpLogStore();
+    if (!st) return null;
+    // The view read is a FLOW REPLAY — it throws EgressStateCorruptError on a
+    // damaged log (the same hard-fail the lanes hit every request). This
+    // helper runs in the fork route OUTSIDE its structured-error try, so a
+    // damaged parent must degrade to "no source" (a clean 409
+    // SNAPSHOT_UNAVAILABLE from forkSnapshot) rather than an unhandled 500.
+    // The child's own recovery walk decides the copied log's health.
+    let view;
+    try {
+        view = st.egressStateView(session.id);
+    } catch (err) {
+        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
+        return null;
+    }
+    return view.length > 0 ? rebuildCoreFromLog(view) : null;
+}
+
+/** #7658 wiring 2: ONE source chain for the snapshot identity AND the
+ *  child's inherited pluginSnapshot — the two must agree, so both ride
+ *  this helper (the fork route used to compute the first two links on its
+ *  own and null-slice when only the op-log fallback had a source). */
+function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMessage[] | null {
+    return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
+}
+
 function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
-    const messages = source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session);
+    const messages = forkSourceOf(session, source);
     if (!messages) {
         const capped = session.metadata.publicSnapshotCapped === true;
         const base = capped ? "raw snapshot exceeded the retention cap (BILI_PUBLIC_SNAPSHOT_CAP_BYTES); fork is refused rather than retaining an unbounded raw copy" : "raw snapshot unavailable; send a fresh plugin model request";
@@ -1805,7 +1891,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
             // #5140 item 4: a cold non-retained parent has no resident snapshot;
             // stand in with the verified unified raw tail (no fresh model call).
-            const source = parent.pluginSnapshot ?? reconstructRawTailForFork(parent);
+            const source = forkSourceOf(parent);
             let snapshot: ReturnType<typeof forkSnapshot>;
             try { snapshot = forkSnapshot(parent, source); }
             catch (err) { return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) }); }
@@ -1926,7 +2012,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
             child.metadata.publicSnapshotTextComparable = true;
             child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
-            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
+            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
             child.metadata.parentRevision = request.parentRevision;
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
@@ -2579,7 +2665,16 @@ export async function handlePluginTool(
             // (rememberPluginMessages), so a racing tool call sees a consistent
             // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
-            const messages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+            const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+            // #7439 follow-up (C6): egress-on sessions number their live
+            // messages in the op log (the renumbered citation space — the
+            // system row holds 0). Stamp
+            // that space onto the fold's cores BEFORE the kernel runs — the
+            // same way the four wire lanes stamp their processTurn input.
+            // The kernel attests a fold block's startSeq/endSeq only from
+            // cores that carry ledgerSeq; without this, a plugin-channel fold
+            // on an egress-on session lands an unattested block ([-1,-1]).
+            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -2596,7 +2691,7 @@ export async function handlePluginTool(
                 // registered into new blocks' coverage and read back as
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? mem.original : undefined,
+                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
@@ -2900,6 +2995,13 @@ export async function pipePluginChatWithStrip(
     // (pre-#7666 behavior); 0 = off; the zero-byte-cut budget (#2171) stays
     // independent of this one.
     degenerateRetryMaxAttempts?: number,
+    // #4913: how an EXHAUSTED degenerate-turn retry (the budget spent with no
+    // usable output) is terminated — "passthrough" passes the empty turn
+    // through as a normal completion (pre-#870, the shape the proxy lane and
+    // the responses wire already take); "error" (default, = omitted) emits the
+    // #870 in-band stream error. Threaded from ProxyOptions.degenerateTurn
+    // (compat.degenerateTurn / BILI_DEGENERATE_TURN).
+    degenerateTurn?: "error" | "passthrough",
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -3135,12 +3237,46 @@ export async function pipePluginChatWithStrip(
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
+        // A turn the model left genuinely bare — no thought, no stripped echo,
+        // no released markup — is the upstream's own empty answer, not a stall:
+        // re-issuing it double-bills an empty completion (#732/#821 keep the
+        // same boundary in the compress loop). A draft-tail turn is NOT bare:
+        // it delivered a full handoff draft, which is precisely the stall signal.
+        // #4913: this gate must run BEFORE the exhausted-retry branch below —
+        // it was written under it, where a spent retry budget made it
+        // unreachable, so a retry attempt the model left genuinely bare died
+        // as a fatal in-band error instead of taking the pass-through #2756
+        // documents for the same shape on the first pass. On the retry pass
+        // the per-attempt accumulators were reset when the retry took over
+        // (below), so this measures THIS attempt, not signals inherited from
+        // the first.
+        if (!sawThinking && !sawStrippedEcho && releasedMarkupChars === 0 && !stalledTail) {
+            log?.(degenerateRetries > 0
+                ? `[plugin] degenerate terminal turn not retried (bare on the retry pass: no thinking, no stripped echo, no released markup): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756/#4913) — passing the empty turn through`
+                : `[plugin] degenerate terminal turn not retried (bare: no thinking, no stripped echo, no released markup): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
+            return false;
+        }
         if (degenerateRetries >= maxDegenerateRetries) {
-            // Every nudge re-issue degenerated too. An empty turn is
-            // indistinguishable from a model that produced nothing and the
-            // session reads as idle while it is dead, so the client gets an
-            // error the host would never surface (#870).
-            log?.(`[plugin] degenerate terminal turn again after ${degenerateRetries} continuation nudge(s); emitting an in-band error (#870)`);
+            // The retry budget is spent and the last attempt was NOT bare (the
+            // gate above): it really did produce thinking or stripped output
+            // and still ended with nothing the host can act on. Default
+            // terminal: an in-band error the host would never surface on its
+            // own — an empty turn is indistinguishable from a model that
+            // produced nothing and the session reads as idle while it is dead
+            // (#870).
+            // #4913: compat.degenerateTurn="passthrough" (env BILI_DEGENERATE_TURN
+            // wins) opts a host back into the pre-#870 shape — the empty turn
+            // passes through as a normal completion, the same terminal the
+            // proxy lane and the responses wire already take for this
+            // condition (they never had this fatal branch).
+            if (degenerateTurn === "passthrough") {
+                log?.(`[plugin] degenerate terminal turn again after ${degenerateRetries} continuation nudge(s): passing the empty turn through (compat.degenerateTurn="passthrough", #4913): sawThinking=${sawThinking}, sawStrippedEcho=${sawStrippedEcho}, releasedMarkupChars=${releasedMarkupChars}, stalledTail=${stalledTail}, visibleTextChars=${visibleTextChars}, answerChars=${answerChars}, finishReason=${reason}`);
+                return false;
+            }
+            // #4913: name the signal that qualified the attempt. The
+            // accumulators now measure this attempt only (reset below when the
+            // retry takes over), so "again" is measured, not inherited.
+            log?.(`[plugin] degenerate terminal turn again after ${degenerateRetries} continuation nudge(s); emitting an in-band error (#870): sawThinking=${sawThinking}, sawStrippedEcho=${sawStrippedEcho}, releasedMarkupChars=${releasedMarkupChars}, stalledTail=${stalledTail}, visibleTextChars=${visibleTextChars}, answerChars=${answerChars}, finishReason=${reason}`);
             // #5958: the terminal shape follows the configured streamErrorShape
             // (default protocol → a native error frame the host records as a
             // failure) instead of the old hard-wired completed-turn shape, which
@@ -3155,15 +3291,6 @@ export async function pipePluginChatWithStrip(
                 : `the turn degenerated again after ${degenerateRetries} continuation nudges`,
                 undefined, streamErrorShape, { blockIndex: blocksForwarded, messageStarted: sawMessageStart });
             return true;
-        }
-        // A turn the model left genuinely bare — no thought, no stripped echo,
-        // no released markup — is the upstream's own empty answer, not a stall:
-        // re-issuing it double-bills an empty completion (#732/#821 keep the
-        // same boundary in the compress loop). A draft-tail turn is NOT bare:
-        // it delivered a full handoff draft, which is precisely the stall signal.
-        if (!sawThinking && !sawStrippedEcho && releasedMarkupChars === 0 && !stalledTail) {
-            log?.(`[plugin] degenerate terminal turn not retried (bare: no thinking, no stripped echo, no released markup): visibleTextChars=${visibleTextChars}, releasedMarkupChars=${releasedMarkupChars} (#2756)`);
-            return false;
         }
         degenerateRetries += 1;
         const attemptNote = maxDegenerateRetries > 1 ? ` (attempt ${degenerateRetries}/${maxDegenerateRetries})` : " once";
@@ -3189,6 +3316,21 @@ export async function pipePluginChatWithStrip(
         // lastChunkMeta.finishReason by design, so a mid-retry flush would
         // otherwise hand the client a chunk carrying the stale reason.
         delete lastChunkMeta["finishReason"];
+        // #4913: per-attempt observability accumulators belong to the attempt
+        // they were set on. Without this reset the retry pass inherits the
+        // first attempt's signals (its thinking, its stripped echo, its
+        // released markup), so "degenerated again" reports the FIRST
+        // attempt's activity and the bare gate above false-qualifies a retry
+        // the model left bare. proseAcc deliberately keeps all attempts: the
+        // #361 tool-call-XML warn and the #3456 phantom-attachment scan are
+        // per-request by design; diag*/blocksForwarded/seenToolCalls are
+        // stream-level and stay untouched.
+        sawThinking = false;
+        sawStrippedEcho = false;
+        sawToolUse = false;
+        visibleTextChars = 0;
+        answerProse = "";
+        releasedMarkupChars = 0;
         retryIndexOffset = blocksForwarded;
         inRetry = true;
         // The first attempt's held filter state belongs to text the client never
