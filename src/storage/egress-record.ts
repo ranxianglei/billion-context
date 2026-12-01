@@ -310,7 +310,7 @@ export function recordEgressTurn(args: {
                     `egress-on: ${op.type} row with h_ msgid "${op.msgid}" — pinned sessions must never write content-hash mints to the op log (pin failed or msgid collision; session unrecoverable)`
                 );
             }
-            if (op.type === "U") {
+            if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
                 throw new EgressStateCorruptError(
                     sessionId,
                     `egress-on: U row for msgid "${op.msgid}" — pinned sessions must never emit content edits (a U means a msgid collision or a non-pinned turn wrote into the egress-on log; session unrecoverable)`

@@ -139,6 +139,31 @@ test("U row (egress-on) → EgressStateCorruptError", () => {
     }
 });
 
+test("system U (egress-on) → no assertion (a system change is a legitimate U on the egress-system row)", () => {
+    const H = open();
+    try {
+        const S = "sess-sys-u";
+        // Turn 1: a normal message + system v1.
+        let view = recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("a", "original")],
+            systemText: "system v1", nowMs: 1000,
+            blockLedger: EGRESS_ON_LEDGER,
+        });
+        assert.ok(view.some((r) => r.msgid === "egress-system"), "turn 1 must record the system row");
+        // Turn 2: same message, system changed → U on the egress-system row only.
+        view = recordEgressTurn({
+            store: H.store, sessionId: S, prev: view,
+            conversation: [M("a", "original")],
+            systemText: "system v2", nowMs: 2000,
+            blockLedger: EGRESS_ON_LEDGER,
+        });
+        assert.ok(view.some((r) => r.msgid === "egress-system"), "the system row must survive the system change");
+    } finally {
+        close(H);
+    }
+});
+
 test("U row (NOT egress-on) → no assertion, writes fine", () => {
     const H = open();
     try {
