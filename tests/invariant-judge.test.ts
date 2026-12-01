@@ -48,11 +48,13 @@ test("I1 policy reasoning drop is exempt", () => {
   assert.equal(judgeInboundOutbound(entry, exit).ok, true);
 });
 
-test("I1 deterministic crush transform of a tool-result is exempt", () => {
+test("a __acp_crush tool-result is a rewrite again — crush removed from the kernel", () => {
   const entry = [mk("user", "text", "run"), mk("tool", "tool-result", "[{\"a\":1},{\"a\":2},{\"a\":3}]"), mk("assistant", "text", "done")];
   const crushed = JSON.stringify({ __acp_crush: "rows", rows: 3, const: { a: 1 }, items: [] });
   const exit = [mk("user", "text", "run"), mk("tool", "tool-result", crushed), mk("assistant", "text", "done")];
-  assert.equal(judgeInboundOutbound(entry, exit).ok, true);
+  // The deterministic-crush exemption was removed with the feature: the
+  // envelope no longer decodes to a legal diff, so the judge flags it.
+  assert.equal(judgeInboundOutbound(entry, exit).ok, false);
 });
 
 test("I1 tool-call id re-mint with identical content does not false-positive (#2821)", () => {
@@ -177,14 +179,14 @@ test("carrier text drift in place stays green: inbound elements at/after the fol
 
 // --- #3938 (PR-A): exemption ledger, default-arm wiring, loop continuity ----
 
-test("exemption ledger rides every verdict (carrier/reasoning/crush volumes)", () => {
+test("exemption ledger rides every verdict (carrier/reasoning/ccr volumes)", () => {
   const entry = [mk("user", "text", "q"), mk("assistant", "reasoning", "thinking..."), mk("assistant", "text", "a")];
   const exit = [entry[0]!, entry[2]!, mk("user", "text", "\x3cbili-chain \"x\"/\x3e/bili-chain\x3e")];
   const v = judgeInboundOutbound(entry, exit);
   assert.equal(v.ok, true);
   assert.equal(v.exempt?.carrier, 1);
   assert.equal(v.exempt?.reasoning, 0);
-  assert.equal(v.exempt?.crush, 0);
+  assert.ok(!(v.exempt && "crush" in v.exempt), "no crush bucket left in the ledger");
 });
 
 test("exemption-overflow: exempt volume beyond the cap is itself a violation (#3842 count-bounded list)", () => {
