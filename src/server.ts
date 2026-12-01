@@ -86,13 +86,12 @@ import { AUTO_FOLD_TARGET_MIN, AUTO_FOLD_MIN_BENEFIT_TOKENS } from "./external-s
 import { auditStartupSummaryCredentials } from "./external-summary-credentials.js";
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
-import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, settleUsageReport } from "./cache-ledger.js";
+import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
-import { postShedImageView } from "./egress-shed.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
@@ -100,6 +99,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
 import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
@@ -545,7 +545,13 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     }
     // #4313 toggle (PR #5236): resolved ONCE per instance — stamping/rendering
     // are baked into the pipeline nodes, so changing the flag needs a restart.
-    const core = createCore(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : undefined);
+    // #7791: the kernel's own diagnostics must not reach a terminal through a raw
+    // console call — the sink decides per lane (inline lanes are embedded in a
+    // host TUI; this lane's stderr legs are the logger's business).
+    const core = createCore({
+        ...(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : {}),
+        ...kernelWarnSink(opts.inlineLane === true ? "inline" : "server"),
+    });
     const config: Config = opts.kernelConfig;
     const log = (level: string, msg: string) => logMsg(opts, level, msg);
     // #300: per-server identity stamped into the x-bili-hop marker on outbound
@@ -601,6 +607,18 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // any file-only routes one time (needs initSessions' store to be live).
     void hydratePluginConversationsUnified();
     log("info", `[persist] ${getStore().enabled ? "enabled" : "disabled"}`);
+    // Egress usage plane (8th egress table): the cache ledger is in-memory;
+    // these sinks append its event stream to egress_usage (null store =
+    // legacy backend → the ledger simply never survives a restart, same as
+    // before this plane existed). Sink failures are swallowed inside the
+    // emitter (warn-once) — the stream degrades, the request never does.
+    setEgressUsageSink((sessionId, events) => {
+        getStore().egressOpLogStore()?.egressUsageAppend(sessionId, events);
+    });
+    setEgressUsageStatsSink((sessionId, json) => {
+        const st = getStore().egressOpLogStore();
+        st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
+    });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local
     // state (prefixAffinity.trackedChains for the byte-prefix path, the plugin
@@ -698,6 +716,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         mitmDomains: opts.mitm.enabled ? [...opts.mitm.domains] : [],
         modelWindows: { ...LAUNCHER_MODEL_WINDOWS },
         modelMaxOutputs: { ...LAUNCHER_MODEL_MAX_OUTPUTS },
+        // #7878: store identity joins the shape — a same-build same-lane holder
+        // serving a DIFFERENT sessions dir is a drift (ladder off, coexist),
+        // not a twin (yield/adopt would write our sessions into its store).
+        sessionsDir: sessionsDir(),
     };
     // #4762: arm the event-loop wedge detector as EARLY as startServer runs —
     // startup phases (twin probes, engine/storage init, hydrate) carry their
@@ -3676,17 +3698,11 @@ export function outboundPayloadBreakdown(
     reqUrl: string,
 ): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number } {
     const billingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(reqUrl) ? reqUrl : opts.upstream);
-    // Post-shed image caliber (2026-11-22 incident): the byte budget archives
-    // old images to placeholder notes at SEND time, so the token estimate must
-    // judge what the wire will actually carry, not the pre-shed memo (which the
-    // 2026-11-22 opencode payload over-stated ~4x: ~948K estimated vs ~229K
-    // really billed after shed). When the lane would not shed, this returns
-    // the pre-shed body — behavior unchanged. The projection re-parses, so
-    // hand it a STRING view (parsedBody may be the already-parsed object;
-    // body may arrive as a Buffer).
+    // Image token estimate caliber: the token estimate must judge what the wire
+    // will actually carry. The projection re-parses, so hand it a STRING view
+    // (parsedBody may be the already-parsed object; body may arrive as a Buffer).
     const imageBodyStr = prepared.parsedBody !== undefined ? JSON.stringify(prepared.parsedBody) : (typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8"));
-    const imageShedView = postShedImageView(imageBodyStr, prepared.protocol);
-    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageShedView.body, opts, billingUpstream);
+    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageBodyStr, opts, billingUpstream);
     // #1498-F2: a kernel-transform failure leaves processedMessages empty while
     // the outbound IS the raw client body — measure that view instead of arming
     // at wire overhead only (the mirror of localInputEstimate's fallback).
@@ -4103,7 +4119,7 @@ export async function preflightCompressIfNeeded(
     // reality on record for this exact origin+model — a successful usage bill
     // or an overflow-arm rejection, both measured on the same route — the
     // local estimate may no longer VETO a forward. The field incident: the
-    // image channel's pre-shed estimate ran ~4x over the upstream's actual
+    // image channel's local estimate ran ~4x over the upstream's actual
     // bill (948,600 estimated vs ~229K billed; the same session's prior turn
     // was ACCEPTED at 824,944 tokens over the 786,432 window), and the
     // estimate-driven doom-math answered 413 while the lane was demonstrably
