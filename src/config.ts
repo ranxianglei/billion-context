@@ -1023,8 +1023,9 @@ export type ProxyOptions = {
     upstream: string;
     /** #4571: set by the inline lane at boot (startInlineEngine) — true when
      *  these options belong to the in-process engine instead of a spawned
-     *  proxy server. Display-only downstream (the status panel appends
-     *  " · inline"), never read for control flow. */
+     *  proxy server. Downstream: the status panel appends " · inline", and
+     *  #7791 picks the kernel's diagnostic sink (inline → bili.log only,
+     *  server → tee logger). */
     inlineLane?: boolean;
     routes: ProviderRoutes;
     /** #1295: declared custom-wire model endpoints — the single source of
@@ -2459,10 +2460,6 @@ type FileConfig = {
         decodedBodyBytes?: number;
         /** Per-request rebuilt-outbound byte budget forwarded upstream (#3128; default 5 GiB). Env BILI_OUTBOUND_BODY_BYTES wins. */
         outboundBodyBytes?: number;
-        /** Soft egress byte budget for the WebSocket lane (#3701; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending. Env BILI_WS_OUTBOUND_BYTES wins. */
-        wsOutboundBytes?: number;
-        /** Soft egress byte budget for the plain/proxy/pi-native HTTP relay lane (#3909; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending, because an image-dense session can carry tens of MiB of base64 that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space folding stays below its trigger. Applies only when no managed transport is installed (the spawned relay); the WS lane uses wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never shed here (#3701 Finding 1). Env BILI_HTTP_OUTBOUND_BYTES wins. */
-        httpOutboundBytes?: number;
         /** Extra root-CA PEM bundle trusted by bili's OWN outbound upstream fetch (#3776): for security
          *  software doing HTTPS/encrypted-connection scanning (Kaspersky, enterprise DLP) or a corporate
          *  MITM proxy whose re-signed upstream cert Node's default trust rejects with
@@ -2773,6 +2770,8 @@ export function loadConfigFile(): FileConfig {
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
             warnInertRemovedCompressKeys(obj);
+            warnInertRemovedCrushKey(obj);
+            warnInertRemovedNetworkKeys(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2919,6 +2918,26 @@ function warnInertStripImages(obj: Record<string, unknown>): void {
 }
 let seenInertStripImagesSignature = "";
 
+// #7693: the auto image-shed was REMOVED wholesale (owner ruling 2026-11-29 —
+// the shed machine was not good enough and ships deleted, to be redesigned). The
+// pre-send byte budgets network.wsOutboundBytes / network.httpOutboundBytes (+
+// BILI_WS_OUTBOUND_BYTES / BILI_HTTP_OUTBOUND_BYTES) existed ONLY to gate the shed,
+// so they parse nowhere now. Old configs that still set them get this one-time
+// inert notice instead of a silent no-op: an over-large frame now goes upstream
+// as-is and the proxy answers the upstream's own verdict (e.g. WS close 1009)
+// with a real-size diagnostic.
+const INERT_REMOVED_NETWORK_KEYS = ["wsOutboundBytes", "httpOutboundBytes"] as const;
+let seenInertRemovedNetworkKeysSignature = "";
+function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
+    const network = obj.network;
+    if (!network || typeof network !== "object" || Array.isArray(network)) return;
+    const hit = INERT_REMOVED_NETWORK_KEYS.filter((k) => (network as Record<string, unknown>)[k] !== undefined);
+    const sig = hit.join(",");
+    if (sig === "" || sig === seenInertRemovedNetworkKeysSignature) return;
+    seenInertRemovedNetworkKeysSignature = sig;
+    loggerLog("warn", `[acp-config] network.${hit.join("/network.")} is INERT — the auto image-shed was removed (#7693): oversized frames are no longer rewritten or re-sent, they go upstream as-is and the proxy reports the upstream's size verdict (e.g. WS close 1009) with a real-size diagnostic. Remove the key(s) from the config.`);
+}
+
 // #3344: compress.imageCompression was REMOVED wholesale (#3266, image
 // pre-compression + the image_full restore channel). Old configs that still set
 // it get a one-time inert notice instead of a silent no-op: the parse whitelist
@@ -2972,6 +2991,35 @@ function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
         return INERT_REMOVED_COMPRESS_KEY_REASON[key as keyof typeof INERT_REMOVED_COMPRESS_KEY_REASON] ?? `${h} was removed and is ignored`;
     }))];
     loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — ${reasons.join("; ")}. Remove it from your config to silence this.`);
+}
+
+let seenInertRemovedCrushKey = false;
+/** The kernel crush tool-result rewriter (json-fold / code-trim / log-select,
+ *  default OFF since #354) was removed wholesale — `crush` in the config is
+ *  inert at every level and is ignored, with this one-time warning. */
+function warnInertRemovedCrushKey(obj: Record<string, unknown>): void {
+    if (seenInertRemovedCrushKey) return;
+    const hits: string[] = [];
+    if (obj.crush !== undefined) hits.push("top-level crush");
+    const providers = obj.providers;
+    if (providers && typeof providers === "object" && !Array.isArray(providers)) {
+        for (const [url, entry] of Object.entries(providers as Record<string, unknown>)) {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+            const p = entry as Record<string, unknown>;
+            if (p.crush !== undefined) hits.push(`providers["${url}"].crush`);
+            const models = p.models;
+            if (models && typeof models === "object" && !Array.isArray(models)) {
+                for (const [model, mEntry] of Object.entries(models as Record<string, unknown>)) {
+                    if (mEntry && typeof mEntry === "object" && !Array.isArray(mEntry) && (mEntry as Record<string, unknown>).crush !== undefined) {
+                        hits.push(`providers["${url}"].models["${model}"].crush`);
+                    }
+                }
+            }
+        }
+    }
+    if (hits.length === 0) return;
+    seenInertRemovedCrushKey = true;
+    loggerLog("warn", `[acp-config] ${hits.join(", ")} is INERT — the kernel crush tool-result rewriter was removed (owner decision, model-facing byte churn) and no longer does anything. Remove it from your config to silence this.`);
 }
 
 function warnInertResignPassthrough(obj: Record<string, unknown>): void {

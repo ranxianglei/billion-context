@@ -635,8 +635,8 @@ async function handleRequest(
                 // "over-band = over-window" does not hold for them. #3909's
                 // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
                 // WS-screenshot bodies are supported workloads governed by the
-                // slot budget, the receive cap and each lane's own shed /
-                // pre-send byte budget. The probe is a cheap substring gate,
+                // slot budget, the receive cap and the per-request byte caps. The
+                // probe is a cheap substring gate,
                 // so the text-dump rejection (#5794's shape) stays parse-free.
                 const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
                 if (ingestCap > 0 && decoded.body.byteLength > ingestCap
@@ -1052,7 +1052,12 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        if (!p || (p.messages !== null && !Array.isArray(p.messages))) {
+        // An envelope conversation (x_bili_env) has NO vendor `messages` —
+        // the conversation rides the envelope itself, and prepare-openai
+        // splices it back into the wire before the kernel runs. Relaying it
+        // verbatim here would skip the whole envelope/egress pipeline.
+        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        if (!envelopeConversation && (!p || (p.messages !== null && !Array.isArray(p.messages)))) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -3564,7 +3569,7 @@ async function handleRequest(
                                         const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
                                         const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
                                         const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
-                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), session.state.messageRefs);
+                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session));
                                     }
                                 }
                             }

@@ -92,7 +92,6 @@ import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
-import { postShedImageView } from "./egress-shed.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
 import { renderUI, handleConfigGet, handleConfigPut, handleSummaryCredentialPut, buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, hiddenEmptyCount } from "./web/index.js";
 import { reapOrphanBlocks } from "./orphan-gc.js";
@@ -100,6 +99,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { clearConflictEvents, recordConflict, summarizeConflicts } from "./conflict-watch.js";
 import { getStore, setGlobalSessionCommitListener } from "./persist.js";
 import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWriteError, isBenignSocketRaceError, enterSessionContext, muteStderrLeg, onFileLegLive, shouldMuteStderrLegAfterFileLive, logTimestamp } from "./logger.js";
+import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
 import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
@@ -169,6 +169,7 @@ import { droppedOpenaiParts } from "./wire-drop-warn.js";
 import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
+import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
@@ -545,7 +546,13 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     }
     // #4313 toggle (PR #5236): resolved ONCE per instance — stamping/rendering
     // are baked into the pipeline nodes, so changing the flag needs a restart.
-    const core = createCore(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : undefined);
+    // #7791: the kernel's own diagnostics must not reach a terminal through a raw
+    // console call — the sink decides per lane (inline lanes are embedded in a
+    // host TUI; this lane's stderr legs are the logger's business).
+    const core = createCore({
+        ...(resolveMessageTimestamps(opts.compress) ? { timestamps: true } : {}),
+        ...kernelWarnSink(opts.inlineLane === true ? "inline" : "server"),
+    });
     const config: Config = opts.kernelConfig;
     const log = (level: string, msg: string) => logMsg(opts, level, msg);
     // #300: per-server identity stamped into the x-bili-hop marker on outbound
@@ -821,6 +828,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "snapshot_identity_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // Plugin envelope fault (discussions/7978): malformed envelope
+            // or a stale append seq -> hard 400 + x-bili-env-fault. The
+            // client's recovery is to re-send cmd=create (full branch).
+            if (err instanceof EnvelopeRejectError) {
+                if (!res.headersSent) {
+                    res.writeHead(400, { "content-type": "application/json", [ENV_FAULT_HEADER]: err.fault });
+                    res.end(JSON.stringify({ error: { message: err.message, type: err.fault } }));
                 } else {
                     res.end();
                 }
@@ -2082,6 +2101,12 @@ export type Prepared = {
      *  count, for client-side watermark convergence). The relay's 2xx path
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
+    /** Envelope (discussions/7978): the request's x_bili_env identity for the
+     *  egress_debug ids plane. The field is stripped from the outbound body during
+     *  prepare (never forwarded upstream), so the relay cannot regex it out of
+     *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
+     *  entry count), no message payloads. */
+    envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
     responsesTextProtocol?: boolean;
     /** OMP supplied the provider cache key independently of its ledger owner. */
     preserveProviderCacheKey?: boolean;
@@ -3697,17 +3722,11 @@ export function outboundPayloadBreakdown(
     reqUrl: string,
 ): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number } {
     const billingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(reqUrl) ? reqUrl : opts.upstream);
-    // Post-shed image caliber (2026-11-22 incident): the byte budget archives
-    // old images to placeholder notes at SEND time, so the token estimate must
-    // judge what the wire will actually carry, not the pre-shed memo (which the
-    // 2026-11-22 opencode payload over-stated ~4x: ~948K estimated vs ~229K
-    // really billed after shed). When the lane would not shed, this returns
-    // the pre-shed body — behavior unchanged. The projection re-parses, so
-    // hand it a STRING view (parsedBody may be the already-parsed object;
-    // body may arrive as a Buffer).
+    // Image token estimate caliber: the token estimate must judge what the wire
+    // will actually carry. The projection re-parses, so hand it a STRING view
+    // (parsedBody may be the already-parsed object; body may arrive as a Buffer).
     const imageBodyStr = prepared.parsedBody !== undefined ? JSON.stringify(prepared.parsedBody) : (typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8"));
-    const imageShedView = postShedImageView(imageBodyStr, prepared.protocol);
-    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageShedView.body, opts, billingUpstream);
+    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageBodyStr, opts, billingUpstream);
     // #1498-F2: a kernel-transform failure leaves processedMessages empty while
     // the outbound IS the raw client body — measure that view instead of arming
     // at wire overhead only (the mirror of localInputEstimate's fallback).
@@ -4124,7 +4143,7 @@ export async function preflightCompressIfNeeded(
     // reality on record for this exact origin+model — a successful usage bill
     // or an overflow-arm rejection, both measured on the same route — the
     // local estimate may no longer VETO a forward. The field incident: the
-    // image channel's pre-shed estimate ran ~4x over the upstream's actual
+    // image channel's local estimate ran ~4x over the upstream's actual
     // bill (948,600 estimated vs ~229K billed; the same session's prior turn
     // was ACCEPTED at 824,944 tokens over the 786,432 window), and the
     // estimate-driven doom-math answered 413 while the lane was demonstrably
