@@ -453,6 +453,23 @@ test("bookkeeping markDirty during generation does not discard a succeeded summa
     }, (_req, res) => { markDirty(session); success(res); });
 });
 
+test("failed batch reports actionable cause even when session changed during generation", async () => {
+    let session: Session;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary); session = ctx.session;
+        const result = await applyConfiguredCompression(args(ctx), ctx);
+        assert.equal(result.outcome, "refused");
+        assert.match(result.text, /all configured external summary candidates failed/);
+        assert.doesNotMatch(result.text, /session changed/);
+        assert.equal(ctx.session.state.blocks.length, 0);
+    }, (_req, res) => {
+        markDirty(session);
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "model not found" } }));
+    });
+});
+
 test("caller cancellation leaves no fold and does not dispatch the backup", async () => {
     const abort = new AbortController();
     let calls = 0;

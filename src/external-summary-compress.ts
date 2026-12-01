@@ -131,10 +131,6 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     }
     const batch = await plan.summarize(work, signal);
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
-    if (ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint) {
-        ctx.log("[external-summary] refused: session changed while generating external summaries");
-        return compressResult("[Compression FAILED: session changed while generating external summaries. Nothing compressed.]", "refused", 0);
-    }
     const successful: ParsedRange[] = [];
     for (const [index, result] of batch.results.entries()) {
         if (result.status === "success") successful.push({ ...valid[index], summary: result.summary, compressCallId: newExternalCallId() });
@@ -152,6 +148,10 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         const advice = externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
+    }
+    if (ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint) {
+        ctx.log("[external-summary] refused: session changed while generating external summaries");
+        return compressResult("[Compression FAILED: session changed while generating external summaries. Nothing compressed.]", "refused", 0);
     }
     const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
     // Client call arguments carry only an optional hint, never the generated summary.
