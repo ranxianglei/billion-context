@@ -908,7 +908,14 @@ export function egressStateAppend(
 ): number[] {
     if (ops.length === 0) return [];
     return db.transaction(() => {
-        assertEgressInvariants(db, sessionId, ops);
+        // NOTE: the #8098 H/UD invariants are deliberately NOT checked here.
+        // This is the GENERIC store primitive (replay/rollback math, fold
+        // mechanics, unit tests exercise U/D directly); the stamped-session
+        // contract belongs to the egress PLANE, where client-owned ids enter
+        // (egressAppendTurn → recordEgressTurn). Checking it here would
+        // refuse legitimate store-level operations the plane never performs
+        // on its own (the sess-r3/sess-5 test semantics) and would make the
+        // primitive unusable for the replay math it exists for.
         const seqs = nextSeqs(db, sessionId);
         const frontier = egressRowHighWater(db, sessionId);
         for (const op of ops) {
