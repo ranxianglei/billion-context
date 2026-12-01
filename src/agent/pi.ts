@@ -872,6 +872,31 @@ function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> 
     return details;
 }
 
+const PARALLEL_COMPRESS_GUARD_PREFIX = "[Compression refused";
+
+function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string): string[] {
+    if (!Array.isArray(branchEntries) || toolCallId.length === 0) return [];
+    for (let i = branchEntries.length - 1; i >= 0; i--) {
+        const entry = branchEntries[i];
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec["type"] !== "message") continue;
+        const msg = rec["message"];
+        if (!msg || typeof msg !== "object") continue;
+        const msgRec = msg as Record<string, unknown>;
+        if (msgRec["role"] !== "assistant" || !Array.isArray(msgRec["content"])) continue;
+        const calls = (msgRec["content"] as unknown[]).filter((part): part is Record<string, unknown> => {
+            if (!part || typeof part !== "object") return false;
+            return (part as Record<string, unknown>)["type"] === "toolCall";
+        });
+        if (!calls.some((c) => c["id"] === toolCallId)) return [];
+        return calls
+            .filter((c) => c["id"] !== toolCallId)
+            .map((c) => (typeof c["name"] === "string" && c["name"].length > 0 ? c["name"] : "tool"));
+    }
+    return [];
+}
+
 function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): ToolDefinition {
     return {
         name: tool.name,
@@ -879,6 +904,19 @@ function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): T
         parameters: tool.inputSchema,
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+            if (tool.name === "compress") {
+                const siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
+                if (siblings.length > 0) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: `${PARALLEL_COMPRESS_GUARD_PREFIX}: compress cannot run in parallel with ${siblings.length} other tool call(s) (${siblings.join(", ")}) in the same assistant turn. Other tools ran normally and nothing was folded; retry compress alone in its own dedicated turn with no sibling tool calls.]`,
+                        }],
+                        isError: true,
+                        details: { outcome: "refused" },
+                    };
+                }
+            }
             const conversationId = sessionIdOf(ctx) ?? "unknown";
             try {
                 // #2416: read the LIVE base — a native respawn after a proxy
