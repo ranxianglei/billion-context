@@ -1186,6 +1186,7 @@ export class PrefixAffinityResolver {
         type Candidate = { id: string; entry: ChainEntry; kind: ResumeMissCandidate["kind"]; rank: number; firstDivergence: number | null; tailWindowIntact: boolean };
         const cands: Candidate[] = [];
         let declaredParentState: "untracked" | "too-shallow" | undefined;
+        let v1Items: string[] | null = null; // lazy: paid only for hv1 truncated candidates
         const consider = (id: string, entry: ChainEntry): void => {
             if (id === selfSessionId) return;
             if (entry.depth < MIN_RESUME_PREFIX) return;
@@ -1204,7 +1205,7 @@ export class PrefixAffinityResolver {
                 // "truncated": the head of a deep chain is uninspectable.
                 const ws = Math.max(0, entry.depth - entry.itemHashes.length);
                 if (ws < len) {
-                    const items = hv2 ? fp2.itemHashes : perItemHashes(msgs);
+                    const items = hv2 ? fp2.itemHashes : (v1Items ??= perItemHashes(msgs));
                     tailWindowIntact = true;
                     for (let i = ws; i < len; i++) {
                         if (items[i] !== entry.itemHashes[i - ws]) {
@@ -1244,7 +1245,7 @@ export class PrefixAffinityResolver {
             // Lazy per-item pass: only the prefix-break winner still needs
             // its divergence located (other kinds carried it from consider).
             // Lazy v1 computation: only paid for legacy raw-wire entries.
-            const itemIncoming = hv2 ? fp2.itemHashes : perItemHashes(msgs);
+            const itemIncoming = hv2 ? fp2.itemHashes : (v1Items ??= perItemHashes(msgs));
             const end = Math.min(depth, len);
             if (windowStart < end) {
                 tailWindowIntact = true;
@@ -1268,7 +1269,7 @@ export class PrefixAffinityResolver {
             tailWindowIntact,
             ...(firstDivergence !== null
                 ? (() => {
-                    const itemIncoming = hv2 ? fp2.itemHashes : perItemHashes(msgs);
+                    const itemIncoming = hv2 ? fp2.itemHashes : (v1Items ??= perItemHashes(msgs));
                     return { incomingCell: itemIncoming[firstDivergence!]?.slice(0, 8), storedCell: top.entry.itemHashes[firstDivergence! - windowStart]?.slice(0, 8) };
                 })()
                 : {}),
