@@ -134,6 +134,26 @@ export class EgressConcurrentWriteError extends Error {
     }
 }
 
+/** H+UD invariant refusal (owner ruling 2026-12-01, #7955 follow-up — the
+ * disconnect stamp-loss kill chain). In a STAMPED session (one whose live
+ * view holds client-owned ids), a batch that re-mints kernel h_ ids means
+ * the client's msgids were lost on some request (the classic disconnect
+ * re-send landing un-stamped): the msgid-keyed diff would then retire the
+ * ENTIRE stamped history and rewrite it in h_ — silent, permanent
+ * destruction. The batch is refused BEFORE anything is written, so the
+ * history survives and the turn fails loudly (the caller rethrows → 5xx;
+ * the client sees the error instead of receiving a re-boned session).
+ * `rule` is "H" (an I op carries an h_-minted msgid — permanent, no
+ * exception) or "UD" (U ops outside a compaction window — a U is only
+ * legal as the aftermath of a fold/compaction, which the D batch opens via
+ * egress:pendingFold and a clean all-I append closes). */
+export class EgressInvariantError extends Error {
+    constructor(readonly sessionId: string, readonly rule: "H" | "UD", readonly detail: string) {
+        super(`EGRESS-INVARIANT ${rule} (session=${sessionId}): ${detail}`);
+        this.name = "EgressInvariantError";
+    }
+}
+
 /** Constant msgid of the system row (no hash — identity is the role, not
  * the content; a system change is a +U carrying the new bytes). The system
  * row is canonical number 0 — outside the citation space, so it can never
@@ -797,6 +817,81 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
  * never deletes, so MAX(rid) over it sees every rid the session has ever
  * issued, retired rows included. Re-using a spent number (the 2026-11-28
  * incident class) is a hard error here, nothing written. */
+/** H+UD write-time invariants (#8098 items 3-4, owner ruling 2026-12-01 —
+ * the disconnect kill chain: upstream drops mid-turn → the in-flight
+ * request dies un-acked → the client resends the same content UN-STAMPED
+ * (no x_bili_env) → the kernel mints h_ ids for everything → the
+ * msgid-keyed diff retires the ENTIRE stamped history and rewrites it in
+ * h_. Silent, permanent, unrecoverable — and "heals" on the next turn, so
+ * the only chance to stop it is at write time.
+ *
+ * STAMPED scope: a session whose live view holds at least one
+ * client-owned row (not h_*, not acp_summary_*, not the system row). A
+ * never-stamped session is h_-by-design (the legacy lane) and stays
+ * exempt — the guard protects stamped history, it does not retro-forbid
+ * the legacy lane's own ids.
+ *
+ * RULE H — no h_-minted id may enter a stamped session, EXCEPT the
+ * kernel's own fold-compressed rows: every row the compaction writes
+ * carries a non-empty summaryOfBlockId (it IS the block's summary), while
+ * a re-mint of live client content (deriveCanonicalMessageId) never
+ * does. The exemption is CONTENT-checked on the op's bytes, never
+ * path-checked (a fold and the kill chain land through the same
+ * recordEgressTurn call site).
+ *
+ * RULE UD — a U (in-place byte change of an existing row) in a stamped
+ * session is only legal as the aftermath of a compaction: a D batch must
+ * be in this batch itself or sit in the flow after the last recorded U
+ * (the compaction re-bases the rows; the re-sent prefix converges in the
+ * following turn(s)). Steady-state U means client and ledger re-derive
+ * different bytes for the SAME client id — the drift class #7884's dead
+ * loop was born of. Refused instead of converging.
+ *
+ * Both refusals throw BEFORE anything is written (the caller invokes
+ * this at the top of its transaction, ahead of the flow append): the
+ * stamped history survives intact and the turn fails loudly — the
+ * caller rethrows into the 502 funnel, so the client sees the error
+ * instead of receiving a re-boned session. */
+export function assertEgressInvariants(db: SqliteDatabase, sessionId: string, ops: EgressOp[]): void {
+    if (ops.length === 0) return;
+    const view = egressStateView(db, sessionId);
+    const stamped = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("h_") && !r.msgid.startsWith("acp_summary_"));
+    if (!stamped) return;
+    for (const op of ops) {
+        if (op.type === "D") continue;
+        if (op.msgid === EGRESS_SYSTEM_MSGID || !op.msgid.startsWith("h_")) continue;
+        let foldRow = false;
+        try {
+            const core = JSON.parse(op.bytes) as { summaryOfBlockId?: unknown };
+            foldRow = typeof core.summaryOfBlockId === "string" && core.summaryOfBlockId !== "";
+        } catch {
+            foldRow = false; // unparseable bytes are not a fold row — refuse
+        }
+        if (!foldRow) {
+            throw new EgressInvariantError(
+                sessionId,
+                "H",
+                `an h_-minted ${op.type} row (msgid ${op.msgid}) into a stamped session — the client's ids were lost on some request (disconnected in-flight or an un-stamped resend); the batch is refused so the stamped history survives intact instead of being silently rewritten in h_`,
+            );
+        }
+    }
+    if (ops.some((op) => op.type === "U") && !ops.some((op) => op.type === "D")) {
+        const lastD = (db
+            .prepare("SELECT MAX(op_seq) AS s FROM egress_flow WHERE session_id = ? AND row_type = 'D'")
+            .get(sessionId) as { s: number | null } | undefined)?.s ?? null;
+        const lastU = (db
+            .prepare("SELECT MAX(op_seq) AS s FROM egress_flow WHERE session_id = ? AND row_type = 'U'")
+            .get(sessionId) as { s: number | null } | undefined)?.s ?? null;
+        if (!(Number(lastD ?? 0) > Number(lastU ?? 0))) {
+            throw new EgressInvariantError(
+                sessionId,
+                "UD",
+                `a U batch with no compaction on record (last D @ op_seq ${lastD ?? "never"}, last U @ op_seq ${lastU ?? "never"}) — steady-state byte drift on client-owned ids; refused instead of converging on server bytes`,
+            );
+        }
+    }
+}
+
 export function egressStateAppend(
     db: SqliteDatabase,
     sessionId: string,
@@ -805,6 +900,7 @@ export function egressStateAppend(
 ): number[] {
     if (ops.length === 0) return [];
     return db.transaction(() => {
+        assertEgressInvariants(db, sessionId, ops);
         const seqs = nextSeqs(db, sessionId);
         const frontier = egressRowHighWater(db, sessionId);
         for (const op of ops) {
@@ -852,6 +948,12 @@ export function egressAppendTurn(
         if (seqs.opSeq - 1 !== guard.baseSeq) {
             throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
         }
+        // #8098 H+UD invariants — checked against the view as it is NOW
+        // (inside the transaction, ahead of the flow append): a batch that
+        // would re-mint a stamped session's history in h_ (the disconnect
+        // kill chain) or drift client-owned ids in steady state is refused
+        // before anything is written.
+        assertEgressInvariants(db, sessionId, ops);
         const frontier = egressRowHighWater(db, sessionId);
         for (const op of ops) {
             if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {

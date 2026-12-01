@@ -376,6 +376,44 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
         assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
         assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
+
+        // 10. STAMPED-SESSION INVARIANTS (issue #8098 items 3-4) — the
+        //     disconnect kill chain: a request that arrives UN-stamped into a
+        //     stamped session canonicalizes to kernel h_ ids. Rule H refuses
+        //     the diff batch AT WRITE TIME (nothing lands) and the stamped
+        //     history survives; the turn fails loudly instead of rewriting
+        //     the session in h_ (the "next turn looks fine, the session was
+        //     destroyed forever" field failure).
+        const seqBefore10 = maxFlowSeq();
+        const r10 = await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
+            // A FULL legacy body (no x_bili_env): the exact shape of a
+            // disconnected in-flight turn's un-stamped resend — the server
+            // derives h_ ids for every element it sees.
+            body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "un-stamped resend into a stamped session" }] }),
+            signal: AbortSignal.timeout(30_000),
+        });
+        const t10 = await r10.text();
+        assert.equal(r10.status, 502, `the h_ batch into a stamped session must fail loudly (got ${r10.status}: ${t10.slice(0, 200)})`);
+        assert.ok(t10.includes("EGRESS-INVARIANT H"), `the refusal names the H rule (got ${t10.slice(0, 200)})`);
+        await settle();
+        {
+            const db10 = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const all = db10.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
+                assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `the stamped history survived the refused batch (got ${JSON.stringify(all.map((r) => r.msgid))})`);
+                const nops = db10.prepare("SELECT count(*) n FROM egress_flow WHERE session_id = ? AND op_seq > ?").get(SID, seqBefore10) as { n: number };
+                assert.equal(nops.n, 0, `the refused batch wrote NOTHING to the op log (got ${nops.n} ops)`);
+            } finally {
+                db10.close();
+            }
+        }
+        // The session SURVIVES: the next envelope request converges from the
+        // untouched ledger.
+        const r10b = await post(mbody({ v: 1, cmd: "append", anchorId: "u8", entries: [{ id: "u9", msg: { role: "user", content: "still alive" } }] }));
+        assert.equal(r10b.status, 200, `the stamped session survives the refused batch (got ${r10b.status}: ${r10b.body.slice(0, 200)})`);
+        assert.match(r10b.header("x-bili-ack") ?? "", /^\d+,15$/);
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();

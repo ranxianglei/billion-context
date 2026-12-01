@@ -65,7 +65,7 @@ interface EgressRecordSourceMsg {
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
-import { EgressConcurrentWriteError } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, EgressInvariantError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
@@ -962,6 +962,7 @@ export async function prepareOpenai(
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
                     }
                 } catch (err) {
+                    if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
                     egressServedFromLog = false;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
                 }
@@ -1221,6 +1222,7 @@ export async function prepareOpenai(
                 });
             }
         } catch (err) {
+            if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: fail loudly (5xx), the stamped history survives intact (owner ruling, #8098)
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {
