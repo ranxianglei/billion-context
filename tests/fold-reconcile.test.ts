@@ -1756,4 +1756,24 @@ describe("enforcePairAtomicity (#8095)", () => {
         assert.equal(removed, 0);
         assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-no-id"]);
     });
+
+    test("keeps tool-result whose tool-call is in effectiveMessageIds but not directMessageIds (whole-block pairing)", () => {
+        // A consumed ancestor's tool-call can sit in effectiveMessageIds alone
+        // while the current fold's result is in directMessageIds. The pair is
+        // intact within the block, so the result must NOT be over-removed.
+        const anchors: Record<string, FoldAnchor> = {
+            "tc-1": { n: "norm-tc1", r: "assistant", b: 10, c: "tool-call", t: "call_abc" },
+            "tr-1": { n: "norm-tr1", r: "tool", b: 20, c: "tool-result", t: "call_abc" },
+        };
+        const blocks = [{
+            blockId: "b1",
+            active: true,
+            effectiveMessageIds: ["tc-1", "tr-1"],
+            directMessageIds: ["tr-1"],
+        }];
+        const removed = enforcePairAtomicity(blocks, anchors);
+        assert.equal(removed, 0);
+        assert.deepEqual(blocks[0].effectiveMessageIds, ["tc-1", "tr-1"]);
+        assert.deepEqual(blocks[0].directMessageIds, ["tr-1"]);
+    });
 });

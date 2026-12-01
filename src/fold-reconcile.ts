@@ -1767,16 +1767,22 @@ function rewriteBlocks(blocks: BlockLike[], claims: Map<string, string[]>): bool
 export function enforcePairAtomicity(blocks: BlockLike[], anchors: Record<string, FoldAnchor>, log?: (level: string, msg: string) => void): number {
     let removed = 0;
     for (const block of blocks) {
-        const lists = [block.effectiveMessageIds, block.directMessageIds] as (string[] | undefined)[];
+        const lists = [block.effectiveMessageIds, block.directMessageIds].filter((l): l is string[] => l !== undefined && l.length > 0);
+        // Tool-call ids across the WHOLE block (both lists), not per list: the
+        // wire coverage is effectiveMessageIds, and a tool-call can sit in
+        // effectiveMessageIds alone (a consumed ancestor's call) while its
+        // result is in directMessageIds — per-list collection would over-remove
+        // the result even though the pair is intact within the block.
+        const toolCallIds = new Set<string>();
         for (const list of lists) {
-            if (list === undefined || list.length === 0) continue;
-            const toolCallIds = new Set<string>();
             for (const id of list) {
                 const anchor = anchors[id];
                 if (anchor && anchor.c === "tool-call" && anchor.t) {
                     toolCallIds.add(anchor.t);
                 }
             }
+        }
+        for (const list of lists) {
             const kept: string[] = [];
             for (const id of list) {
                 const anchor = anchors[id];
