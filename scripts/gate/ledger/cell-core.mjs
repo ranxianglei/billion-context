@@ -195,7 +195,11 @@ export async function createCtx({ cell, G, baseDir }) {
     XDG_STATE_HOME: path.join(baseDir, "xdg/state"),
     XDG_CACHE_HOME: path.join(baseDir, "xdg/cache"),
     XDG_DATA_HOME: path.join(baseDir, "xdg/data"),
-    NPM_CONFIG_CACHE: path.join(baseDir, "npm-cache"),
+    // Shared, pre-warmed npm cache across cells (GATE_NPM_CACHE): a per-scratch
+    // cold cache re-downloads the full dep tree from registry.npmjs.org on every
+    // cell - 5-55min npm failures on this box, 6s from a warm cache. The cache
+    // dir sits outside the H-layer storage roots (scanned roots SKIP it anyway).
+    NPM_CONFIG_CACHE: process.env.GATE_NPM_CACHE || "/home/dog/tmp/biligate-gate-npm-cache",
     ACP_LOG_FILE: "",
     BILI_PROVIDER_REWRITES: "",
     PI_PROVIDER: "",
