@@ -93,6 +93,12 @@ export async function run(ctx) {
   const corpusPath = `${workDir}/corpus.md`;
   fs.writeFileSync(corpusPath, corpus);
   await materialize(ctx);
+  // Initial big-window config + proxy up BEFORE t1 (same shape as s0-dsh):
+  // without this, t1's dsh process finds no gate provider configured and
+  // falls back to the profile default (deepseek-official, no key) → instant
+  // turn error (batch D rc=5, all six S4 cells).
+  writeConfig(ctx, { window: G.bigWindow, ew: cell.ew, model });
+  if (!(await ctx.startProxy())) throw new Error("bili proxy did not come up (t1)");
 
   const reads = [];
   for (let i = 0; i < 13; i++) reads.push(`read ${corpusPath} (offset ${1 + i * 35}, limit 35)`);
