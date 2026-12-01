@@ -2812,7 +2812,8 @@ export class UnifiedStore {
         return egressStateAt(this.db, sessionId, logSeq);
     }
 
-    // ── eg_debug (wire evidence table, 2026-11-29 owner ruling) ──────────────
+    // ── eg_debug (wire evidence table, 2026-11-29 owner ruling; eg_* prefix
+    //    per the 7896 egress-family rename) ─────────────────────────────────
     // ONE row per forwarded request: inc_headers = client→bili as received,
     // out_headers = bili→upstream actually forwarded, resp_headers + status =
     // upstream reply. `ids` = the id channels observed (a SEPARATE plane from

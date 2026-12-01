@@ -193,9 +193,7 @@
 | `network.receiveBodyBytes` | number | 5368709120 | BILI_RECEIVE_BODY_BYTES | 单请求读入内存的入站 wire 字节上限，超限在 receive 阶段返回 413。由硬编码 100 MiB 提升到 5 GiB（#3128 owner 决定），使多 GB 单请求被接受而非断连。同时也是解码请求占用两个共享大解码准入槽位的阈值。WebSocket lane 保持固定 100 MiB 表面。 |
 | `network.decodedBodyBytes` | number | 10737418240 | BILI_DECODED_BODY_BYTES | content-encoding 解压（gzip/deflate/br/zstd）后的解码字节上限，解码过程中增量检查（decode 阶段 413）。默认为接收预算的 2 倍，沿用旧的 decode=2×wire 关系；用于防解压炸弹。 |
 | `network.outboundBodyBytes` | number | 5368709120 | BILI_OUTBOUND_BODY_BYTES | 转发到上游的重建请求字节上限（forward 阶段 413），按最终 body 字符串的 UTF-8 字节计。在 fetch 之前检查，超预算的重建不会触发上游看门狗分配。 |
-| `network.wsOutboundBytes` | number | 10485760 | BILI_WS_OUTBOUND_BYTES | 仅针对 WebSocket 通道的软字节预算（#3701）：当最终序列化的 Responses WS 帧超出该预算时，优先从出站副本中裁减较早的图片（归档为占位符备注——原始文件仍保留在会话存储中，可通过 read_original_image / decompress 恢复——仅限注册了 bili 工具的通道；拒绝注入工具的 codex 类通道只有尺寸备注），随后对剩余内容通过 jimp maxDim 阶梯进行有界降采样。若帧仍超出限制且上游在任何事件发出前即以 1009 关闭连接，则在同一请求内尝试一次严格更小的重发。设为 0 可禁用裁减（即恢复此前的原样发送行为）。HTTP 通道不受影响——硬性拒绝上限仍为 network.outboundBodyBytes。 |
-| `network.httpOutboundBytes` | number | 10485760 | BILI_HTTP_OUTBOUND_BYTES | 面向普通/代理/pi 原生 HTTP 中继通道的软字节预算（#3909）：当最终序列化的请求超出该预算时，优先从出站副本中裁减较早的图片（归档为占位符备注——原始文件仍保留在会话存储中，可通过 read_original_image / decompress 恢复——仅限注册了 bili 工具的通道；拒绝注入工具的 codex 类通道只有尺寸备注），随后对剩余内容通过 jimp maxDim 阶梯进行有界降采样。它补上图片密集会话留下的缺口：token 空间折叠按 token 决策，而上游按字节/像素解码 CPU 拒收（Cloudflare Worker 503），于是 ~48 MiB 的请求会永远 503、每次重试都重发同样的像素。仅在未安装受管传输（即 spawn 出来的中继）时生效；WebSocket 通道用 network.wsOutboundBytes，受管 HTTP 传输（inline-engine / dsh-inline）在此从不裁减（#3701 Finding 1）。设为 0 可禁用（恢复此前的原样发送）；硬性拒绝上限仍为 network.outboundBodyBytes。 |
-| `network.ingestBodyBytes` | number | 0 | BILI_INGEST_BODY_BYTES | 解码之后进入 JSON.parse+归一化清扫的成本带（解码后字节，#5794 第 2 项）。超限的**文本为主**的体在清扫之前以可操作的 413（stage ingest）拒收：任何可解析的 32 MiB+ 文本体都 ≥ ~8M token、超过一切真实模型窗口，为它烧掉数秒事件循环时间没有意义（51.2 MiB / 29,619 条消息现场：每轮 5.5–7.2s、占本机 CPU 54.6%、747s FATAL）。带图片的体在所有车道豁免：base64 像素按设计不进 token 计量（图片单独计费、绝不在原始字节上判死——#496/#1800/#857），超带的图片体量仍由准入槽位、收件上限与各车道自身的裁减/预发送字节预算治理（#3909 ~48 MiB 图片密集会话、#3701 WS 截图；Responses 车道无论如何整体豁免）。与大解码准入槽位（network.receiveBodyBytes 阈值）不同：槽位限的是大解码的并发数，本上限限的是单个体的成本。**#7426 起默认关闭**（默认 0，所有车道）：重发车道（opencode / dsh）每轮重发整段原始台账、bili 折叠它，原始入站字节数并非折叠后上下文的代理——设成具体字节数可重新启用该带。 |
+| `network.ingestBodyBytes` | number | 0 | BILI_INGEST_BODY_BYTES | 解码之后进入 JSON.parse+归一化清扫的成本带（解码后字节，#5794 第 2 项）。超限的**文本为主**的体在清扫之前以可操作的 413（stage ingest）拒收：任何可解析的 32 MiB+ 文本体都 ≥ ~8M token、超过一切真实模型窗口，为它烧掉数秒事件循环时间没有意义（51.2 MiB / 29,619 条消息现场：每轮 5.5–7.2s、占本机 CPU 54.6%、747s FATAL）。带图片的体在所有车道豁免：base64 像素按设计不进 token 计量（图片单独计费、绝不在原始字节上判死——#496/#1800/#857），超带的图片体量仍由准入槽位与收件上限治理（过大的图片帧现在直接面对上游自身的字节判定——如 close 1009——代理按真实尺寸报告诊断，#3909 / #3701；Responses 车道无论如何整体豁免）。与大解码准入槽位（network.receiveBodyBytes 阈值）不同：槽位限的是大解码的并发数，本上限限的是单个体的成本。**#7426 起默认关闭**（默认 0，所有车道）：重发车道（opencode / dsh）每轮重发整段原始台账、bili 折叠它，原始入站字节数并非折叠后上下文的代理——设成具体字节数可重新启用该带。 |
 | `network.maxMessages` | number | 0 | BILI_MAX_MESSAGES | 单上游 messages[] 数组长度硬限（#5000 第 2 项）——COUNT 维度：任何字节/token 估算都表达不了的线路约束（#5000 的 26,903 条消息 / 55.2 MiB 会话清掉所有尺寸闸后仍在上游以条数错误死掉）。刻意按上游设置：没有通用值，默认 0 = 关闭；把它设为你所连上游的已知上限后，超条数的体会得到可操作的 413（重启会话或 rewind）而不是一次必然的上游 400。只判条数、从不折叠。在 preflight（token 触发器之前）与无模型车道的出站熔断处强制执行。 |
 | `network.caFile` | string | unset | BILI_CA_FILE | PEM 文件路径，包含要额外信任的根 CA（#3776），仅作用于 bili 自己的上游 fetch。与 Node 内置根证书及 NODE_EXTRA_CA_CERTS 中的条目合并——从不替换。安全软件做 HTTPS/加密连接扫描（卡巴斯基、企业 DLP）或企业 MITM 代理重签上游时使用：把该厂商根证书导出为 PEM 并指向此键。未设置 = 默认信任，行为逐字节不变。 |
 | `guardrails` | object | {} (all defaults) | — | 守卫集合：pi/omp 插件的工具输出守卫（#3066）及代理侧流式 text-run 守卫（#3406）。 |
@@ -641,13 +639,13 @@
 - **类型：** `array` —— `{ id?, module, enabled?, priority?, match? }` 条目列表（#6003）
 - **默认值：** 未设置（未注册任何改写；管线为精确的空操作 no-op）
 - **状态：** ACTIVE
-- **说明：** 用户可注册的出站请求体改写管线。每个条目加载一个 ESM 插件模块（default export 为 `{ transform(ctx) }`），其改写在每个出站模型请求体上运行——覆盖 relay 车道（主发送**以及**所有恢复重发）与压缩循环车道——在所有会话处理（shed / 压缩循环改写）之后、传输（重签 / v1Wrap / fetch）之前，因此重签不变量始终成立：签名覆盖最终出站的字节。仅配置文件（无 env 变量）；相对 `module` 路径相对配置文件所在目录解析。
+- **说明：** 用户可注册的出站请求体改写管线。每个条目加载一个 ESM 插件模块（default export 为 `{ transform(ctx) }`），其改写在每个出站模型请求体上运行——覆盖 relay 车道（主发送**以及**所有恢复重发）与压缩循环车道——在所有会话处理（压缩循环改写）之后、传输（重签 / v1Wrap / fetch）之前，因此重签不变量始终成立：签名覆盖最终出站的字节。仅配置文件（无 env 变量）；相对 `module` 路径相对配置文件所在目录解析。
   - **条目字段：** `id` —— 日志标签；回退到模块自身 `id`，再回退到文件名。`module` —— 必填；绝对路径或相对配置目录。`enabled` —— 默认 `true`；`false` 跳过该条目。`priority` —— 数值，越小越先执行；未设置的排在所有已设置之后，同值按注册顺序。`match` —— `{ urlPrefix?, provider? }`，AND 式作用域过滤；缺省 = 所有上游。模块也可在其 default export 上声明 `id`/`priority`/`match`/`timeoutMs`；逐字段以配置值为准。
   - **插件契约：** `transform(ctx)` 为 async；`ctx = { sessionId, upstreamUrl, method, url, headers(可修改副本), body, protocol, model, stage }`，其中 `stage` 取 `"initial"`（主发送）、`"retry"`（恢复重发）或 `"loop"`（压缩循环）。返回 `undefined` 表示不改写；或返回 `{ body?, headers?, reason? }`，其中 `body` 必须是 `string` 或 `Buffer`。返回的 `headers` 仅在成功时并入实时头部集合；当 body 字节变化时，过期的 `content-length` 会被删除。
   - **fail-open：** 插件抛错、超时（模块 `timeoutMs`，默认 1000 ms）或返回非法 body 类型时，记日志并跳过，管线以**上一个** body 继续——单个坏插件绝不会弄坏请求。无法加载或形状不对的模块同样被跳过。
   - **热重载：** `POST /__bili/config/reload` 重读条目并重置模块缓存，因此增删/重排条目与编辑后的插件代码在下一个请求即生效，无需重启。同一代内已加载的模块是钉住的（运行中的会话不会中途切换改写行为）；模块按 mtime 失效，编辑过的文件在重载时重新求值。
   - **可观测性：** 每个实际运行的插件输出一行 debug：`[<sid>] [egress:<id>] stage=<stage> in=<N>B out=<M>B (<reason>)`。
-  - **已知边界：** 恢复重发从已改写的出站 body 派生变体并重跑管线，故非幂等的字符串改写可能应用两次；解析 JSON body 的结构化阶梯（图片 shed、thinking-strip）在插件把 body 变成不透明 Buffer 时会优雅降级（bail 而非崩溃）。fake-completion 提示重试采用特殊的 wrap→re-sign 顺序，刻意不经过本管线。
+  - **已知边界：** 恢复重发从已改写的出站 body 派生变体并重跑管线，故非幂等的字符串改写可能应用两次；解析 JSON body 的结构化阶梯（如 thinking-strip）在插件把 body 变成不透明 Buffer 时会优雅降级（bail 而非崩溃）。fake-completion 提示重试采用特殊的 wrap→re-sign 顺序，刻意不经过本管线。
 
   ```jsonc
   {
@@ -2003,7 +2001,6 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_GUARDRAIL_MAX_OUTPUT_BYTES` | `guardrails.maxOutputBytes` | 50000 |
 | `BILI_GUARDRAIL_REPETITION` | `guardrails.repetition` | true |
 | `BILI_GUARDRAIL_TEXT_RUN_THRESHOLD` | `guardrails.textRunThreshold` | 200 |
-| `BILI_HTTP_OUTBOUND_BYTES` | `network.httpOutboundBytes` | 10485760 |
 | `BILI_IMAGE_BILLING` | `imageBilling` | auto (resolves to pixels) |
 | `BILI_IMAGE_RESCALE` | `imageRescale` | true |
 | `BILI_IMAGE_TOKEN_CAP` | `imageTokenCap` | unset (uncapped) |
@@ -2095,7 +2092,6 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_UPSTREAM_PROXY` | `proxy` | unset (direct) |
 | `BILI_UPSTREAM_PROXY_MODE` | `upstreamProxyMode` | auto (unset behaves as direct) |
 | `BILI_UPSTREAM_TIMEOUT_MS` | `network.upstreamTimeoutMs` | 720000 |
-| `BILI_WS_OUTBOUND_BYTES` | `network.wsOutboundBytes` | 10485760 |
 | `PI_ACP_DELEGATE_ASYNC_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_FORCE_ENABLE` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |
 | `PI_ACP_DELEGATE_IDLE_TIMEOUT_MINUTES` | `pi.subagents` | {} (acp_delegate enabled with package defaults) |

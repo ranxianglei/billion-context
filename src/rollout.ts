@@ -119,6 +119,13 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL=0`. Requires
     // pluginLaneServerHistory.
     pluginMsgIdIncremental: { percent: 100 },
+    // Plugin envelope (discussions/7978): the single id protocol — the
+    // client sends its canonical branch (core entries + stable ids) in the
+    // body; the server aligns against the egress ledger and acks the tail.
+    // Gated under the egress plane (envelopeGateOn): plane off, the field is
+    // stripped and the legacy path runs. Default 0 — the e2e/gate tests
+    // force it per install.
+    pluginEnvelope: { percent: 0 },
     // #5403 family, delta arm: the client sends body.messages as the NEW
     // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
     // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the

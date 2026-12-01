@@ -154,6 +154,7 @@ export const STORAGE_PRAGMAS = storagePragmas(WAL_JOURNAL_SIZE_LIMIT);
 
 import { identityOfStoredContent } from "./identity.js";
 import { log as loggerLog } from "../logger.js";
+import { egressPlaneGateOn } from "../knobs.js";
 
 /** egress-mode table creation gate (KDD #25, discussions/7735). The CORE
  *  group — sessions (identity rows + R3 latch + point-fork children),
@@ -533,13 +534,16 @@ CREATE INDEX IF NOT EXISTS idx_eg_flow_rid ON eg_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_eg_flow_msgid ON eg_flow (session_id, msgid);
 `;
 
-// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
-// forwarded request — inc_headers = client→bili as received, out_headers =
-// bili→upstream actually forwarded, resp_headers + status = upstream reply.
-// `ids` records the id channels observed (body x-bili-msg-ids count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids) — a SEPARATE plane from the
-// header JSON (a body field is not a header); never folded into headers.
-// Evidence table: NEVER pruned ("大了就大了").
+// eg_debug (wire evidence table, 2026-11-29 owner ruling; the eg_* prefix
+// follows the 7896 egress-family rename — master's parallel
+// eg_debug→egress_debug rename is superseded by this PR's eg_* convention):
+// ONE row per forwarded request — inc_headers = client→bili as received,
+// out_headers = bili→upstream actually forwarded, resp_headers + status =
+// upstream reply. `ids` records the id channels observed (body x-bili-msg-ids
+// count, header x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env
+// identity via Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE
+// plane from the header JSON (a body field is not a header); never folded
+// into headers. Evidence table: NEVER pruned ("大了就大了").
 const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -864,7 +868,11 @@ export function migrateSchema(db: {
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'eg_flow'")
             .get();
         if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-        db.exec(EG_DEBUG_DDL);
+        // The wire-evidence table follows the ACTUAL egress-plane gate, not the
+        // egressTables option: direct UnifiedStore.open callers default that
+        // option to true (store.ts), so gating it on `egress` would create the
+        // table on a gate-off DB opened outside the shadow layer (issue 7884).
+        if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
         // 7439/7773/rid rulings: the OLD shapes are (a) the pre-7773
         // op-copy state shape (it carried the retired number columns
         // log_seq/num/ref), (b) a state table lacking a REQUIRED identity

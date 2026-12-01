@@ -146,12 +146,12 @@ const FOLDS: Array<{ id: string; at: number; S: number; sigmaChars: number; star
 // A: storage layer
 // ---------------------------------------------------------------------------
 
-test("A1: a fresh eg-mode database carries the eg_usage table (the 8th egress table)", () => {
+test("A1: a fresh eg-mode database carries the eg_usage table (the 9th egress table)", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const store = openEgStore(dir);
     const db = (store as unknown as { db: Parameters<typeof egressUsageAppend>[0] }).db;
-    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('eg_block_flow', 'eg_block_state', 'eg_flow', 'eg_state', 'eg_usage')").all() as { name: string }[]).map((r) => r.name).sort();
-    assert.deepEqual(tables, ["eg_block_flow", "eg_block_state", "eg_flow", "eg_state", "eg_usage"].sort());
+    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('eg_block_flow', 'eg_block_state', 'eg_debug', 'eg_flow', 'eg_state', 'eg_usage')").all() as { name: string }[]).map((r) => r.name).sort();
+    assert.deepEqual(tables, ["eg_block_flow", "eg_block_state", "eg_debug", "eg_flow", "eg_state", "eg_usage"].sort());
     const idx = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_eg_usage_at'").all() as unknown[]).length;
     assert.equal(idx, 1, "the (session_id, at, op_seq) index exists");
 });
