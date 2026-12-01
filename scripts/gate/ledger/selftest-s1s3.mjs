@@ -43,8 +43,8 @@ ok(s3Meta.id === "s3-dsh" && s3Meta.host === "dsh" && s3Meta.scenario === "S3" &
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 104, "matrix unchanged: main 728 raw / 104 N-A", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 824, "total valid cells = 824", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const s1Hits = cells.filter(s1Match).map((x) => x.id).sort();

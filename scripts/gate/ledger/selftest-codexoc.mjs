@@ -44,8 +44,8 @@ ok(s0OcMeta.id === "s0-opencode" && s0OcMeta.host === "opencode" && s0OcMeta.sce
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 104, "matrix unchanged: main 728 raw / 104 N-A", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 824, "total valid cells = 824", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const s0CodexHits = cells.filter(s0CodexMatch).map((x) => x.id).sort();
@@ -74,8 +74,8 @@ ok(!s0CodexMatch({ host: "dsh", s: "S0", door: "IC", doorShape: "IC", ew: "IC", 
   ok(rS1?.name === "s1-dsh.mjs", "findDriver still routes dsh S1 → s1-dsh.mjs (no regression)", rS1?.name ?? "null");
   const rOc2 = await findDriver(cells.find((x) => x.id === "opencode2-IR-IR-S0-CA"));
   ok(rOc2 === null, "findDriver: opencode2 (V2) cell still not built → null (exit 2 path)", rOc2?.name ?? "null");
-  const rOff = await findDriver(cells.find((x) => x.id === "codex-IR-AM-S0-CA"));
-  ok(rOff === null, "findDriver: codex off-diagonal EW cell → null (not built)", rOff?.name ?? "null");
+  const rOff = expandCells(m).find((x) => x.id === "codex-IR-AM-S0-CA");
+  ok(rOff?.na === "NA3", "codex off-diagonal S0 cell is N/A (NA3 line-holding diagonal)", rOff?.na ?? "missing");
 }
 
 // ------------------------------------------------- 2/3. synthetic evidence --

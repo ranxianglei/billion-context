@@ -1,7 +1,7 @@
 {
   "version": 2,
   "updated": "2026-12-01",
-  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）——有效格总计 = 主流 624 + 扩展 200 = 824。",
+  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。**",
   "egressWires": [
     "IC",
     "IR",

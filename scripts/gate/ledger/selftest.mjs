@@ -31,12 +31,12 @@ const ok = (cond, name, extra) => {
 console.log("matrix data:");
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 104, "main: 728 raw / 104 N-A", JSON.stringify(c.main));
+ok(c.main.total === 728 && c.main.na === 546, "main: 728 raw / 546 N-A (4×4 line-holding semantics: diagonal steady-state + S6 off-diag)", JSON.stringify(c.main));
 ok(c.ext1.total === 64, "ext1: 64", JSON.stringify(c.ext1));
 ok(c.ext2.total === 48, "ext2: 48 (C-A only)", JSON.stringify(c.ext2));
 ok(c.ext3.total === 88, "ext3: 88 (C-A only)", JSON.stringify(c.ext3));
 const valid = expandCells(m).filter((x) => !x.na).length;
-ok(valid === 824, "total valid cells = 824 (v2 + correction comment)", `got ${valid}`);
+ok(valid === 232, "total valid cells = 232 (4×4 line-holding semantics: 182 main + 50 ext)", `got ${valid}`);
 const s0layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S0-CA"), m);
 ok(s0layers.includes("A2") && s0layers.includes("B1") && s0layers.includes("D2") && !s0layers.includes("D1"),
   "S0 cell carries A/B/D/G/H bits, D1 excluded (per-host)", s0layers.join(","));
@@ -200,7 +200,7 @@ const sum = renderSummary(g);
 ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summary.md renders cell + overall");
 const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
 const covMd = renderCoverage(m, cov);
-ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("824"), "coverage.md renders table + legend + 824 total");
+ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("232"), "coverage.md renders table + legend + 232 valid total");
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(failures ? `\nselftest: ${failures} FAILURE(S)` : "\nselftest: all green");

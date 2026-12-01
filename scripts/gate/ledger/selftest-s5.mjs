@@ -36,12 +36,12 @@ const ok = (cond, name, extra) => {
 console.log("matrix data:");
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 104, "main: 728 raw / 104 N-A", JSON.stringify(c.main));
+ok(c.main.total === 728 && c.main.na === 546, "main: 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
 ok(c.ext1.total === 64, "ext1: 64", JSON.stringify(c.ext1));
 ok(c.ext2.total === 48, "ext2: 48 (C-A only)", JSON.stringify(c.ext2));
 ok(c.ext3.total === 88, "ext3: 88 (C-A only)", JSON.stringify(c.ext3));
 const valid = expandCells(m).filter((x) => !x.na).length;
-ok(valid === 824, "total valid cells = 824 (v2 + correction comment)", `got ${valid}`);
+ok(valid === 232, "total valid cells = 232 (4x4 line-holding)", `got ${valid}`);
 const s5layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S5-CA"), m);
 ok(s5layers.includes("A4") && s5layers.includes("A5") && s5layers.includes("A6") && s5layers.includes("A8") &&
    !s5layers.includes("A2") && !s5layers.includes("A7") && !s5layers.includes("A9"),

@@ -6,11 +6,15 @@
 // config), applies N/A rules, assigns assertion layers per cell, and renders
 // the coverage table. See gate-reports/README.md and discussion 8043 (v2
 // comment + count-correction comment) for the design and the counts this
-// must reproduce:
-//   main hosts: 728 raw / 104 N-A / 624 valid
-//   ext hosts:  ext1 4×16 + ext2 6×8 + ext3 11×8 = 200 valid (ext2/ext3 are
-//               C-A only per the pending-question default, axes.json)
-//   total: 928 raw / 824 valid.
+// must reproduce (4×4 semantics, user-confirmed 2026-12-01, discussion 8043:
+// steady-state cells run on the wire diagonal only — bili is a line-holding
+// proxy, non-diagonal pairs are covered by S6 mid-session switches):
+//   main hosts: 728 raw / 546 N-A / 182 valid
+//               (= 13 diagonal door pairs × 11 steady-state cells = 143
+//                 + 39 S6 off-diagonal CB cells)
+//   ext hosts:  ext1 4×4 + ext2 6×2 + ext3 11×2 = 50 valid
+//               (single IC door ⇒ only ew=IC survives NA3)
+//   total: 928 raw / 696 N-A / 232 valid.
 //
 // Usage:
 //   node matrix.mjs expand [--json]      # list cells (ID lines, or JSON)
@@ -42,7 +46,15 @@ function doorsFor(host) {
 function isNA(cell, naRules) {
   for (const r of naRules) {
     const w = r.where;
-    if ((w.S === undefined || w.S === cell.s) && (w.C === undefined || w.C === cell.c)) return r.id;
+    const sMatch = w.S === undefined
+      || (Array.isArray(w.S) ? w.S.includes(cell.s) : w.S === cell.s);
+    const cMatch = w.C === undefined || w.C === cell.c;
+    // wire axis: NA3/NA4 key off the diagonal relationship between the
+    // door's ingress wire SHAPE (a PRX door is IC-shaped) and the egress wire.
+    const diagonal = cell.doorShape === cell.ew;
+    const wireMatch = w.wire === undefined
+      || (w.wire === "off-diagonal" ? !diagonal : diagonal);
+    if (sMatch && cMatch && wireMatch) return r.id;
   }
   return null;
 }
@@ -51,7 +63,7 @@ export function expandCells(m = loadMatrix()) {
   const { axes, na } = m;
   const cells = [];
   const add = (host, door, ew, s, c) => {
-    const naRule = isNA({ s, c }, na.rules);
+    const naRule = isNA({ s, c, doorShape: door.shape, ew }, na.rules);
     cells.push({
       id: `${host.id}-${door.id}-${ew}-${s}-${c}`,
       host: host.id, tier: host.tier, door: door.id, doorShape: door.shape,

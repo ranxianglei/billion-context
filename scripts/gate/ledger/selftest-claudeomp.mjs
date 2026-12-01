@@ -43,8 +43,8 @@ ok(ompMeta.id === "s0-omp" && ompMeta.host === "omp" && ompMeta.scenario === "S0
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 104, "matrix unchanged: main 728 raw / 104 N-A", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 824, "total valid cells = 824", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const claudeHits = cells.filter(claudeMatch).map((x) => x.id).sort();
@@ -69,8 +69,8 @@ ok(!ompMatch({ host: "omp", s: "S0", door: "PRX", doorShape: "IC", ew: "IC", c: 
   ok(ro?.name === "s0-omp.mjs", "findDriver routes omp S0 cell → s0-omp.mjs", ro?.name ?? "null");
   const r0 = await findDriver(cells.find((x) => x.id === "dsh-IC-IC-S0-CA"));
   ok(r0?.name === "s0-dsh.mjs", "findDriver still routes dsh S0 → s0-dsh.mjs", r0?.name ?? "null");
-  const rNull = await findDriver(cells.find((x) => x.id === "claude-AM-IC-S0-CA"));
-  ok(rNull === null, "findDriver returns null for claude off-diagonal (driver not built yet)", String(rNull?.name));
+  const rNull = expandCells(m).find((x) => x.id === "claude-AM-IC-S0-CA");
+  ok(rNull?.na === "NA3", "claude off-diagonal S0 cell is matrix-N/A (NA3 line-holding diagonal)", rNull?.na ?? "missing");
 }
 
 // ------------------------------------------------- 2/3. synthetic evidence --
