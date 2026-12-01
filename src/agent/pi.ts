@@ -591,27 +591,59 @@ function bodyProxyVisible(ctx: Ctx, agent: string): boolean {
 // array. The pairing source is
 // the live branch (ctx.sessionManager.getBranch) — the same source the
 // incremental lane and the watermark channel use, so no new collector.
+// Diagnostic (2026-12-01, P4 red herring): a silent bail here meant a live
+// pi rode the LEGACY lane for a whole workday with zero signal in any log.
+// Every bail records WHY; attachEnvelope logs the "should have stamped"
+// bails once per reason (steady-state bails — gate off, no sid — never log).
+let envelopeBailReason: string | undefined;
+function setEnvelopeBail(why: string): void {
+    envelopeBailReason = why;
+}
+const loggedEnvelopeBails: Set<string> = new Set();
+function logEnvelopeBail(): void {
+    const why = envelopeBailReason ?? "unknown";
+    if (loggedEnvelopeBails.has(why)) return;
+    loggedEnvelopeBails.add(why);
+    if (loggedEnvelopeBails.size > 32) loggedEnvelopeBails.clear();
+    console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
+}
+
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
     try {
         const fmt = detectWireFormat(parsed);
-        if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
+        if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") {
+            setEnvelopeBail(`wire format "${fmt}" not lane-aligned (google stays content-derived)`);
+            return undefined; // google stays content-derived (#6525 v1)
+        }
         const wire = fmt === "responses" ? parsed.input : parsed.messages;
-        if (!Array.isArray(wire) || wire.length === 0) return undefined;
+        if (!Array.isArray(wire) || wire.length === 0) {
+            setEnvelopeBail("no wire messages in the body");
+            return undefined;
+        }
         let branch: unknown;
         try {
             branch = ctx.sessionManager?.getBranch?.();
         } catch {
             branch = undefined;
         }
-        if (branch === null || branch === undefined) return undefined;
+        if (branch === null || branch === undefined) {
+            setEnvelopeBail("sessionManager.getBranch unavailable");
+            return undefined;
+        }
         const wireAligned = fmt === "anthropic"
             ? laneMsgIdsForWire(wire, branch)
             : fmt === "responses"
             ? laneMsgIdsForResponsesWire(wire, branch)
             : laneMsgIdsForOpenAiWire(wire, branch);
-        if (wireAligned === undefined) return undefined; // pairing not provable — degrade
-        return coreAlignEnvelopeIds(wireAligned, wire);
-    } catch {
+        if (wireAligned === undefined) {
+            setEnvelopeBail(`branch/wire pairing not provable (${fmt} lane walker bail: unsupported part, drift, or leftover branch entries)`);
+            return undefined; // pairing not provable — degrade
+        }
+        const aligned = coreAlignEnvelopeIds(wireAligned, wire);
+        if (aligned === undefined) setEnvelopeBail("core align dropped the ids (element count mismatch after the lane walk)");
+        return aligned;
+    } catch (err) {
+        setEnvelopeBail(`id walker threw: ${err instanceof Error ? err.message : String(err)}`);
         return undefined; // never stamp on an unexpected throw
     }
 }
@@ -663,7 +695,10 @@ export function envelopeWireEntriesOf(
         lead += 1;
     }
     const wire = (msgs as Record<string, unknown>[]).slice(lead);
-    if (wire.length === 0 || ids.length !== wire.length) return undefined;
+    if (wire.length === 0 || ids.length !== wire.length) {
+        setEnvelopeBail(`ids/wire length mismatch (${ids.length} ids vs ${wire.length} wire elements after the system run)`);
+        return undefined;
+    }
     return wire.map((msg, i) => ({ id: ids[i], msg }));
 }
 
@@ -693,11 +728,22 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
     if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
     if (detectWireFormat(payload) !== "openai") return undefined;
     const entries = envelopeWireEntriesOf(payload, ctx);
-    if (entries === undefined) return undefined;
+    if (entries === undefined) {
+        logEnvelopeBail(); // gate + lane passed — this one SHOULD have stamped
+        return undefined;
+    }
     const env = envelopeClient.shape(sid, entries);
-    if (env === undefined) return undefined;
+    if (env === undefined) {
+        setEnvelopeBail("envelopeClient.shape undefined (sid disabled after a 400 envelope_malformed, or empty branch)");
+        logEnvelopeBail();
+        return undefined;
+    }
     const sys = extractSystemContent(payload);
-    if (sys === "") return undefined; // exotic system — keep the full body
+    if (sys === "") {
+        setEnvelopeBail("no system content in the body (exotic system — keep the full body)");
+        logEnvelopeBail();
+        return undefined; // exotic system — keep the full body
+    }
     // The conversation now lives in env + the server's ledger; the vendor
     // messages array is dead weight (and would leak client bytes into the
     // request). Keep only the scalars the upstream call still needs.

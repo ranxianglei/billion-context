@@ -279,6 +279,74 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.deepEqual(stateElements(), ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
         assert.ok(flowOpsSince(seqBefore2).every((op) => op === "I"), "still zero U ops on append");
 
+        // 6c. CONSECUTIVE-ASSISTANT RUN IN THE LEDGER — a plain assistant
+        //     reply immediately followed by the agentic tool-call assistant
+        //     (the real toolExchange shape: the model answers, then the
+        //     host records the tool turn). coreToOpenai merges the run into
+        //     ONE wire message when it rebuilds the ledger prefix, so the
+        //     next append's strict tail check must count the WIRE prefix,
+        //     not the ledger-core groups (regression: the 7983 gate's E1
+        //     turned 400-create from this exact shape onward).
+        const seqBefore3 = maxFlowSeq();
+        const r6c = await post(
+            mbody({
+                v: 1,
+                cmd: "append",
+                anchorId: "u6",
+                entries: [
+                    { id: "a7", msg: { role: "assistant", content: "logged" } },
+                    {
+                        id: "a8",
+                        msg: {
+                            role: "assistant",
+                            content: "Chunk 3 logged.",
+                            reasoning_content: "indexing",
+                            tool_calls: [{ id: "call_2", type: "function", function: { name: "log_chunk", arguments: "{\"n\":3}" } }],
+                        },
+                    },
+                    { id: "t2", msg: { role: "tool", tool_call_id: "call_2", content: "chunk 3 indexed" } },
+                    { id: "u7", msg: { role: "user", content: "next chunk" } },
+                ],
+            }),
+        );
+        assert.equal(r6c.status, 200, `the run-building append must succeed (got ${r6c.status}: ${r6c.body.slice(0, 200)})`);
+        assert.match(r6c.header("x-bili-ack") ?? "", /^\d+,13$/, "13 ELEMENTS (the run is two elements in the ledger)");
+        await settle();
+        assert.deepEqual(
+            stateElements(),
+            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7"],
+            `alignment holds across the consecutive-assistant run (got ${JSON.stringify(stateElements())})`,
+        );
+        assert.equal(stateParts("a8").length, 3, `the split element kept its three core rows (got ${JSON.stringify(stateParts("a8"))})`);
+
+        // 6d. THE REGRESSION ITSELF — append with a ledger prefix that
+        //     contains the a7+a8 assistant run: the spliced prefix is one
+        //     wire message shorter than its element count, so the tail
+        //     check must not reject it. Pre-fix this was a 400
+        //     envelope_malformed ("1 entr(y/ies) != 0 tail element(s)")
+        //     and every later turn degraded to a full re-create.
+        const seqBefore4 = maxFlowSeq();
+        const r6d = await post(
+            mbody({ v: 1, cmd: "append", anchorId: "u7", entries: [{ id: "u8", msg: { role: "user", content: "and one more" } }] }),
+        );
+        assert.equal(r6d.status, 200, `append across a merged assistant run must NOT 400 (got ${r6d.status}: ${r6d.body.slice(0, 200)})`);
+        assert.match(r6d.header("x-bili-ack") ?? "", /^\d+,14$/);
+        await settle();
+        assert.deepEqual(
+            stateElements(),
+            ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7", "u8"],
+            `alignment holds after the merged-run append (got ${JSON.stringify(stateElements())})`,
+        );
+        const ops6d = flowOpsSince(seqBefore4);
+        assert.ok(ops6d.every((op) => op === "I"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
+        const db6d = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            const all = db6d.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
+            assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `no hash ids minted by the convergence (got ${JSON.stringify(all)})`);
+        } finally {
+            db6d.close();
+        }
+
         // 7. LANE GUARD — x_bili_env on a non-openai lane is stripped and a
         //    hard 400 (the gate-e1416 field mode: a message-less minimal
         //    body relayed verbatim upstream is an undiagnosable 400 from the

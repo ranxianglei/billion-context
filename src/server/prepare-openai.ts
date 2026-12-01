@@ -2,7 +2,7 @@ import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { isRenderedSummaryMessage, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
+import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
 import { effectivePromptCacheRouting } from "../config.js";
@@ -327,6 +327,13 @@ export async function prepareOpenai(
         // Set when the minimal-body splice runs (element counts for the
         // pin block below; a full-body append keeps the legacy loose check).
         let envSpliced: { prefixEls: number } | undefined;
+        // Append-only override for the RECORD form (built in the splice below):
+        // ledger prefix cores (element structure + client ids intact) + the tail
+        // cores canonicalized alone. Never the re-canonicalized spliced wire —
+        // coreToOpenai merges a consecutive assistant run into one wire message,
+        // and recording the spliced view back would collapse the prefix's separate
+        // elements and silently re-mint their client ids (h_) on every such append.
+        let envRecordMsgs: BiliMessage[] | undefined;
         if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
             // The system block is host runtime state the ledger never
             // stores (egress-serve.ts:40) — the minimal body rides it in
@@ -350,13 +357,71 @@ export async function prepareOpenai(
                 if (view === undefined || anchorLast < 0) {
                     throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
                 }
-                const prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
+                let prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
                 if (prefix === null) {
                     throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
                 }
-                const prefixWire = hardenOpenaiAssistantContent(coreToOpenai(prefix));
+                // A folded + converged ledger may carry a prefix whose STORED
+                // wireIndex is not a clean range: a converge-inserted summary
+                // carrier row can lack an index entirely, and a one-round id
+                // convergence can drop a middle element (leaving a gap).
+                // Element boundaries stay unambiguous in row order — siblings
+                // are CONSECUTIVE cores sharing one index — so re-stamp
+                // contiguously per element. Without this the null fallback
+                // compared a CORE count (prefix.length) against an ELEMENT
+                // count (elCount) and mis-faulted a healthy append as
+                // malformed — a permanent client disable for a recoverable
+                // state (P4 field failure 2026-12-01: summary carrier wi=None
+                // + gap at the dropped ids). The re-stamped record also heals
+                // the ledger so the NEXT append sees a clean range.
+                if (wirePinGroups(prefix) === null) {
+                    const restampedPrefix: BiliMessage[] = [];
+                    let idx = 0;
+                    let prevKey: string | null = null;
+                    let noneSeq = 0;
+                    for (const m of prefix) {
+                        const key = typeof m.wireIndex === "number" ? `w${m.wireIndex}` : `n${++noneSeq}`;
+                        if (key !== prevKey) {
+                            idx += 1;
+                            prevKey = key;
+                        }
+                        restampedPrefix.push({ ...m, wireIndex: idx });
+                    }
+                    prefix = restampedPrefix;
+                }
+                // The spliced wire is the MODEL-facing payload: coreToOpenai
+                // merges a consecutive assistant run (the model's text reply
+                // followed by a scripted tool-call assistant) into ONE wire
+                // message per the byte-stable contract. The RECORD must not
+                // follow that merge — re-canonicalizing the spliced view would
+                // collapse the prefix's separate elements and silently re-mint
+                // their client ids (h_) on every such append. Record = ledger
+                // prefix cores (structure + ids intact) + the tail cores
+                // canonicalized alone, wireIndex re-stamped contiguously after
+                // the prefix. prefixEls therefore counts the ledger's element
+                // boundaries (the record form), which the pin block's tail
+                // check measures against.
                 const pg = wirePinGroups(prefix);
                 envSpliced = { prefixEls: pg !== null ? pg.size : prefix.length };
+                if (pg !== null) {
+                    const tailConv = openaiToCore({
+                        model: String((parsed as Record<string, unknown>)["model"] ?? "env"),
+                        messages: env.entries.map((e) => e.msg as OpenAIMessage),
+                    } as OpenAIRequestBody);
+                    // Re-stamp per ELEMENT (openaiToCore shares one wireIndex
+                    // across a split element's sibling cores) — per-core
+                    // stamping would fan a single agentic entry out into
+                    // separate elements and break the tail count.
+                    const base = pg.min + pg.size;
+                    const restamped = new Map<number, number>();
+                    for (const m of tailConv.msgs) {
+                        const wi = typeof m.wireIndex === "number" ? m.wireIndex : 0;
+                        if (!restamped.has(wi)) restamped.set(wi, base + restamped.size);
+                        m.wireIndex = restamped.get(wi);
+                    }
+                    envRecordMsgs = [...prefix, ...tailConv.msgs];
+                }
+                const prefixWire = hardenOpenaiAssistantContent(coreToOpenai(prefix));
                 wire = [...sysWire, ...prefixWire, ...env.entries.map((e) => e.msg)];
             }
             (parsed as Record<string, unknown>).messages = wire;
@@ -367,7 +432,10 @@ export async function prepareOpenai(
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
         const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed);
-        let msgs = converted.msgs;
+        // The append's record form (ledger structure + tail) overrides the
+        // re-canonicalized spliced view when the splice built one (see above) —
+        // converted.systemText still comes from the spliced parse (x_bili_system hoist).
+        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         // Plugin envelope (discussions/7978, v5): the single id protocol.
         //   create — entries = the FULL branch at ELEMENT granularity: the
         //     ids align against the wire-element groups of the converted
@@ -403,7 +471,16 @@ export async function prepareOpenai(
                     // (a dropped entry would mis-pin the tail ids).
                     const tailEls = elCount - envSpliced.prefixEls;
                     if (env.ids.length !== tailEls) {
-                        throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — an entry produced no cores`);
+                        // A LIVE anchor plus a tail-count mismatch means the
+                        // ledger's element structure diverged from the client's
+                        // branch (fold/converge re-minted or dropped rows under
+                        // the anchor). The in-protocol recovery is the one
+                        // create: the client forgets its ack on any non-200 and
+                        // re-creates the full branch (one-round convergence).
+                        // Faulting this as malformed would PERMANENTLY disable
+                        // the sid — a livelock for a recoverable state (P4
+                        // field failure 2026-12-01).
+                        throw new EnvelopeRejectError(sessionId, "envelope_reanchor", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — branch/ledger element structure diverged; re-create the branch`);
                     }
                 } else if (env.ids.length > elCount) {
                     // Full-body append (compat client): the tail-ids
