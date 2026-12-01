@@ -89,17 +89,49 @@ export async function run(ctx) {
   // Wire availability up front, on both egress paths.
   if (!(await wireProbe(G.sglangUrl, model, cell.ew, 60_000)))
     throw new EnvBlocked(`upstream 1 ${G.sglangUrl} cannot serve egress wire ${cell.ew}`);
-  // Probed exactly as the recorder will reach the relay: the egress path
-  // (IC=/v1/chat/completions, IR=/v1/responses, AM=/v1/messages, GA=
-  // /v1beta/models/<m>:generateContent) lands on the relay verbatim. A
-  // relay that only serves root paths (the 18081 deployment serves
-  // /chat/completions WITHOUT a /v1 prefix) blocks the cell here instead of
-  // burning a red run on 404/502 at t3.
-  if (!(await wireProbe(relayUrl, model2, cell.ew, 60_000)))
+  // Probed exactly as the recorder will reach the relay. Two spec shapes
+  // (upstream-recorder.mjs:31-45,76-79):
+  //  a) "model=<url>"     — the cell's egress path (IC=/v1/chat/completions,
+  //     IR=/v1/responses, AM=/v1/messages, GA=/v1beta/models/<m>:generate-
+  //     Content) lands on the relay verbatim → wireProbe as before.
+  //  b) "model=<url> <path>" — EVERY egress path for model2 is rewritten to
+  //     <path> verbatim (query preserved). The 18081 relay serves
+  //     openai-completions ONLY, so only an IC body can be served there:
+  //     probe that exact path, and block non-IC wires honestly instead of
+  //     burning a red run on 400 at t3.
+  const rsp = routed.lastIndexOf(" ");
+  const rwPath = rsp > 0 && routed.slice(rsp + 1).trim().startsWith("/") ? routed.slice(rsp + 1).trim() : null;
+  if (rwPath) {
+    if (cell.ew !== "IC")
+      throw new EnvBlocked(
+        `GATE_RECORDER_ROUTE rewrites egress for "${model2}" to ${relayUrl}${rwPath} (openai-completions relay) — ` +
+        `egress wire ${cell.ew} sends a body format the relay cannot parse; S2 needs a ${cell.ew}-capable second upstream`
+      );
+    const t = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 60_000);
+    let res;
+    try {
+      res = await fetch(`${relayUrl}${rwPath}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: String(model2).split(",")[0].trim(), messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 8, temperature: 0 }),
+        signal: ac.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      throw new EnvBlocked(`relay probe ${relayUrl}${rwPath} FAILED: ${e?.message ?? e}`);
+    }
+    clearTimeout(timer);
+    if (!res.ok)
+      throw new EnvBlocked(`relay ${relayUrl}${rwPath} rejected the IC probe (HTTP ${res.status}) — S2 needs a working openai-completions second upstream`);
+    log(`relay IC probe ok via route rewrite (${Date.now() - t}ms)`);
+  } else if (!(await wireProbe(relayUrl, model2, cell.ew, 60_000))) {
     throw new EnvBlocked(
       `second upstream ${relayUrl} cannot serve egress wire ${cell.ew} at the recorder-forwarded path — ` +
       `S2 needs a relay that answers the ${cell.ew} wire there (or a RECORDER_ROUTE entry whose URL carries the missing prefix)`
     );
+  }
 
   const corpus = buildCorpus(G.corpusTokens);
   const corpusPath = `${workDir}/corpus.md`;
