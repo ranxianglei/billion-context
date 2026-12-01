@@ -61,6 +61,23 @@ endpoint; `scen {kind:"rewind-attempt", available:false}`. Filed as
 feature issue #8062 with acceptance sketch. This is the headline
 example of the user's "regression drives features" principle.
 
+### 1.5 Second-host confirmation: pi shows the same model-behavior flakiness (S0, 4/6 cells)
+First real-model pi data (wave after the shared npm-cache fix; IC-CB + AM-IR-S6
+crashed in materialize on a 3 KiB/s npm download — re-queued, not a code bug):
+
+| cell | calls/folds | red bits | shape |
+|---|---|---|---|
+| pi-IC-IC-S0-CA | 9/0 | D6 A2 A3 | total instruction non-compliance: no corpus reads, no folds, no recall (p50 5.8s) |
+| pi-IR-IR-S0-CA | 7/0 | D6 A2 A3 | partial compliance: codewords recalled at t1/t2/t5 but 0 folds fired; t5a final drifted from DONE |
+| pi-AM-AM-S0-CA | 17/2 | D6 A1 A2 A3 | EARLY fold pattern: folds fired in the expectNoFold turn (A1), then expected folds never came (A2/A3) |
+| pi-AM-AM-S0-CB | 10/0 | D6 A2 A3 | no folds, recall miss (steady 75.3%, p50 16s) |
+
+The §1.1/§1.2 families are now cross-host (dsh + pi): same model (8299 qwen),
+different client lane — behavior flakiness sits with the model × S0 driver
+instruction shape, not with the dsh lane. H6 was NOT red on any pi cell
+(pi's msgid plane delivers; partial-degradation pattern differs from dsh).
+Kept red per the regression-first principle.
+
 ## 2. Gate instrument bugs (fixed on mainline — cells re-run)
 
 | # | Symptom | Root cause | Fix (commit) |
