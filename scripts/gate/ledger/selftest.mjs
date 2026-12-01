@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { buildLedger } from "./ledger.mjs";
 import { evaluate } from "./assert.mjs";
 import { renderSummary } from "./report.mjs";
@@ -138,7 +139,7 @@ const expect = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect" },
 };
 for (const [layer, asserts] of Object.entries(expect))
   for (const [id, status] of Object.entries(asserts))
@@ -203,6 +204,78 @@ ok(vBig.layers.G.G1.status === "pass" && vBig.layers.G.G2.status === "pass", "hu
 const vTiny = evaluate({ ledger: ledgerP, cell: cellP, baseline: perfBase(true), storageDir: path.join(tmp, "storage"), scenario: scenBase });
 ok(vTiny.layers.G.G1.status === "fail" && (vTiny.layers.G.G1.value?.exceeded ?? []).length > 0, "tiny baseline → G1 fail with exceeded list", `${vTiny.layers.G.G1.status} ${JSON.stringify(vTiny.layers.G.G1.value?.exceeded ?? [])}`);
 ok(vTiny.layers.G.G2.status === "fail", "tiny baseline → G2 fail", vTiny.layers.G.G2.status);
+
+// ---- case 7: H6 msgid identity plane ----------------------------------------
+// Synthetic session indexes for a client-minting lane: self-generated h_ RAW
+// ids present = fail (regression-first, owner ruling 2026-12-01); client/
+// kernel ids only = pass; non-mint hosts = skip. Skipped subcase when the env
+// has no sqlite writer (node:sqlite absent/flag-gated + no sqlite3 CLI).
+console.log("case 7: H6 msgid identity plane (synthetic session index):");
+let h6Writer = null;
+try {
+  const { DatabaseSync } = await import("node:sqlite");
+  const probe = path.join(tmp, "h6-writer-probe.db");
+  const p = new DatabaseSync(probe);
+  p.exec("CREATE TABLE t(x TEXT);");
+  p.close();
+  fs.rmSync(probe, { force: true });
+  h6Writer = { kind: "node", DatabaseSync };
+} catch { /* try the CLI next */ }
+if (!h6Writer) {
+  const probe = path.join(tmp, "h6-writer-probe.db");
+  const rr = spawnSync("sqlite3", [probe, "CREATE TABLE t(x TEXT);"]);
+  if (rr.status === 0 && !rr.error) h6Writer = { kind: "cli" };
+  fs.rmSync(probe, { force: true });
+}
+if (!h6Writer) {
+  console.log("  (skipped — no sqlite writer: node:sqlite absent/flag-gated and sqlite3 CLI missing)");
+} else {
+  const mkDb = (dir, defs) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const dbPath = path.join(dir, "index.db");
+    if (h6Writer.kind === "node") {
+      const db = new h6Writer.DatabaseSync(dbPath);
+      for (const [ddl, rows] of defs) { db.exec(ddl); for (const row of rows) db.exec(row); }
+      db.close();
+    } else {
+      const sql = [defs.map(([ddl]) => ddl), ...defs.map(([, rows]) => rows)].flat().join("\n");
+      spawnSync("sqlite3", [dbPath, sql]);
+    }
+    return dbPath;
+  };
+  const ledger7 = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CA" });
+  const runCell = (cellId, storageDir) =>
+    evaluate({ ledger: ledger7, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir, scenario: scenBase });
+  // egress lane (C-B): self-generated h_ rows in egress_state → fail, sinks overall
+  const rawDir = path.join(tmp, "h6-raw", "sessions");
+  mkDb(rawDir, [[
+    "CREATE TABLE egress_state (msgid TEXT, part_id TEXT);",
+    ["INSERT INTO egress_state VALUES ('h_deadbeefdeadbeef', '');",
+     "INSERT INTO egress_state VALUES ('h_0123456789abcdef', '');",
+     "INSERT INTO egress_state VALUES ('acp_summary_k1', '');"],
+  ]]);
+  const h6raw = runCell("dsh-IC-IC-S0-CB", path.join(tmp, "h6-raw"));
+  ok(h6raw.layers.H.H6.status === "fail", "H6 = fail (self-generated h_ rows, egress lane)", `${h6raw.layers.H.H6.status} ${h6raw.layers.H.H6.detail ?? ""}`);
+  ok(h6raw.overall === "fail", "H6 fail sinks overall", h6raw.overall);
+  // egress lane: client ids reached storage (egress_flow + egress_state) → pass
+  const okDir = path.join(tmp, "h6-ok", "sessions");
+  mkDb(okDir, [
+    ["CREATE TABLE egress_flow (msgid TEXT, part_id TEXT);",
+     ["INSERT INTO egress_flow VALUES ('dsh#msg-001', 'p1');", "INSERT INTO egress_flow VALUES ('dsh#msg-002', '');"]],
+    ["CREATE TABLE egress_state (msgid TEXT, part_id TEXT);",
+     ["INSERT INTO egress_state VALUES ('dsh#msg-001', 'p1');"]],
+  ]);
+  const h6ok = runCell("dsh-IC-IC-S0-CB", path.join(tmp, "h6-ok"));
+  ok(h6ok.layers.H.H6.status === "pass", "H6 = pass (client ids reached storage)", `${h6ok.layers.H.H6.status} ${h6ok.layers.H.H6.detail ?? ""}`);
+  // legacy lane (C-A): h_ rows in messages → fail
+  const legDir = path.join(tmp, "h6-legacy", "sessions");
+  mkDb(legDir, [["CREATE TABLE messages (msg_id TEXT);", ["INSERT INTO messages VALUES ('h_aaaaaaaaaaaaaaaa');"]]]);
+  const h6leg = runCell("dsh-IC-IC-S0-CA", path.join(tmp, "h6-legacy"));
+  ok(h6leg.layers.H.H6.status === "fail", "H6 = fail (h_ rows in messages, legacy lane)", h6leg.layers.H.H6.status);
+  // non-mint host: the bit is neutral regardless of what is in storage
+  const h6na = runCell("claude-AM-AM-S0-CA", path.join(tmp, "h6-raw"));
+  ok(h6na.layers.H.H6.status === "skip", "H6 = skip for non-mint host (claude)", h6na.layers.H.H6.status);
+}
 
 // ---- report rendering smoke --------------------------------------------------
 console.log("report rendering:");

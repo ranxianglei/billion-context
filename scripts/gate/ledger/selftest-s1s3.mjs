@@ -210,7 +210,7 @@ check(s1.verdict, "dsh-IC-IC-S1-CB", {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect" },
 }, "case 1");
 ok(s1.verdict.overall === "pass", "S1 overall = pass (green by design)", s1.verdict.overall);
 // The scenario event also uses kind "fork" (per the brief); the bili.log
@@ -234,7 +234,7 @@ check(s3.verdict, "dsh-IC-IC-S3-CA", {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "fail", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect" },
 }, "case 2");
 ok(s3.verdict.layers.B.B7.status === "fail", "B7 = fail (撤回功能缺失，按设计红)", s3.verdict.layers.B.B7?.status);
 ok(s3.verdict.overall === "fail", "S3 overall = fail (red by design until the endpoint ships)", s3.verdict.overall);

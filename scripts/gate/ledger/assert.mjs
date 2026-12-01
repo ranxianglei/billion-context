@@ -17,7 +17,15 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { loadMatrix, layersForCell } from "./matrix.mjs";
+
+// H6 (msgid identity plane) needs a synchronous sqlite reader. node:sqlite is
+// available on node ≥22.5 (flag-gated on some 22.x minors → import throws);
+// fall back to the sqlite3 CLI; with neither, H6 degrades to collect (never a
+// false red).
+let h6DbSync = null;
+try { h6DbSync = (await import("node:sqlite")).DatabaseSync ?? null; } catch { /* no node:sqlite */ }
 
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > -1 ? process.argv[i + 1] : d; };
 
@@ -303,6 +311,148 @@ function evalG(ledger, b, cell) {
   return out;
 }
 
+// ------------------------------------------------- H6: msgid identity plane ---
+// msgid-pin.ts (#4491): plugin-lane clients (dsh/pi/opencode) mint a stable id
+// per message and bili pins canonical rows on those ids. When the client id
+// never reaches the DB, rows fall back to RAW content-derived ids: `h_` + 16
+// sha256 hex (fastpath.ts:458). Gate owner ruling (2026-12-01,
+// regression-first): in a lane whose client is EXPECTED to deliver msgids, any
+// self-generated h_ row in the identity tables = FAIL — the regression forces
+// the lane to be fixed.
+// Channel tables (storage-side truth for "did the HTTP request bring a msgid"):
+//   egress-on cells (C-B) → egress_flow.msgid/part_id + egress_state.msgid
+//   legacy cells    (C-A) → messages.msg_id (+ egress_state, which bili also
+//                           books while the plane is off)
+// eg_debug.ids is DIAGNOSTIC ONLY — its collection is known to be incomplete
+// and it is never the basis of the verdict.
+// The GA wire stays content-derived by owner ruling (#6525 v1) → skip there.
+const H6_MINT_HOSTS = new Set(["dsh", "pi", "opencode", "opencode2"]);
+const H6_RAW_ID = /^h_[0-9a-f]{16}$/;
+const h6KernelId = (id) => id === "egress-system" || (typeof id === "string" && id.startsWith("acp_summary_"));
+
+function h6CellInfo(cell) {
+  if (cell.host && cell.ew && cell.c) return { host: cell.host, ew: cell.ew, c: cell.c };
+  const m = /^([a-z0-9]+)-([A-Z0-9]+)-([A-Z0-9]+)-(S\d)-(C[A-Z])$/.exec(String(cell.id ?? ""));
+  if (!m) return { host: cell.host, ew: cell.ew, c: cell.c };
+  return { host: m[1], ew: m[3], c: m[5] };
+}
+
+/** Read-only SELECT against a sqlite file; rows as objects, null = unreadable. */
+function h6Query(dbPath, sql) {
+  if (h6DbSync) {
+    try {
+      const db = new h6DbSync(dbPath, { readOnly: true });
+      try {
+        const rows = [];
+        for (const r of db.prepare(sql).iterate()) rows.push(r);
+        return rows;
+      } finally { db.close(); }
+    } catch { /* fall through to the CLI */ }
+  }
+  const r = spawnSync("sqlite3", ["-batch", dbPath, sql], { encoding: "utf8", timeout: 15_000 });
+  if (r.status !== 0 || r.error) return null;
+  const lines = r.stdout.split("\n").filter(Boolean);
+  if (!lines.length) return [];
+  const cols = lines[0].split("|").map((s) => s.trim());
+  return lines.slice(1).map((l) => {
+    const cells = l.split("|");
+    const o = {};
+    cols.forEach((c, i) => { o[c] = cells[i] !== undefined ? cells[i].trim() : null; });
+    return o;
+  });
+}
+
+/** First index.db under the storage roots (≤ depth 3, skipping installs). */
+function h6FindDb(roots) {
+  const found = [];
+  const st = (d, depth) => {
+    if (depth > 3) return;
+    let es; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of es) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (["node_modules", ".git", "npm-cache", "pnpm"].includes(e.name)) continue;
+        st(p, depth + 1);
+      } else if (e.name === "index.db") found.push(p);
+    }
+  };
+  for (const r of roots) st(r, 0);
+  return found[0] ?? null;
+}
+
+function h6Classify(ids) {
+  let raw = 0, kernel = 0, client = 0;
+  const rawSample = [];
+  for (const id of ids) {
+    const s = String(id);
+    if (H6_RAW_ID.test(s)) { raw++; if (rawSample.length < 3) rawSample.push(s); }
+    else if (h6KernelId(id)) kernel++;
+    else client++;
+  }
+  return { total: ids.length, raw, kernel, client, rawSample };
+}
+
+function h6Eval(roots, cell) {
+  const { host, ew, c } = h6CellInfo(cell);
+  const lane = c === "CB" ? "egress" : "legacy";
+  const value = { lane };
+  if (!host || !H6_MINT_HOSTS.has(host))
+    return { status: "skip", value, detail: host ? `host ${host} has no client msgid channel in this lane` : "cell id does not parse to a host" };
+  if (ew === "GA")
+    return { status: "skip", value, detail: "GA wire stays content-derived by owner ruling (#6525 v1)" };
+  const dbPath = h6FindDb(roots);
+  if (!dbPath)
+    return { status: "collect", value, detail: "no index.db under storage roots — identity plane unreadable" };
+  value.db = `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}`;
+  const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
+  if (trows == null)
+    return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
+  const tables = new Set(trows.map((t) => t.name));
+  // Per-channel identity tables (union — a self-generated id in ANY of them
+  // is a lane failure; the per-table breakdown shows where it came from).
+  const plan = lane === "egress"
+    ? [["egress_flow", ["msgid", "part_id"]], ["egress_state", ["msgid", "part_id"]]]
+    : [["messages", ["msg_id"]], ["egress_state", ["msgid", "part_id"]]];
+  const allIds = [];
+  value.tables = {};
+  for (const [t, cols] of plan) {
+    if (!tables.has(t)) continue;
+    const rows = h6Query(dbPath, `SELECT ${cols.join(", ")} FROM ${t}`);
+    if (rows == null) { value.tables[t] = "unreadable"; continue; }
+    const ids = [];
+    for (const r of rows) for (const col of cols) { const v = r[col]; if (v != null && v !== "") ids.push(v); }
+    allIds.push(...ids);
+    value.tables[t] = { rows: rows.length, ids: ids.length };
+  }
+  // eg_debug channel observability — DIAGNOSTIC ONLY (collection may be
+  // incomplete; never drives the verdict).
+  if (tables.has("eg_debug")) {
+    const ed = h6Query(dbPath, "SELECT ids FROM eg_debug");
+    if (ed) {
+      const diag = { reqs: ed.length, bodyIds: 0, pfTail: 0, branch: 0, maxBodyIds: 0 };
+      for (const r of ed) {
+        let o; try { o = JSON.parse(r.ids ?? "{}"); } catch { continue; }
+        for (const [k, v] of Object.entries(o ?? {})) {
+          if (k === "body.x-bili-msg-ids") { diag.bodyIds++; if (typeof v === "number") diag.maxBodyIds = Math.max(diag.maxBodyIds, v); }
+          else if (k.includes("pf-tail")) diag.pfTail++;
+          else if (k.includes("branch")) diag.branch++;
+        }
+      }
+      value.egDebug = diag;
+    }
+  }
+  const cls = h6Classify(allIds);
+  value.identity = cls;
+  if (cls.total === 0)
+    return { status: "collect", value, detail: "no identity rows in the channel tables" };
+  if (cls.raw > 0)
+    return {
+      status: "fail", value,
+      detail: `${lane} lane (host ${host}) expected client msgids but ${cls.raw}/${cls.total} identity rows carry self-generated h_ RAW content-hash ids — client ids are not reaching storage (eg_debug diagnostic: ${JSON.stringify(value.egDebug ?? "absent")})`,
+    };
+  return { status: "pass", value, detail: `all identity rows carry client/kernel ids (client=${cls.client}, kernel=${cls.kernel})` };
+}
+
 function evalH(ledger, b, cell, storageDir) {
   const out = {};
   // storageDir is a comma-separated list of bili's storage roots (sessions,
@@ -311,7 +461,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -356,6 +506,9 @@ function evalH(ledger, b, cell, storageDir) {
     value: { maxFieldBytes: maxField, maxWhere: maxWhere ?? "", dbBytes, roots: roots.length },
   };
   out.H4 = { status: "collect", value: { totalBytes, files, dbBytes } };
+  // H6: msgid identity plane (independent of the H1/H5 block logic — run
+  // before H5's early return so it is always judged).
+  out.H6 = h6Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"
   // via block markers when the run folded. H5 (restart consistency) is S4-only.
