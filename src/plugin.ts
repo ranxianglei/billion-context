@@ -77,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, lookupToolWitnessCallId, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -2643,7 +2643,14 @@ export async function handlePluginTool(
     // may still echo one — strip it before kernel arg parsing sees it (the
     // witness hash in tool-ring.ts strips the same key).
     delete args.conversation_id;
-    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
+    // #7478: the compress call is the on-wire carrier of its fold's summary, and
+    // the anchor is dropped only when the block's id is the id on the wire. A
+    // host whose tool channel carries no call id (the MCP shim for codex /
+    // zcode / kimi) gets that id from the proxy's own record of the call it
+    // streamed — the host resends the call under exactly that id.
+    const witnessedCallId = normalizeToolName(tool) === COMPRESS_TOOL_NAME && typeof parsed.toolCallId !== "string" ? lookupToolWitnessCallId(session.id, tool, args) : undefined;
+    if (witnessedCallId !== undefined) deps.log("info", `[plugin] tool "${tool}": carrier id taken from the outbound witness (#7478): "${witnessedCallId}"`);
+    const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : (witnessedCallId ?? `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`);
     acquireInFlight(session);
     let result: ProxyToolResult | undefined;
     let retrievalExport: RetrievalExport | undefined;
@@ -3167,7 +3174,7 @@ export async function pipePluginChatWithStrip(
         if (!session) return;
         for (const tc of seenToolCalls.values()) {
             if (tc.name.length === 0) continue;
-            recordToolWitness(session.id, tc.name, tc.args);
+            recordToolWitness(session.id, tc.name, tc.args, tc.id);
             // #4580: the same observation carries the host's tool_use id —
             // ring it so a later tools/call stamped with that id routes to
             // THIS lane even when the shared MCP shim is bound elsewhere.
@@ -4710,12 +4717,12 @@ export async function pipePluginResponsesWithStrip(
     // #1685 witness feed: function_call items carry their name at
     // output_item.added and their FULL argument string at
     // function_call_arguments.done; both are accumulate-then-record at settle.
-    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean }>();
+    const witnessedCalls = new Map<string, { name: string; args: string; named: boolean; callId: string }>();
     const settleWitnesses = () => {
         if (!session) return;
         for (const [itemId, wc] of witnessedCalls) {
             if (!wc.named || wc.name.length === 0) continue;
-            recordToolWitness(session.id, wc.name, wc.args);
+            recordToolWitness(session.id, wc.name, wc.args, wc.callId);
             // #4580: the map key is the output item's id (fc_…), i.e. the
             // host's per-call id — ring it for id-stamped tools/call routing.
             // Synthetic fallback keys ("oi:<index>") are never host-stamped;
@@ -5186,11 +5193,13 @@ export async function pipePluginResponsesWithStrip(
                             if (it === "function_call" || it === "custom_tool_call") sawFunctionCall = true;
                             if (it === "function_call") {
                                 const key = typeof item?.["id"] === "string" && item["id"] ? item["id"] as string : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false };
+                                const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false, callId: "" };
                                 if (typeof item?.["name"] === "string" && item["name"].length > 0) {
                                     wc.name = item["name"];
                                     wc.named = true;
                                 }
+                                // The host resends the call under call_id (never the fc_ item id).
+                                if (typeof item?.["call_id"] === "string" && item["call_id"].length > 0) wc.callId = item["call_id"];
                                 if (typeof item?.["arguments"] === "string" && item["arguments"].length > 0) wc.args = item["arguments"];
                                 witnessedCalls.set(key, wc);
                             }
@@ -5213,7 +5222,7 @@ export async function pipePluginResponsesWithStrip(
                     // visible text: forwarded verbatim (#1039).
                     if (type === "response.function_call_arguments.done") {
                         const itemId = typeof ev["item_id"] === "string" && ev["item_id"] ? ev["item_id"] : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
-                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false };
+                        const wc = witnessedCalls.get(itemId) ?? { name: "", args: "", named: false, callId: "" };
                         if (typeof ev["arguments"] === "string") wc.args = ev["arguments"];
                         witnessedCalls.set(itemId, wc);
                         await write(flushArgTails() + rawEvent + "\n\n");
@@ -5629,7 +5638,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const b = block as Record<string, unknown>;
                 if (b["type"] !== "tool_use") continue;
                 if (typeof b["name"] !== "string" || b["name"].length === 0) continue;
-                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "");
+                recordToolWitness(sessionId, b["name"], b["input"] !== null && b["input"] !== undefined ? b["input"] as Record<string, unknown> : "", typeof b["id"] === "string" ? b["id"] : undefined);
                 // #4580: anthropic tool_use ids are the ids Claude Code stamps
                 // on its MCP tools/call — ring them for routing.
                 if (typeof b["id"] === "string" && b["id"].length > 0) recordToolUseId(b["id"], sessionId);
@@ -5644,7 +5653,7 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 const o = item as Record<string, unknown>;
                 if (o["type"] !== "function_call") continue;
                 if (typeof o["name"] !== "string" || o["name"].length === 0) continue;
-                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "");
+                recordToolWitness(sessionId, o["name"], typeof o["arguments"] === "string" ? o["arguments"] : "", typeof o["call_id"] === "string" ? o["call_id"] : undefined);
                 // #4580: responses function_call ids double as per-call ids.
                 const rcId = o["call_id"] ?? o["id"];
                 if (typeof rcId === "string" && rcId.length > 0) recordToolUseId(rcId, sessionId);
@@ -5685,9 +5694,9 @@ function recordJsonToolWitnesses(sessionId: string, json: Record<string, unknown
                 if (!fn || typeof fn !== "object") continue;
                 const f = fn as Record<string, unknown>;
                 if (typeof f["name"] !== "string" || f["name"].length === 0) continue;
-                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "");
-                // #4580: chat-completions tool_calls ids double as per-call ids.
                 const tcId = (tc as Record<string, unknown>)["id"];
+                recordToolWitness(sessionId, f["name"], typeof f["arguments"] === "string" ? f["arguments"] : "", typeof tcId === "string" ? tcId : undefined);
+                // #4580: chat-completions tool_calls ids double as per-call ids.
                 if (typeof tcId === "string" && tcId.length > 0) recordToolUseId(tcId, sessionId);
             }
         }
