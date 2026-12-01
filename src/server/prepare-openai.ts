@@ -1093,6 +1093,7 @@ export async function prepareOpenai(
         // fail (500 + x-bili-egress: unreadable) — the generic forward
         // below would send the CLIENT'S bytes, which the ruling forbids.
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof EgressInvariantError) throw err; // H+UD write-time invariant: loud 5xx, the stamped history survives intact (#8098)
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];

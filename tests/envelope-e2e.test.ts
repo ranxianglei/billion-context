@@ -414,6 +414,38 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const r10b = await post(mbody({ v: 1, cmd: "append", anchorId: "u8", entries: [{ id: "u9", msg: { role: "user", content: "still alive" } }] }));
         assert.equal(r10b.status, 200, `the stamped session survives the refused batch (got ${r10b.status}: ${r10b.body.slice(0, 200)})`);
         assert.match(r10b.header("x-bili-ack") ?? "", /^\d+,15$/);
+        await settle();
+
+        // 11. SYSTEM-ROW U EXEMPTION (RULE UD false-positive) — a stamped
+        //     session that changes its system prompt emits a U op on the
+        //     system row (egress-system). RULE UD must NOT count the system
+        //     row: it's not a client-owned id, and a system-prompt change is
+        //     a legitimate U, not a drift. Without the exemption, a
+        //     never-compacted stamped session bricks on the first
+        //     system-prompt change (lastD=null, lastU=null → 0>0 false → 502).
+        const r11 = await post({ model: MODEL, stream: false, x_bili_env: { v: 1, cmd: "append", anchorId: "u9", entries: [entry("u10", "user", "sys v1 turn")] }, x_bili_system: "system v1" });
+        assert.equal(r11.status, 200, `a system-prompt-introducing append must succeed (got ${r11.status}: ${r11.body.slice(0, 200)})`);
+        assert.match(r11.header("x-bili-ack") ?? "", /^\d+,16$/);
+        assert.ok(stateMsgids().includes("egress-system"), `the system row is in the egress state (got ${JSON.stringify(stateMsgids())})`);
+        await settle();
+
+        // 12. SYSTEM-PROMPT CHANGE (U op on the system row) — must NOT
+        //     trigger RULE UD. The system row is exempt from the "has U"
+        //     check and from the lastU query.
+        const r12 = await post({ model: MODEL, stream: false, x_bili_env: { v: 1, cmd: "append", anchorId: "u10", entries: [entry("u11", "user", "sys v2 turn")] }, x_bili_system: "system v2" });
+        assert.equal(r12.status, 200, `a system-prompt CHANGE must NOT trigger RULE UD (got ${r12.status}: ${r12.body.slice(0, 200)})`);
+        assert.match(r12.header("x-bili-ack") ?? "", /^\d+,17$/);
+        {
+            const db12 = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const sysRow = db12.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND msgid = 'egress-system'").get(SID) as { bytes: string } | undefined;
+                assert.ok(sysRow && sysRow.bytes.startsWith("system v2"), `the system row reflects the new prompt (got ${sysRow?.bytes?.slice(0, 40) ?? "MISSING"})`);
+                const hRows = db12.prepare("SELECT count(*) n FROM egress_state WHERE session_id = ? AND msgid LIKE 'h_%'").get(SID) as { n: number };
+                assert.equal(hRows.n, 0, `no h_ rows after the system-prompt change (got ${hRows.n})`);
+            } finally {
+                db12.close();
+            }
+        }
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();

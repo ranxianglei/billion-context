@@ -839,13 +839,16 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
  * path-checked (a fold and the kill chain land through the same
  * recordEgressTurn call site).
  *
- * RULE UD — a U (in-place byte change of an existing row) in a stamped
- * session is only legal as the aftermath of a compaction: a D batch must
- * be in this batch itself or sit in the flow after the last recorded U
- * (the compaction re-bases the rows; the re-sent prefix converges in the
- * following turn(s)). Steady-state U means client and ledger re-derive
- * different bytes for the SAME client id — the drift class #7884's dead
- * loop was born of. Refused instead of converging.
+ * RULE UD — a U (in-place byte change of an existing CLIENT row) in a
+ * stamped session is only legal as the aftermath of a compaction: a D
+ * batch must be in this batch itself or sit in the flow after the last
+ * recorded U (the compaction re-bases the rows; the re-sent prefix
+ * converges in the following turn(s)). Steady-state U means client and
+ * ledger re-derive different bytes for the SAME client id — the drift
+ * class #7884's dead loop was born of. Refused instead of converging.
+ * The SYSTEM row is exempt (it is not a client-owned id): a system-prompt
+ * change is a legitimate U, not drift — counting it would 502 a
+ * never-compacted stamped session the moment its system prompt moves.
  *
  * Both refusals throw BEFORE anything is written (the caller invokes
  * this at the top of its transaction, ahead of the flow append): the
@@ -875,13 +878,18 @@ function assertEgressInvariants(db: SqliteDatabase, sessionId: string, ops: Egre
             );
         }
     }
-    if (ops.some((op) => op.type === "U") && !ops.some((op) => op.type === "D")) {
+    // The system row is NOT a client-owned id: its byte change (the client
+    // changed its system prompt) is a legitimate operation, not the #7884
+    // steady-state drift RULE UD refuses. RULE H already skips it; RULE UD
+    // must too — otherwise a system-prompt change in a never-compacted
+    // stamped session is refused (lastD/lastU both null → 0 > 0 false).
+    if (ops.some((op) => op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) && !ops.some((op) => op.type === "D")) {
         const lastD = (db
             .prepare("SELECT MAX(op_seq) AS s FROM egress_flow WHERE session_id = ? AND row_type = 'D'")
             .get(sessionId) as { s: number | null } | undefined)?.s ?? null;
         const lastU = (db
-            .prepare("SELECT MAX(op_seq) AS s FROM egress_flow WHERE session_id = ? AND row_type = 'U'")
-            .get(sessionId) as { s: number | null } | undefined)?.s ?? null;
+            .prepare("SELECT MAX(op_seq) AS s FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid IS NOT NULL AND msgid <> ?")
+            .get(sessionId, EGRESS_SYSTEM_MSGID) as { s: number | null } | undefined)?.s ?? null;
         if (!(Number(lastD ?? 0) > Number(lastU ?? 0))) {
             throw new EgressInvariantError(
                 sessionId,
