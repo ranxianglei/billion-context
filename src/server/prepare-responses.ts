@@ -57,6 +57,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { envelopeLaneGuard } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -80,6 +81,9 @@ export async function prepareResponses(
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
+    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
+    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
+    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
