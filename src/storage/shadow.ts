@@ -1590,7 +1590,7 @@ export class UnifiedShadow {
                 // #7439 item 1: BatchedViewVerification disabled for egress-on
                 // sessions (same rationale as the sync path above).
                 const egressOnAsync = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-                if (!egressOnAsync && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+                if (!egressOnAsync && !this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
