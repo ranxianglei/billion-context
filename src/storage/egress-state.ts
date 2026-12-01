@@ -359,6 +359,12 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes };
             if (op.role !== undefined) entry.role = op.role;
             if (op.ts !== undefined) entry.ts = op.ts;
+            // #8098 (found via the part-structure regression test): the
+            // part id must ride the replayed entry — without it the stamped
+            // view loses a fresh part row's identity (the DB state table
+            // keeps part_id via applyOpsToState, but every in-memory consumer
+            // of egressAppendTurn's return value saw a part-less row).
+            if (op.partId !== undefined) entry.partId = op.partId;
             view.splice(at + 1, 0, entry);
         } else if (op.type === "D") {
             const s = idxOf(op.start);
@@ -442,17 +448,26 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // -D, no spurious U), else the first occurrence after the pointer
     // (msgid-only, so a content edit still emits a U). No-collision views
     // have at most one occurrence per msgid, so this is a no-op there.
+    // #8098 (T1 review finding 4): the spine keys on the FULL WIRE id
+    // (msgid, partId) — the same key the #8098 freeze uses. A msgid-only key
+    // paired a part-structure change (single row → head+#pN under one element
+    // id) onto the old row as a byte-drift U, which the U-gate then 500'd on
+    // a legitimate structural change; keyed, the old row retires as a D (the
+    // D-gate's sibling exemption covers the element's surviving parts) and
+    // the new part rows enter as I.
+    const rowKey = (r: EgressViewRow): string => `${r.msgid}\u0000${r.partId ?? ""}`;
     const prevOcc = new Map<string, number[]>();
     prev.forEach((r, i) => {
-        const occs = prevOcc.get(r.msgid);
+        const k = rowKey(r);
+        const occs = prevOcc.get(k);
         if (occs) occs.push(i);
-        else prevOcc.set(r.msgid, [i]);
+        else prevOcc.set(k, [i]);
     });
     const spinePrev = new Map<number, number>();
     let p = -1;
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
-        const occs = prevOcc.get(r.msgid);
+        const occs = prevOcc.get(rowKey(r));
         if (!occs) continue;
         let match = -1;
         for (const i of occs) {

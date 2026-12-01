@@ -170,7 +170,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -854,6 +854,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8098: a server-side egress hard-assertion fired (unauthorized U,
+            // a D outside fold/reanchor) — a loud 500, never the generic
+            // forward-on-client-bytes degrade.
+            if (err instanceof EgressInvariantFaultError) {
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
                 } else {
                     res.end();
                 }

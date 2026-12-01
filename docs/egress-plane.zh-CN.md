@@ -134,6 +134,8 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 | Owner 裁定（2026-11-29，同线程——活路径也从 rid 发号） | 活路径此前仍走内核内存计数器发号，与冷重建差 system 行一个槽位——每个会话首次重启把每条消息的 tag 全部改写（每行一个 `U`），且旧空间的模型引用会**指错消息**（owner 机器，会话 `01a22521`：`m00004`/`m00005` 叠在同一条消息里）。裁定：system 行取**哨兵 rid 0**（不是可寻址消息，不耗号）；每个请求渲染前**从 rid 空间盖 `ledgerSeq` 戳**（`stampEgressRids`，四个 lane 全上），活路径与冷重建结构上是同一个编号——任何重启后**零 `U` op、字节逐字不变**。`egress_state.op_seq` 记录每行的生产 flow op（为 checkpoint 表预备：可指向任意历史 op）。 |
 | Owner 裁定（2026-11-29，同线程——part 标志；会话 `01a225a7`） | 上一裁定后重启仍改写了**一条**消息：多 part 助手回复的 text **part**（wire id `92673bc1#p1`）被前插一个新 tag（`m00005` 排在旧 `m00003` 前）——冷加载 overlay 按 **element msgid**（`92673bc1`）注册 ref map，而内核按 **wire id**（`92673bc1#p1`）查，miss 后盖上的号又被种子 `byRef` 判「撞号」，计数器重发。裁定（「标志清楚 p1 p2」）：两表加**显式 `part_id` 列**——`msgid` = element 身份，`part_id` = wire id（`<element>#pN`，单 part 为 `NULL`），I 行固定、U 永不改；overlay 对**两个** id 都注册键（element 键 head part 优先）。验收：`tests/egress-rid-restart-e2e.test.ts` 跑**真实内核**（`assignRefs` + `renderVisibleRefs`）过 2 次服务端重启 + 1 次客户端重启 + 1 次折叠——**零 `U` op、处处字节不变**。 |
 
+| **#8098（2026-12-01，issue #8098——现场 DB 审计）** | **接受的字节冻结；错位变响。** issue 附件现场库里，客户端把一个活 element id 复用给了*另一条*消息、一条消息字节中途漂移：diff 对活行静默发了一条 `U`（行内容被替换），上游断流后整包按内容派生 `h_` id 重发（整段历史重新哈希——账本无法撤销的身份换血）。owner 裁定，全部落地：(1) **冻结**——入站行与活账本行 id 相同但字节不同=**no-op+响亮 warn**，账本字节赢（服务端增量：接受即固定，客户端后续漂移到不了账本与上游前缀）；(2) `recordEgressTurn` **硬门**（仅 armed 会话；record-only 是通用客户端降级路径，保持宽松）：非系统 `U`=500 不变量故障（冻结使其不可达，唯一合法 `U` 是系统行）；内容与非 `h_` 活行逐字相同的 `h_` 形 `I` 行=400 reanchor 故障（事故重哈希形态；折叠轮的 `h_` 行内容是*变了*的，放行）；`D` 只能移除 (a) 本轮折叠覆盖的行（块账本 `effectiveMessageIds`）、(b) reanchor（create）轮、(c) 后缀 run（fork/分支/截断）、(d) 折叠载体恰好插在退役处（客户端侧折叠）、(e) part 裁剪——该行的 element 在下一视图仍有兄弟行存活（实测 pi 的 openai-completions 转换器只为最新 assistant 回合发 `reasoning_content`，易失头 part 退役而消息本体存活）；其余消失=客户端删了整条消息=500。400 走信封故障头（`x-bili-env-fault: egress_identity`）客户端丢 ack 下轮 create 收敛；500 响亮硬失败。(3) **客户端不再做内容比对**——pi 车道 id 解析器（`src/agent/pi-msgids.ts`）改**位置对齐**：分支 journal 按折叠感知投影成有序候选表，对着转换器可证明产出的 wire 走（openai wire 1 条目→1 element；merged `tool_result`→K；responses `function_call` 项按调用预算骑在属主条目上；`reasoning` 项只骑带签名条目）。全链路无字节比对；剩下会 bail 的只有结构性失配（journal 余尾、候选池耗尽、无线条来源的 wire element），bail 只影响当轮，下轮 reanchor 收敛。(4) `buildEgressBlockSnapshots` 把 `#pN` wire id 解析到 part 行（头行取 part 跨度），块平面 `startSeq`/`endSeq` 恢复为真实 rid——块↔flow join 可用。 |
+
 **遗留**（已跟踪）：egressPlane 默认翻 100（等 owner 点头）；归档格式承载 op log；退役身份载体的物理 DROP 批次；按退役登记表删开关（硬编码开）。（point-reconstruction materializer 与 `egressBlockCompact` 生产调用方已被 #7773 退役——点位 fork 重放物化，块压实不复存在。）
 
 ## 10. 编号——rid 就是消息编号（owner 裁定，2026-11-28，[discussions/7903](https://github.com/ranxianglei/billion-context/discussions/7903)；2026-11-29 活空间重切）
@@ -187,3 +189,25 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）；点位 W 的 fork 拷 `at <= W` 前缀（W = 父 flow 在 `op_seq <= W` 处 `MAX(created_at)` 推出）。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
 
 **测试。** `tests/egress-usage.test.ts` — A：存储（DDL/表集、append 序号、fork 整拷/前缀/幂等、删除）；B：发射（精确样本 S、仅 rs=1 的 M 先于 S、零 total 隔离样本 S、有界 stats JSON）；C：重放（字节相等 ledger、M 重武装、坏流降级）；D：载入门（egressAuthority 门、非 egress 跳过、坏流 warn 降级）。
+
+## 13. 冻结行与硬门（#8098，2026-12-02）
+
+**事故。** 现场会话（issue 附件 `index.db`，15 请求）踩中两件事：客户端把一个活 element id 复用给*另一条*消息；上游断流后下一次整包重发不带 id → 内核给整段历史铸内容派生 `h_` id。旧行为：id 复用发出静默的原地 `U`（活行字节被另一条消息替换），`h_` 重发按新哈希 D-全部+I-全部——会话身份换血、KV 前缀断、无人报警。owner 裁定定了平面现在执行的语义：**服务端接受的字节冻结；客户端不做内容比对，按位置对齐直接发 msgid；所有剩余失效形态都是响亮的。**
+
+**冻结（服务端，`src/storage/egress-record.ts` `applyEgressFreeze`）。** 仅 armed 会话（record-only 是通用客户端降级路径，保持宽松）。入站视图行 id 与活账本行相同但字节不同：若 (role, type) 也不同=**身份碰撞→400**（`EgressIdentityFaultError`，fault `egress_identity`——客户端丢 ack，下轮 create 收敛）；若 (role, type) 相同=入站字节**丢弃，账本行赢**，每 (session, wire id) 一条响亮 warn。推论：客户端字节漂移永远到不了账本或上游前缀——信封 append 逐字拼接账本字节，模型看到的前缀从回合被接受那一刻起冻结。
+
+**硬门（`assertEgressOpsInvariants`，同文件，每次 armed append 前执行）：**
+
+| Op | 合法 | 否则 |
+|---|---|---|
+| `U` | 仅系统行（其字节是缓存锚点，按设计可变） | 500 不变量故障（`EgressInvariantFaultError`，`x-bili-egress: invariant`）——冻结使其他 `U` 不可达，门是纵深防御的绊线 |
+| `I`（h_ 形） | 折叠轮（其行内容是*变了*的——折叠批次=D 覆盖+新 `h_`/摘要行）与降级 record-only 收敛 | 内容与某条非 `h_` 活行逐字相同的 `h_` 行=事故重哈希形态→400 reanchor |
+| `D` | (a) 本轮折叠覆盖的行（块账本 `effectiveMessageIds`，wire id 或 element id）、(b) reanchor（create）轮、(c) **后缀** run——路径尾的 fork/分支/截断、(d) 折叠载体恰好插在退役 run 处——客户端侧折叠、(e) **part 裁剪**——该行的 element 在下一视图仍有兄弟行存活（实测 pi 的 openai-completions 转换器只为最新 assistant 回合发 `reasoning_content`；易失头 part 退役，消息本体存活） | 其余消失=客户端删了整条消息（被告诫保留的历史）→500 |
+
+`h_` 形行也豁免 (a)–(d)：内核在降级轮（无客户端 id）自己录的行，在账本收敛回宿主 id 时自由退役——否则一次 bail 轮就会 500 整个会话。
+
+**客户端侧（`src/agent/pi-msgids.ts`）。** 三个车道解析器不再比对内容。分支 journal 按折叠感知投影成有序候选表（与 pi `buildContextEntries` 喂给 wire 的同一投影——compaction 用摘要条目替换其摘要前缀；无 journal id 的条目铸 `null` 在本轮失败，而不是静默重对齐），对转换器可证明产出的 wire 做位置走查：openai chat=1 条目→1 element（前导 system run→`bili-ps-N` 槽）；anthropic=merged `tool_result` element→K 条目（K-id 尾 slice 契约不变）；responses=`function_call` 项按调用预算骑属主条目、`reasoning` 项只骑带签名条目。仍会 bail 的只剩结构性失配（wire 解释不了的 journal 余尾、候选池耗尽（无 journal 来源的 wire element——合成 bridge、正文中的 system 消息）、无 id 候选）——bail 只影响当轮（无 id 发出，下轮收敛；降级轮现在是安全的，因为服务端硬门让恢复变响亮、其 `h_` 行被豁免）。解析器里不再有任何字节比对。
+
+**块平面 join。** `buildEgressBlockSnapshots`（`src/storage/egress-block.ts`）把每个 `effectiveMessageIds` 条目对 part 行（`part_id` 精确）、头行（其跨度覆盖 part 行——裸 element id 取其 part 区间）、退役行（one-shot rid 在折叠 D 之后仍存于 prev 视图）解析。`startSeq`/`endSeq` 恢复为真实 rid，`egress_block_state` 可按 `rid BETWEEN start_seq AND end_seq` join 到 `egress_flow`。
+
+**测试。** `tests/egress-assertions-8098.test.ts`（冻结 no-op+warn；身份碰撞 400 且 flow 不动；h_ 重铸 400；折叠重派生放行；无覆盖 D 500；fork 后缀与客户端折叠 flank 放行；part 裁剪放行+整元素删除对照 500；reanchor+降级 `h_` 收敛；record-only 宽松；系统行 `U`；块快照边界含 JOIN）；`tests/pi-msgids-8098.test.ts`（断流尾、字节全改历史、余尾、合成 bridge、正文中 system、K-part merged tool_result、responses 调用预算、reasoning 签名、dsh 扁平条目）。

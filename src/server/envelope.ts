@@ -120,11 +120,14 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
 }
 
 /** The reject class the lane catch rethrows and the server funnel maps to
- *  a hard 400 (x-bili-env-fault: malformed|reanchor). `envelope_reanchor`
- *  recovery = one create; `envelope_malformed` recovery = the client
- *  permanently disables the session (legacy lane) — see the v5 header. */
+ *  a hard 400 (x-bili-env-fault: malformed|reanchor|egress_identity).
+ *  `envelope_reanchor` recovery = one create; `envelope_malformed` recovery
+ *  = the client permanently disables the session (legacy lane) — see the v5
+ *  header. `egress_identity` (#8098: a content-derived id minted into a
+ *  host-id session, or a wire id reused for a different message) recovery =
+ *  forget the ack, next turn re-sends `create` — the ledger is untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -137,7 +140,7 @@ export function envelopeGateOn(sessionId: string): boolean {
     return egressPlaneGateOn() && featureEnabled("pluginEnvelope");
 }
 
-function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed", detail: string): never {
+function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string): never {
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 

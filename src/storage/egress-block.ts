@@ -131,13 +131,43 @@ export type EgressBlockLedgerInput = {
  *  the EGRESS flow view instead of unified rows (an egress-on session has
  *  none): a covered msgid still live in the view carries its canonical
  *  rid (the one-shot message number); covered ids already D-retired by THIS turn (the fold shape)
- *  keep their msgid bounds with 0/0 seqs — the "unknown bounds" shape
- *  ingest uses for unresolvable coverage. The msgid bounds are the
+ *  resolve against `retiredView` (the pre-turn live view — their rids are
+ *  one-shot and immutable, so the union never disagrees); only coverage
+ *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
+ *  it for unresolvable coverage). The msgid bounds are the
  *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
- *  the egress clock. */
-export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: readonly EgressViewRow[]): Map<string, EgressBlockSnapshot> {
-    const numByMsgid = new Map<string, number>();
-    for (const r of view) if (typeof r.rid === "number" && r.rid > 0) numByMsgid.set(r.msgid, r.rid);
+ *  the egress clock.
+ *  #8098 fix (owner ruling: part ids are INT part numbers, not loose
+ *  strings): a covered id resolves three ways — a part-level wire id
+ *  (elem#pN) EXACTLY against its part row, a bare element id against the
+ *  element's rid RANGE (the head part's rid through the last part's), and
+ *  an id retired from the live view against the same tables built over the
+ *  pre-turn view. Before this fix only the element id was keyed, so every
+ *  #pN id fell through and startSeq/endSeq stayed 0/0 for every block —
+ *  the block plane lost its join to the flow clock. */
+/** Wire id → its element id ("elem#p2" → "elem"; bare ids unchanged). */
+function egressWireIdElement(id: string): string {
+    const hash = id.lastIndexOf("#");
+    return hash > 0 ? id.slice(0, hash) : id;
+}
+export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: readonly EgressViewRow[], retiredView?: readonly EgressViewRow[]): Map<string, EgressBlockSnapshot> {
+    const numByWireId = new Map<string, number>(); // part row: partId (elem#pN) → rid
+    const numByHead = new Map<string, number>(); // head row (no partId): msgid → rid
+    const rangeByElement = new Map<string, { lo: number; hi: number }>(); // element → rid span of every row of it
+    // #8098: ids D-retired by THIS turn (the fold shape) still resolve — the
+    // pre-turn live view (`retiredView`) carries their rids, and rids are
+    // one-shot and immutable, so the two views can never disagree on a rid.
+    for (const r of [...(retiredView ?? []), ...view]) {
+        if (typeof r.rid !== "number" || r.rid < 1) continue;
+        if (r.partId) numByWireId.set(r.partId, r.rid);
+        else numByHead.set(r.msgid, r.rid);
+        const agg = rangeByElement.get(r.msgid);
+        if (agg === undefined) rangeByElement.set(r.msgid, { lo: r.rid, hi: r.rid });
+        else {
+            if (r.rid < agg.lo) agg.lo = r.rid;
+            if (r.rid > agg.hi) agg.hi = r.rid;
+        }
+    }
     const out = new Map<string, EgressBlockSnapshot>();
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
@@ -148,12 +178,25 @@ export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: 
         let startSeq = 0;
         let endSeq = 0;
         for (const id of b.effectiveMessageIds) {
-            const n = numByMsgid.get(id);
+            // A part-level wire id (elem#pN) resolves EXACTLY against its
+            // part row; a bare element id spans the element's whole rid range
+            // (the head part's rid is the element's floor, the last part's
+            // its ceiling); an id absent from BOTH views keeps the 0/0
+            // unknown-bounds shape (the msgids remain the self-contained keys
+            // — ruling 7439-2).
+            const exact = numByWireId.get(id);
+            const head = numByHead.get(id);
+            const range = rangeByElement.get(egressWireIdElement(id));
+            let lo: number | undefined;
+            let hi: number | undefined;
+            if (exact !== undefined) { lo = exact; hi = exact; }
+            else if (head !== undefined) { lo = Math.min(head, range?.lo ?? head); hi = Math.max(head, range?.hi ?? head); }
+            else if (range !== undefined) { lo = range.lo; hi = range.hi; }
             if (startMsgid === null) startMsgid = id;
             endMsgid = id;
-            if (n === undefined || n < 1) continue;
-            if (startSeq === 0 || n < startSeq) startSeq = n;
-            if (n > endSeq) endSeq = n;
+            if (lo === undefined || lo < 1) continue;
+            if (startSeq === 0 || lo < startSeq) startSeq = lo;
+            if (hi !== undefined && hi > endSeq) endSeq = hi;
         }
         out.set(b.blockId, {
             tier: b.tier,
