@@ -177,6 +177,23 @@ test("pi plugin allows compress when invoked alone in its own assistant turn", a
     }
 });
 
+test("pi plugin degrades to no refusal when getBranch throws (fail toward capability)", async () => {
+    const proxy = await startProxyStub();
+    try {
+        const compressTool = await mountCompressTool(proxy.origin);
+        const ctx = {
+            sessionManager: { getSessionId: () => "sess-guard-1", getBranch: () => { throw new Error("host exploded"); } },
+            model: { contextWindow: 200_000, baseUrl: `${proxy.origin}/bili/https://api.example.com/v1` },
+        };
+        const res = await compressTool.execute("call_cmp_throw", { content: "m00001-m00004\nsummary" }, undefined, undefined, ctx);
+        assert.equal(res.isError, undefined, "a throwing getBranch must not refuse compress");
+        assert.deepEqual(res.details, { blocksCreated: 1 });
+        assert.equal(proxy.toolCalls.length, 1, "degraded compress must still reach /__bili/plugin/tool");
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("compress schema and standing prompt advertise the solo-turn rule", () => {
     const injected = injectTool([]) as Array<{ name?: string; description?: string }>;
     const compressInjected = injected.find((t) => t.name === "compress");

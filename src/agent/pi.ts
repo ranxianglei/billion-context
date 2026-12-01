@@ -905,7 +905,15 @@ function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): T
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
             if (tool.name === "compress") {
-                const siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
+                // A throwing getBranch cannot vouch siblings — degrade to no
+                // refusal (fail toward capability), matching the other
+                // getBranch readers in this file.
+                let siblings: string[] = [];
+                try {
+                    siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
+                } catch {
+                    siblings = [];
+                }
                 if (siblings.length > 0) {
                     return {
                         content: [{
