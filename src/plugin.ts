@@ -2988,6 +2988,10 @@ export async function pipePluginChatWithStrip(
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
+    // #8075: the in-band error frame's own payload (sanitized) — the
+    // truncation diag must name the upstream's refusal, not just that no
+    // terminal arrived.
+    let replyErrorDiag: { code?: string; message?: string } | undefined;
     let sawStrippedEcho = false;
     // #2405(c): one warn line per event, session-prefixed — the former second
     // write through the request logger landed in the SAME tee file, doubling
@@ -3435,6 +3439,10 @@ export async function pipePluginChatWithStrip(
         ...(finalFinishReason !== undefined ? { finishReason: finalFinishReason } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
+        // #8075: the in-band error frame the upstream sent inside the 200
+        // stream (e.g. a gateway size refusal) — the classification stays
+        // no-terminal-seen, but the log line names the actual refusal.
+        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -4168,7 +4176,10 @@ export async function pipePluginChatWithStrip(
                         diagPushType(typeof fr === "string" ? `chunk:finish=${fr}` : "chunk");
                     } else diagPushType("frame");
                     if (retryFraming(ev)) continue;
-                    if (ev["error"] || ev["type"] === "error") sawReplyError = true;
+                    if (ev["error"] || ev["type"] === "error") {
+                        sawReplyError = true;
+                        if (replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
+                    }
                     if (protocol === "anthropic" && ev["type"] === "content_block_start") blocksForwarded++;
                     // After the retryFraming gate: only the first attempt's
                     // message_start reaches here (the retry's was consumed).
@@ -4486,6 +4497,30 @@ function describeReadErrorCause(error: unknown): Array<{ name: string; code?: st
     return chain.length > 0 ? chain : undefined;
 }
 
+/** #8075: name an in-band upstream error frame in the truncation diag. The
+ *  frame is the user's own gateway's content (e.g. a size refusal), truncated
+ *  and logged — the forwarding path is untouched, this only feeds the log. */
+function describeUpstreamReplyError(ev: Record<string, unknown>): { code?: string; message?: string } {
+    const e = ev["error"];
+    let code: string | undefined;
+    let message: string | undefined;
+    if (typeof e === "string") {
+        message = e;
+    } else if (e !== null && typeof e === "object") {
+        const eo = e as Record<string, unknown>;
+        if (typeof eo["code"] === "string") code = eo["code"];
+        else if (typeof eo["type"] === "string") code = eo["type"];
+        if (typeof eo["message"] === "string") message = eo["message"];
+    }
+    if (code === undefined && typeof ev["code"] === "string") code = ev["code"] as string;
+    if (message === undefined && typeof ev["message"] === "string") message = ev["message"] as string;
+    const out: { code?: string; message?: string } = {};
+    if (code !== undefined) out.code = code.slice(0, 128);
+    if (message !== undefined) out.message = message.slice(0, 256).replace(/\s+/g, " ");
+    if (out.code === undefined && out.message === undefined) out.message = "in-band error frame (no parseable code/message)";
+    return out;
+}
+
 function safeDiagnosticId(value: string | undefined): string | undefined {
     return value !== undefined && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value) ? value : undefined;
 }
@@ -4694,6 +4729,10 @@ export async function pipePluginResponsesWithStrip(
      *  turn produced output, even when none survived to be visible. */
     let sawStrippedEcho = false;
     let responseStatus: string | undefined;
+    // #8075: the in-band `error` frame's payload (sanitized) — this lane has
+    // no #870 in-band-error handling (see below), so a bare error frame leaves
+    // the turn no-terminal-seen; the diag must still name what upstream said.
+    let replyErrorDiag: { code?: string; message?: string } | undefined;
     // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
     // done-family events are HELD until its completion event decides the turn:
     // released in place on a healthy turn, dropped whole when the retry takes
@@ -4928,6 +4967,9 @@ export async function pipePluginResponsesWithStrip(
         ...(responseStatus !== undefined ? { responseStatus } : {}),
         visibleChars: visibleTextChars,
         sawStrippedEcho,
+        // #8075: see the chat-pipe twin — a bare in-band error frame leaves the
+        // turn no-terminal-seen; the log line names the actual refusal.
+        ...(replyErrorDiag !== undefined ? { replyError: replyErrorDiag } : {}),
         // #5951: the read error itself, so a cut that was not replayed names its
         // cause instead of only its classification.
         ...(cause === "read-error" && readError !== undefined ? { readError: describeReadError(readError) } : {}),
@@ -5145,6 +5187,10 @@ export async function pipePluginResponsesWithStrip(
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
                     if (typeof type === "string") {
+                        // #8075: a bare in-band error frame (no completion-family
+                        // status) never sets responseStatus — remember its
+                        // payload for the truncation diag.
+                        if (type === "error" && replyErrorDiag === undefined) replyErrorDiag = describeUpstreamReplyError(ev);
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
                             const item = ev["item"] as Record<string, unknown> | undefined;
