@@ -122,25 +122,40 @@ export function writeConfig(ctx, { window, ew, model }) {
 /** One dsh headless turn. Writes dsh-<label>.jsonl capture. */
 export function turnDsh(ctx, label, prompt) {
   const { G } = ctx;
-  const r = spawnSync(G.dshBin, ["--profile", "gate", "headless", "--json", ...(ctx.sessionId ? ["--session-id", ctx.sessionId] : []), prompt], {
-    encoding: "utf8", timeout: G.turnTimeout, cwd: ctx.workDir, env: ctx.childEnv,
-  });
-  fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}.jsonl`), r.stdout || "");
-  if (r.stderr) fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}.err`), r.stderr);
-  if (r.status !== 0 && !r.stdout)
-    return { ok: false, why: `dsh exited ${r.status}: ${(r.stderr || "").slice(-300)}`, final: "", sessionId: null };
-  let sessionId = null, final = "", errText = "";
-  for (const line of String(r.stdout).split("\n")) {
-    if (!line.startsWith("{")) continue;
-    try {
-      const e = JSON.parse(line);
-      if (e.type === "session" && e.sessionId) sessionId = e.sessionId;
-      if (e.type === "final") final = e.text || "";
-      if (e.type === "status" && e.phase === "turn_end" && e.reason?.kind === "error")
-        errText = e.reason.error?.message || "turn error";
-    } catch {}
+  const runOnce = (sid, attempt) => {
+    const r = spawnSync(G.dshBin, ["--profile", "gate", "headless", "--json", ...(sid ? ["--session-id", sid] : []), prompt], {
+      encoding: "utf8", timeout: G.turnTimeout, cwd: ctx.workDir, env: ctx.childEnv,
+    });
+    fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}${attempt > 1 ? `-retry${attempt}` : ""}.jsonl`), r.stdout || "");
+    if (r.stderr) fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}${attempt > 1 ? `-retry${attempt}` : ""}.err`), r.stderr);
+    if (r.status !== 0 && !r.stdout)
+      return { hard: true, why: `dsh exited ${r.status}: ${(r.stderr || "").slice(-300)}` };
+    let sessionId = null, final = "", errText = "";
+    for (const line of String(r.stdout).split("\n")) {
+      if (!line.startsWith("{")) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "session" && e.sessionId) sessionId = e.sessionId;
+        if (e.type === "final") final = e.text || "";
+        if (e.type === "status" && e.phase === "turn_end" && e.reason?.kind === "error")
+          errText = e.reason.error?.message || "turn error";
+      } catch {}
+    }
+    return { hard: false, sessionId, final, errText };
+  };
+  let out = runOnce(ctx.sessionId, 1);
+  if (out.hard) return { ok: false, why: out.why, final: "", sessionId: null };
+  // One guarded retry on a whitespace-only final: the gate model (8299
+  // qwen3.8-27b, reasoning) occasionally returns an empty completion — a
+  // pure upstream artifact that would otherwise fail D6 recall on turns the
+  // session itself served correctly. Same session; the retry's calls show
+  // up in the ledger like any normal calls.
+  if (!out.errText && out.final.trim() === "") {
+    ctx.scen({ kind: "turn-retry", label, reason: "empty-final", attempt: 2 });
+    const r2 = runOnce(out.sessionId || ctx.sessionId, 2);
+    if (!r2.hard) { out = { hard: false, sessionId: r2.sessionId, final: r2.final, errText: r2.errText }; }
   }
-  return { ok: !errText, why: errText, final, sessionId };
+  return { ok: !out.errText, why: out.errText, final: out.final, sessionId: out.sessionId };
 }
 
 /** Standard turn-steps loop: turn steps ({label, prompt, start, expected})
