@@ -178,6 +178,13 @@ const EGRESS_PARTTRIM_LOGGED = new Set<string>();
 // then D out of the recorded view. By design, not a deletion — but the
 // exemption must stay visible (T1 review finding 9).
 const EGRESS_COMPRESS_LOGGED = new Set<string>();
+// #8098: one warn per (session, element) for the D-gate's summary-carrier
+// exemption — carriers are the kernel's RENDERED projection of the block
+// ledger (reserved msgid prefix, client-unforgeable); fold reconciliation
+// re-derives the carrier set (a new fold supersedes/consolidates), so a
+// retired carrier D's out of the view without its content ever leaving the
+// ledger (flow is append-only, the block snapshot keeps the content).
+const EGRESS_CARRIER_LOGGED = new Set<string>();
 
 /** Parse a ledger row's bytes (normalized core JSON) — undefined on any
  *  parse failure (the row keeps its pre-#8098 behavior: no exemption). */
@@ -260,7 +267,7 @@ function egressIsCompressExchangeRow(
  *      command). One firing = the record path itself regressed →
  *      EgressInvariantFaultError (500). The system row is EXEMPT (its byte
  *      change is the designed cache-anchor refresh — owner-confirmed).
- *  D — a ledger row may vanish from the view ONLY under one of the five
+ *  D — a ledger row may vanish from the view ONLY under one of the seven
  *      designed shapes: (1) a fold covers it (its wire id sits in the
  *      in-memory kernel block set — active OR superseded this turn; the
  *      superseded block is still in the state on its supersede turn);
@@ -277,7 +284,15 @@ function egressIsCompressExchangeRow(
  *      receipt D out uncovered by design — call element by msgid, receipt
  *      by the [Compressed / [Compression FAILED|refused|no-op prefixes
  *      #4289/#4307/#4521 or a toolCallId paired with the call in the same
- *      run; T3/T5 incidents, #8098). Content-derived h_
+ *      run; T3/T5 incidents, #8098); (6) a SUMMARY CARRIER row the kernel
+ *      re-rendered away — the kernel renders block summaries as rows under
+ *      its RESERVED msgid prefix (validateMsgIds rejects it, so a client
+ *      can never mint or delete one); when fold reconciliation re-derives
+ *      the carrier set (a new fold supersedes/consolidates), the retired
+ *      carrier D's out of the view while its content stays in the ledger
+ *      (flow is append-only, the block snapshot keeps it). The kernel's
+ *      own invariant judge exempts carriers ("exempt carrier=N"). Content-
+ *      derived h_
  *      rows are exempt too: they were recorded by a DEGRADED record-only
  *      turn (pin failure — the one sanctioned non-authority write) and
  *      retiring them when the host-id truth returns IS the designed
@@ -432,6 +447,28 @@ function assertEgressOpsInvariants(
         for (const r of rows) {
             if (typeof r.rid !== "number" || r.msgid === EGRESS_SYSTEM_MSGID) continue;
             if (EGRESS_H_ROOT_RE.test(r.msgid)) continue; // degraded-turn rows: free to retire
+            if (r.msgid.startsWith("acp_summary_")) {
+                // (e) SUMMARY CARRIER: kernel-minted row under the reserved
+                // msgid prefix (validateMsgIds rejects the prefix — a client
+                // can never mint or delete a carrier). Carriers are the
+                // kernel's rendered projection of the block ledger; fold
+                // reconciliation re-derives the carrier set (a new fold
+                // supersedes/consolidates), so the retired carrier D's out
+                // of the view WITHOUT its content leaving the ledger (flow
+                // is append-only, the block snapshot keeps the summary).
+                // The kernel's own invariant judge exempts carriers
+                // ("exempt carrier=N"). One warn per (session, element):
+                // T1 review finding 9 — the exemption must stay visible.
+                if (!EGRESS_CARRIER_LOGGED.has(`${sessionId}\u0000${r.msgid}`)) {
+                    if (EGRESS_CARRIER_LOGGED.size >= 4096) EGRESS_CARRIER_LOGGED.clear();
+                    EGRESS_CARRIER_LOGGED.add(`${sessionId}\u0000${r.msgid}`);
+                    loggerLog(
+                        "warn",
+                        `[storage] egress session=${sessionId}: ledger row rid ${r.rid} (msgid ${r.msgid}) retired — kernel summary carrier re-rendered away by fold reconciliation; NOT a client deletion`,
+                    );
+                }
+                continue;
+            }
             if (covered.has(r.partId ?? r.msgid)) continue;
             if (egressIsCompressExchangeRow(r, compressEx)) {
                 // (d) COMPRESS EXCHANGE the kernel hid after its fold
@@ -466,7 +503,7 @@ function assertEgressOpsInvariants(
                 continue;
             }
             throw new EgressInvariantFaultError(
-                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange (the client deleted history it was told to keep)`,
+                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)`,
             );
         }
     }

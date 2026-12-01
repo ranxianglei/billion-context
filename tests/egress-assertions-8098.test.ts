@@ -427,3 +427,35 @@ test("#8098-6f-contrast: a PLAIN tool call+result disappearing from the MIDDLE (
         /disappeared from the view with its whole element/,
     );
 });
+
+test("#8098-6h: a kernel summary carrier re-rendered away is a designed D, not a fault (T3/T5 resume incidents; reserved prefix)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-carrier-rerender";
+    // The kernel renders block summaries as rows under its RESERVED msgid
+    // prefix (validateMsgIds rejects it — clients cannot mint these). After
+    // the first fold the session carries b1's carrier row.
+    turn(st, sid, [M("u1", "u"), M("acp_summary_b1", "summary text"), M("m2", "m")]);
+    assert.equal(st.egressStateView(sid).length, 4, "system + 3 rows recorded");
+    // Fold reconciliation re-derives the carrier set: b1's carrier row
+    // retires from the model view and the NEW carrier b2 is appended at the
+    // TAIL (deliberately NOT at b1's position, so the flank exemption cannot
+    // fire). b1's D run: middle (not suffix), not covered, not flanked, not
+    // a compress exchange → only the carrier exemption keeps this alive.
+    const view = turn(st, sid, [M("u1", "u"), M("m2", "m"), M("acp_summary_b2", "summary text v2")]);
+    const rows = st.egressStateView(sid);
+    assert.ok(!rows.some((r) => r.msgid === "acp_summary_b1"), "old carrier retired");
+    assert.ok(rows.some((r) => r.msgid === "acp_summary_b2"), "new carrier live");
+});
+
+test("#8098-6h-contrast: the carrier exemption is prefix-specific — a client-minted lookalike id vanishing from the middle is still a hard 500", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-carrier-lookalike";
+    turn(st, sid, [M("u1", "u"), M("acpsummary_b1", "not a carrier (no reserved prefix)"), M("m2", "m")]);
+    // Same shape as 6h but the id misses the reserved prefix by one
+    // underscore → it is client-minted, its disappearance from the middle
+    // of the history is a deletion → loud 500.
+    assert.throws(
+        () => turn(st, sid, [M("u1", "u"), M("m2", "m")]),
+        /disappeared from the view with its whole element/,
+    );
+});
