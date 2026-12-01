@@ -116,10 +116,12 @@ export class EgressInvariantFaultError extends Error {
  *    byte can never reach the model).
  *  - same wire id, same CONTENT, only the volatile sidecar drifted (the
  *    kernel restamps wireIndex/ts/ledgerSeq on every request and history
- *    positions shift on nudge/fold) → NOT client drift: the INCOMING bytes
- *    are adopted as-is, so the stored sidecar stays current and no warn
- *    fires (T1 review finding 3: a raw-byte comparison misdiagnosed
- *    server-side restamping as perpetual client freeze).
+ *    positions shift on nudge/fold) → NOT client drift: the row is FROZEN
+ *    to the ledger bytes (the sidecar is never consulted — freezing, not
+ *    adopting: an adopted drift would surface as a U op and the U-gate
+ *    would 500), so no warn fires (T1 review finding 3: a raw-byte
+ *    comparison misdiagnosed server-side restamping as perpetual client
+ *    freeze).
  *  - same wire id, DIFFERENT (role, type)        → EgressIdentityFaultError
  *    (400): the id was REUSED for a different message (the #8098
  *    f81c9761/995a1de2 shape — a tool result's id re-minted onto a new
