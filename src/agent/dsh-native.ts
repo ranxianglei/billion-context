@@ -3357,14 +3357,21 @@ const DEFAULT_THREW_RETRY = { attempts: 3, delayMs: 250, giveUpStreak: 3 };
 let threwRetry = { ...DEFAULT_THREW_RETRY };
 
 /** #8051: dead-context signature — the host's DI container rewrites the
- *  lookup error to `cannot get required service "<name>" in inactive context`
- *  when the providing fiber has been unloaded (reflect.ts in deepseek-harness's
- *  vendored cordis). A per-AGENT disposal throws a different message ("agent
- *  initiator scope is disposed"), which keeps the #2924 settle-retry
- *  semantics; this one means the whole host runtime went down and can never
- *  recover in-process, so the gate refuses locally instead of retrying/direct.
+ *  service-lookup error to `cannot get required service "<name>" in inactive
+ *  context` when the providing fiber has been unloaded (reflect.ts in
+ *  deepseek-harness's vendored cordis — the only cordis message that can
+ *  reach attr.message through currentInitiator()). A per-AGENT disposal
+ *  throws a different message ("agent initiator scope is disposed"), which
+ *  keeps the #2924 settle-retry semantics; this one means the whole host
+ *  runtime went down and can never recover in-process, so the gate refuses
+ *  locally instead of retrying/direct. The regex is pinned to the lookup
+ *  shape deliberately: cordis' OTHER "inactive context" message (fiber.ts,
+ *  "cannot create effect on inactive context") has no path into
+ *  attr.message today, and if a future host ever surfaces a different
+ *  wording the safe behavior is the pre-#8051 settle/retry, not a
+ *  misclassified refusal.
  */
-const HOST_DYING_CONTEXT = /in inactive context/;
+const HOST_DYING_CONTEXT = /cannot get required service .* in inactive context/;
 
 /** Test hook (#2924/#3581): override the `threw` settle-retry cadence (merge;
  *  missing fields keep production defaults); no argument restores all defaults. */
