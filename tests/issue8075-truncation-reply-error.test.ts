@@ -123,3 +123,17 @@ test("#8075: a plain responses cut without an in-band error frame carries no rep
     assert.equal(diag["classification"], "no-terminal-seen");
     assert.equal(diag["replyError"], undefined);
 });
+
+test("#8075: an in-band error frame with no parseable code/message gets the fallback diag text", async () => {
+    const writes: string[] = [];
+    const logs: string[] = [];
+    // An error object carrying neither code/type nor message — the diag must
+    // still name that an in-band error frame was seen, not drop the field.
+    const opaque = `data: ${JSON.stringify({ error: { opaque: true } })}\n\n`;
+
+    await pipePluginChatWithStrip(streamOf([openaiChunk("partial"), opaque]), makeRes(writes), "openai", undefined, (line) => logs.push(line));
+
+    const diag = diagFromLogs(logs);
+    assert.equal(diag["classification"], "no-terminal-seen");
+    assert.deepEqual(diag["replyError"], { message: "in-band error frame (no parseable code/message)" });
+});
