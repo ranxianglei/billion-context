@@ -209,7 +209,14 @@ test("pluginInstall('opencode', {git spec}): shim points at the materialized cop
         const arr = Array.isArray(data.plugins) ? data.plugins : Array.isArray(data.plugin) ? data.plugin : [];
         const shim = arr.find((x: string) => typeof x === "string" && x.includes("plugins") && x.includes("billion-context"));
         assert.ok(shim, `shim dir entry missing: ${JSON.stringify(arr)}`);
-        assert.match(fs.readFileSync(path.join(shim, "index.js"), "utf8"), new RegExp(root.split(path.sep).join("[/\\\\]")));
+        // The shim re-exports via JSON.stringify(agentJs), so on Windows the path is
+        // double-backslashed in the file — assert on the JSON-encoded form, not a path regex.
+        const shimSrc = fs.readFileSync(path.join(shim, "index.js"), "utf8");
+        assert.match(shimSrc, /^export \{ default \} from "/);
+        assert.ok(
+            shimSrc.includes(JSON.stringify(path.join(root, "dist", "agent", "opencode-native.js"))),
+            `shim does not point at the materialized copy: ${shimSrc}`,
+        );
     });
 });
 
@@ -258,7 +265,9 @@ function dshFixture(): { home: string; calls: string[][]; apply: (p: DshPlan) =>
     fs.mkdirSync(web, { recursive: true });
     fs.writeFileSync(path.join(web, "package.json"), JSON.stringify({
         name: "dsh-profile-web",
-        dependencies: { "billion-context": "^0.1.120" },
+        // exact version (no `^`): a caret is a cmd.exe metacharacter and the win-cmd
+        // guard refuses it as a dsh arg on win32 even under the test runners
+        dependencies: { "billion-context": "0.1.120" },
         dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "billion-context"] } },
     }));
     const calls: string[][] = [];
@@ -284,9 +293,9 @@ test("pluginInstall('dsh', {spec}): replace-then-add through the dsh channel", (
         withEnv({ DSH_HOME: home }, () => {
             const msg = pluginInstall("dsh", { spec: { kind: "version", value: "0.9.9" } });
             assert.match(msg, /pinned: dsh resolves billion-context@0\.9\.9/);
-            assert.match(msg, /previous dep \^0\.1\.120 removed/);
+            assert.match(msg, /previous dep 0\.1\.120 removed/);
             assert.deepEqual(calls, [
-                ["plugin", "--profile", "web", "remove", "^0.1.120"],
+                ["plugin", "--profile", "web", "remove", "0.1.120"],
                 ["plugin", "--profile", "web", "add", "billion-context@0.9.9"],
             ]);
             const pkg = readJson(path.join(home, "profiles", "web", "package.json"));

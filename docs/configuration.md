@@ -2564,6 +2564,11 @@ bili plugin install claude  # register the bili MCP server (claude mcp add, user
 bili plugin install codex   # append [mcp_servers.bili] to ~/.codex/config.toml
 bili plugin install opencode  # self-spawning native plugin (+ tools) in ~/.config/opencode/opencode.json
                                   # --with-mcp also adds the mcp.bili MCP face (no origin pin — live discovery)
+bili plugin install opencode <spec>  # pin WHICH build (opencode/pi/dsh only): npm version (0.1.218), a PR (pr/8072 or bare 8072),
+                                  # a branch/tag, or a 40-hex sha — same spec grammar as bili install. Git specs are
+                                  # shallow-cloned + built into a local copy (skipped until the ref moves; --force rebuilds);
+                                  # npm specs are pre-seeded into the host's cache. --home <dir> targets another local host
+                                  # profile instead of the default one (e.g. an opencode wrapper dir)
 bili plugin list            # install status for every supported host
 bili plugin remove pi       # undo (original files backed up to *.bili-bak once)
 ```
