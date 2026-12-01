@@ -364,6 +364,12 @@ function evalH(ledger, b, cell, storageDir) {
   // as "block-shaped" when its LIVE content carries fold markers (same test
   // as H1); session logs may legitimately grow across resume rounds
   // (append-only), so only block-shaped files are locked.
+  // BULK (sqlite family) is excluded from the pin: in this build fold blocks
+  // persist INSIDE the live session index (sessions/index.db + -wal/-shm),
+  // and a live database legitimately changes across kill rounds (turn rows,
+  // checkpoints) — hash-pinning the container is a false red. Per-block
+  // content stability needs the storage reader API (H category build, same
+  // seam as H2).
   const snaps = ledger.filter((r) => r.kind === "storage-snapshot")
     .sort((a, b) => (a.n ?? 0) - (b.n ?? 0));
   if (ledger.some((r) => r.kind === "restart") && snaps.length >= 2 && storageDir) {
@@ -373,6 +379,7 @@ function evalH(ledger, b, cell, storageDir) {
         for (const e of fs.readdirSync(d, { withFileTypes: true })) {
           const p = path.join(d, e.name);
           if (e.isDirectory()) { st(p); continue; }
+          if (BULK.test(e.name)) continue; // live mutable store, not a block artifact
           let stat; try { stat = fs.statSync(p); } catch { return; }
           if (stat.size > 20 * 1024 * 1024) return;
           let s; try { s = fs.readFileSync(p, "utf8"); } catch { return; }
@@ -385,6 +392,11 @@ function evalH(ledger, b, cell, storageDir) {
     };
     for (const d of String(storageDir).split(",").map((x) => x.trim()).filter(Boolean))
       if (fs.existsSync(d)) try { walkBlocks(d); } catch {}
+    if (blockPaths.size === 0) {
+      out.H5 = { status: "collect", value: { snapshots: snaps.length,
+        note: "no standalone block artifacts — fold blocks persist inside the live sqlite session index (BULK excluded from hash-pinning); per-block content stability awaits the storage reader API" } };
+      return out;
+    }
     const drift = [];
     for (const key of blockPaths.keys()) {
       const hs = snaps.map((sn) => (sn.files ?? []).find((f) => `${f.r}/${f.p}` === key)?.h ?? null);
