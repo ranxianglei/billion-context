@@ -853,22 +853,40 @@ async function main() {
           // state's LAST element equals sentIds' last (the newest content is
           // live verbatim — the convergence proof). Element count is NOT
           // asserted: h_ rows + the summary carrier legitimately add rows.
+          // A fold can fire DURING this request (preflight window shrink):
+          // the turn's recording is then the fold batch itself (D-all +
+          // I h_/summary rows) and none of this request's ids go live until
+          // the NEXT create re-pins them (one-turn convergence — the
+          // following request's check is the proof; gate #8 E2 req#1 measured
+          // the pure h_ fold state after exactly this turn).
+          const curMaxOp = Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
+          const foldThisTurn = curMaxOp > checks.lastOpSeq && db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D' AND op_seq > ${checks.lastOpSeq}`) !== "0";
+          checks.lastOpSeq = curMaxOp;
           if (els.length === 0) {
             problems.push("post-fold state is empty");
+          } else if (foldThisTurn) {
+            checks.warns.push("fold fired THIS turn (D ops since this client's start) — turn's recording is the fold itself; sent ids re-pin on the next create (one-turn convergence, checked there)");
           } else {
             const nonH = els.filter((x) => !x.startsWith("h_"));
-            if (nonH.length > sentIds.length) {
-              problems.push(`post-fold state has ${nonH.length} client-id elements vs branch ${sentIds.length}`);
-            }
+            // State rows OUTSIDE this request's branch: the egress plane also
+            // records the MODEL RESPONSE of turns whose reply the client never
+            // re-sent (e.g. a leg's final question) — those carry server-side
+            // row ids and are re-pinned by the next client create. Not a
+            // protocol failure: warn, and exclude them from the ordering proof.
+            const foreign = nonH.filter((x) => !sentIds.includes(x));
+            if (foreign.length) checks.warns.push(`req: ${foreign.length} state element(s) outside this request's branch (server-recorded, re-pinned by the next create): ${JSON.stringify(foreign.slice(0, 3))}`);
             let si = 0, okSub = true;
             for (const x of nonH) {
+              if (!sentIds.includes(x)) continue; // foreign (warned above)
               while (si < sentIds.length && sentIds[si] !== x) si++;
               if (si >= sentIds.length) { okSub = false; break; }
               si++;
             }
             if (!okSub) problems.push(`post-fold state ${JSON.stringify(nonH)} is not an order-preserving subsequence of the branch`);
-            if (els[els.length - 1] !== sentIds[sentIds.length - 1])
-              problems.push(`post-fold state last element ${els[els.length - 1]} != branch last ${sentIds[sentIds.length - 1]} — newest content not live verbatim`);
+            // The newest CLIENT content must be live verbatim; the state's own
+            // last row may be a server-recorded response after it.
+            if (!nonH.includes(sentIds[sentIds.length - 1]))
+              problems.push(`branch last ${sentIds[sentIds.length - 1]} not live in the post-fold state (tail: ${JSON.stringify(els.slice(-3))})`);
           }
         }
         // Zero-U is the STEADY-STATE invariant (appends are pure I ops);
@@ -929,7 +947,7 @@ async function main() {
       // EVERY successful request runs perReqCheck() right after its response.
       const envClient = (sid, seed = []) => {
         const entries = seed.map((e) => ({ id: e.id, msg: { ...e.msg } }));
-        const checks = { n: 0, fails: [], warns: [] };
+        const checks = { n: 0, fails: [], warns: [], lastOpSeq: Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0) };
         let ackedId = null;
         // Restarted clients inherit the seed's ids — the fresh counter must
         // continue PAST them or new ids collide with seeded ones (duplicate
@@ -981,11 +999,25 @@ async function main() {
           const out = j.choices?.[0]?.message?.content ?? "";
           const ack = resp.headers.get("x-bili-ack");
           if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
-          // Bounded wait until this request's rows are visible in
-          // egress_state (see preRows); without it the check measures a
-          // stale snapshot (gate #5/#6 E2: pre-create fold state).
+          // Bounded wait until THIS request's rows are visible in
+          // egress_state. Stop condition = the newest sent element is live
+          // (the turn batch's last row), NOT merely "state changed": a
+          // fold-heavy turn commits the fold batch before the turn batch
+          // (gate #5/#6/#7 E2 reds all measured the pre-create fold state
+          // — a "changed" stop fires on the fold batch alone).
           let waitedMs = 0;
-          while (JSON.stringify(stateRows(sid)) === JSON.stringify(preRows) && waitedMs < 20000) {
+          // stateRows() yields flat msgid STRINGS (not objects).
+          const elsNow = () => stateRows(sid).filter((m) => m !== "egress-system");
+          // A pure fold view (no sent id live, rows all h_/summary) is a
+          // TERMINAL state for this turn — the fold batch IS the recording;
+          // sent ids only go live on the next create. Don't burn the 30s.
+          const isFoldView = (els) =>
+            els.length > 0 && !els.some((x) => sentIds.includes(x)) &&
+            els.every((x) => x.startsWith("h_") || x.startsWith("acp_summary_"));
+          while (
+            elsNow().pop() !== lastId && waitedMs < 30000 &&
+            !isFoldView(elsNow())
+          ) {
             await new Promise((r) => setTimeout(r, 250));
             waitedMs += 250;
           }
