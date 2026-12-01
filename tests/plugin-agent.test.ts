@@ -192,6 +192,21 @@ test("shared manifest/tool/status against a fake proxy", async () => {
     }
 });
 
+test("forwardTool forwards a host tool-call id verbatim and drops a blank one (the server answers a blank id with 400)", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "call_abc123");
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "");
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "   ");
+        assert.equal(proxy.toolCalls[0]?.toolCallId, "call_abc123");
+        // direction 2: a host field that exists but is blank is "no id", not a request the server rejects
+        assert.equal("toolCallId" in (proxy.toolCalls[1] ?? {}), false);
+        assert.equal("toolCallId" in (proxy.toolCalls[2] ?? {}), false);
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("forwardTool rejects immediately when the caller's signal is already aborted", async () => {
     const proxy = await startFakeProxy();
     try {
@@ -2208,8 +2223,8 @@ test("plugin install/remove roundtrips for pi/omp/codex/opencode under a fake HO
         assert.match(pluginRemove("claude"), /not installed/);
 
         const rows = pluginStatusAll();
-        assert.equal(rows.length, 9);
-        assert.deepEqual(PLUGIN_AGENTS, ["pi", "omp", "claude", "codex", "opencode", "dsh", "kimi", "hermes", "zcode"]);
+        assert.equal(rows.length, 10);
+        assert.deepEqual(PLUGIN_AGENTS, ["pi", "omp", "claude", "codex", "opencode", "dsh", "kimi", "hermes", "zcode", "workbuddy"]);
     });
     rmrf(home);
 });
@@ -2489,7 +2504,7 @@ test("plugin list survives a broken host config (per-row error, no crash)", asyn
     await withEnv(hintEnv(home, piAgentDir), async () => {
         fs.writeFileSync(path.join(home, ".claude.json"), "{ broken json");
         const rows = pluginStatusAll();
-        assert.equal(rows.length, 9);
+        assert.equal(rows.length, 10);
         // #964: claude status never throws — a broken .claude.json just means
         // "MCP face unreadable" (false); the managed block reads settings.json
         // separately, so the row degrades to not-installed instead of error.

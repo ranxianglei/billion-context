@@ -20,7 +20,10 @@ export function externalSummaryEnabled(config: unknown): boolean {
  *  own request (session.meta.summaryInstructions). The summary-writing rules
  *  (howToCompress, ~1.5K tokens) are then dead weight on every conversation
  *  request, so the section is dropped there. Philosophy (when to compress)
- *  stays. Never apply this to the summary request's own instructions. */
+ *  stays — the when-not-to-compress gate stays with it: it governs WHICH
+ *  consumed ranges the conversation model selects, which is exactly the
+ *  remaining job in this mode. Never apply this to the summary request's own
+ *  instructions. */
 export function conversationPromptSections(sections: CompressPromptSections | undefined, external: boolean): CompressPromptSections | undefined {
     return external ? { ...sections, howToCompress: null } : sections;
 }
