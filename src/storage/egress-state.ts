@@ -852,7 +852,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
  * stamped history survives intact and the turn fails loudly — the
  * caller rethrows into the 502 funnel, so the client sees the error
  * instead of receiving a re-boned session. */
-export function assertEgressInvariants(db: SqliteDatabase, sessionId: string, ops: EgressOp[]): void {
+function assertEgressInvariants(db: SqliteDatabase, sessionId: string, ops: EgressOp[]): void {
     if (ops.length === 0) return;
     const view = egressStateView(db, sessionId);
     const stamped = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("h_") && !r.msgid.startsWith("acp_summary_"));
