@@ -272,8 +272,15 @@ function dshFixture(): { home: string; calls: string[][]; apply: (p: DshPlan) =>
     }));
     const calls: string[][] = [];
     const apply = (p: DshPlan) => {
-        calls.push(p.args);
-        const m = /--profile (\S+) (add|remove) (\S+)/.exec(p.args.join(" "));
+        // On win32 planDshSpawn wraps the argv as `comspec /d /s /c "<line>"` (#679);
+        // flatten that back to the effective argument list so assertions stay
+        // platform-independent (the quoted line splits on unquoted spaces).
+        const flat: string[] =
+            p.args[0] === "/d" && p.args[1] === "/s" && p.args[2] === "/c"
+                ? String(p.args[3] ?? "").replace(/^"+|"+$/g, "").split(/ (?![^"]*")/).slice(1) // drop the binary token
+                : [...p.args];
+        calls.push(flat);
+        const m = /--profile (\S+) (add|remove) (\S+)/.exec(flat.join(" "));
         if (m) {
             const pkgFile = path.join(home, "profiles", m[1], "package.json");
             const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
