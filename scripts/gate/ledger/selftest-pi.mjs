@@ -81,6 +81,10 @@ const CALLS = [
   { t: [2, 1, 2], ms: 1000, prompt: 2000, cached: 1700 }, // fold turn t5
   { t: [2, 8, 9], ms: 1000, prompt: 4000, cached: 3500 },
   { t: [3, 1, 2], ms: 1000, prompt: 5000, cached: 4950 },
+  // Tail of healthy t6 calls: the steady set drops the first two calls after
+  // each fold/restart boundary, so a short healthy tail keeps it measurable.
+  { t: [3, 5, 6], ms: 1100, prompt: 5100, cached: 5050 },
+  { t: [3, 7, 8], ms: 1100, prompt: 5200, cached: 5150 },
 ].map((c, i) => ({
   // Real recorder resp lines carry the body under "body" (ledger.mjs reads
   // r.body ?? r.tail); call 0 keeps "tail" to pin that compat path.

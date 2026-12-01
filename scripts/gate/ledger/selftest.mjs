@@ -44,8 +44,11 @@ ok(expandCells(m).every((x) => /^(dsh|pi|codex|opencode2?|claude|[a-z]+)-[A-Z0-9
   "cell IDs match the host-door-ew-scenario-config grammar");
 
 // ---------------------------------------------------------- synthetic run ---
-// One S0-shaped run: 7 egress calls (call 1 cold), 2 folds each inside their
+// One S0-shaped run: 9 egress calls (call 1 cold), 2 folds each inside their
 // expectFold turn, nudges, cache reports, a marker-bearing storage block.
+// The last two calls sit in t6, well past every boundary event: since the
+// steady set now also drops the first two calls after each fold/restart, a
+// short tail of healthy calls keeps steady-state measurable.
 const T = (h, min, s) => `2026-12-01T09:${String(min).padStart(2, "0")}:${String(s).padStart(2, "0")}.000Z`;
 const usage = (prompt, cached) => JSON.stringify({
   choices: [{ message: { content: "ok" } }],
@@ -59,6 +62,8 @@ const CALLS = [
   { t: [2, 1, 2], ms: 1000, prompt: 2000, cached: 1700 }, // fold turn t5
   { t: [2, 8, 9], ms: 1000, prompt: 4000, cached: 3500 },
   { t: [3, 1, 2], ms: 1000, prompt: 5000, cached: 4950 },
+  { t: [3, 5, 6], ms: 1100, prompt: 5100, cached: 5050 },
+  { t: [3, 7, 8], ms: 1100, prompt: 5200, cached: 5150 },
 ].map((c, i) => ({
   // Real recorder resp lines carry the body under "body" (ledger.mjs reads
   // r.body ?? r.tail); call 0 keeps "tail" to pin that compat path.
@@ -77,6 +82,8 @@ const BILILOG = [
   `${T(0, 2, 15)} [info] [sess=pfa-test] [v=0.0.0-test] [acp-compress-obs] shrink 38% this-fold (~4000/10000 tok) · cumulative 65% (~7000/10000 tok) foldPoint=5 blocks=3 anchor≈200 tok (3 active blocks, sys excluded) postCtx≈3000 → next-request cache ceiling ≥85%`,
   `${T(0, 2, 18)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 82% (3280/4000 tok)`,
   `${T(0, 3, 2)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 99% (4950/5000 tok)`,
+  `${T(0, 3, 6)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 99% (5050/5100 tok)`,
+  `${T(0, 3, 8)} [info] [sess=pfa-test] [v=0.0.0-test] cache hit 99% (5150/5200 tok)`,
 ].join("\n") + "\n";
 const scenBase = [
   { t: T(0, 0, 0), kind: "run-start", cell: "dsh-IC-IC-S0-CA", config: { egressPlane: false }, model: "test", version: "0.0.0-test" },

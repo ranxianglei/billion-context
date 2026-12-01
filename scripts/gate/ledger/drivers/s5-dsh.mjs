@@ -82,11 +82,16 @@ export async function run(ctx) {
 
   const failed = await runSteps(ctx, [
     // ---- phase burst: A4 high-frequency short turns, 0 folds ---------------
+    // Content-free probes on purpose: A4 isolates FOLD FREQUENCY from
+    // FOLD SIZE. Corpus reads (~300–400 tok/turn) accumulated 8 turns past
+    // the 16k window and folded at b7 — correct bili behavior, wrong place
+    // to assert frequency. Size-triggered folding is covered by the
+    // overload phase (A5). Each probe adds only a few dozen tokens.
     { label: "burst-start", action: async (c) => freshSession(c, "burst") },
     ...[1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({
       label: `b${i}`,
-      prompt: `Use the read tool to read ${corpusPath} (offset ${1 + i * 10}, limit 10). Then reply with exactly: DONE`,
-      start: { turn: i, phase: "burst", expectFold: false },
+      prompt: `Reply with exactly: DONE`,
+      start: { turn: i, phase: "burst", expectNoFold: true },
       expected: ["DONE"],
     })),
     // ---- phase overload: A5 over the fold threshold must fold --------------

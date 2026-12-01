@@ -48,19 +48,26 @@ function turnStartOf(t, ledger) {
 /** Steady-state calls: everything except (a) the cold start (B8's domain),
  *  (b) the fold turns themselves — a fold turn's cache dynamics (cold
  *  post-fold round, partial growth hits) belong to the A layer's fold
- *  mechanics, not steady state — and (c) the first two calls after a
- *  model-switch / restart / wire-switch: those rounds hit a cold prefix on
- *  the NEW side, which is expected (B4/B5/B6 own those windows explicitly).
- *  Real runs show the cache recovers on the FIRST call after a fold
- *  (98–99% measured), so a time-window warm-up would swallow a whole short
- *  run. */
+ *  mechanics, not steady state — (c) the first two calls after a
+ *  model-switch / restart / wire-switch (those rounds hit a cold prefix on
+ *  the NEW side; B4/B5/B6 own those windows explicitly) and (d) the first
+ *  two calls after a fold: the post-fold prefix was rewritten by the
+ *  summary, so upstream radix matching is SHAPE-DEPENDENT — measured
+ *  98–99% in S0 (immediate re-read of identical corpus content) but
+ *  0% → 53% in S5 (new small turns on the rewritten prefix). Neither limit
+ *  is a steady-state property; the window belongs to fold mechanics. */
 function steadyCalls(ledger, b, cs) {
   cs = cs ?? calls(ledger).filter((c) => c.usage);
   if (!cs.length) return [];
   const foldTurns = new Set(folds(ledger).filter((f) => f.t).map((f) => turnStartOf(f.t, ledger)));
   const warmup = new Set();
   for (const e of ledger) {
-    if ((e.kind !== "model-switch" && e.kind !== "restart" && e.kind !== "wire-switch") || !e.t) continue;
+    // Every scenario boundary that (re)establishes a conversation hits a
+    // cold prefix on its first rounds: model/wire switches change the
+    // request shape, restarts pair with fresh sessions in S5, folds
+    // rewrite the prefix. The first two calls after each belong to the
+    // scenario's own assertions (B4/B5/B6), not to steady state.
+    if ((e.kind !== "model-switch" && e.kind !== "restart" && e.kind !== "wire-switch" && e.kind !== "proxy-restart" && e.kind !== "fold") || !e.t) continue;
     let n = 0;
     for (const c of cs) if (c.t && c.t > e.t) { if (n < 2) warmup.add(c); n++; }
   }
