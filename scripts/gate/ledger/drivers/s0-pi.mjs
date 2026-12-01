@@ -39,7 +39,7 @@ export async function run(ctx) {
   // contract used by every other driver) — await it.
   if (!(await wireProbe(G.sglangUrl, model, cell.ew, 60_000)))
     throw new EnvBlocked(`upstream ${G.sglangUrl} cannot serve egress wire ${cell.ew}`);
-  log(`wire preflight ${cell.ew} ok (in=${probe.in} out=${probe.out} tok)`);
+  log(`wire preflight ${cell.ew} ok`);
 
   const corpus = buildCorpus(G.corpusTokens);
   const corpusFile = `${ctx.workDir}/corpus.md`;
