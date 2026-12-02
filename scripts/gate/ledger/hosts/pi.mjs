@@ -65,8 +65,24 @@ export async function materialize(ctx) {
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(path.join(pkgRoot, "package.json"),
     JSON.stringify({ name: "pi-gate-npm", private: true, dependencies: {} }, null, 2) + "\n");
-  ctx.sh("npm", ["install", "--prefix", pkgRoot, ctx.tarballPath],
-    { cwd: pkgRoot, env: ctx.childEnv, timeout: 300_000 });
+  // Retry-once + audit/fund off: under batch load npm can finish writing
+  // node_modules but stall before exiting (observed 2026-12-02 S4 batch,
+  // 3/4 cells at the 300s timeout with complete trees). omp.mjs already
+  // runs audit-free; the retry covers the residual hang/slow-registry case.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      ctx.sh("npm", ["install", "--prefix", pkgRoot, ctx.tarballPath, "--no-audit", "--no-fund", "--loglevel=error"],
+        { cwd: pkgRoot, env: ctx.childEnv, timeout: 300_000 });
+      break;
+    } catch (e) {
+      if (attempt === 1) {
+        log("npm install stalled (attempt 1) — retrying …");
+        ctx.scen({ kind: "install-retry", step: "pi-npm-install", error: String(e.message).slice(0, 200) });
+        continue;
+      }
+      throw e;
+    }
+  }
   ctx.profileEntry = path.join(pkgRoot, "node_modules", "billion-context", "dist", "index.js");
   if (!fs.existsSync(ctx.profileEntry)) throw new Error(`pi install incomplete: ${ctx.profileEntry} missing`);
   const installedV = JSON.parse(fs.readFileSync(path.join(pkgRoot, "node_modules", "billion-context", "package.json"), "utf8")).version;

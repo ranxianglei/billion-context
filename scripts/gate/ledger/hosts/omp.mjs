@@ -55,8 +55,23 @@ export function materialize(ctx) {
   fs.mkdirSync(installDir, { recursive: true });
   fs.writeFileSync(path.join(installDir, "package.json"),
     JSON.stringify({ name: "gate-install", private: true, dependencies: {} }, null, 2) + "\n");
-  sh("npm", ["install", ctx.tarballPath, "--no-audit", "--no-fund", "--loglevel=error"],
-    { cwd: installDir, env: ctx.childEnv, timeout: 300_000 });
+  // Retry-once: under batch load npm can finish writing node_modules but
+  // stall before exiting (observed 2026-12-02 S4 batch on the pi host —
+  // 3/4 cells at the 300s timeout with complete trees).
+  for (let attempt = 1; ; attempt++) {
+    try {
+      sh("npm", ["install", ctx.tarballPath, "--no-audit", "--no-fund", "--loglevel=error"],
+        { cwd: installDir, env: ctx.childEnv, timeout: 300_000 });
+      break;
+    } catch (e) {
+      if (attempt === 1) {
+        log("npm install stalled (attempt 1) — retrying …");
+        ctx.scen({ kind: "install-retry", step: "omp-npm-install", error: String(e.message).slice(0, 200) });
+        continue;
+      }
+      throw e;
+    }
+  }
   ctx.profileEntry = path.join(installDir, "node_modules", "billion-context", "dist", "index.js");
   if (!fs.existsSync(ctx.profileEntry)) throw new Error(`install incomplete: ${ctx.profileEntry} missing`);
   const installedV = JSON.parse(fs.readFileSync(
