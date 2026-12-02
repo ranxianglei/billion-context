@@ -837,6 +837,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
             // client's recovery is to re-send cmd=create (full branch).
             if (err instanceof EnvelopeRejectError) {
+                // The 400 body goes to the client only — without this line a
+                // drifting client (malformed / gate-off / wrong-lane) leaves
+                // zero trace in the server log, which is unobservable from
+                // the upstream recorder (the field is stripped before the
+                // model). reanchor/replay already warn in envelope.ts; this
+                // is the single funnel for the rest (gate 2026-12-02, #8117).
+                loggerLog("warn", `[envelope][${err.sessionId}] 400 ${err.message}`);
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", [ENV_FAULT_HEADER]: err.fault });
                     res.end(JSON.stringify({ error: { message: err.message, type: err.fault } }));

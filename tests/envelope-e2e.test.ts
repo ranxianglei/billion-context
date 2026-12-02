@@ -215,6 +215,18 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
             }
         }
 
+        // 5c. MALFORMED — a miswired client (a system block shipped in the
+        //     entries instead of x_bili_system) gets a hard 400 AND a
+        //     server-log trace: the 400 body goes to the client only, so
+        //     without the funnel warn a drifting client is unobservable
+        //     from the log (gate #8117).
+        const r3c = await post(
+            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [{ id: "bad1", msg: { role: "system", content: "s" } }] }),
+        );
+        assert.equal(r3c.status, 400, `a malformed envelope must fail (got ${r3c.status}: ${r3c.body.slice(0, 200)})`);
+        assert.equal(r3c.header("x-bili-env-fault"), "envelope_malformed");
+        assert.ok(logs.some((l) => l.includes(SID) && l.includes("envelope_malformed")), "the malformed 400 is logged server-side");
+
         // 6. AGENTIC TURN (v5) — one assistant element carrying reasoning +
         //    text + tool_calls splits into THREE core rows under one ELEMENT
         //    id (siblings #pN, the same scheme the pinned lanes use). The
