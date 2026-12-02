@@ -364,6 +364,9 @@
 | `compress.reasoning.threshold` | number | 2048 | — | 已结束推理块被丢弃的字符阈值。 |
 | `compress.reasoning.tail` | boolean | false | — | （#7144 后续）保护尾内不止 compress 轮次、任意已关闭轮次的推理块也丢弃——工具调用结果已到且其后还有消息，或助手文本不再是最后一条。这些轮次下次折叠时反正会连推理一起离开窗口，提前丢即回收 token；进行中的轮次绝不触碰。严格推理上游不受影响：#762/#2169 空回显归一化跑在丢弃之后。 |
 | `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars 的弃用别名（接受，映射到后者）。 _(已弃用)_ |
+| `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | 会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认关闭（0＝不限制），因为账本是诊断历史，需要限制时可自行开启。 |
+| `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | 会话元数据中持久化的折叠顺序主干（ids＋位置 canon）长度，以及同时保留的锚点窗口。值越大，可容忍的客户端重发越长；默认值在 1,400 块的会话上把该块控制在约 4.6 MB。 |
+| `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | 仍视为干净重发的最大追加尾部（消息数）：此时折叠对账只前推主干，不再走完整声明阶梯。在 78k 消息的稳态回合中，该遍历曾占 7.5 秒本地耗时的 3.2 秒。 |
 
 **路由表字段**
 
@@ -1975,6 +1978,7 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_CACHE_KEEPALIVE_MAX_DURATION_MS` | `cacheKeepalive.maxDurationMs` | 86400000 |
 | `BILI_CACHE_KEEPALIVE_MAX_PINGS` | `cacheKeepalive.maxConcurrentPings` | 4 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | `cacheKeepalive.ttlFactor` | 0.9 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 0 |
 | `BILI_CA_FILE` | `network.caFile` | unset |
 | `BILI_CCR_RETRIEVAL_TTL_MS` | `ccrRetrievalTtlMs` | 600000 (0 disables retrieval) |
 | `BILI_CHAIN_CONTENT` | `chainContentDetection` | false |
@@ -1995,6 +1999,8 @@ ACP 原生 agent（当前为 `pi` 扩展）会在每个进程内向代理上报�
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | `network.exposureLogIntervalMs` | 3600000 (0 disables the log) |
 | `BILI_FAKE_BUF_CAP` | `fakeCompletion.bufCapBytes` | 16777216 |
 | `BILI_FAKE_COMPLETION_RETRIES` | `fakeCompletion.retries` | 0 (opt-in) |
+| `BILI_FOLD_FAST_RESEND_DELTA` | `compress.foldFastResendDelta` | 512 |
+| `BILI_FOLD_MAX_ORDER` | `compress.foldMaxOrder` | 32768 |
 | `BILI_FOLD_RECONCILE` | `compress.reconcile` | "repair" |
 | `BILI_FORK_ADOPTION` | `forkAdoption` | false |
 | `BILI_GUARDRAIL_BASH_TIMEOUT` | `guardrails.bashTimeout` | 60 |
