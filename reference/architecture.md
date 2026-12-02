@@ -253,6 +253,8 @@ billion-context/
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
 │   │   ├── host-log.ts           #   Host-safe log channel: durable record, zero terminal traffic (#2827)
 │   │   ├── incremental-client.ts #   Host-process incremental-turn client: diff, ack, resync (#3248)
+│   │   ├── inline-engine-ref.ts  #   Lazy runtime loader for dist/inline-engine.js (opaque specifier; host entries never pull the engine graph at import, #8074/KDD#26)
+│   │   ├── inline-origin.ts      #   Single definition of the INLINE_ORIGIN marker URL (shared by fetch chain + engine loader, #8074)
 │   │   ├── opencode-msgids.ts    #   Opencode msgid harvest + wire alignment (#4491)
 │   │   ├── opencode-v2-msgids.ts #   Opencode V2 per-turn msgid extraction + header stamp (#5825)
 │   │   ├── pf-channel.ts         #   Watermark channel client state machine: learn, capture, emit (#5403)
