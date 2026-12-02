@@ -87,7 +87,8 @@ import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpM
 import { logHostEvent } from "./host-log.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { loadConfigFile } from "../config.js";
-import { getInlineEngine, INLINE_ORIGIN } from "../inline-engine.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
 // request whose origin is INLINE_ORIGIN dispatches to the in-process engine.
 import { installInlineTransport } from "./pi-inline.js";
