@@ -181,10 +181,20 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         assert.ok(toolResultIdx >= 0, `the tool_result block must be present (got: ${JSON.stringify(umsgs).slice(0, 400)})`);
         assert.ok(newIdx >= toolResultIdx, `the NEW client message must come after the tool_result (new=${newIdx} toolResult=${toolResultIdx})`);
 
-        // C. Neither form (2 ids for 5 elements / 6 cores): degrade, never
-        //    reject.
+        // C. Neither form (2 ids for 5 elements / 6 cores): under #8098 the
+        //    silent degrade (h_ re-mint of a stamped session) IS the
+        //    session-destroy class — the turn now fails LOUDLY (502 +
+        //    EGRESS-INVARIANT H), nothing is written, and the stamped ids
+        //    survive for the next correct-form turn.
         const r3 = await post("/v1/chat/completions", "conv-split", { model: MODEL, stream: false, messages: [...oaiHist, { role: "user", content: "again" }], biliMsgIds: ["x1", "x2"] });
-        assert.equal(r3.status, 200, `the no-form turn must degrade to 200 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.status, 502, `the no-form turn must fail loudly (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.match(r3.body, /EGRESS-INVARIANT H/);
+        await settle("conv-split");
+        const pinIdsC = store!.snapPinLiveIds("conv-split");
+        for (const id of ["host-0", "host-1", "host-2", "host-3"]) {
+            assert.ok(pinIdsC.includes(id), `the stamped ids must survive the refused turn (got: ${JSON.stringify(pinIdsC)})`);
+        }
+        assert.ok(!pinIdsC.some((id) => id.startsWith("h_")), `no h_ re-mint may enter a stamped session (got: ${JSON.stringify(pinIdsC)})`);
 
         // D. The pi/qwen regression shape: a REASONING conversation on the
         //    openai wire (assistant text + reasoning_content from turn 2

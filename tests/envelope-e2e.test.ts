@@ -376,6 +376,76 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
         assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
         assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
+
+        // 10. STAMPED-SESSION INVARIANTS (issue #8098 items 3-4) — the
+        //     disconnect kill chain: a request that arrives UN-stamped into a
+        //     stamped session canonicalizes to kernel h_ ids. Rule H refuses
+        //     the diff batch AT WRITE TIME (nothing lands) and the stamped
+        //     history survives; the turn fails loudly instead of rewriting
+        //     the session in h_ (the "next turn looks fine, the session was
+        //     destroyed forever" field failure).
+        const seqBefore10 = maxFlowSeq();
+        const r10 = await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
+            // A FULL legacy body (no x_bili_env): the exact shape of a
+            // disconnected in-flight turn's un-stamped resend — the server
+            // derives h_ ids for every element it sees.
+            body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "un-stamped resend into a stamped session" }] }),
+            signal: AbortSignal.timeout(30_000),
+        });
+        const t10 = await r10.text();
+        assert.equal(r10.status, 502, `the h_ batch into a stamped session must fail loudly (got ${r10.status}: ${t10.slice(0, 200)})`);
+        assert.ok(t10.includes("EGRESS-INVARIANT H"), `the refusal names the H rule (got ${t10.slice(0, 200)})`);
+        await settle();
+        {
+            const db10 = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const all = db10.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
+                assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `the stamped history survived the refused batch (got ${JSON.stringify(all.map((r) => r.msgid))})`);
+                const nops = db10.prepare("SELECT count(*) n FROM egress_flow WHERE session_id = ? AND op_seq > ?").get(SID, seqBefore10) as { n: number };
+                assert.equal(nops.n, 0, `the refused batch wrote NOTHING to the op log (got ${nops.n} ops)`);
+            } finally {
+                db10.close();
+            }
+        }
+        // The session SURVIVES: the next envelope request converges from the
+        // untouched ledger.
+        const r10b = await post(mbody({ v: 1, cmd: "append", anchorId: "u8", entries: [{ id: "u9", msg: { role: "user", content: "still alive" } }] }));
+        assert.equal(r10b.status, 200, `the stamped session survives the refused batch (got ${r10b.status}: ${r10b.body.slice(0, 200)})`);
+        assert.match(r10b.header("x-bili-ack") ?? "", /^\d+,15$/);
+        await settle();
+
+        // 11. SYSTEM-ROW U EXEMPTION (RULE UD false-positive) — a stamped
+        //     session that changes its system prompt emits a U op on the
+        //     system row (egress-system). RULE UD must NOT count the system
+        //     row: it's not a client-owned id, and a system-prompt change is
+        //     a legitimate U, not a drift. Without the exemption, a
+        //     never-compacted stamped session bricks on the first
+        //     system-prompt change (lastD=null, lastU=null → 0>0 false → 502).
+        const r11 = await post({ model: MODEL, stream: false, x_bili_env: { v: 1, cmd: "append", anchorId: "u9", entries: [entry("u10", "user", "sys v1 turn")] }, x_bili_system: "system v1" });
+        assert.equal(r11.status, 200, `a system-prompt-introducing append must succeed (got ${r11.status}: ${r11.body.slice(0, 200)})`);
+        assert.match(r11.header("x-bili-ack") ?? "", /^\d+,16$/);
+        assert.ok(stateMsgids().includes("egress-system"), `the system row is in the egress state (got ${JSON.stringify(stateMsgids())})`);
+        await settle();
+
+        // 12. SYSTEM-PROMPT CHANGE (U op on the system row) — must NOT
+        //     trigger RULE UD. The system row is exempt from the "has U"
+        //     check and from the lastU query.
+        const r12 = await post({ model: MODEL, stream: false, x_bili_env: { v: 1, cmd: "append", anchorId: "u10", entries: [entry("u11", "user", "sys v2 turn")] }, x_bili_system: "system v2" });
+        assert.equal(r12.status, 200, `a system-prompt CHANGE must NOT trigger RULE UD (got ${r12.status}: ${r12.body.slice(0, 200)})`);
+        assert.match(r12.header("x-bili-ack") ?? "", /^\d+,17$/);
+        {
+            const db12 = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+                const sysRow = db12.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND msgid = 'egress-system'").get(SID) as { bytes: string } | undefined;
+                assert.ok(sysRow && sysRow.bytes.startsWith("system v2"), `the system row reflects the new prompt (got ${sysRow?.bytes?.slice(0, 40) ?? "MISSING"})`);
+                const hRows = db12.prepare("SELECT count(*) n FROM egress_state WHERE session_id = ? AND msgid LIKE 'h_%'").get(SID) as { n: number };
+                assert.equal(hRows.n, 0, `no h_ rows after the system-prompt change (got ${hRows.n})`);
+            } finally {
+                db12.close();
+            }
+        }
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();

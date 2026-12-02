@@ -29,6 +29,7 @@ import {
     egressStateAt,
     egressStateRead,
     egressStateView,
+    EgressInvariantError,
     type EgressOp,
 } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
@@ -187,20 +188,43 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     }
 });
 
-test("recording: content edit of one row = exactly one +U, no D/I churn", () => {
+test("recording: content edit of one row = exactly one +U, no D/I churn (non-stamped ids keep the diff mechanics)", () => {
     const H = open();
     try {
         const S = "sess-r3";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 1000 });
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 2000 });
+        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("h_a", "1"), M("h_b", "2", "assistant"), M("h_c", "3")], systemText: "SYS", nowMs: 1000 });
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("h_a", "1"), M("h_b", "2-edited", "assistant"), M("h_c", "3")], systemText: "SYS", nowMs: 2000 });
         const rows = H.db.prepare("SELECT row_type, msgid FROM egress_flow WHERE session_id = ? AND op_seq > 4").all(S) as { row_type: string; msgid: string | null }[];
         assert.equal(rows.length, 1, "exactly one op");
         assert.equal(rows[0].row_type, "U", "it is a +U");
-        assert.equal(rows[0].msgid, "b", "targeting the edited row");
-        const expected = buildEgressViewRows([M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], "SYS");
+        assert.equal(rows[0].msgid, "h_b", "targeting the edited row");
+        const expected = buildEgressViewRows([M("h_a", "1"), M("h_b", "2-edited", "assistant"), M("h_c", "3")], "SYS");
         const got = egressStateView(H.db, S);
         assert.deepEqual(got.map((r) => [r.msgid, r.bytes]), expected.map((r) => [r.msgid, r.bytes]), "replayed view carries the edited bytes");
+    } finally {
+        close(H);
+    }
+});
+
+test("recording: byte drift on a STAMPED (client-owned) row is refused loudly (#8098-4)", () => {
+    const H = open();
+    try {
+        const S = "sess-r3-stamped";
+        const store = H.store;
+        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 1000 });
+        // The egress plane refuses to converge client-owned bytes in place:
+        // the drift turn fails loudly and writes NOTHING — the stamped
+        // history survives intact (the #8098-4 disease, refused at the seam).
+        assert.throws(
+            () => recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 2000 }),
+            (e: unknown) => e instanceof EgressInvariantError && e.rule === "UD",
+        );
+        const rows = H.db.prepare("SELECT row_type FROM egress_flow WHERE session_id = ? AND op_seq > 4").all(S) as { row_type: string }[];
+        assert.equal(rows.length, 0, "the drift turn wrote no ops");
+        const got = egressStateView(H.db, S);
+        const b = got.find((r) => r.msgid === "b");
+        assert.equal(JSON.parse(b!.bytes).text, "2", "the original client bytes survive");
     } finally {
         close(H);
     }

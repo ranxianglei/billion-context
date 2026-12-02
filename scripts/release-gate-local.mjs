@@ -70,6 +70,10 @@
 //                         big enough that corpus+system overshoots the ~12.3k
 //                         effective window, small enough that ONE fold of the
 //                         corpus mass leaves the turn viable)
+//   GATE_UPSTREAM_KILL    1 = run the upstream kill-recover leg (Lane E6;
+//                         off by default — the leg kills a per-run TCP relay
+//                         in front of the upstream, never the shared model)
+//                         (default 0)
 //
 // Exit code 0 = every ran lane green. Non-zero = at least one red assertion.
 // Evidence (bili.log — the logger's own file; proxy.log keeps only the
@@ -202,6 +206,9 @@ const G = {
   // survival). Implies rollout.features.egressPlane AND pluginEnvelope for
   // the whole invocation (the envelope only exists under the egress plane).
   envelope: process.argv.includes("--envelope"),
+  // E6 upstream kill-recover leg (opt-in; kills a gate-own relay, never the
+  // shared model): GATE_UPSTREAM_KILL=1
+  upstreamKill: process.env.GATE_UPSTREAM_KILL === "1",
 };
 
 const results = [];
@@ -1207,6 +1214,116 @@ async function main() {
         record("E", "multi-model per-request DB alignment", e5ok && c5.checks.fails.length === 0, c5?.checks.fails[0] ?? (c5?.checks.warns.length ? `${c5?.checks.n ?? 0} checked — ${c5?.checks.warns.length} warn(s): ${c5?.checks.warns[0]}` : `${c5?.checks.n ?? 0} requests checked`));
       } else {
         record("E", "multi-model leg skipped (relay upstream not available)", true, G.relayUrl);
+      }
+
+      // E6: UPSTREAM KILL-RECOVER (owner field failure 2026-12-01: the first
+      // request after an upstream disconnect must KEEP the envelope and the
+      // ledger must never degrade — no h_, no unexplained U/D, no wholesale
+      // D-collapse). A killable raw-TCP relay stands between the proxy and
+      // the real upstream (it is a gate-own process — the shared model is
+      // never touched); kill -15 then kill -9 mid-stream, restart, continue.
+      log(`  [E6] gate flag: GATE_UPSTREAM_KILL=${process.env.GATE_UPSTREAM_KILL} → upstreamKill=${G.upstreamKill}`);
+      if (G.upstreamKill) {
+        const SID6 = "gate-env-e6";
+        // E2 left the small-window config live; the kill-recover leg needs
+        // the big window (fold mechanics would confound the assertions).
+        biliConfigFor(G.bigWindow, ENVELOPE_ROLLOUT);
+        await killProxy();
+        if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg 6)"));
+        const sg = new URL(G.sglangUrl);
+        const relay6Port = await freePort();
+        const relay6Log = path.join(baseDir, "kill-relay.log");
+        let relay6 = null;
+        const startRelay6 = async () => {
+          const out = fs.openSync(relay6Log, "a");
+          relay6 = spawn(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), "upstream-kill-relay.mjs"), String(relay6Port), sg.hostname, sg.port || "8299"], { detached: true, stdio: ["ignore", out, out] });
+          fs.closeSync(out);
+          relay6.unref();
+          for (let i = 0; i < 200; i++) {
+            if (relay6.exitCode !== null) return false;
+            if (await httpOk(`http://127.0.0.1:${relay6Port}/v1/models`, 1000)) return true;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          return false;
+        };
+        const stopRelay6 = async (sig) => {
+          if (!relay6) return;
+          try { process.kill(relay6.pid, sig); } catch {}
+          for (let i = 0; i < 100; i++) {
+            let alive = true;
+            try { process.kill(relay6.pid, 0); } catch { alive = false; }
+            if (!alive) return;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        };
+        if (!(await startRelay6())) {
+          record("E", "E6 killable relay starts", false, `relay failed on ${relay6Port} (see ${relay6Log})`);
+        } else {
+          const apiUrl6 = `http://127.0.0.1:${port}/bili/http://127.0.0.1:${relay6Port}/v1/chat/completions`;
+          const liveEls6 = () => stateElements(SID6, true).length;
+          const hCount6 = () => Number(db(`SELECT COUNT(*) FROM egress_state WHERE session_id = '${SID6}' AND msgid LIKE 'h\_%'`) ?? 0);
+          const uSince6 = (fromOp) => Number(db(`SELECT COUNT(*) FROM egress_flow WHERE session_id = '${SID6}' AND row_type = 'U' AND op_seq > ${fromOp}`) ?? 0);
+          const pass6 = async (sig, label, kBase, seed) => {
+            let ok = true, why = "", dropped = false, deadHit = "", liveBefore = -1, liveAfter = -1, essayLen = -1;
+            const m6 = mark();
+            let c6;
+            try {
+              c6 = envClient(SID6, seed);
+              const r1 = await c6.user(`Disconnect drill ${label}. Until told to stop, remember the word DRILL6. Reply with exactly: K${kBase}`, apiUrl6);
+              c6.assistant(r1);
+              const r2 = await c6.user("Second. Reply with exactly: K" + (kBase + 1), apiUrl6);
+              c6.assistant(r2);
+              liveBefore = liveEls6();
+              // Long generation so the kill lands mid-stream.
+              const mKill = mark();
+              const inFlight = c6.user(`Now write a 600-word essay about the history of lighthouses. This turn will be cut mid-stream.`, apiUrl6);
+              for (let i = 0; i < 100 && !slice(mKill).includes("envelope:"); i++) await new Promise((r) => setTimeout(r, 50));
+              // The model is mid-generation (first tokens ~1-2s; a 600-word
+              // essay needs >=25s) — the kill lands in-stream, not after it.
+              await new Promise((r) => setTimeout(r, 2000));
+              try { process.kill(relay6.pid, sig); } catch {}
+              try { essayLen = (await inFlight).length; } catch (err) { dropped = true; }
+              // Upstream still dead: the next request must fail too — and its
+              // absence-of-envelope state must be PROVEN (egress_debug rows).
+              try {
+                await c6.user("Is the upstream back? Reply with exactly: K" + (kBase + 2), apiUrl6);
+                deadHit = "200 (unexpected)";
+              } catch (err) {
+                deadHit = "failed as expected";
+              }
+              await stopRelay6("SIGKILL");
+              if (!(await startRelay6())) throw new Error("relay did not restart after the kill");
+              const r3 = await c6.user("Upstream is back. Reply with exactly: K" + (kBase + 3), apiUrl6);
+              c6.assistant(r3);
+              const r4 = await c6.user("Last turn. Reply with exactly: K" + (kBase + 4), apiUrl6);
+              liveAfter = liveEls6();
+            } catch (err) {
+              ok = false;
+              why = String(err?.message ?? err).slice(0, 160);
+            }
+            return { ok, why, dropped, deadHit, liveBefore, liveAfter, c6, m6, essayLen };
+          };
+          const assertPass6 = (tag, r) => {
+            const s6 = slice(r.m6);
+            record("E", `E6-${tag} baseline turns via the killable relay (create + append)`, r.ok && r.liveBefore > 0, r.ok ? `live=${r.liveBefore}` : r.why);
+            record("E", `E6-${tag} upstream kill mid-stream cuts the in-flight turn`, r.dropped || r.essayLen >= 0 && r.essayLen < 2500, r.dropped ? "in-flight request failed (dropped)" : `in-flight turn finalized with ${r.essayLen} chars (proxy tolerates early upstream EOF, #1647) — cut short, not a full 600-word essay`);
+            record("E", `E6-${tag} dead-upstream request fails visibly (evidence table, not 无从考证)`, r.deadHit === "failed as expected", r.deadHit);
+            const envPost = s6.includes("envelope:");
+            record("E", `E6-${tag} first post-recovery request CARRIES the envelope`, envPost, envPost ? "post-kill envelope line present" : "NO envelope line after the kill — the request rode the legacy lane");
+            record("E", `E6-${tag} recovery turn completes (relay restarted, same sid)`, r.ok, r.ok ? "K-series continued" : r.why);
+            record("E", `E6-${tag} no h_ ids after the kill`, hCount6() === 0, `h rows=${hCount6()}`);
+            record("E", `E6-${tag} no unexplained U ops after the kill`, uSince6(r.c6?.checks.lastOpSeq ?? 0) === 0, `U ops after baseline=${uSince6(r.c6?.checks.lastOpSeq ?? 0)}`);
+            record("E", `E6-${tag} no ledger collapse (live elements grew)`, r.liveAfter >= r.liveBefore, `before=${r.liveBefore} after=${r.liveAfter}`);
+            record("E", `E6-${tag} per-request DB alignment`, r.c6?.checks.fails.length === 0, r.c6?.checks.fails[0] ?? (r.c6?.checks.warns.length ? `${r.c6?.checks.n ?? 0} checked — ${r.c6?.checks.warns.length} warn(s): ${r.c6?.checks.warns[0]}` : `${r.c6?.checks.n ?? 0} requests checked`));
+          };
+          const rA = await pass6("SIGTERM", "term", 1, []);
+          assertPass6("term", rA);
+          const rB = await pass6("SIGKILL", "kill", 7, rA.c6 ? rA.c6.entries : []);
+          // Continue the SAME session (the field session survived many turns);
+          // reset the fold-detection baseline so the K-turns are measured fresh.
+          if (rB.c6) rB.c6.checks.lastOpSeq = Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id = '${SID6}'`) ?? 0);
+          assertPass6("kill", rB);
+        }
       }
     } else if (!G.envelope) {
       log("\n-- Lane E: not requested (pass --envelope to run the plugin-envelope lane)");
