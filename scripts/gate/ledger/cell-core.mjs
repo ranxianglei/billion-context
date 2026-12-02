@@ -14,6 +14,7 @@
 // the extension points — adding a cell NEVER edits this file.
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -265,6 +266,22 @@ export async function createCtx({ cell, G, baseDir }) {
       path.join(baseDir, "xdg", "data", "billion-context"),
     ].join(","),
   };
+
+  // G0 (feature audit 2026-12-02): build provenance — pin the exact bili build
+  // (tarball name + version + sha256) and the gate commit that produced this
+  // cell, so a verdict can never be re-interpreted against a different build.
+  let tarballSha = null;
+  try { tarballSha = crypto.createHash("sha256").update(fs.readFileSync(tarballPath)).digest("hex"); } catch {}
+  let gateCommit = null;
+  try {
+    const rc = sh("git", ["-C", REPO, "rev-parse", "--short", "HEAD"], { timeout: 5000, check: false });
+    gateCommit = (rc.stdout || "").trim().split("\n")[0] || null;
+  } catch {}
+  let packedAt = null;
+  try { packedAt = fs.statSync(tarballPath).mtime.toISOString(); } catch {}
+  const buildMeta = { tarball: path.basename(tarballPath), version, sha256: tarballSha, packedAt, gateCommit };
+  ctx.buildMeta = buildMeta;
+  scen({ kind: "build", ...buildMeta });
 
   ctx.startProxy = async () => {
     if (!ctx.profileEntry) throw new Error("startProxy before profile materialization");

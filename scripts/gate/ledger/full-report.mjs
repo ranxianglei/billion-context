@@ -116,6 +116,9 @@ async function main() {
   push("");
   push(`**红灯归因**（fail 不是 ${rows.fail} 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。`);
   push("");
+  const buildsIdx = L.length; // G0: build-provenance section (filled after the runs loop)
+  push(`__BUILDS__`);
+  push("");
 
   const scenNames = { S0: "S0 基准（fold 生命周期）", S1: "S1 fork", S2: "S2 切模型", S3: "S3 撤回", S4: "S4 反复 restart", S5: "S5 压缩行为", S6: "S6 会话中切 wire" };
 
@@ -165,6 +168,24 @@ async function main() {
       push(`| \`${c.id}\`${dagger} | ${c.doorShape}→${c.ew} | ${c.c} | ${status} | ${v ? bitsColumn(v, lfc, c) : "—"} | ${s0.calls ?? "—"} | ${s0.folds ?? "—"} | ${s0.steadyHitPct ?? "—"} | ${s0.p50Ms ?? "—"} | ${g1?.max ?? "—"} | ${e.secs} | \`${e.scratch ? path.basename(e.scratch) : "—"}\` |`);
     }
     push("");
+  }
+
+  // G0: build provenance — which exact bili build(s) produced the executed
+  // cells (verdicts.build, recorded by cell-core at run start).
+  {
+    const buildMap = new Map(); // sha256[:12] -> { build, cells }
+    for (const v of vCache.values()) {
+      if (!v?.build?.sha256) continue;
+      const k = v.build.sha256.slice(0, 12);
+      if (!buildMap.has(k)) buildMap.set(k, { build: v.build, cells: 0 });
+      buildMap.get(k).cells++;
+    }
+    const lines = [];
+    if (buildMap.size === 0)
+      lines.push("> **构建来源 (G0)**：本批跑无 build 元数据（全部早于 build-meta 上线）；下一批起每个 verdict 携带 tarball sha256 + 版本 + gate commit，可逐格钉回确切 bili 构建。");
+    for (const { build: b, cells } of [...buildMap.values()].sort((x, y) => y.cells - x.cells))
+      lines.push(`> **构建来源 (G0)**：\`${b.sha256.slice(0, 12)}\` v${b.version}（${b.tarball}${b.gateCommit ? ` · gate @${b.gateCommit}` : ""}，packed ${String(b.packedAt ?? "").slice(0, 10)}）— ${cells} 格`);
+    L.splice(buildsIdx, 1, ...lines);
   }
 
   push(`## N-A 格（${na.length}，按宿主 × 规则）`);

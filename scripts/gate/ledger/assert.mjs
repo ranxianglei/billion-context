@@ -822,13 +822,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const m = /^([a-z0-9]+-[A-Z0-9]+-[A-Z0-9]+)-(S\d)-(C[A-Z])$/.exec(arg("cell", ""));
   // groups: 1 = host-door-ew, 2 = scenario, 3 = config
   const cell = m ? { id: arg("cell"), s: m[2], c: m[3] } : { id: arg("cell"), s: "S0", c: "CA" };
+  const scenarioEvents = readJsonl(arg("scenario", ""));
   const verdicts = evaluate({
     ledger: readJsonl(arg("ledger", "")),
     cell,
     baseline: JSON.parse(fs.readFileSync(arg("baseline", ""), "utf8")),
     storageDir: arg("storage", null),
-    scenario: readJsonl(arg("scenario", "")),
+    scenario: scenarioEvents,
   });
+  // G0: carry the build provenance (tarball sha256 + version + gate commit)
+  // into the verdict so reports can pin every run to its exact bili build.
+  const buildEvt = scenarioEvents.find((s) => s.kind === "build");
+  if (buildEvt)
+    verdicts.build = { tarball: buildEvt.tarball, version: buildEvt.version, sha256: buildEvt.sha256, gateCommit: buildEvt.gateCommit };
   const out = arg("out", "verdicts.json");
   fs.writeFileSync(out, JSON.stringify(verdicts, null, 2) + "\n");
   console.log(`verdicts: ${verdicts.overall} -> ${out}`);

@@ -1,14 +1,16 @@
-# bili gate 全矩阵报告 — 2026-12-02 H7/H8 双位 + envelope wave（BILI_ROLLOUT_PLUGIN_ENVELOPE=1, tarball 230753fc）
+# bili gate 全矩阵报告 — 2026-12-02 G0 构建来源上线
 
 > 生成: `scripts/gate/ledger/full-report.mjs --manifest /home/dog/tmp/batch-d/manifest.tsv --manifest /home/dog/tmp/batch-resume/manifest.tsv --manifest /home/dog/tmp/batch-envelope/manifest.tsv`（多个 manifest 按顺序合并，每格取最后一行；scratch verdicts.json 提供逐位明细）。
 > 模型 8299 `qwen3.8-27b-w8a16`（262k 窗）· 矩阵 **928 raw / 232 有效**（主流 182 + 扩展 50）· N-A 696（4×4 保线代理裁定 NA3/NA4）。
 
-**结果分布**（有效格 232）：✅ pass 0 · 🔴 fail 43 · ⚠ warn 1 · 🚫 ENV-BLOCKED 18 · not-built 158 · preflight 6 · crash 6 · ⬜ 未跑 0
+**结果分布**（有效格 232）：✅ pass 0 · 🔴 fail 43 · ⚠ warn 1 · 🚫 ENV-BLOCKED 18 · not-built 158 · preflight 7 · crash 5 · ⬜ 未跑 0
 
 **位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 `D:A:B:G:H` 顺序为该格 owned bits（H 列含 H6/H7/H8）。
 **†** = 该格跑批早于 H6/H7 位上线且未离线重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。本报告已对全部存活 scratch 离线重判，† 只标记 scratch 已被清理、无法重判的格。
 
 **红灯归因**（fail 不是 0 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。
+
+> **构建来源 (G0)**：本批跑无 build 元数据（全部早于 build-meta 上线）；下一批起每个 verdict 携带 tarball sha256 + 版本 + gate commit，可逐格钉回确切 bili 构建。
 
 ## S0 基准（fold 生命周期）
 
@@ -34,7 +36,7 @@
 | `codex-IR-IR-S0-CB` | IR→IR | CB | ⚠ warn | D:✓✓⊙⚠✓✓ A:✓✓✓⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙––⊙✓⊙ | 26 | 3 | — | 14413 | 20709 | 451 | `bili-cell-1796176206356` |
 | `codex-IC-IC-S0-CA` | IC→IC | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚✚✚✚✚ | 0 | 0 | — | — | — | 2 | `bili-cell-1796199902770` |
 | `codex-IC-IC-S0-CB` | IC→IC | CB | 💥 crash | — | — | — | — | — | — | 6 | `bili-cell-1796190454202` |
-| `opencode-IC-IC-S0-CA` | IC→IC | CA | 💥 crash | — | — | — | — | — | — | 655 | `bili-cell-1796177010458` |
+| `opencode-IC-IC-S0-CA` | IC→IC | CA | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
 | `opencode-IC-IC-S0-CB` | IC→IC | CB | 💥 crash | — | — | — | — | — | — | 543 | `bili-cell-1796189617865` |
 | `opencode2-IR-IR-S0-CA` | IR→IR | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `opencode2-IR-IR-S0-CB` | IR→IR | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
