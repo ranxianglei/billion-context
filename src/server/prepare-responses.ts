@@ -58,6 +58,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { envelopeLaneGuard } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -81,6 +82,9 @@ export async function prepareResponses(
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
+    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
+    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
+    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
@@ -578,7 +582,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // parts (the developer block is injected below and rebuilt
                 // live every turn — recording it would churn the system
                 // row). Unreadable flow → hard fail.
-                const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide });
+                // #8098: session-latch arming (KDD#25) — once latched, degraded
+                // turns stay gated (see the identical note in prepare-openai).
+                const armed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
+                    || (pluginMode && session.metadata["egressAuthority"] === true);
                 // The reject check sits AFTER processTurn here (the openai
                 // lane has it pre-kernel, prepare-openai.ts:384): the decision
                 // does not depend on the turn content, but the record needs
@@ -586,7 +593,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session));
+                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed);
                 if (served !== null) laneCore = served;
             }
         }
