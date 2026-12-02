@@ -15,6 +15,7 @@
 | dsh-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -41,6 +42,7 @@
 | dsh-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ❌ |
@@ -67,6 +69,7 @@
 | dsh-IC-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-IC-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-IC-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-IC-IC-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-IC-IC-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-IC-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -86,6 +89,7 @@
 | dsh-IC-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S2-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -106,6 +110,7 @@
 | dsh-IC-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S2-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -126,6 +131,7 @@
 | dsh-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S3-CA | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -146,6 +152,7 @@
 | dsh-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S3-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
@@ -166,6 +173,7 @@
 | dsh-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -187,6 +195,7 @@
 | dsh-IC-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IC-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S4-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -208,6 +217,7 @@
 | dsh-IC-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IC-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S5-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -231,6 +241,7 @@
 | dsh-IC-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IC-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IC-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IC-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IC-S5-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IC-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -254,6 +265,7 @@
 | dsh-IC-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-IR-S6-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -274,6 +286,7 @@
 | dsh-IC-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IC-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IC-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IC-AM-S6-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IC-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -294,6 +307,7 @@
 | dsh-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IC-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IC-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-IC-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -314,6 +328,7 @@
 | dsh-IR-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -334,6 +349,7 @@
 | dsh-IR-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-IR-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IR-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -360,6 +376,7 @@
 | dsh-IR-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IR-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ❌ |
@@ -386,6 +403,7 @@
 | dsh-IR-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-IR-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-IR-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-IR-IR-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-IR-IR-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-IR-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -405,6 +423,7 @@
 | dsh-IR-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-IR-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-IR-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-IR-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-IR-IR-S2-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-IR-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -425,6 +444,7 @@
 | dsh-IR-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-IR-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-IR-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-IR-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-IR-IR-S2-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-IR-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -445,6 +465,7 @@
 | dsh-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S3-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -465,6 +486,7 @@
 | dsh-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S3-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -485,6 +507,7 @@
 | dsh-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -506,6 +529,7 @@
 | dsh-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S4-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -527,6 +551,7 @@
 | dsh-IR-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IR-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S5-CA | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -550,6 +575,7 @@
 | dsh-IR-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-IR-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-IR-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-IR-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-IR-S5-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -573,6 +599,7 @@
 | dsh-IR-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IR-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IR-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-IR-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-IR-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-IR-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | 🔵 |
@@ -593,6 +620,7 @@
 | dsh-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-IR-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-IR-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-IR-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -613,6 +641,7 @@
 | dsh-AM-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-IC-S6-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -633,6 +662,7 @@
 | dsh-AM-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-AM-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-IR-S6-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -653,6 +683,7 @@
 | dsh-AM-AM-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-AM-AM-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ❌ |
@@ -679,6 +710,7 @@
 | dsh-AM-AM-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-AM-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -705,6 +737,7 @@
 | dsh-AM-AM-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-AM-AM-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-AM-AM-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-AM-AM-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-AM-AM-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-AM-AM-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -724,6 +757,7 @@
 | dsh-AM-AM-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-AM-AM-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-AM-AM-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-AM-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-AM-AM-S2-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-AM-AM-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -744,6 +778,7 @@
 | dsh-AM-AM-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-AM-AM-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-AM-AM-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-AM-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-AM-AM-S2-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-AM-AM-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -764,6 +799,7 @@
 | dsh-AM-AM-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-AM-AM-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S3-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -784,6 +820,7 @@
 | dsh-AM-AM-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-AM-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S3-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
@@ -804,6 +841,7 @@
 | dsh-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -825,6 +863,7 @@
 | dsh-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S4-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
@@ -846,6 +885,7 @@
 | dsh-AM-AM-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | dsh-AM-AM-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S5-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -869,6 +909,7 @@
 | dsh-AM-AM-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-AM-AM-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-AM-AM-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-AM-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-AM-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-AM-AM-S5-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | dsh-AM-AM-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -892,6 +933,7 @@
 | dsh-AM-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-AM-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-AM-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-AM-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-AM-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-AM-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-AM-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -912,6 +954,7 @@
 | dsh-GA-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -932,6 +975,7 @@
 | dsh-GA-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -952,6 +996,7 @@
 | dsh-GA-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -972,6 +1017,7 @@
 | dsh-GA-GA-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S0-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
@@ -998,6 +1044,7 @@
 | dsh-GA-GA-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S0-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
@@ -1024,6 +1071,7 @@
 | dsh-GA-GA-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-GA-GA-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-GA-GA-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1043,6 +1091,7 @@
 | dsh-GA-GA-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S2-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1063,6 +1112,7 @@
 | dsh-GA-GA-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S2-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1083,6 +1133,7 @@
 | dsh-GA-GA-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S3-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1103,6 +1154,7 @@
 | dsh-GA-GA-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S3-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1123,6 +1175,7 @@
 | dsh-GA-GA-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-GA-GA-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-GA-GA-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1144,6 +1197,7 @@
 | dsh-GA-GA-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | dsh-GA-GA-S4-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | dsh-GA-GA-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1165,6 +1219,7 @@
 | dsh-GA-GA-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-GA-GA-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-GA-GA-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
@@ -1188,6 +1243,7 @@
 | dsh-GA-GA-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-GA-GA-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-GA-GA-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-GA-GA-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-GA-GA-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-GA-GA-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-GA-GA-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⛔ |
@@ -1211,6 +1267,7 @@
 | dsh-PRX-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S0-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -1237,6 +1294,7 @@
 | dsh-PRX-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S0-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -1263,6 +1321,7 @@
 | dsh-PRX-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1282,6 +1341,7 @@
 | dsh-PRX-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1302,6 +1362,7 @@
 | dsh-PRX-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1322,6 +1383,7 @@
 | dsh-PRX-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1342,6 +1404,7 @@
 | dsh-PRX-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1362,6 +1425,7 @@
 | dsh-PRX-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1383,6 +1447,7 @@
 | dsh-PRX-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IC-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IC-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1404,6 +1469,7 @@
 | dsh-PRX-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-PRX-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-PRX-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-PRX-IC-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-PRX-IC-S5-CA | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-PRX-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -1427,6 +1493,7 @@
 | dsh-PRX-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | dsh-PRX-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-PRX-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-PRX-IC-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IC-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | dsh-PRX-IC-S5-CB | A11 (degenerate-terminal 重试(#) | ✅ |
 | dsh-PRX-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ✅ |
@@ -1450,6 +1517,7 @@
 | dsh-PRX-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1470,6 +1538,7 @@
 | dsh-PRX-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | dsh-PRX-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | dsh-PRX-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| dsh-PRX-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1490,6 +1559,7 @@
 | dsh-PRX-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | dsh-PRX-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | dsh-PRX-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| dsh-PRX-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | dsh-PRX-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | dsh-PRX-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | dsh-PRX-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
@@ -1515,6 +1585,7 @@
 | pi-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
 | pi-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IC-IC-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IC-IC-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -1541,6 +1612,7 @@
 | pi-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
 | pi-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | pi-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IC-IC-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IC-IC-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -1567,6 +1639,7 @@
 | pi-IC-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1586,6 +1659,7 @@
 | pi-IC-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1606,6 +1680,7 @@
 | pi-IC-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1626,6 +1701,7 @@
 | pi-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1646,6 +1722,7 @@
 | pi-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1660,54 +1737,57 @@
 | pi-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-IC-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-IC-IC-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-IC-IC-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-IC-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-IC-IC-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-IC-IC-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| pi-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-IC-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-IC-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-IC-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-IC-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-IC-IC-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-IC-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-IC-IC-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-IC-IC-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-IC-IC-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-IC-IC-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-IC-IC-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-IC-IC-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| pi-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IC-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | 🔵 |
+| pi-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-IC-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ❌ |
+| pi-IC-IC-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-IC-IC-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-IC-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ❌ |
+| pi-IC-IC-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-IC-IC-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
+| pi-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| pi-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-IC-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IC-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
+| pi-IC-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IC-IC-S4-CB | D8 (pck（prompt_cache_key）平面，) | 🔵 |
+| pi-IC-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-IC-IC-S4-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-IC-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-IC-IC-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-IC-IC-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-IC-IC-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-IC-IC-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ✅ |
+| pi-IC-IC-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-IC-IC-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
+| pi-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | pi-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
 | pi-IC-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -1731,6 +1811,7 @@
 | pi-IC-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IC-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IC-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IC-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -1754,6 +1835,7 @@
 | pi-IC-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1774,6 +1856,7 @@
 | pi-IC-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1794,6 +1877,7 @@
 | pi-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IC-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IC-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IC-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1814,6 +1898,7 @@
 | pi-IR-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1834,6 +1919,7 @@
 | pi-IR-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
 | pi-IR-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IR-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IR-IR-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IR-IR-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-IR-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -1860,6 +1946,7 @@
 | pi-IR-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | pi-IR-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IR-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IR-IR-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IR-IR-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-IR-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -1886,6 +1973,7 @@
 | pi-IR-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1905,6 +1993,7 @@
 | pi-IR-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1925,6 +2014,7 @@
 | pi-IR-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1945,6 +2035,7 @@
 | pi-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1965,6 +2056,7 @@
 | pi-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -1979,54 +2071,57 @@
 | pi-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-IR-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-IR-IR-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-IR-IR-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-IR-IR-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-IR-IR-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-IR-IR-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| pi-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-IR-IR-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-IR-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-IR-IR-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-IR-IR-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-IR-IR-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-IR-IR-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-IR-IR-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-IR-IR-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| pi-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IR-IR-S4-CA | D8 (pck（prompt_cache_key）平面，) | ✅ |
+| pi-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-IR-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-IR-IR-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-IR-IR-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-IR-IR-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | 🔵 |
+| pi-IR-IR-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-IR-IR-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| pi-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IR-IR-S4-CB | D8 (pck（prompt_cache_key）平面，) | ✅ |
+| pi-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-IR-IR-S4-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-IR-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-IR-IR-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-IR-IR-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-IR-IR-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-IR-IR-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | 🔵 |
+| pi-IR-IR-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-IR-IR-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| pi-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | pi-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
 | pi-IR-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2050,6 +2145,7 @@
 | pi-IR-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-IR-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-IR-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-IR-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2073,6 +2169,7 @@
 | pi-IR-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2093,6 +2190,7 @@
 | pi-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-IR-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-IR-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-IR-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2113,6 +2211,7 @@
 | pi-AM-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2133,6 +2232,7 @@
 | pi-AM-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2153,6 +2253,7 @@
 | pi-AM-AM-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
 | pi-AM-AM-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-AM-AM-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-AM-AM-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-AM-AM-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-AM-AM-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ❌ |
@@ -2179,6 +2280,7 @@
 | pi-AM-AM-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
 | pi-AM-AM-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-AM-AM-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-AM-AM-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-AM-AM-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-AM-AM-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -2205,6 +2307,7 @@
 | pi-AM-AM-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2224,6 +2327,7 @@
 | pi-AM-AM-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2244,6 +2348,7 @@
 | pi-AM-AM-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2264,6 +2369,7 @@
 | pi-AM-AM-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2284,6 +2390,7 @@
 | pi-AM-AM-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2298,54 +2405,57 @@
 | pi-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-AM-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-AM-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-AM-AM-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-AM-AM-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-AM-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-AM-AM-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-AM-AM-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-AM-AM-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-AM-AM-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-AM-AM-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-AM-AM-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-AM-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-AM-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-AM-AM-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
-| pi-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| pi-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| pi-AM-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| pi-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| pi-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| pi-AM-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| pi-AM-AM-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
-| pi-AM-AM-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
-| pi-AM-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| pi-AM-AM-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| pi-AM-AM-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| pi-AM-AM-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| pi-AM-AM-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ⬜ |
-| pi-AM-AM-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| pi-AM-AM-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| pi-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| pi-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| pi-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
-| pi-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
-| pi-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| pi-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-AM-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-AM-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-AM-AM-S4-CA | D8 (pck（prompt_cache_key）平面，) | 🔵 |
+| pi-AM-AM-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-AM-AM-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-AM-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-AM-AM-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-AM-AM-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-AM-AM-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-AM-AM-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ✅ |
+| pi-AM-AM-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-AM-AM-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-AM-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-AM-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-AM-AM-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| pi-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-AM-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-AM-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-AM-AM-S4-CB | D8 (pck（prompt_cache_key）平面，) | 🔵 |
+| pi-AM-AM-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
+| pi-AM-AM-S4-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
+| pi-AM-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-AM-AM-S4-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-AM-AM-S4-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-AM-AM-S4-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-AM-AM-S4-CB | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ✅ |
+| pi-AM-AM-S4-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-AM-AM-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| pi-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | pi-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
 | pi-AM-AM-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2369,6 +2479,7 @@
 | pi-AM-AM-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-AM-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-AM-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-AM-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-AM-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-AM-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-AM-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2392,6 +2503,7 @@
 | pi-AM-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | pi-AM-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | pi-AM-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| pi-AM-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | pi-AM-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | pi-AM-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | pi-AM-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2417,6 +2529,7 @@
 | codex-IR-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2437,6 +2550,7 @@
 | codex-IR-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | codex-IR-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | codex-IR-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| codex-IR-IR-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | codex-IR-IR-S0-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | codex-IR-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ❌ |
@@ -2463,6 +2577,7 @@
 | codex-IR-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
 | codex-IR-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | codex-IR-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| codex-IR-IR-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | codex-IR-IR-S0-CB | A11 (degenerate-terminal 重试(#) | 🔵 |
 | codex-IR-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
@@ -2489,6 +2604,7 @@
 | codex-IR-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2508,6 +2624,7 @@
 | codex-IR-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2528,6 +2645,7 @@
 | codex-IR-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2548,6 +2666,7 @@
 | codex-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2568,6 +2687,7 @@
 | codex-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2588,6 +2708,7 @@
 | codex-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2609,6 +2730,7 @@
 | codex-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2630,6 +2752,7 @@
 | codex-IR-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2653,6 +2776,7 @@
 | codex-IR-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-IR-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-IR-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-IR-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2676,6 +2800,7 @@
 | codex-IR-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2696,6 +2821,7 @@
 | codex-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IR-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IR-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IR-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2716,6 +2842,7 @@
 | codex-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | codex-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | codex-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| codex-IC-IC-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | codex-IC-IC-S0-CA | A11 (degenerate-terminal 重试(#) | ⛔ |
 | codex-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
@@ -2742,6 +2869,7 @@
 | codex-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
 | codex-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
 | codex-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| codex-IC-IC-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⛔ |
 | codex-IC-IC-S0-CB | A11 (degenerate-terminal 重试(#) | ⛔ |
 | codex-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
@@ -2768,6 +2896,7 @@
 | codex-IC-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2787,6 +2916,7 @@
 | codex-IC-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2807,6 +2937,7 @@
 | codex-IC-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2827,6 +2958,7 @@
 | codex-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2847,6 +2979,7 @@
 | codex-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2867,6 +3000,7 @@
 | codex-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2888,6 +3022,7 @@
 | codex-IC-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2909,6 +3044,7 @@
 | codex-IC-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2932,6 +3068,7 @@
 | codex-IC-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IC-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IC-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IC-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -2955,6 +3092,7 @@
 | codex-IC-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2975,6 +3113,7 @@
 | codex-IC-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -2995,6 +3134,7 @@
 | codex-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | codex-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | codex-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| codex-IC-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | codex-IC-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | codex-IC-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | codex-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3020,6 +3160,7 @@
 | opencode-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S0-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3046,6 +3187,7 @@
 | opencode-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S0-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3072,6 +3214,7 @@
 | opencode-IC-IC-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3091,6 +3234,7 @@
 | opencode-IC-IC-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3111,6 +3255,7 @@
 | opencode-IC-IC-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3131,6 +3276,7 @@
 | opencode-IC-IC-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3151,6 +3297,7 @@
 | opencode-IC-IC-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3171,6 +3318,7 @@
 | opencode-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3192,6 +3340,7 @@
 | opencode-IC-IC-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3213,6 +3362,7 @@
 | opencode-IC-IC-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3236,6 +3386,7 @@
 | opencode-IC-IC-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IC-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IC-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IC-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IC-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IC-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IC-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3259,6 +3410,7 @@
 | opencode-IC-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3279,6 +3431,7 @@
 | opencode-IC-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3299,6 +3452,7 @@
 | opencode-IC-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode-IC-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode-IC-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode-IC-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode-IC-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode-IC-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode-IC-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3324,6 +3478,7 @@
 | opencode2-IR-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3344,6 +3499,7 @@
 | opencode2-IR-IR-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S0-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3370,6 +3526,7 @@
 | opencode2-IR-IR-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S0-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3396,6 +3553,7 @@
 | opencode2-IR-IR-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3415,6 +3573,7 @@
 | opencode2-IR-IR-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3435,6 +3594,7 @@
 | opencode2-IR-IR-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3455,6 +3615,7 @@
 | opencode2-IR-IR-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3475,6 +3636,7 @@
 | opencode2-IR-IR-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3495,6 +3657,7 @@
 | opencode2-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3516,6 +3679,7 @@
 | opencode2-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3537,6 +3701,7 @@
 | opencode2-IR-IR-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3560,6 +3725,7 @@
 | opencode2-IR-IR-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-IR-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-IR-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-IR-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-IR-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-IR-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-IR-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3583,6 +3749,7 @@
 | opencode2-IR-AM-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-AM-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-AM-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-AM-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-AM-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-AM-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-AM-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3603,6 +3770,7 @@
 | opencode2-IR-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | opencode2-IR-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | opencode2-IR-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| opencode2-IR-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | opencode2-IR-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | opencode2-IR-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | opencode2-IR-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3628,6 +3796,7 @@
 | claude-AM-IC-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-IC-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-IC-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-IC-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-IC-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-IC-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-IC-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3648,6 +3817,7 @@
 | claude-AM-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-IR-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-IR-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-IR-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3668,6 +3838,7 @@
 | claude-AM-AM-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S0-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S0-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S0-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3694,6 +3865,7 @@
 | claude-AM-AM-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S0-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S0-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S0-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
@@ -3720,6 +3892,7 @@
 | claude-AM-AM-S1-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S1-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S1-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S1-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S1-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S1-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S1-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3739,6 +3912,7 @@
 | claude-AM-AM-S2-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S2-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S2-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S2-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S2-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S2-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S2-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3759,6 +3933,7 @@
 | claude-AM-AM-S2-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S2-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S2-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S2-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S2-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S2-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S2-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3779,6 +3954,7 @@
 | claude-AM-AM-S3-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S3-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S3-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S3-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S3-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S3-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S3-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3799,6 +3975,7 @@
 | claude-AM-AM-S3-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S3-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S3-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S3-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S3-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S3-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S3-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3819,6 +3996,7 @@
 | claude-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S4-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S4-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3840,6 +4018,7 @@
 | claude-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S4-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S4-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S4-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3861,6 +4040,7 @@
 | claude-AM-AM-S5-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S5-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S5-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S5-CA | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S5-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S5-CA | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S5-CA | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3884,6 +4064,7 @@
 | claude-AM-AM-S5-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-AM-S5-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-AM-S5-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-AM-S5-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-AM-S5-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-AM-S5-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-AM-S5-CB | A4 (不频繁压缩（相邻 fold 间隔/turn 数 ) | ⬜ |
@@ -3907,6 +4088,7 @@
 | claude-AM-GA-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
 | claude-AM-GA-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
 | claude-AM-GA-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
+| claude-AM-GA-S6-CB | D8 (pck（prompt_cache_key）平面，) | ⬜ |
 | claude-AM-GA-S6-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ⬜ |
 | claude-AM-GA-S6-CB | A11 (degenerate-terminal 重试(#) | ⬜ |
 | claude-AM-GA-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
@@ -3926,7 +4108,7 @@
 
 | 宿主 | 格数 | 已点亮断言数 |
 |---|---|---|
-| omp (ext1) | 4 | 31 |
+| omp (ext1) | 4 | 55 |
 | zcode (ext1) | 4 | 0 |
 | kimi (ext1) | 4 | 0 |
 | hermes (ext1) | 4 | 0 |
@@ -3948,4 +4130,4 @@
 | amp (ext3) | 2 | 0 |
 | kiro (ext3) | 2 | 0 |
 
-**格级点亮: 565/1492 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
+**格级点亮: 655/1668 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
