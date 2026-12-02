@@ -2812,7 +2812,8 @@ export class UnifiedStore {
         return egressStateAt(this.db, sessionId, logSeq);
     }
 
-    // ── eg_debug (wire evidence table, 2026-11-29 owner ruling) ──────────────
+    // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
+    //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
     // ONE row per forwarded request: inc_headers = client→bili as received,
     // out_headers = bili→upstream actually forwarded, resp_headers + status =
     // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
@@ -2833,7 +2834,7 @@ export class UnifiedStore {
     }): number {
         try {
             const r = this.db.prepare(
-                "INSERT INTO eg_debug (session_id, ts, url, inc_headers, out_headers, ids) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO egress_debug (session_id, ts, url, inc_headers, out_headers, ids) VALUES (?, ?, ?, ?, ?, ?)",
             ).run(args.sessionId, args.ts, args.url, args.incHeaders, args.outHeaders, args.ids);
             return typeof r.lastInsertRowid === "number" ? r.lastInsertRowid : 0;
         } catch {
@@ -2845,7 +2846,7 @@ export class UnifiedStore {
     egDebugSetResponse(rowId: number, status: number, respHeaders: string | null): void {
         if (rowId <= 0) return;
         try {
-            this.db.prepare("UPDATE eg_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
+            this.db.prepare("UPDATE egress_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
         } catch { /* evidence table — never throw into the request path */ }
     }
 

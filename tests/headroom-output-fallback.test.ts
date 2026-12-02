@@ -22,8 +22,8 @@ const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
 // #924: harnesses that omit every output-budget field (Codex native Responses
 // sends no max_output_tokens) previously got NO headroom reservation at all —
 // the fallback chain (per-route ModelEntry.output → models.dev registry
-// ceiling → 0) must stand in for the missing budget through the SAME capped
-// reservation. Numbers: window 200k (authoritative), declared output 80k,
+// ceiling — the BUILD-TIME snapshot floor since #8093 → 0) must stand in for
+// the missing budget through the SAME capped reservation. Numbers: window 200k (authoritative), declared output 80k,
 // default pct 0.25 → reserved min(80k, 50k) = 50k → effective 150k. Turn 1
 // teaches 120k input tokens via the usage report; on turn 2 that is 80% of
 // 150k (≥75% kernel default → OVER-LIMIT nudge appended to the forwarded
@@ -64,6 +64,12 @@ type Scenario = {
     model: string;
     models?: Record<string, { context?: number; output?: number }>;
     registry?: Record<string, { limit?: { context?: number; output?: number } }>;
+    // Authoritative operator window (compress.modelContextLimit). Needed when
+    // the scenario has NO route model entry AND no runtime-registry context:
+    // otherwise the window falls to the async registry fallback (bundled
+    // snapshot floor, e.g. 400k for gpt-5.1) and the headroom math runs
+    // against that instead of the 200k the tests are written for.
+    window?: number;
     maxTokens?: number;
     headers?: Record<string, string>;
 };
@@ -93,7 +99,7 @@ async function turn2MessageCount(s: Scenario): Promise<number> {
         routes: s.models ? { [`http://127.0.0.1:${upstreamPort}`]: { models: s.models } } : {},
         modelContextLimit: 200_000,
         kernelConfig: defaultConfig(200_000),
-        compress: { injectTool: true, injectNudge: true },
+        compress: { injectTool: true, injectNudge: true, ...(s.window !== undefined ? { modelContextLimit: s.window } : {}) },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -155,12 +161,37 @@ test("e2e #924: configured ModelEntry.output stands in for a missing request bud
 });
 
 test("e2e #924: registry output ceiling stands in when nothing is configured", async () => {
-    // Window AND budget both come from the registry entry; relay host is
-    // unlisted → cross-provider suffix scan finds openai/headroom-model-b.
+    // The registry tier reads the BUILD-TIME snapshot floor (#8093), so the
+    // runtime cache stays EMPTY (fresh install / offline / fetch not landed):
+    // bundled openai/gpt-5.1 declares output 128000 (relay host unlisted →
+    // cross-provider suffix scan) → reserved min(128k, 0.25×200k)=50k →
+    // effective 150k → 120k/150k = 80% → nudge (31). Pre-#8093 this path
+    // peeked the mutable runtime cache, which is empty here → budget 0 →
+    // 60% of 200k → no nudge (30).
     assert.equal(await turn2MessageCount({
         session: "hf-reg",
-        model: "headroom-model-b",
-        registry: { "openai/headroom-model-b": { limit: { context: 200_000, output: 80_000 } } },
+        model: "gpt-5.1",
+        registry: {},
+        window: 200_000,
+    }), 31);
+});
+
+test("e2e #8093: a live-upgraded runtime registry must not flip the reservation off", async () => {
+    // #8093: loadRegistry() upgrades the runtime cache asynchronously after
+    // the live models.dev fetch lands; a cross-provider max output ceiling
+    // at/above the locally configured window (1M here vs the 200k harness
+    // window) tripped reserveOutputHeadroom's degenerate cliff — no
+    // reservation at all — so the kernel's nudge denominator flipped between
+    // the raw window (200k → 60% → no nudge) and the headroom-adjusted
+    // window (150k → 80% → nudge) purely with fetch timing. The fallback
+    // now reads the build-time floor (bundled openai/gpt-5.1 output 128000),
+    // identical in every fetch state → 50k reserved → 150k effective → 80%
+    // → nudge (31). Pre-fix the 1M ceiling above hit the cliff → 30.
+    assert.equal(await turn2MessageCount({
+        session: "hf-8093-live",
+        model: "gpt-5.1",
+        registry: { "openai/gpt-5.1": { limit: { context: 200_000, output: 1_000_000 } } },
+        window: 200_000,
     }), 31);
 });
 
@@ -170,6 +201,7 @@ test("e2e #924: unknown model keeps today's no-reservation behavior", async () =
     assert.equal(await turn2MessageCount({
         session: "hf-unknown",
         model: "zzz-unlisted-model",
+        window: 200_000,
     }), 30);
 });
 

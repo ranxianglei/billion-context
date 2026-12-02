@@ -83,6 +83,23 @@ test("#7497: line-format compress call reconciles plugin_ block to real client i
     assert.ok(!isPluginFoldCallId(block.compressCallId));
 });
 
+test("#8082: MCP-dialect tool names (mcp__bili__compress) are reconciled like bare compress; other tools never are", () => {
+    const session = makeSession();
+    const block = makeBlock("b1", "m00150", "m00220", "plugin_fold_1");
+    const foreign = makeBlock("b2", "m00300", "m00310", "plugin_fold_2");
+    session.state.blocks.push(block, foreign);
+    const args = JSON.stringify({ content: "m00150–m00220 task setup\nsummary line one" });
+    const messages: CoreMessage[] = [
+        { ...toolCall("call_mcp_1", args), toolName: "mcp__bili__compress" },
+        { ...toolResult("call_mcp_1", "[Compressed 1 range]\n · b1 full summary (m00150–m00220): task setup"), toolName: "mcp__bili__compress" },
+        { ...toolCall("call_other", JSON.stringify({ content: "m00300–m00310 notes\nsummary" })), toolName: "read" },
+        toolResult("call_other", "[Compressed 1 range]\n · b2 full summary (m00300–m00310): notes"),
+    ];
+    assert.equal(reconcilePluginFoldCallIds(session, messages), 1);
+    assert.equal(block.compressCallId, "call_mcp_1");
+    assert.equal(foreign.compressCallId, "plugin_fold_2");
+});
+
 test("#7497: JSON-format compress call still reconciles (regression guard)", () => {
     const session = makeSession();
     const block = makeBlock("b1", "m00150", "m00220", "plugin_fold_1");

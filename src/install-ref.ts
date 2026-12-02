@@ -33,7 +33,7 @@ import { tryAcquireLock } from "./update.js";
 
 /** The repo this installer knows how to build. Fixed by design — this is a
  *  self-installer, not a generic git tool (scope creep = supply-surface). */
-const INSTALL_REPO_URL = "https://github.com/ranxianglei/billion-context.git";
+export const INSTALL_REPO_URL = "https://github.com/ranxianglei/billion-context.git";
 
 const PKG_DIR_NAME = "billion-context";
 const SRC_DIR_NAME = "install-src";
