@@ -12,7 +12,8 @@
         "D4",
         "D5",
         "D6",
-        "D7"
+        "D7",
+        "D10"
       ]
     },
     "A": {
@@ -117,6 +118,11 @@
     "D7": {
       "desc": "无 unknown-tool 循环（日志无 unknown tool / 工具名幻觉循环）",
       "source": "bililog",
+      "status": "enforced"
+    },
+    "D10": {
+      "desc": "输出预算字段按 wire 写出保真：主对话/旁路调用凡带输出预算字段者，该 wire 的规范字段（IC=max_tokens|max_completion_tokens, IR=max_output_tokens|max_completion_tokens, AM=max_tokens, GA=generationConfig.maxOutputTokens）必须携带正整数且 ≤ 原生窗口；预算只落在非规范字段=上游静默忽略=静默失 cap（gate B-9）",
+      "source": "recorder",
       "status": "enforced"
     },
     "A1": {

@@ -68,7 +68,7 @@ const CALLS = [
 ].map((c, i) => ({
   // Real recorder resp lines carry the body under "body" (ledger.mjs reads
   // r.body ?? r.tail); call 0 keeps "tail" to pin that compat path.
-  req: { seq: i + 1, tag: "req", t: T(0, c.t[0], c.t[1]), method: "POST", path: "/v1/chat/completions", headers: {}, body: { model: "test", messages: [{ role: "user", content: "x".repeat(c.prompt * 3) }], tools: [{ type: "function", function: { name: "read" } }] } },
+  req: { seq: i + 1, tag: "req", t: T(0, c.t[0], c.t[1]), method: "POST", path: "/v1/chat/completions", headers: {}, body: { model: "test", messages: [{ role: "user", content: "x".repeat(c.prompt * 3) }], tools: [{ type: "function", function: { name: "read" } }], max_completion_tokens: 4096 } },
   resp: { seq: i + 1, tag: "resp", t: T(0, c.t[0], c.t[2]), status: 200, ms: c.ms, bytes: 100, ...(i === 0 ? { tail: usage(c.prompt, c.cached) } : { body: usage(c.prompt, c.cached) }) },
 }));
 const BILILOG = [
@@ -135,7 +135,7 @@ fs.writeFileSync(recFileNU,
 console.log("case 1: green S0 run → expect overall pass:");
 const g = run(scenBase, "dsh-IC-IC-S0-CA", recFile, { ...baseline, perf: {} });
 const expect = {
-  D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass" },
+  D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass", D10: "pass" },
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
@@ -385,6 +385,23 @@ console.log("case 9: H7 new x_bili_env envelope (log ladder):");
   // (h) out-of-scope cell (CA = egress off), no traffic → skip by design
   const h9 = runH9("dsh-IC-IC-S0-CA", mkEnvLog("h9-h", []));
   ok(h9.layers.H.H7.status === "skip", "H7 = skip (egress-off cell)", h9.layers.H.H7.status);
+}
+
+// ---- case 10: D10 output-budget wire fidelity (gate B-9) --------------------
+// case 1 already pins the pass path (IC wire, canonical max_completion_tokens).
+// Here: a cap that rides ONLY on a non-canonical field for the wire (max_tokens
+// on the IR/responses wire) is silently ignored upstream → D10 fail.
+console.log("case 10: D10 output-budget wire fidelity (non-canonical field → fail):");
+{
+  const recD10bad = path.join(tmp, "upstream-d10bad.jsonl");
+  fs.writeFileSync(recD10bad,
+    CALLS.map((c) => ({ ...c.req, path: "/v1/responses", body: { ...c.req.body, max_completion_tokens: undefined, max_tokens: 4096 } }))
+      .concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const b10 = { ...baseline, perf: {} };
+  const l10 = buildLedger({ recorder: readScen(recD10bad), bililog: biliFile, scenario: scenBase, cell: "dsh-IR-IR-S0-CA" });
+  const r10 = evaluate({ ledger: l10, cell: { id: "dsh-IR-IR-S0-CA", s: "S0", c: "CA" }, baseline: b10, storageDir: path.join(tmp, "storage"), scenario: scenBase });
+  ok(r10.layers.D.D10.status === "fail", "D10 = fail (max_tokens on IR wire = non-canonical-only)", `${r10.layers.D.D10.status} ${r10.layers.D.D10.detail ?? ""}`);
+  ok((r10.layers.D.D10.value?.violations ?? []).some((v) => v.issue === "non-canonical-only"), "D10 violation = non-canonical-only", JSON.stringify(r10.layers.D.D10.value?.violations?.[0]));
 }
 
 // ---- report rendering smoke --------------------------------------------------

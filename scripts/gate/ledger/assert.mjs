@@ -755,6 +755,54 @@ function scanForBlocks(storageDir) {
   return n;
 }
 
+// D10 (gate B-9): per-wire output-budget write-out fidelity. For every egress
+// call that stamps an output-budget field, the wire's canonical field must
+// carry a positive-integer value within the native window. A cap that rides
+// ONLY on a non-canonical field for the wire is silently ignored by the
+// upstream (silent output-cap loss) — that is the regression this bit guards.
+// Canonical field sets mirror what each upstream wire actually reads
+// (src/server/prepare-*.ts clamp call sites): IC {max_tokens,
+// max_completion_tokens}, IR {max_output_tokens, max_completion_tokens},
+// AM {max_tokens}, GA {generationConfig.maxOutputTokens}.
+const D10_CANON = {
+  IC: new Set(["max_tokens", "max_completion_tokens"]),
+  IR: new Set(["max_output_tokens", "max_completion_tokens"]),
+  AM: new Set(["max_tokens"]),
+  GA: new Set(["generationConfig.maxOutputTokens"]),
+};
+function d10Eval(cs, scenario) {
+  const windows = (scenario ?? [])
+    .filter((s) => s.kind === "config" && Number.isFinite(s.window))
+    .map((s) => s.window);
+  // The native (pre-shrink) window — bili clamps output against the model's
+  // true window, never against the gate's logical shrink window, so the
+  // overflow bound is the largest configured window.
+  const nativeWindow = windows.length ? Math.max(...windows) : null;
+  let checked = 0;
+  const bad = [];
+  const fieldCounts = {};
+  for (const c of cs) {
+    const budget = c.budget;
+    if (!budget) continue; // no output cap requested on this call
+    checked++;
+    const canon = D10_CANON[c.wire] ?? new Set();
+    for (const f of Object.keys(budget)) fieldCounts[f] = (fieldCounts[f] ?? 0) + 1;
+    const canonFields = Object.keys(budget).filter((f) => canon.has(f));
+    if (!canonFields.length) {
+      bad.push({ seq: c.seq, wire: c.wire, issue: "non-canonical-only", fields: budget });
+      continue;
+    }
+    for (const f of canonFields) {
+      const v = budget[f];
+      if (!Number.isInteger(v) || v <= 0) bad.push({ seq: c.seq, wire: c.wire, issue: "bad-value", field: f, value: v });
+      else if (nativeWindow && v > nativeWindow) bad.push({ seq: c.seq, wire: c.wire, issue: "over-window", field: f, value: v, nativeWindow });
+    }
+  }
+  if (checked === 0) return { status: "collect", value: { note: "no output-budget field on any egress call" } };
+  if (bad.length) return { status: "fail", value: { checked, fieldCounts, violations: bad.slice(0, 8) }, detail: "output-budget field not canonical for the wire / invalid / over native window" };
+  return { status: "pass", value: { checked, fieldCounts } };
+}
+
 function evalD(ledger, cell, scenario) {
   const out = {};
   const cs = calls(ledger);
@@ -772,6 +820,7 @@ function evalD(ledger, cell, scenario) {
     out.D6 = { status: bad.length ? "fail" : "pass", value: { finals: finals.length, missed: bad.map((f) => ({ label: f.label, expected: f.expected })) } };
   } else out.D6 = { status: "skip", detail: "no recall finals recorded" };
   out.D7 = { status: ledger.some((r) => r.kind === "unknownTool") ? "fail" : "pass", value: {} };
+  out.D10 = d10Eval(cs, scenario);
   const inst = (scenario ?? []).find((s) => s.kind === "install-check");
   out.D1 = inst
     ? { status: inst.realCopy ? "pass" : "fail", value: { realCopy: inst.realCopy, version: inst.version } }

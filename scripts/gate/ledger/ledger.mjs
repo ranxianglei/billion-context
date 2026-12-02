@@ -114,6 +114,26 @@ export function wireOf(path, body) {
   return "IC";
 }
 
+// The output-budget fields actually stamped on an egress body (the same field
+// set as src/server/budget.ts OutputBudgetField). Returns { field: value } for
+// every recognized field present, or undefined when the host/bili stamped none
+// (e.g. Codex native Responses, opencode v2 title-gen). D10 judges canonicity
+// per wire against this map — a cap carried ONLY on a non-canonical field for
+// the wire is silently ignored upstream (silent output-cap loss).
+const BUDGET_FIELD_KEYS = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+export function budgetOf(body) {
+  if (!body || typeof body !== "object") return undefined;
+  const out = {};
+  for (const f of BUDGET_FIELD_KEYS) {
+    if (typeof body[f] === "number") out[f] = body[f];
+  }
+  const gen = body.generationConfig;
+  if (gen && typeof gen === "object" && typeof gen.maxOutputTokens === "number") {
+    out["generationConfig.maxOutputTokens"] = gen.maxOutputTokens;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 // bili.log event extractors — the exact patterns the battle-tested gate
 // lanes assert on (release-gate-local.mjs / restart-lanes.mjs), turned into
 // typed events.
@@ -150,6 +170,9 @@ export function buildLedger({ recorder, bililog, scenario, cell }) {
           ms: r.ms, respBytes: r.bytes, status: r.status,
           hasTools: Array.isArray(req.body?.tools) && req.body.tools.length > 0,
           promptChars: estimatePromptChars(req.body),
+          // Output-budget fields stamped on the egress body (same field set as
+          // src/server/budget.ts). D10 judges per-wire canonicity against this.
+          budget: budgetOf(req.body),
           // The recorder stores the 256KiB rolling body tail under `body`
           // (older synthetic fixtures may use `tail` — accept both).
           usage: extractUsage(r.body ?? r.tail),
