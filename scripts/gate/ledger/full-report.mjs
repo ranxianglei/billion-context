@@ -22,27 +22,31 @@ import { expandCells, counts, loadMatrix } from "./matrix.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 function parseArgs(argv) {
-  const a = { manifest: null, stamp: null, out: null };
+  const a = { manifests: [], stamp: null, out: null };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
-    if (k === "--manifest") a.manifest = argv[++i];
+    if (k === "--manifest") a.manifests.push(argv[++i]);
     else if (k === "--stamp") a.stamp = argv[++i];
     else if (k === "--out") a.out = argv[++i];
     else throw new Error(`unknown arg ${k}`);
   }
-  if (!a.manifest) throw new Error("usage: full-report.mjs --manifest <tsv> [--stamp label] [--out file]");
+  if (!a.manifests.length) throw new Error("usage: full-report.mjs --manifest <tsv> [--manifest <tsv> ...] [--stamp label] [--out file]");
   return a;
 }
 
-function loadManifest(file) {
-  const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+// Multiple manifests are merged in the order given: later files win per cell
+// (e.g. an earlier batch's manifest followed by the resume batch's manifest).
+function loadManifest(files) {
   const last = new Map();
-  for (const l of lines) {
-    const [cell, rc, verdict, secsRaw, scratch] = l.split("\t");
-    if (!cell) continue;
-    // secs is stored as e.g. "340s" in the manifest
-    const secs = Number(String(secsRaw ?? "").replace(/[^\d.]/g, "")) || 0;
-    last.set(cell, { rc: Number(rc), verdict: verdict || "", secs, scratch: scratch || "" });
+  for (const file of files) {
+    const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+    for (const l of lines) {
+      const [cell, rc, verdict, secsRaw, scratch] = l.split("\t");
+      if (!cell) continue;
+      // secs is stored as e.g. "340s" in the manifest
+      const secs = Number(String(secsRaw ?? "").replace(/[^\d.]/g, "")) || 0;
+      last.set(cell, { rc: Number(rc), verdict: verdict || "", secs, scratch: scratch || "" });
+    }
   }
   return last;
 }
@@ -78,7 +82,7 @@ async function main() {
   const m = loadMatrix();
   const cells = expandCells(m);
   const cnt = counts(cells);
-  const man = loadManifest(args.manifest);
+  const man = loadManifest(args.manifests);
   const { layersForCell: lfc } = await import("./matrix.mjs");
 
   const eff = cells.filter((c) => !c.na);
@@ -100,7 +104,7 @@ async function main() {
   const stamp = args.stamp ?? new Date().toISOString().slice(0, 16).replace("T", " ");
   push(`# bili gate 全矩阵报告 — ${stamp}`);
   push("");
-  push(`> 生成: \`scripts/gate/ledger/full-report.mjs --manifest ${args.manifest}\`（manifest 每格取最后一行，scratch verdicts.json 提供逐位明细）。`);
+  push(`> 生成: \`scripts/gate/ledger/full-report.mjs --manifest ${args.manifests.join(" --manifest ")}\`（多个 manifest 按顺序合并，每格取最后一行；scratch verdicts.json 提供逐位明细）。`);
   push(`> 模型 8299 \`qwen3.8-27b-w8a16\`（262k 窗）· 矩阵 **${cnt.main.total + cnt.ext1?.total + cnt.ext2?.total + cnt.ext3?.total} raw / ${eff.length} 有效**（主流 ${cnt.main.total - cnt.main.na} + 扩展 ${eff.length - (cnt.main.total - cnt.main.na)}）· N-A ${na.length}（4×4 保线代理裁定 NA3/NA4）。`);
   push("");
   distIdx = L.length;
