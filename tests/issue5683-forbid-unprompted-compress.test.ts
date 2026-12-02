@@ -267,6 +267,19 @@ test("#5683: plugin-lane ctx (no lastNudge) — a span containing a DEAD ref is 
     assert.equal(ctx.session.state.blocks.length, 0, "nothing folded");
 });
 
+test("#7816: FIRST refusal receipt includes the actual allowed ranges (no acp_status round-trip needed)", () => {
+    // The escalation receipt claims "the current compressible ranges are in
+    // the FIRST refused receipt above" — the first receipt must therefore
+    // actually carry the allowed spans, not just "call acp_status".
+    const ctx = freshCtx();
+    ctx.session.state.deadRefs = ["m00006"];
+    storeUnpromptedGate(ctx.session, { nudgeInjected: false, requireNudge: false, requireRecommendation: true });
+    const out = runApply(ctx, { content: [{ startId: "m00005", endId: "m00007", summary: SUM }] });
+    assert.ok(out.includes("out-of-bounds compression is disabled"), "must be OUR receipt:\n" + out);
+    assert.ok(out.includes("The currently allowed compressible ranges are:"), "first receipt must list the allowed ranges:\n" + out);
+    assert.ok(!out.includes("Call acp_status for the current compressible ranges"), "must not defer to acp_status when ranges exist:\n" + out);
+});
+
 // ---------------------------------------------------------------------------
 // #5943 — nudge CREDIT window (requireNudge judges K model rounds, not this round).
 // ---------------------------------------------------------------------------

@@ -1514,15 +1514,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 );
             }
             // #6728: when nothing is recommended at all — no prepare-time
-            // offer and no live ranges — "call acp_status and stay within
-            // them" is a dead end; the context is already at its minimum,
-            // so say so plainly (#4812-style terminal wording) instead.
+            // offer and no live ranges — "stay within them" is a dead end;
+            // the context is already at its minimum, so say so plainly
+            // (#4812-style terminal wording) instead.
+            // #7816: include the actual allowed ranges in the FIRST refusal
+            // receipt so the escalation receipt's claim ("the current
+            // compressible ranges are in the FIRST refused receipt above")
+            // is true — the model can see the allowed spans without calling
+            // acp_status.
+            const recIntervals = recommendedIntervals(ctx);
             const recommendedEmpty =
-                recommendedIntervals(ctx).length === 0 &&
+                recIntervals.length === 0 &&
                 (liveCompressionRanges(ctx)?.ranges.length ?? 0) === 0;
             const advice = recommendedEmpty
                 ? " No compressible ranges remain — the context is already at its minimum; continue the task without compressing. Compression happens again only when there is genuinely new content to fold."
-                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.";
+                : ` The currently allowed compressible ranges are: ${formatIntervals(recIntervals)}. Stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.`;
             return compressResult(`[Compression REFUSED: out-of-bounds compression is disabled on this route (compress.requireRecommendation) — span(s) ${listed} contain content bili does not currently recommend folding.${advice}]`, "refused", 0, "out-of-recommendation");
         }
     }
