@@ -475,7 +475,17 @@ function assertEgressOpsInvariants(
                 }
                 continue;
             }
-            if (covered.has(renderCoreId(r.msgid, r.partNum ?? 0))) continue;
+            // #8152: fold coverage is ELEMENT-granular, not row-granular. The
+            // kernel renders a fold by replacing the WHOLE element (head + every
+            // part) with the block's carrier whenever ANY row of it is covered —
+            // so a fold that starts at a middle part (elem#p2) retires the
+            // out-of-range prefix rows (head, #p1) too. The covered set already
+            // carries the bare element id for every covered part id (the hash
+            // split above), so fall back to the bare element: a row whose
+            // element is fold-touched retires by design. An element NO block
+            // touches still has no bare id in covered → a whole-element
+            // deletion is still a hard fault (the contrast test pins this).
+            if (covered.has(renderCoreId(r.msgid, r.partNum ?? 0)) || covered.has(r.msgid)) continue;
             if (egressIsCompressExchangeRow(r, compressEx)) {
                 // (d) COMPRESS EXCHANGE the kernel hid after its fold
                 // materialized (hideConsumedCompressCalls, #3769): the

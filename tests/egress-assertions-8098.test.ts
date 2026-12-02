@@ -459,3 +459,49 @@ test("#8098-6h-contrast: the carrier exemption is prefix-specific — a client-m
         /disappeared from the view with its whole element/,
     );
 });
+
+// --- #8152: element-granular fold coverage (the D-gate row-granular bug) --
+
+test("#8152-1: element-granular fold — a multi-part message folded from a middle part retires the head + earlier parts; the D-gate must exempt them by the bare element id (before the fix this threw 500 on the uncovered part row — 'compressed twice, DB once')", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-8152-element-fold";
+    // Turn 1: a multi-part element a1 (head + p1 + p2 + p3) between two survivors.
+    turn(st, sid, [M("pre", "pre"), M("a1", "a1 head"), M("a1#p1", "a1 part1"), M("a1#p2", "a1 part2"), M("a1#p3", "a1 part3"), M("b1", "b1")]);
+    // Turn 2: the kernel folds a1#p2 + a1#p3 (starting from a middle part). The
+    // element-granular rendering retires the WHOLE element (head + p1 + p2 + p3)
+    // and appends the carrier at the TAIL (deliberately NOT at a1's position, so
+    // the flank exemption cannot fire). The covered set carries "a1" (bare, via
+    // the hash split of a1#p2/a1#p3) but NOT "a1#p1" — before the fix the D-gate
+    // threw 500 on the a1#p1 row; the fix exempts it by the bare element id.
+    const view = turn(st, sid, [M("pre", "pre"), M("b1", "b1"), M("acp_summary_blk8152", "summary of the fold")], {
+        blockLedger: fold("blk8152", ["a1#p2", "a1#p3"]),
+    });
+    // The whole element is retired; the carrier is live.
+    assert.ok(!view.some((r) => r.msgid === "a1"), "a1 head retired");
+    assert.ok(!view.some((r) => r.msgid === "a1" && r.partNum === 1), "a1#p1 retired");
+    assert.ok(view.some((r) => r.msgid === "acp_summary_blk8152"), "carrier live");
+    // The 2nd fold's block row is actually ledgered (fixes "compressed twice,
+    // DB once" — the D-gate throw used to abort the turn BEFORE the block
+    // plane wrote, so the block was lost).
+    const db = dbOf(st);
+    const stateRow = db.prepare("SELECT payload, flow_op_seq FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk8152") as { payload: string; flow_op_seq: number } | undefined;
+    assert.ok(stateRow, "blk8152 block row ledgered (the 2nd fold's block is in the DB)");
+});
+
+test("#8152-2: contrast — a multi-part element NO block touches disappears whole: still a hard 500 (the element-granular relaxation must not swallow a real deletion)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-8152-contrast";
+    // Turn 1: a multi-part element a1 (head + p1 + p2) + a separate element c1
+    // (the fold target) + a survivor.
+    turn(st, sid, [M("pre", "pre"), M("a1", "a1 head"), M("a1#p1", "a1 part1"), M("a1#p2", "a1 part2"), M("c1", "c1"), M("b1", "b1")]);
+    // Turn 2: the kernel folds c1 only. The whole element a1 (head + p1 + p2)
+    // disappears — NO block covers a1, so its bare id is NOT in covered. The
+    // element-granular relaxation (covered.has(r.msgid)) must NOT exempt a1:
+    // a whole-element deletion is still a hard fault.
+    assert.throws(
+        () => turn(st, sid, [M("pre", "pre"), M("b1", "b1"), M("acp_summary_blk8152c", "summary of the fold")], {
+            blockLedger: fold("blk8152c", ["c1"]),
+        }),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view/.test(err.message),
+    );
+});
