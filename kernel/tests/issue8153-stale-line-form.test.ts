@@ -317,3 +317,69 @@ test("#8153 C × #8082: two calls quoting the same range → nothing is guessed,
         assert.ok(call.text!.includes("setup questions"), `${callId} args intact`);
     }
 });
+
+test("#8153 C × review: a b-ref (distill) call is not a line-form carrier", () => {
+    // A TIER-DISTILL call quotes BLOCK refs ("b1–b2 …"), not message refs.
+    // It must NOT advance the newest boundary (so the raw-range fold before
+    // it can still retire) and must NOT itself be retired.
+    const state = createInitialState();
+    state.blocks.push(
+        block({ blockId: "b1", compressCallId: "callA", startRef: "m00001", endRef: "m00010" }),
+        block({ blockId: "b2", compressCallId: "callB", startRef: "m00011", endRef: "m00020" }),
+    );
+    const distill: CoreMessage = {
+        id: "call-callD",
+        role: "assistant",
+        contentType: "tool-call",
+        toolName: "compress",
+        toolCallId: "callD",
+        text: JSON.stringify({ content: `b1–b2 distill topic\n${"d".repeat(4_000)}` }),
+    };
+    const msgs: CoreMessage[] = [
+        textMsg("u1", "work"),
+        lineCall("callA", "m00001", "m00010", "setup", "s".repeat(4_000)),
+        receipt("callA", "b1", "m00001–m00010 setup → 1 block(s), ~1000 tokens saved."),
+        distill,
+        receipt("callD", "b2", "b1–b2 distill topic → 1 block(s), ~800 tokens saved."),
+        lineCall("callB", "m00011", "m00020", "second", "y".repeat(4_000)),
+        receipt("callB", "b2", "m00011–m00020 second → 1 block(s), ~1000 tokens saved."),
+    ];
+    const { messages } = hideConsumedCompressCalls(state, msgs);
+
+    // The distill call advances nothing: the older raw-range pair still retires.
+    const staleCall = messages.find((m) => m.toolCallId === "callA")!;
+    assert.ok(staleCall.text!.includes("[stale compress"), `b-ref call must not shield an older fold, got: ${staleCall.text}`);
+
+    // …and it is never itself a carrier.
+    const distillOut = messages.find((m) => m.toolCallId === "callD")!;
+    assert.ok(distillOut.text!.includes("distill topic"), "distill args intact");
+    assert.ok(!distillOut.text!.includes("[stale compress"), distillOut.text);
+    const distillResult = messages.find(
+        (m) => m.contentType === "tool-result" && m.toolCallId === "callD",
+    )!;
+    assert.ok(distillResult.text!.includes("full summary"), "distill receipt intact");
+});
+
+test("#8153 C × review: the recall pointer prefers the live (active) block", () => {
+    // A rewrite chain can leave the same range claimed by a dead block (b1)
+    // and its live successor (b2) under one call id. The pointer must lead
+    // with the block decompress can actually restore — b2, not the dead row.
+    const state = createInitialState();
+    state.blocks.push(
+        block({ blockId: "b1", compressCallId: "callA", startRef: "m00001", endRef: "m00010", active: false }),
+        block({ blockId: "b2", compressCallId: "callA", startRef: "m00001", endRef: "m00010" }),
+        block({ blockId: "b3", compressCallId: "callB", startRef: "m00011", endRef: "m00020" }),
+    );
+    const msgs = [
+        textMsg("u1", "work"),
+        lineCall("callA", "m00001", "m00010", "setup", "s".repeat(4_000)),
+        receipt("callA", "b2", "m00001–m00010 setup → 1 block(s), ~1000 tokens saved."),
+        lineCall("callB", "m00011", "m00020", "second", "y".repeat(4_000)),
+        receipt("callB", "b3", "m00011–m00020 second → 1 block(s), ~1000 tokens saved."),
+    ];
+    const { messages } = hideConsumedCompressCalls(state, msgs);
+    const staleCall = messages.find((m) => m.toolCallId === "callA")!;
+    assert.ok(staleCall.text!.includes("[stale compress"), staleCall.text);
+    assert.ok(staleCall.text!.includes('decompress({ blockId: "b2" })'), `pointer leads with the live block, got: ${staleCall.text}`);
+    assert.ok(!staleCall.text!.includes("b1, "), `dead block must not lead the pointer, got: ${staleCall.text}`);
+});

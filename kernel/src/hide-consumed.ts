@@ -301,7 +301,15 @@ function isLineFormCall(text: string | undefined): boolean {
   try {
     // The grammar takes the FULL args text (same input shape as
     // quotedRangeKeys' canonical leg), not the bare content string.
-    return parseCompressArgs(raw.slice(start)).ranges.length > 0;
+    // MESSAGE refs only: a b-ref range ("b1–b3 topic") is a TIER-DISTILL
+    // call, not a raw-range summary carrier — its args summarize blocks, and
+    // retiring one would strip a record this ledger view cannot map to a
+    // fold. Under-retire is the safe direction (see header).
+    const ranges = parseCompressArgs(raw.slice(start)).ranges;
+    return (
+      ranges.length > 0 &&
+      ranges.every((r) => r.startRef.startsWith("m") && r.endRef.startsWith("m"))
+    );
   } catch {
     return false;
   }
@@ -470,8 +478,10 @@ export function hideConsumedCompressCalls(
   // costs the savings on those rare pairs.
   const blockIdsByCallId = new Map<string, string[]>();
   const blockIdsByRangeKey = new Map<string, string[]>();
+  const activeBlockIds = new Set<string>();
   for (const block of state.blocks) {
     if (!block.blockId) continue;
+    if (block.active) activeBlockIds.add(block.blockId);
     if (block.compressCallId) {
       const byId = blockIdsByCallId.get(block.compressCallId) ?? [];
       byId.push(block.blockId);
@@ -484,6 +494,14 @@ export function hideConsumedCompressCalls(
       blockIdsByRangeKey.set(k, byRange);
     }
   }
+  // Pointers name LIVE blocks first: a range key can carry a superseded
+  // (inactive) block beside the one that replaced it, and a recall pointer
+  // leading with the dead row is recoverable-but-wrong. The inactive fallback
+  // keeps the pointer when the ledger holds nothing active for the claim.
+  const preferActive = (ids: string[]): string[] => {
+    const act = ids.filter((bid) => activeBlockIds.has(bid));
+    return act.length > 0 ? act : ids;
+  };
   const pairedResultText = (
     index: number,
     callId: string,
@@ -511,7 +529,7 @@ export function hideConsumedCompressCalls(
     );
   const staleBlockIds = (callId: string): string => {
     const direct = blockIdsByCallId.get(callId);
-    return direct && direct.length > 0 ? direct.join(", ") : "";
+    return direct && direct.length > 0 ? preferActive(direct).join(", ") : "";
   };
   const claimedBlocks = (index: number, callId: string): string[] => {
     const out: string[] = [];
@@ -566,7 +584,7 @@ export function hideConsumedCompressCalls(
       });
       if (!unique) continue;
       staleLineFormCallIds.add(callId);
-      staleBlockIdsByCall.set(callId, staleBlockIds(callId) || blocks.join(", "));
+      staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
     }
   }
 

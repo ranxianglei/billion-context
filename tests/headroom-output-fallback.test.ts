@@ -18,6 +18,7 @@ const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
+const { listSessions } = await import("../src/session.ts");
 
 // #924: harnesses that omit every output-budget field (Codex native Responses
 // sends no max_output_tokens) previously got NO headroom reservation at all —
@@ -36,6 +37,13 @@ const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
 // (new: silent, 30). The pressure nudge still fires at the full-window
 // percentage — see the band-crossing case below. Same observation technique
 // as fallback-window-floor.test.ts.
+//
+// #8153 OBSERVATION SHIFT: the band-basis nudge count is IDENTICAL for every
+// reserved size (120k/200k = 60% whether 50k, 10k or 0k is reserved), so the
+// AMOUNT each reservation source produces can no longer be read off the
+// count. Each scenario pins it via `expectReserved` on the #4205 metadata
+// caliber (reservedContextLimit) — without that assertion a source regressing
+// to no-reservation would leave every count green.
 
 function okJson(promptTokens: number): string {
     return JSON.stringify({
@@ -81,6 +89,10 @@ type Scenario = {
     headers?: Record<string, string>;
     // Input tokens the turn-2 usage report claims (default 120_000).
     input?: number;
+    // #8153: the reservation AMOUNT this scenario's source must produce
+    // (window − reserved), pinned on the #4205 metadata caliber because the
+    // band-basis nudge count no longer discriminates reserved sizes.
+    expectReserved?: number;
 };
 
 async function turn2MessageCount(s: Scenario): Promise<number> {
@@ -149,6 +161,16 @@ async function turn2MessageCount(s: Scenario): Promise<number> {
         await r2.text();
         assert.equal(received.length, 2, "both turns reached the upstream");
         assert.equal(received[0].length, 2, "turn 1 forwards system + the single user message");
+        if (s.expectReserved !== undefined) {
+            // #8153 observation shift: the band-basis count no longer moves
+            // with the reserved size, so the reservation AMOUNT is pinned on
+            // the #4205 metadata caliber (issue4205-output-headroom-caliber
+            // pattern).
+            const meta = (listSessions().find((x) => x.id === s.session)?.metadata ?? {}) as {
+                reservedContextLimit?: number;
+            };
+            assert.equal(meta.reservedContextLimit, s.expectReserved, `#${s.session} reservation amount via #4205 caliber`);
+        }
         return (received[1] as unknown[]).length;
     } finally {
         proxy.close();
@@ -169,6 +191,7 @@ test("e2e #924+#8153: configured ModelEntry.output reserves, but the nudge band 
         session: "hf-cfg",
         model: "headroom-model-a",
         models: { "headroom-model-a": { context: 200_000, output: 80_000 } },
+        expectReserved: 150_000, // min(80k, 0.25×200k)=50k reserved → 150k
     }), 30);
 });
 
@@ -183,6 +206,7 @@ test("e2e #924+#8153: registry output ceiling stands in when nothing is configur
         model: "gpt-5.1",
         registry: {},
         window: 200_000,
+        expectReserved: 150_000, // snapshot-floor output 128k → min(128k, 50k) = 50k reserved
     }), 30);
 });
 
@@ -200,6 +224,9 @@ test("e2e #8093+#8153: a live-upgraded runtime registry must not flip the reserv
         model: "gpt-5.1",
         registry: { "openai/gpt-5.1": { limit: { context: 200_000, output: 1_000_000 } } },
         window: 200_000,
+        expectReserved: 150_000, // the #8093 flip (ceiling 1M ≥ window → NO reservation)
+        // is exactly what the band-basis count can no longer see — this is
+        // the scenario the metadata assertion keeps alive.
     }), 30);
 });
 
@@ -210,18 +237,22 @@ test("e2e #924: unknown model keeps today's no-reservation behavior", async () =
         session: "hf-unknown",
         model: "zzz-unlisted-model",
         window: 200_000,
+        expectReserved: 200_000, // no budget anywhere → no reservation → reserved == declared
     }), 30);
 });
 
 test("e2e #924: an explicit request budget outranks the configured output", async () => {
     // max_tokens=10k beats the configured 80k: reserved min(10k, 50k)=10k →
-    // effective 190k → 63% < 75% → no nudge (would be 80%/nudge if the
-    // fallback clobbered the explicit field).
+    // reserved window 190k. Band basis (#8153): 120k/200k = 60% either way →
+    // no nudge (30) whether the explicit budget wins or the fallback
+    // clobbers it — the OUTRANK ordering itself is pinned by expectReserved
+    // (190k explicit vs 150k configured) on the #4205 metadata caliber.
     assert.equal(await turn2MessageCount({
         session: "hf-explicit",
         model: "headroom-model-a",
         models: { "headroom-model-a": { context: 200_000, output: 80_000 } },
         maxTokens: 10_000,
+        expectReserved: 190_000,
     }), 30);
 });
 
@@ -234,6 +265,7 @@ test("e2e #971+#8153: launcher-env max output reserves, band stays on the full w
     assert.equal(await turn2MessageCount({
         session: "hf-launcher",
         model: "headroom-launch-model",
+        expectReserved: 150_000, // launcher-env 80k → min(80k, 50k) = 50k reserved
     }), 30);
 });
 
@@ -252,6 +284,10 @@ test("e2e #971+#8153: runtime-info headers outrank the launcher env", async () =
             "x-bili-plugin-model": "headroom-rank-model",
             "x-bili-plugin-max-output": "180000",
         },
+        // Plugin 180k outranks the launcher env's 10k: min(180k, 50k)=50k
+        // reserved. If the rank regressed to the launcher value the reserved
+        // window would be 190k — the count stays 30, the caliber catches it.
+        expectReserved: 150_000,
     }), 30);
 });
 

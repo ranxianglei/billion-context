@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import type { Config, CoreMessage } from "../src/types.js";
+import { validateConfig } from "../src/config.js";
 
 // #8153: the nudge percentage bands must judge against the UNRESERVED window
 // when the host supplies it (bandBaseLimit). Measured incident: a 262144-
@@ -338,4 +339,28 @@ test("#8153 B: a heavier T3 condenses ahead of T2 inside the band", () => {
     assert.equal(turn.nudge.tier, 3, `expected tier 3, reason: ${turn.nudge.reason}`);
     assert.equal(turn.nudge.breakdown.escalationBand, 1);
     assert.ok(turn.nudge.reason.startsWith("ESCALATION T3"), turn.nudge.reason);
+});
+
+// --- validateConfig guard (review fix) -------------------------------------
+// The kernel is a library: a wiring bug that stamps bandBaseLimit below the
+// reserved window (or with 0/NaN) must be LOUD, not a silent nudge blackout
+// (usage pinned at 0 makes every percentage band inert).
+
+test("#8153: validateConfig accepts a sane bandBaseLimit and rejects broken ones", () => {
+    const base = buildConfig(BAND_BASE);
+    assert.deepEqual(validateConfig(base), [], JSON.stringify(validateConfig(base)));
+
+    const belowReserved = { ...base, bandBaseLimit: base.modelContextLimit - 1 };
+    assert.ok(
+        validateConfig(belowReserved).some((e) => e.includes("bandBaseLimit")),
+        "a band base below the reserved window is a wiring error",
+    );
+
+    for (const bad of [0, -5, NaN, Number.POSITIVE_INFINITY]) {
+        const cfg = { ...base, bandBaseLimit: bad };
+        assert.ok(
+            validateConfig(cfg).some((e) => e.includes("bandBaseLimit")),
+            `bandBaseLimit=${String(bad)} must be rejected`,
+        );
+    }
 });

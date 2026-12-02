@@ -3620,7 +3620,10 @@ async function handleRequest(
                 // "target 1048576" coexist in the same second). Downward only
                 // — a stated ceiling above the declaration never loosens it.
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
-                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
+                    // #8153: the band base moves with the wall — the %-bands
+                    // (nudge, host ESC, PRESSURE NOTE) must judge the same
+                    // one-wall-per-request window the preflight folds on.
+                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
                 prepared = await runPrepare();
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
