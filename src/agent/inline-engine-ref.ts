@@ -3,16 +3,18 @@
 // The engine (src/inline-engine.ts) bundles the ENTIRE bili server graph
 // (~14 MB of source: server, kernel, undici, node-forge, fzstd, ...). Every
 // host entry that can serve inline-origin traffic goes through this module
-// instead of importing ../inline-engine.js directly: tsup runs with
-// `splitting: false`, so any statically resolvable import — even a dynamic
-// one with a string literal — is inlined into the entry file. That is what
-// made every dist/agent/*.js entry 6.5+ MB and cost ~0.8 s of read+compile
-// on the host's critical path before the first model request (#8074).
+// instead of importing ../inline-engine.js directly: any statically
+// resolvable import — even a dynamic one with a string literal — is resolved
+// at BUNDLE time and pulls the engine's chunk graph into the entry's
+// load-time imports (code splitting does not help: the chunks are still
+// imported statically at entry load). That is what made pi's cold start
+// spend ~0.8 s of its ~1.5 s on read+compile before the first model request
+// (#8074).
 //
 // Instead, the engine is built as its own file (dist/inline-engine.js, see
 // tsup.config.ts) and loaded here at first use via an OPAQUE specifier:
-//   - built from parts at runtime, so the bundler cannot resolve it and
-//     cannot inline the server graph into the entry;
+//   - built from parts at runtime, so the bundler cannot resolve it — the
+//     engine's chunk graph stays out of every entry's static import set;
 //   - no relative import('...') LITERAL survives into dist, which keeps
 //     scripts/check-dist-import-annotations.mjs green (opencode's plugin
 //     loader resolves such annotations as real files and dies with ENOENT —

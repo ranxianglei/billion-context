@@ -72,11 +72,11 @@ type SnapshotShape = { fetchedAt?: unknown; models?: Record<string, ModelEntry>;
 let snapshotReg: RegistryShape | null = null;
 let snapshotCosts: CostsShape | null = null;
 let snapshotMs = 0;
-// Read once, cache forever (even the null outcome). The registry module is
-// inlined into every entry at a different depth (dist/index.js vs
-// dist/agent/pi-native.js), so import.meta.url differs per entry — try the
-// snapshot next to the file AND one level up; BILI_REGISTRY_SNAPSHOT
-// overrides both (tests). Missing file degrades to "no bundled snapshot"
+// Read once, cache forever (even the null outcome). Under the split build
+// the registry module lands in a shared chunk (dist/chunks/), under tsx it
+// is src/registry.ts — try the snapshot next to the file AND one level up,
+// which covers both depths (dist/chunks/ -> dist/registry-snapshot.json);
+// BILI_REGISTRY_SNAPSHOT overrides both (tests). Missing file degrades to "no bundled snapshot"
 // (live fetch + disk cache only), the same shape of degradation the lazy
 // external deps use (zod, jimp).
 let rawSnapshot: SnapshotShape | null | undefined;

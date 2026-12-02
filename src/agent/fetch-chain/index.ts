@@ -25,11 +25,6 @@ function isPiWebAccessFetch(v: unknown): boolean {
     return typeof v === "function" && (Reflect.get(v, "__piWebAccessProxyFetch") === true || Reflect.get(v, "__piWebAccessSharedProxyFetch") === true);
 }
 
-/** #6829: pseudo-origin served in-process by the inline engine. Defined in
- *  ../inline-origin.js — a marker-only module the chain can import while
- *  staying free of the server graph (inline-engine pulls in server.js, which
- *  would cycle back through the agent lanes). */
-
 /** Exact-origin classifier for the inline pseudo-origin. A prefix match
  *  would also match lookalikes (billion-context.inline.evil.com), an https
  *  URL, a non-default port, or a URL carrying credentials — none of which is
