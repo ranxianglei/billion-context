@@ -158,11 +158,14 @@ test("#8127: fork child starting over the window folds (inherited count does not
     };
 });
 
-// B (NEGATIVE): after the fork child spends its one-shot fold, a second
-// over-window payload is forwarded as-is — the preflightSpent condition
-// blocks subsequent attempts. The fork child gets exactly ONE fold, not
-// unlimited folds.
-test("#8127: fork child's one-shot fold is spent after the first fold (second over-window forwarded as-is)", async () => {
+// B (NEGATIVE, idempotency): after the fork child's first fold, re-sending
+// the SAME over-window payload does NOT fold again — the block from shot one
+// already covers those messages, so the re-sent payload is under the window
+// and the preflight trigger does not fire. (This is the block-applies-on-
+// re-send mechanism, NOT the one-shot gate: the gate is exempt for fork
+// children, so a child that grows over the window AGAIN on NEW content folds
+// again — see the #8127 note in src/server.ts.)
+test("#8127: fork child does not re-fold the SAME over-window payload after its first fold (idempotent)", async () => {
     const env = await startPair();
     try {
         seedForkChild("fork-child-b", "parent-session-2", 35);
@@ -174,13 +177,14 @@ test("#8127: fork child's one-shot fold is spent after the first fold (second ov
         assert.ok(env.calls.filter((c) => !c.stream).length >= 1, "shot one: preflight made the summarization call");
         assert.ok(s.state.blocks.length >= 1, "shot one: the fold committed a block");
 
-        // Shot two: the SAME over-window payload again — the gate must block
-        // the fold via preflightSpent (the child's one-shot is spent).
+        // Shot two: the SAME over-window payload again — the block from shot
+        // one already covers these messages, so the re-sent payload is under
+        // the window and the trigger does not fire (no second fold).
         const summaryCallsAfterShot1 = env.calls.filter((c) => !c.stream).length;
         const r2 = await post(env.proxyPort, env.upstreamPort, "fork-child-b", overWindowPayload());
-        assert.equal(r2.status, 200, "the over-window payload is forwarded as-is, not withheld");
-        assert.equal(env.calls.filter((c) => !c.stream).length, summaryCallsAfterShot1, "NO new summarization call: the one-shot gate blocked the second fold (preflightSpent)");
-        assert.equal(env.calls.filter((c) => c.stream).length, 2, "the second request was forwarded upstream (as-is)");
+        assert.equal(r2.status, 200, "the re-sent payload is forwarded upstream, not withheld");
+        assert.equal(env.calls.filter((c) => !c.stream).length, summaryCallsAfterShot1, "NO new summarization call: the block from shot one already folded these messages, so the re-sent payload is under the window and the trigger does not fire");
+        assert.equal(env.calls.filter((c) => c.stream).length, 2, "the second request was forwarded upstream");
         const before = s.state.blocks.length;
         assert.equal(getSession("fork-child-b").state.blocks.length, before, "no new block was committed on the second request");
     } finally {
