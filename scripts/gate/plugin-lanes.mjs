@@ -108,7 +108,7 @@ const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Bo
 // GATE_SNAPBASE on/off check (shared by gateRolloutCfg and the phase-4 DB
 // verdict, which must stay byte-identical to the old gate when the plane is
 // off).
-export function snapbaseOn() {
+function snapbaseOn() {
   const snap = String(process.env.GATE_SNAPBASE || "");
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
@@ -251,11 +251,11 @@ const fnv = (seed, mult) => {
   for (let r = 0; r < 4; r++) { h ^= (h << mult.a) >>> 0; h ^= (h >>> mult.b) >>> 0; h ^= (h << mult.c) >>> 0; h >>>= 0; }
   return h;
 };
-export const chunkMarker = (i) =>
+const chunkMarker = (i) =>
   `GATE-CHUNK-C${String(i + 1).padStart(2, "0")}-` +
   fnv((0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0, { a: 13, b: 7, c: 17 }).toString(16).padStart(8, "0") +
   fnv((0xc2b2ae35 ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0, { a: 11, b: 19, c: 29 }).toString(16).padStart(8, "0");
-export function buildChunk(i) {
+function buildChunk(i) {
   const out = [`# MARATHON CHUNK ${i + 1}`, "", `MARKER: ${chunkMarker(i)}`, ""];
   for (let l = 0; l < 111; l++) {
     const n = (i * 613 + l * 97) % 37;
