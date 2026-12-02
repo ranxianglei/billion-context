@@ -1265,7 +1265,7 @@ interface LlmDispatchScope {
     msgIds: string[] | undefined;
     nativeCompaction?: boolean;
     conversationId?: string;
-    titleRequest?: boolean;
+    auxiliary?: boolean;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
     // toolCallId}) — the full-resend envelope stamps biliMsgIds from these
     // by lockstep fingerprint walk, not from the id array alone (pairing
@@ -2240,14 +2240,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // id, so sidecar shapes degrade to id-less turns.
                 const agent = compactionGenerationIsolation() ? compactionAgentOf(ctx, sid) : undefined;
                 const native = nativeSummaryActive() || (options.purpose === "compaction" ? nativeAgent(agent) : nativeModel(options));
-                const titleRequest = options.purpose === "session-title";
-                if (native && !nativeSummaryActive() && !titleRequest) requireNativeCompactionReady(agent);
-                const conversationId = native || titleRequest ? sid : compactionConversationId(agent, sid);
+                const auxiliary = typeof options.purpose === "string" && options.purpose.length > 0 && options.purpose !== "conversation" && options.purpose !== "compaction";
+                if (native && !nativeSummaryActive() && !auxiliary) requireNativeCompactionReady(agent);
+                const conversationId = native || auxiliary ? sid : compactionConversationId(agent, sid);
                 // #6880: capture the dispatch's declared purpose the same way
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, titleRequest, messages: options?.messages, purpose };
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), nativeCompaction: native, conversationId, auxiliary, messages: options?.messages, purpose };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2838,7 +2838,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
     state.beforeSend = async (url, init) => {
         // Each host replacement starts a fresh bili substrate. Do not carry a
         // negotiated alias, fork adoption or incremental seed across that boundary.
-        if (compactionGenerationIsolation() && !dispatchScope.getStore()?.titleRequest) {
+        if (compactionGenerationIsolation()) {
+            if (dispatchScope.getStore()?.auxiliary) return;
             const attr = attributionOf(ctx);
             if (attr.state === "ok") {
                 const id = dispatchScope.getStore()?.conversationId ?? compactionConversationId(compactionAgentOf(ctx, attr.sid), attr.sid);

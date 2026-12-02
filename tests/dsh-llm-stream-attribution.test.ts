@@ -668,3 +668,22 @@ test("#6770: compaction overlay coverage is logged once on the first routed requ
         }
     });
 });
+
+test("declared agentless auxiliary calls never look up a conversation generation or seed its recall", async () => {
+    await withSetup(async (handle) => {
+        configureNativeCompaction([{ model: "gpt-*" }]);
+        try {
+            for (const purpose of ["session-title", "session-tag"]) {
+                const stream = runWaterfall(handle.events, { sessionId: "side-only", model: "glm-test", purpose }, async function* () {
+                    const init: RequestInit = { body: JSON.stringify({ messages: [{ role: "user", content: "side only" }] }) };
+                    await _stateBeforeSendForTest()!(MODEL_URL, init);
+                    const headers = _stateHeadersForTest()!(MODEL_URL);
+                    assert.equal(headers?.["x-bili-plugin-purpose"], purpose);
+                    assert.equal(headers?.["x-bili-plugin-conversation"], "side-only");
+                    yield 1;
+                });
+                for await (const _ of stream) { /* drain */ }
+            }
+        } finally { configureNativeCompaction([]); }
+    });
+});

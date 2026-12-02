@@ -235,15 +235,26 @@ export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
 }
 
 export function selectiveBasicCompaction(rows: readonly unknown[]): unknown[] {
-    const result = rows.map(row => {
-        if (row === null || typeof row !== "object") return row;
-        const r = row as PresetRow;
-        return r.group && Array.isArray(r.config) ? { ...r, config: selectiveBasicCompaction(r.config) } : row;
-    });
-    if (rows.some(row => row !== null && typeof row === "object" && (row as PresetRow).name === DSH_COMPACTION_BASIC_PACKAGE) &&
-        !rows.some(row => row !== null && typeof row === "object" && (row as PresetRow).name === "billion-context/dsh-native-compaction")) {
-        result.push({ name: "billion-context/dsh-native-compaction" });
+    const adapter = "billion-context/dsh-native-compaction";
+    let attached = false;
+    function visit(group: readonly unknown[]): unknown[] {
+        let backendHere = false;
+        let adapterHere = false;
+        const result = group.map(row => {
+            if (!row || typeof row !== "object") return row;
+            const r = row as PresetRow & { disabled?: boolean };
+            if (r.disabled) return row;
+            if (r.name === adapter) adapterHere = true;
+            if (r.name === DSH_COMPACTION_BASIC_PACKAGE) backendHere = true;
+            if (r.group && Array.isArray(r.config)) return { ...r, config: visit(r.config) };
+            return row;
+        });
+        if (backendHere && !adapterHere) result.push({ name: adapter });
+        attached ||= backendHere || adapterHere;
+        return result;
     }
+    const result = visit(rows);
+    if (!attached) result.push({ name: adapter, config: { noBackend: true } });
     return result;
 }
 
@@ -287,9 +298,9 @@ export function disableRuntimePresetCompaction(definition: unknown): unknown {
     if (typeof def.id !== "string" || !Array.isArray(def.plugins)) return definition;
     if (!isDshCompactionActive()) return definition;
     const rows = countCompactionRows(def.plugins as readonly unknown[]);
-    if (rows === 0) return definition;
+    if (rows === 0 && !selectiveCompactionEnabled()) return definition;
     noteRuntimePresetCoverage(def.id.slice(0, 120), rows);
-    return { ...def, plugins: disableBasicCompaction(def.plugins as readonly unknown[]) };
+    return { ...def, plugins: selectiveCompactionEnabled() ? selectiveBasicCompaction(def.plugins) : disableBasicCompaction(def.plugins) };
 }
 
 /**
@@ -360,7 +371,7 @@ export function registerCompactionDisable(ctx: CompactionDisableHost): void {
             const compactionRows = countCompactionRows(config.plugins);
             if (compactionRows === 0) {
                 if (!selectiveCompactionEnabled() || entryName !== DSH_AGENT_PRESET_PACKAGE) return resolved;
-                return { ...config, plugins: [...config.plugins, { name: "billion-context/dsh-native-compaction", config: { noBackend: true } }] };
+                return { ...config, plugins: selectiveBasicCompaction(config.plugins) };
             }
             noteGateCoverage(entryName.slice(0, 120), compactionRows, entryName === DSH_AGENT_PRESET_PACKAGE);
             return { ...config, plugins: selectiveCompactionEnabled() ? selectiveBasicCompaction(config.plugins) : disableBasicCompaction(config.plugins) };

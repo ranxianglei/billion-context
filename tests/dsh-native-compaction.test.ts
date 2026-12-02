@@ -155,3 +155,29 @@ test("native summary preserves host errors and aborted signals without adapter r
     assert.equal(calls, 1);
     assert.equal(nativeSummaryActive(), false);
 });
+
+test("runtime registration preserves stock rows in selective mode, including a second pass after preset resolution", async () => {
+    const gate = await import("../src/agent/dsh-compaction-disable.ts");
+    gate.declareDshCompactionActive();
+    configureNativeCompaction([{ model: "gpt-*" }]);
+    try {
+        const basic = { name: "@deepseek-ai/dsh-compaction-basic", config: { thresholdRatio: 0.7 } };
+        const compact = { name: "@deepseek-ai/dsh-command-compact" };
+        const adapter = { name: "billion-context/dsh-native-compaction" };
+        for (const [plugins, expected] of [
+            [[basic, compact], [basic, compact, adapter]],
+            [[{ group: true, config: [basic, compact] }], [{ group: true, config: [basic, compact, adapter] }]],
+            [[compact], [compact, { ...adapter, config: { noBackend: true } }]],
+            [[{ ...basic, disabled: true }], [{ ...basic, disabled: true }, { ...adapter, config: { noBackend: true } }]],
+            [[], [{ ...adapter, config: { noBackend: true } }]],
+        ]) {
+            const def = { id: "dynamic", plugins };
+            const result = gate.disableRuntimePresetCompaction(def);
+            assert.deepEqual(result, { id: "dynamic", plugins: expected });
+            assert.deepEqual(gate.disableRuntimePresetCompaction(result), result);
+        }
+    } finally {
+        gate._resetDshCompactionVerdictForTest();
+        gate._resetDshCompactionGateTelemetryForTest();
+    }
+});

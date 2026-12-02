@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 if (!process.argv[2]) throw new Error('Usage: node scripts/test-dsh-native-compaction.mjs /path/to/isolated-dsh-runtime');
 const root = pathToFileURL(path.resolve(process.argv[2], 'node_modules/@deepseek-ai') + '/');
 const load = async name => import(new URL(`${name}/lib/index.js`, root));
@@ -11,7 +12,7 @@ const { SessionProjectionRegistry } = await load('dsh-session-projection');
 const { TokenMeter } = await load('dsh-token-meter');
 const { createUserMessage, createSystemMessage } = await load('dsh-llm');
 const policy = await import('../dist/agent/dsh-native-compaction.js');
-policy.configureNativeCompaction([{ model: 'gpt-*' }]);
+policy.configureNativeCompaction(['gpt-*', 'codex/gpt-*', 'claude-*', 'anthropic/claude-*', 'devin/claude-*', 'lumen/anti_claude-*'].map(model => ({ model })));
 const config = { auto: true, thresholdRatio: 0.8, headroomTokens: 1000, maxTokens: 200, retainTokens: 1000 };
 const catalog = Array.from({ length: 327 }, (_, i) => ({ name: `tool_${i}`, description: 'Synthetic 工具目录 description. '.repeat(40), parameters: { type: 'object', properties: {} } }));
 const scenarios = [
@@ -21,6 +22,9 @@ const scenarios = [
     { name: 'manual', repeats: 200, method: 'manual', expectedCalls: 1 },
     { name: 'region', repeats: 200, method: 'region', expectedCalls: 1 },
     { name: 'model-switch', repeats: 450, previous: 'glm-test', method: 'switch', expectedCalls: 1 },
+    { name: 'claude-pressure', model: 'anthropic/claude-test', repeats: 450, expectedCalls: 1 },
+    { name: 'switch-bili-to-claude', model: 'lumen/anti_claude-test', repeats: 450, previous: 'kimi-test', method: 'switch', expectedCalls: 1 },
+    { name: 'switch-gpt-to-claude', model: 'devin/claude-test', repeats: 450, previous: 'gpt-test', method: 'switch', expectedCalls: 1 },
     { name: 'configured-summary-model', repeats: 450, config: { summarizationProvider: 'summary', summarizationModel: 'glm-summary' }, expectedCalls: 1 },
     { name: 'provider-failure', repeats: 450, fail: true, expectedCalls: 1, error: 'synthetic provider failure' },
     { name: 'retry-after-failure', repeats: 450, fail: true, retry: true, expectedCalls: 2 },
@@ -137,4 +141,4 @@ for (const scenario of scenarios) {
     assert.deepEqual(routed.output, baseline.output, `${scenario.name}: routed native must match stock DSH`);
     results.push({ scenario: scenario.name, callsPerArm: routed.output.calls.length, generation: routed.output.generation, outcome: routed.output.error ?? 'success' });
 }
-console.log(JSON.stringify({ result: 'passed', realDSH: '0.2.2-rc.1', parityCases: results }));
+console.log(JSON.stringify({ result: 'passed', realDSH: JSON.parse(readFileSync(new URL('dsh-compaction-basic/package.json', root), 'utf8')).version, parityCases: results }));

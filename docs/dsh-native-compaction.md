@@ -37,7 +37,7 @@ When switching native → bili, the host's durable `surface.replaceGeneration` c
 
 ## Compatibility and validation
 
-Validated with DSH `0.2.2-rc.1`. The integration script uses the real Cordis loader, isolated compaction realm, token meter, Session replay and native checkpoint engine, with a deterministic fake LLM (no account traffic). Run after building:
+Validated with DSH `0.2.2-rc.1` / `0.2.2-rc.5`. The integration script uses the real Cordis loader, isolated compaction realm, token meter, Session replay and native checkpoint engine, with a deterministic fake LLM (no account traffic). Run after building:
 
 ```sh
 node scripts/test-dsh-native-compaction.mjs /absolute/path/to/isolated-dsh-runtime
@@ -45,7 +45,7 @@ node scripts/test-dsh-native-compaction.mjs /absolute/path/to/isolated-dsh-runti
 
 The caller must supply a detached runtime directory, not a running profile. No credentials, live sessions or production files are used by this test. The actual upstream model's summary quality and provider billing are not validated by a fake LLM.
 
-Native requests fail closed when their preset has not attached the adapter. The stock minimal preset has no compaction backend: native rules preserve that behavior and do not add compression. Root-plane CLI compositions and unknown future DSH APIs require compatibility work before enabling rules there. This feature does not silently promise native compression on those profiles.
+Native requests fail closed when their preset has not attached the adapter. The refusal applies to that native dispatch, not other models or sessions. A malformed rule in an otherwise readable config prevents the DSH plugin from activating; fix the rule and restart. A file that cannot be parsed follows the normal config-loader fallback; it cannot enable these rules. Both factory presets and runtime registrations use the same policy. The stock minimal preset has no compaction backend: native rules preserve that behavior and do not add compression. Root-plane CLI compositions and unknown future DSH APIs require compatibility work before enabling rules there. This feature does not silently promise native compression on those profiles.
 
 ## Behavioral parity acceptance
 
