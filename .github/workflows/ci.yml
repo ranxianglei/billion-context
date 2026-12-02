@@ -423,6 +423,32 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/gate/ledger/selftest.mjs
+      - run: node scripts/gate/ledger/selftest-pi.mjs
+      - run: node scripts/gate/ledger/selftest-codexoc.mjs
+      - run: node scripts/gate/ledger/selftest-claudeomp.mjs
+      - run: node scripts/gate/ledger/selftest-s1s3.mjs
+      - run: node scripts/gate/ledger/selftest-s2.mjs
+      - run: node scripts/gate/ledger/selftest-s4s6.mjs
+      - run: node scripts/gate/ledger/selftest-s5.mjs
+
+  # #8117 / audit B-3: envelope reject-surface probe (gate-off 400 drift,
+  # malformed 400, wrong-lane 400, well-formed 200+ack). Runs the real bili
+  # build against an in-process stub upstream, so it needs a packed tarball.
+  gate-envelope-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-envelope-gate.mjs
 
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per

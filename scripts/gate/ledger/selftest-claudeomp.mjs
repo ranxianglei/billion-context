@@ -16,6 +16,7 @@
 // Exit 0 = all green.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildLedger } from "./ledger.mjs";
@@ -157,7 +158,7 @@ const S0_SCEN = (cellId, egressPlane) => [
   { t: T(11, 16, 30), kind: "run-end" },
 ];
 
-const tmp = fs.mkdtempSync(path.join("/home/dog/tmp", "bili-ledger-selftest-claudeomp-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ledger-selftest-claudeomp-"));
 const mkFiles = (name, calls, bililog, scen) => {
   const dir = fs.mkdtempSync(path.join(tmp, name));
   const recFile = path.join(dir, "upstream.jsonl");

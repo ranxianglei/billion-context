@@ -22,6 +22,8 @@ node report.mjs  --verdicts verdicts.json --run-dir <dir> [--commit-report]
 node cell-runner.mjs --cell dsh-IC-IC-S0-CA ...          # 分发器：按格路由到 drivers/s*-<host>.mjs
 node perf-baseline.mjs --runs <dir>... [--update]        # 从已完跑构建 perf 基线（跨 run 取中位数）
 node selftest.mjs                                         # 离线自检（合成数据，不碰模型）
+node selftest-{pi,codexoc,claudeomp,s1s3,s2,s4s6,s5}.mjs  # 各宿主/场景 driver 自检（同样离线合成）
+node selftest-envelope-gate.mjs [--tarball p]             # B-3/#8117: x_bili_env 拒收面探针（起真 bili 实例+stub 上游，不碰模型）
 ```
 
 一个格的完整生命周期：`cell-runner` 驱动宿主跑场景 → recorder/bili.log/scenario 三路证据 → `ledger.mjs` 合成 run.jsonl → `assert.mjs` 按 baseline 逐层判 → `report.mjs` 出 summary.md + 点亮 cov.json 位图 + 重渲染 coverage.md。
