@@ -142,18 +142,61 @@ export function warmupOpencode(ctx) {
   log(`opencode warmup: status=${r.status} ${r.status === 0 ? "ok" : "FAILED (non-fatal — P-lane precedent)"}`);
 }
 
+/** Opencode's own per-process log dir ($XDG_DATA_HOME/opencode/log). On a
+ *  hung turn (timeout kill / empty output) this is the only side that saw
+ *  what the process was doing — copy the fresh logs into the scratch as
+ *  crash evidence so the next occurrence is diagnosable offline. */
+function captureOpencodeLogs(ctx, label) {
+  const { baseDir } = ctx;
+  const logDir = path.join(ctx.ocEnv.XDG_DATA_HOME || "", "opencode", "log");
+  let files = [];
+  try {
+    const now = Date.now();
+    files = fs.readdirSync(logDir)
+      .filter((b) => b.endsWith(".log"))
+      .map((b) => { try { return { b, m: fs.statSync(path.join(logDir, b)).mtimeMs }; } catch { return null; } })
+      .filter((x) => x && now - x.m < 15 * 60 * 1000);
+  } catch { return "no opencode log dir"; }
+  const out = path.join(baseDir, `opencode-log-${label}.txt`);
+  const body = files.map(({ b }) => `=== ${b} ===\n${fs.readFileSync(path.join(logDir, b), "utf8")}`).join("\n");
+  fs.writeFileSync(out, body || "(no recent opencode logs)");
+  let biliTail = "";
+  try {
+    const lines = fs.readFileSync(ctx.biliLog, "utf8").split("\n");
+    biliTail = lines.slice(-50).join("\n");
+  } catch {}
+  fs.appendFileSync(out, `\n=== bili.log tail (last 50) ===\n${biliTail}\n`);
+  return `${files.length} opencode log(s) + bili.log tail → opencode-log-${label}.txt`;
+}
+
 /** One opencode run turn. Writes opencode-<label>.jsonl capture (plain
- *  stdout — the v1 default format is text, not JSONL) + opencode-<label>.err. */
-export function turnOpencode(ctx, label, prompt) {
+ *  stdout — the v1 default format is text, not JSONL) + opencode-<label>.err.
+ *  A single transient hang is observed in the wild (resume turn right after
+ *  a proxy restart sat 300s after the manifest fetch with zero LLM calls,
+ *  not reproducible standalone — b143): retry exactly once after a grace
+ *  period, and capture crash evidence either way so the next occurrence
+ *  lands in the scratch instead of a black hole. */
+export async function turnOpencode(ctx, label, prompt) {
   const { G, baseDir, workDir } = ctx;
-  const r = spawnSync(ocBin(), ["run", "-m", `gate/${model(ctx)}`, "--dangerously-skip-permissions", ...(ctx.sessionId ? ["-s", ctx.sessionId] : []), prompt], {
+  const args = () => ["run", "-m", `gate/${model(ctx)}`, "--dangerously-skip-permissions", ...(ctx.sessionId ? ["-s", ctx.sessionId] : []), prompt];
+  const runOnce = () => spawnSync(ocBin(), args(), {
     encoding: "utf8", timeout: G.turnTimeout, cwd: workDir, env: ctx.ocEnv,
   });
+  let r = runOnce();
+  if (r.status === null || !(r.stdout || "").trim()) {
+    log(`opencode turn ${label} degraded (status=${r.status}, empty=${!(r.stdout || "").trim()}) — grace 5s, retrying once …`);
+    ctx.scen({ kind: "turn-retry", turn: label, status: r.status, note: "transient hang policy: one retry after grace (b143)" });
+    await new Promise((res) => setTimeout(res, 5000));
+    r = runOnce();
+  }
   fs.writeFileSync(path.join(baseDir, `opencode-${label}.jsonl`), r.stdout || "");
   if (r.stderr) fs.writeFileSync(path.join(baseDir, `opencode-${label}.err`), r.stderr);
   const final = String(r.stdout ?? "");
-  if (r.status !== 0)
-    return { ok: false, why: `opencode exited ${r.status}: ${(r.stderr || "").slice(-300)}`, final, sessionId: null };
+  if (r.status !== 0 || !final.trim()) {
+    const diag = captureOpencodeLogs(ctx, label);
+    ctx.scen({ kind: "turn-diag", turn: label, status: r.status, evidence: diag });
+    return { ok: false, why: `opencode exited ${r.status}: ${(r.stderr || "").slice(-300)} [diag: ${diag}]`, final, sessionId: null };
+  }
   const sessionId = ctx.sessionId ?? newestOpencodeSession(ctx);
   return { ok: final.trim().length > 0, why: final.trim().length > 0 ? "" : "opencode exited 0 but empty output", final, sessionId };
 }
