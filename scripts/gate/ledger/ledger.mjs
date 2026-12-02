@@ -121,7 +121,7 @@ export function wireOf(path, body) {
 // per wire against this map — a cap carried ONLY on a non-canonical field for
 // the wire is silently ignored upstream (silent output-cap loss).
 const BUDGET_FIELD_KEYS = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
-export function budgetOf(body) {
+function budgetOf(body) {
   if (!body || typeof body !== "object") return undefined;
   const out = {};
   for (const f of BUDGET_FIELD_KEYS) {
