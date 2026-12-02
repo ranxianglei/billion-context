@@ -292,7 +292,7 @@ export function visitGeneration(
                     const header = plain.slice(0, plain.indexOf("\n") + 1);
                     if (!originals.full.text.startsWith(header, pos)) return "missing-original";
                     pos += header.length;
-                    const marker = /<acp(?: [a-z_]+="[^"<>\n]{0,128}")*>(m\d+)<\/acp>\n/y;
+                    const marker = /\x3cacp(?: [a-z_]+="[^"\x3c\x3e\n]{0,128}")\x3e(m\d+)\x3c\/acp\x3e\n/y;
                     marker.lastIndex = pos;
                     const match = marker.exec(originals.full.text);
                     if (match && match[1] === refs.byRaw[id]) pos = marker.lastIndex;
