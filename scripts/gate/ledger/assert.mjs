@@ -266,7 +266,21 @@ function evalA(ledger, b, cell) {
     const lf = foldsInPhase("lowctx");
     A("A8", lf.length === 0, { lowctxTurns: lowctxTurns.length, foldsInLowctx: lf.length, at: lf.map((f) => f.t) }, false);
   } else out.A8 = { status: "skip", detail: "no lowctx phase in this run" };
+  // A11: degenerate-terminal retry (#7666). A request carrying the
+  // continuation nudge is, by definition, a retry re-issued after a turn that
+  // ended without a tool call and without visible content. The retry must be
+  // ANSWERED: a non-2xx means bili passed the empty turn through to the host
+  // — exactly the failure #7666 exists to prevent. No retry in the batch =
+  // collect (the model never produced a degenerate terminal).
+  out.A11 = a11Eval(calls(ledger));
   return out;
+}
+function a11Eval(cs) {
+  const retries = cs.filter((c) => c.degenerateRetry);
+  if (!retries.length) return { status: "collect", value: { egressCalls: cs.length }, detail: "degenerate retry not triggered in this batch (no nudge-continuation request observed)" };
+  const bad = retries.filter((c) => c.status != null && c.status >= 400);
+  if (bad.length) return { status: "fail", value: { retries: retries.length, rejected: bad.length, statuses: bad.map((c) => c.status) }, detail: `degenerate retry rejected upstream (HTTP ${bad[0].status}) — empty turn passed through to host (#7666 recovery failed)` };
+  return { status: "pass", value: { retries: retries.length, statuses: retries.map((c) => c.status) }, detail: "degenerate retries answered (recovery worked)" };
 }
 function foldInTurn(t, ledger, fs_) {
   const next = ledger.find((r) => r.kind === "turn-start" && r.t && t.t && r.t > t.t) || { t: "9999" };

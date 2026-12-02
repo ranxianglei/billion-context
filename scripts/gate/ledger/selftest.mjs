@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { buildLedger } from "./ledger.mjs";
+import { buildLedger, DEGENERATE_RETRY_MARKER } from "./ledger.mjs";
 import { evaluate } from "./assert.mjs";
 import { renderSummary } from "./report.mjs";
 import { loadMatrix, expandCells, layersForCell, counts, renderCoverage } from "./matrix.mjs";
@@ -136,7 +136,7 @@ console.log("case 1: green S0 run → expect overall pass:");
 const g = run(scenBase, "dsh-IC-IC-S0-CA", recFile, { ...baseline, perf: {} });
 const expect = {
   D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass", D10: "pass" },
-  A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
+  A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip", A11: "collect" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
   H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "skip", H8: "collect" },
@@ -402,6 +402,33 @@ console.log("case 10: D10 output-budget wire fidelity (non-canonical field → f
   const r10 = evaluate({ ledger: l10, cell: { id: "dsh-IR-IR-S0-CA", s: "S0", c: "CA" }, baseline: b10, storageDir: path.join(tmp, "storage"), scenario: scenBase });
   ok(r10.layers.D.D10.status === "fail", "D10 = fail (max_tokens on IR wire = non-canonical-only)", `${r10.layers.D.D10.status} ${r10.layers.D.D10.detail ?? ""}`);
   ok((r10.layers.D.D10.value?.violations ?? []).some((v) => v.issue === "non-canonical-only"), "D10 violation = non-canonical-only", JSON.stringify(r10.layers.D.D10.value?.violations?.[0]));
+}
+
+// ---- case 11: A11 degenerate-terminal retry recovery (gate B-8) -------------
+// A request carrying the continuation nudge is, by definition, a #7666 retry
+// (the nudge is never persisted into session state, so no context-echo false
+// positive). The retry must be ANSWERED upstream: 2xx → pass; 4xx/5xx → fail,
+// because bili then passes the empty turn through to the host — exactly the
+// failure #7666 exists to prevent. No retry in the batch → collect (pinned by
+// case 1's A11 expectation).
+console.log("case 11: A11 degenerate-terminal retry (recovered → pass / rejected → fail):");
+{
+  const withNudge = (c, i) => ({ ...c.req, body: { ...c.req.body, messages: [...c.req.body.messages, { role: "user", content: `${DEGENERATE_RETRY_MARKER} Continue now.` }] } });
+  const runA11 = (rec, rejectIdx) => {
+    const l = buildLedger({ recorder: readScen(rec), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CA" });
+    return evaluate({ ledger: l, cell: { id: "dsh-IC-IC-S0-CA", s: "S0", c: "CA" }, baseline: { ...baseline, perf: {} }, storageDir: path.join(tmp, "storage"), scenario: scenBase });
+  };
+  // pass path: the retry (call index 4) is answered 200.
+  const recA11ok = path.join(tmp, "upstream-a11ok.jsonl");
+  fs.writeFileSync(recA11ok, CALLS.map((c, i) => (i === 4 ? withNudge(c, i) : c.req)).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const r11a = runA11(recA11ok, null);
+  ok(r11a.layers.A.A11.status === "pass", "A11 = pass (retry answered 2xx)", `${r11a.layers.A.A11.status} ${r11a.layers.A.A11.detail ?? ""}`);
+  // fail path: the retry is rejected upstream (429) — empty turn passes through.
+  const recA11bad = path.join(tmp, "upstream-a11bad.jsonl");
+  fs.writeFileSync(recA11bad, CALLS.map((c, i) => (i === 4 ? withNudge(c, i) : c.req)).concat(CALLS.map((c, i) => (i === 4 ? { ...c.resp, status: 429 } : c.resp))).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const r11b = runA11(recA11bad, 4);
+  ok(r11b.layers.A.A11.status === "fail", "A11 = fail (retry rejected upstream)", `${r11b.layers.A.A11.status} ${r11b.layers.A.A11.detail ?? ""}`);
+  ok(r11b.overall === "fail", "overall = fail (A11 is an owned perCell bit)", r11b.overall);
 }
 
 // ---- report rendering smoke --------------------------------------------------

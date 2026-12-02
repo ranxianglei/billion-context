@@ -134,6 +134,21 @@ export function budgetOf(body) {
   return Object.keys(out).length ? out : undefined;
 }
 
+// A degenerate-retry request carries bili's continuation nudge as a trailing
+// user turn (src/degenerate-retry.ts injectContinuationNudge). The nudge text
+// is NEVER persisted into session state, so a later client request cannot echo
+// it — a request body containing this marker is BY DEFINITION a #7666 retry.
+// The gate runs defaults, so the attempt-0 sentence is the marker (default
+// maxAttempts=1 only ever issues it).
+export const DEGENERATE_RETRY_MARKER =
+  "[billion-context] Your previous response ended without a tool call";
+export function isDegenerateRetry(body) {
+  if (!body) return false;
+  let s;
+  try { s = typeof body === "string" ? body : JSON.stringify(body); } catch { return false; }
+  return s.includes(DEGENERATE_RETRY_MARKER);
+}
+
 // bili.log event extractors — the exact patterns the battle-tested gate
 // lanes assert on (release-gate-local.mjs / restart-lanes.mjs), turned into
 // typed events.
@@ -173,6 +188,9 @@ export function buildLedger({ recorder, bililog, scenario, cell }) {
           // Output-budget fields stamped on the egress body (same field set as
           // src/server/budget.ts). D10 judges per-wire canonicity against this.
           budget: budgetOf(req.body),
+          // True when this request is a #7666 degenerate-terminal retry
+          // (carries the continuation nudge). A11 judges its recovery.
+          degenerateRetry: isDegenerateRetry(req.body),
           // The recorder stores the 256KiB rolling body tail under `body`
           // (older synthetic fixtures may use `tail` — accept both).
           usage: extractUsage(r.body ?? r.tail),

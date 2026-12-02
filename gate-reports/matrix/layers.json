@@ -32,7 +32,10 @@
           "A6",
           "A8"
         ]
-      }
+      },
+      "perCell": [
+        "A11"
+      ]
     },
     "B": {
       "name": "缓存",
@@ -281,6 +284,11 @@
     "H8": {
       "desc": "旧 Envelope 覆盖（#8117 旧协议, 信封前的 msgid 外挂通道）：body biliMsgIds / header x-bili-msg-ids / loopback harvest。证据同 H7=服务端：① 存储中客户端自铸 id 落库（egress_flow/egress_state.msgid ∪ messages.msg_id）=被接受→pass；② bili.log [msgid]/[2x2] 信号：R3 identity fault（声明双通道但身份错）→fail；rollout is off（发了但安装开关关）→fail；pin rejected/stage-0 failed 且零落库=发了没接住→fail；stage-0 anchor=接受正证据；tail form on empty ledger 单独不判错（#7574 首轮无锚）。无任何观察=collect「该宿主不发旧 msgid 通道」（插件宿主=缺件检测, 非插件宿主=预期状态）。GA wire 按设计内容派生 skip（#6525 v1）。与 H6 不同：不设宿主预期, collect 本身是覆盖结论。",
       "source": "storage+bililog",
+      "status": "enforced"
+    },
+    "A11": {
+      "desc": "degenerate-terminal 重试(#7666)恢复保真：凡 egress 请求携带续写 nudge（=[billion-context] Your previous response ended without a tool call, 按定义即 #7666 重试, nudge 不落会话态故无回放假阳）者, 其上游响应必须 2xx；重试被拒=空 turn 透传宿主=该机制要防的故障本身。本批未触发=collect（gate B-8）",
+      "source": "recorder",
       "status": "enforced"
     }
   }
