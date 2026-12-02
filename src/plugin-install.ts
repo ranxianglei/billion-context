@@ -1826,6 +1826,21 @@ function opencodeStatus(): string {
 // bili was installed (#925 rule): npm form → bare package name (registry),
 // checkout/dev → absolute path (pnpm link:, tracks the live source).
 
+const DSH_DESKTOP_LEGACY_NOTE = "desktop: legacy managed block left in place — owned by the dsh desktop app";
+
+function isDshDesktopDir(dir: string): boolean {
+    return path.basename(dir) === DSH_DESKTOP_PROFILE;
+}
+
+function dshDesktopOwnershipNote(dir: string | undefined): string | undefined {
+    if (dir === undefined) return undefined;
+    if (dshHasLegacyManagedBlock(dir)) return DSH_DESKTOP_LEGACY_NOTE;
+    if (dshProfileDependsOnBili(dir) || dshBundleInstalled(dir)) {
+        return "desktop: left in place — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)";
+    }
+    return undefined;
+}
+
 function dshInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     requireDistFile(path.join(root, "dist", "agent", "dsh-native.js"));
@@ -1853,7 +1868,8 @@ function dshInstall(spec?: LaneInstallSpec): string {
     // install lane must skip it (its copy is kept in place by bili's
     // auto-update, #1872). Spawning it here would throw and abort the whole
     // loop, leaving the remaining profiles uninstalled (#7901).
-    const targets = dirs.filter((dir) => path.basename(dir) !== DSH_DESKTOP_PROFILE);
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
     for (const dir of targets) {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
@@ -1872,11 +1888,13 @@ function dshInstall(spec?: LaneInstallSpec): string {
         }
         runDshPlugin(["plugin", "--profile", name, "add", depSpec]);
     }
-    if (targets.length === 0) {
-        return `no CLI-managed dsh profiles found — the desktop profile is owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575); nothing to install`;
+    if (desktop !== undefined) {
+        notes.push(dshHasLegacyManagedBlock(desktop)
+            ? DSH_DESKTOP_LEGACY_NOTE
+            : "desktop: skipped — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)");
     }
-    if (targets.length < dirs.length) {
-        notes.push("desktop: skipped — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)");
+    if (targets.length === 0) {
+        return `no CLI-managed dsh profiles found — nothing to install${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`;
     }
     return `installed ${DSH_PACKAGE} into ${targets.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
 }
@@ -1888,7 +1906,8 @@ function dshRemove(): string {
     // remove lane must skip it (its copy is kept in place by bili's
     // auto-update, #1872). Spawning it here would throw and abort the whole
     // loop, leaving the remaining profiles unremoved (#7901).
-    const targets = dirs.filter((dir) => path.basename(dir) !== DSH_DESKTOP_PROFILE);
+    const desktop = dirs.find(isDshDesktopDir);
+    const targets = dirs.filter((dir) => dir !== desktop);
     const notes: string[] = [];
     const touched = new Set<string>();
     for (const dir of targets) {
@@ -1903,10 +1922,8 @@ function dshRemove(): string {
             notes.push(`${name}: legacy managed block stripped`);
         }
     }
-    const desktopDir = dirs.find((dir) => path.basename(dir) === DSH_DESKTOP_PROFILE);
-    if (desktopDir !== undefined && dshProfileDependsOnBili(desktopDir)) {
-        notes.push("desktop: left in place — owned by the dsh desktop app (its copy is kept in place by bili's auto-update, #1575)");
-    }
+    const desktopNote = dshDesktopOwnershipNote(desktop);
+    if (desktopNote !== undefined) notes.push(desktopNote);
     if (touched.size === 0) {
         if (notes.length > 0) {
             return `nothing removed from CLI-managed dsh profiles (${notes.join("; ")})`;
@@ -1918,13 +1935,23 @@ function dshRemove(): string {
 
 function dshStatus(): string {
     const dirs = dshProfileDirs();
-    const bundle = dirs.filter((dir) => dshBundleInstalled(dir));
-    const withBlock = dirs.filter((dir) => dshHasLegacyManagedBlock(dir));
-    if (bundle.length === dirs.length && dirs.length > 0) return `installed (dsh bundle in all ${dirs.length} profiles)`;
-    if (bundle.length > 0) return `installed as a dsh bundle in ${bundle.length}/${dirs.length} profiles`;
-    if (withBlock.length === dirs.length && dirs.length > 0) return "installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)";
-    if (withBlock.length > 0) return `legacy managed block in ${withBlock.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate`;
-    return "not installed";
+    const bundles = dirs.filter(dshBundleInstalled);
+    const blocks = dirs.filter(dshHasLegacyManagedBlock);
+    const migratable = blocks.filter((dir) => !isDshDesktopDir(dir));
+    const notes: string[] = [];
+    if (bundles.length > 0) {
+        notes.push(bundles.length === dirs.length
+            ? `installed (dsh bundle in all ${dirs.length} profiles)`
+            : `installed as a dsh bundle in ${bundles.length}/${dirs.length} profiles`);
+    }
+    if (migratable.length === dirs.length && dirs.length > 0) {
+        notes.push("installed (legacy managed block — rerun 'bili plugin install dsh' to migrate to the dsh bundle channel)");
+    } else if (migratable.length > 0) {
+        const names = migratable.map((dir) => path.basename(dir)).join(", ");
+        notes.push(`legacy managed block in ${migratable.length}/${dirs.length} profiles — rerun 'bili plugin install dsh' to migrate ${names}`);
+    }
+    if (blocks.some(isDshDesktopDir)) notes.push(DSH_DESKTOP_LEGACY_NOTE);
+    return notes.join("; ") || "not installed";
 }
 
 /** True when the given profile (or, with no profile, ANY profile) carries the
@@ -3113,11 +3140,17 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
         } catch {
             return ["dsh: never initialized on this machine — nothing to update"];
         }
-        const targets = dirs.filter((dir) => dshProfileDependsOnBili(dir));
-        if (targets.length === 0) return ["dsh: no profile depends on billion-context — nothing to update"];
+        const desktop = dirs.find(isDshDesktopDir);
+        const desktopNote = dshDesktopOwnershipNote(desktop);
+        const targets = dirs.filter((dir) => dir !== desktop && dshProfileDependsOnBili(dir));
+        if (targets.length === 0) {
+            return [desktopNote === undefined
+                ? "dsh: no profile depends on billion-context — nothing to update"
+                : `dsh: nothing to update in CLI-managed profiles (${desktopNote})`];
+        }
+        const suffix = desktopNote === undefined ? "" : ` (${desktopNote})`;
         const latest = await fetchRegistryVersion(opts, opts.packageName);
-        if (!latest) return ["dsh: could not resolve the latest version from npm — leaving profile bundles alone"];
-        const before = targets.length;
+        if (!latest) return [`dsh: could not resolve the latest version from npm — leaving profile bundles alone${suffix}`];
         const { refreshed, failed } = await refreshDshProfileBundles(latest, log);
         if (failed === 0) {
             // #2192: a clean manual run is evidence the lane works — disarm
@@ -3125,7 +3158,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
             // wait out the window (up to 6 h).
             await clearOwnerLaneBackoff("dsh-profile", latest);
         }
-        return [`dsh: ${refreshed}/${before} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)`];
+        return [`dsh: ${refreshed}/${targets.length} profile bundle(s) refreshed to ${latest} through dsh's plugin channel${failed > 0 ? ` (${failed} failed)` : ""} (see log for per-profile results)${suffix}`];
     }
     if (agent === "hermes") {
         if (hermesStatus() !== "installed") return ["hermes: not installed — nothing to update"];
