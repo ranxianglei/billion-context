@@ -2062,7 +2062,7 @@ export interface KimiManifest {
     name: string;
     version: string;
     description: string;
-    mcpServers: { bili: { command: string; args: string[]; cwd: string } };
+    mcpServers: { bili: { command: string; args: string[]; cwd?: string } };
     hooks: Array<{ event: string; command: string; timeout: number }>;
 }
 
@@ -2071,7 +2071,12 @@ export function kimiPluginManifest(): KimiManifest {
         name: KIMI_PLUGIN_ID,
         version: selfVersion(),
         description: "billion-context: ACP context-compression proxy (native mode)",
-        mcpServers: { bili: { command: "node", args: [`./${KIMI_MCP_SHIM}`], cwd: "./" } },
+        // cwd omitted on purpose: Kimi's withPluginMcpRuntime then defaults the
+        // child's cwd to the plugin root (config.cwd ?? pluginRoot), so the
+        // relative shim arg resolves inside KIMI_PLUGIN_ROOT. An explicit
+        // cwd: "./" is truthy, survives that fallback, and is resolved against
+        // the SESSION cwd — the entry would ENOENT in the user's project dir.
+        mcpServers: { bili: { command: "node", args: [`./${KIMI_MCP_SHIM}`] } },
         hooks: [{ event: "SessionStart", command: portableHookCommand("node", [`./${KIMI_HOOK_SHIM}`]), timeout: 30 }],
     };
 }
