@@ -453,6 +453,97 @@ function h6Eval(roots, cell) {
   return { status: "pass", value, detail: `all identity rows carry client/kernel ids (client=${cls.client}, kernel=${cls.kernel})` };
 }
 
+// ---------------------------------------------- H7: Envelope detection ------
+// issue #8117 — the msgid Envelope is the common client↔bili protocol: the
+// client ships msgid+message and bili decides. The gate detects per cell:
+//   1. does the client send an Envelope at all?
+//   2. if it does, is the wiring accepted by bili?
+// The envelope is stripped before the model upstream (the recorder never sees
+// it — verified: 0 biliMsgIds / x-bili-msg-ids in every upstream.jsonl), so
+// the evidence is server-side:
+//   - storage: client-minted ids in egress_flow/egress_state/messages = the
+//     Envelope was ACCEPTED (pinned) — uniform across wires and hosts
+//   - bili.log [msgid]/[2x2] diagnostics (stage0.ts):
+//       "R3 identity fault"            → declared dual-channel, broken (400s)
+//       "rollout is off"               → sent, but the install flag is off
+//       "pin rejected (…)"             → sent, rejected (degraded turn)
+//       "stage-0 failed (…)"           → sent, egress stage crashed → legacy
+//       "stage-0 anchor (…)"           → accepted (positive log evidence)
+//       "tail form on an empty ledger" → sent (tail), nothing to anchor (#7574)
+// Unlike H6 there is NO host expectation: a collect "no envelope" is exactly
+// the "which clients lack it" detection on plugin hosts, and the expected
+// state on non-plugin hosts (codex/claude/ext).
+const H7_SIGNALS = [
+  ["r3Fault", /R3 identity fault/],
+  ["rolloutOff", /rollout is off/],
+  ["pinRejected", /pin rejected \(/],
+  ["stage0Failed", /stage-0 failed/],
+  ["stage0Anchor", /stage-0 anchor/],
+  ["tailEmpty", /tail form on an empty ledger/],
+];
+
+function h7ScanLog(roots) {
+  const sig = { r3Fault: 0, rolloutOff: 0, pinRejected: 0, stage0Failed: 0, stage0Anchor: 0, tailEmpty: 0 };
+  let log = null;
+  for (const r of roots) {
+    const p = path.join(r, "bili.log");
+    if (!fs.existsSync(p)) continue;
+    log = p;
+    for (const line of fs.readFileSync(p, "utf8").split("\n"))
+      for (const [k, re] of H7_SIGNALS) if (re.test(line)) sig[k]++;
+  }
+  return { sig, log };
+}
+
+function h7Eval(roots, cell) {
+  const { host, ew } = h6CellInfo(cell);
+  if (!host) return { status: "collect", value: {}, detail: "cell id does not parse to a host" };
+  if (ew === "GA")
+    return { status: "skip", value: {}, detail: "GA wire stays content-derived by owner ruling (#6525 v1)" };
+  const value = { host };
+  const { sig, log } = h7ScanLog(roots);
+  value.signals = sig;
+  if (log) value.log = path.basename(path.dirname(log));
+  // Accepted-Envelope evidence #1: client-minted ids in the identity tables
+  // (union across both lanes — a pinned id is proof regardless of lane).
+  let clientIds = 0;
+  const dbPath = h6FindDb(roots);
+  if (dbPath) {
+    const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
+    if (trows != null) {
+      const tables = new Set(trows.map((t) => t.name));
+      const plan = [
+        ["egress_flow", ["msgid", "part_id"]],
+        ["egress_state", ["msgid", "part_id"]],
+        ["messages", ["msg_id"]],
+      ];
+      const ids = [];
+      for (const [t, cols] of plan) {
+        if (!tables.has(t)) continue;
+        const rows = h6Query(dbPath, `SELECT ${cols.join(", ")} FROM ${t}`);
+        if (rows == null) continue;
+        for (const r of rows) for (const col of cols) { const v = r[col]; if (v != null && v !== "") ids.push(String(v)); }
+      }
+      clientIds = ids.filter((s) => !H6_RAW_ID.test(s) && !h6KernelId(s)).length;
+    }
+  }
+  value.clientIds = clientIds;
+  // Evidence #2: positive pin log lines (stage-0 anchor) — decisive even
+  // when the db is missing/unreadable.
+  const accepted = clientIds > 0 || sig.stage0Anchor > 0;
+  if (sig.r3Fault > 0)
+    return { status: "fail", value, detail: `client declared the dual-channel but bili logged R3 identity fault ×${sig.r3Fault} — Envelope wiring broken (host ${host})` };
+  if (sig.rolloutOff > 0)
+    return { status: "fail", value, detail: `client sends the Envelope but pluginLaneServerHistory rollout is off in this install (×${sig.rolloutOff}) — field stamped, never pinned (host ${host})` };
+  if (accepted)
+    return { status: "pass", value, detail: `Envelope accepted: ${clientIds} client-minted id(s) pinned${sig.stage0Anchor ? ` (+${sig.stage0Anchor} stage-0 anchor log(s))` : ""}${sig.pinRejected ? `, ${sig.pinRejected} degraded turn(s)` : ""}` };
+  if (sig.pinRejected > 0 || sig.stage0Failed > 0)
+    return { status: "fail", value, detail: `client sends the Envelope but nothing was pinned (rejected=${sig.pinRejected}, stage0Failed=${sig.stage0Failed}, tailEmpty=${sig.tailEmpty}) — wiring wrong (host ${host})` };
+  if (sig.tailEmpty > 0)
+    return { status: "collect", value, detail: `envelope observed (tail form ×${sig.tailEmpty}) but never pinned — fresh-ledger first turn(s) or an unpinned lane (host ${host}); not a fault on its own (#7574)` };
+  return { status: "collect", value, detail: `no Envelope observed — no client msgid in storage, no [msgid]/[2x2] server signals (host ${host} does not send the msgid envelope in this cell)` };
+}
+
 function evalH(ledger, b, cell, storageDir) {
   const out = {};
   // storageDir is a comma-separated list of bili's storage roots (sessions,
@@ -461,7 +552,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -509,6 +600,9 @@ function evalH(ledger, b, cell, storageDir) {
   // H6: msgid identity plane (independent of the H1/H5 block logic — run
   // before H5's early return so it is always judged).
   out.H6 = h6Eval(roots, cell);
+  // H7: Envelope detection (#8117) — same position: always judged, storage
+  // + bili.log evidence.
+  out.H7 = h7Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"
   // via block markers when the run folded. H5 (restart consistency) is S4-only.

@@ -148,7 +148,9 @@ const run = (scenario, callList, cellId = "dsh-IC-IC-S2-CA") => {
   const verdict = evaluate({
     ledger,
     cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] },
-    baseline,
+    // Strip the live perf section: synthetic timings must stay independent of
+    // which cells carry a perf-baseline entry (selftest.mjs case 1 pattern).
+    baseline: { ...baseline, perf: {} },
     storageDir: path.join(storageDir),
     scenario,
   });

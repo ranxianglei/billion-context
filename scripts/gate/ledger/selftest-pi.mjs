@@ -134,7 +134,9 @@ fs.writeFileSync(path.join(storageDir, "blk.json"), JSON.stringify({ blockId: "b
 const readScen = (f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const run = (scenario, cellId) => {
   const ledger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario, cell: cellId });
-  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: path.join(tmp, "storage"), scenario });
+  // Strip the live perf section: synthetic timings must stay independent of
+  // which cells carry a perf-baseline entry (same pattern as selftest.mjs case 1).
+  return evaluate({ ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline: { ...baseline, perf: {} }, storageDir: path.join(tmp, "storage"), scenario });
 };
 
 // ---- case 1: green S0 -------------------------------------------------------
@@ -145,7 +147,7 @@ const expect = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "collect" },
 };
 for (const [layer, asserts] of Object.entries(expect))
   for (const [id, status] of Object.entries(asserts))

@@ -97,6 +97,7 @@ async function main() {
 
   const rows = { pass: 0, fail: 0, warn: 0, blocked: 0, notbuilt: 0, prefly: 0, crash: 0, na: na.length, notrun: 0 };
   const notRun = [];
+  const vCache = new Map(); // cell id -> verdicts (avoid double-reading scratch files)
   const L = [];
   let distIdx = -1;
   const push = (s = "") => L.push(s);
@@ -110,8 +111,10 @@ async function main() {
   distIdx = L.length;
   push(`__DIST__`);
   push("");
-  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits。`);
-  push(`**†** = 该格跑批早于 H6 位上线，H6 未重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。`);
+  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits（H 列含 H6/H7）。`);
+  push(`**†** = 该格跑批早于 H6/H7 位上线且未离线重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。本报告已对全部存活 scratch 离线重判，† 只标记 scratch 已被清理、无法重判的格。`);
+  push("");
+  push(`**红灯归因**（fail 不是 ${rows.fail} 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。`);
   push("");
 
   const scenNames = { S0: "S0 基准（fold 生命周期）", S1: "S1 fork", S2: "S2 切模型", S3: "S3 撤回", S4: "S4 反复 restart", S5: "S5 压缩行为", S6: "S6 会话中切 wire" };
@@ -130,7 +133,8 @@ async function main() {
         push(`| \`${c.id}\` | ${c.doorShape}→${c.ew} | ${c.c} | ⬜ 未跑 | — | — | — | — | — | — | — | — |`);
         continue;
       }
-      const v = readVerdicts(e.scratch);
+      const v = vCache.get(c.id) ?? readVerdicts(e.scratch);
+      vCache.set(c.id, v);
       let status;
       // Classify primarily by the verdict's overall (pass/warn/fail/blocked)
       // so offline re-judgements and ENV-BLOCKED cells land in the right
@@ -168,6 +172,45 @@ async function main() {
   push(`| 宿主 · 规则 | 格数 |`);
   push(`|---|---|`);
   for (const [k, n] of [...naGroup.entries()].sort()) push(`| ${k} | ${n} |`);
+  push("");
+
+  // Envelope coverage (#8117) — host-level classification from H7 verdicts:
+  //   has it            = any H7 pass (client ids pinned / stage-0 anchor)
+  //   has it, miswired  = any H7 fail (declared-but-broken / sent-but-rejected)
+  //   lacks it          = only H7 collect (no envelope observed)
+  // Executed cells only — hosts without runs are out of coverage scope here.
+  const env = new Map(); // host -> { pass: [], fail: [], collect: [], skip: [], h6Fail: n, reason }
+  for (const c of eff) {
+    const e = man.get(c.id);
+    if (!e) continue;
+    const v = vCache.get(c.id);
+    const h7 = v?.layers?.H?.H7;
+    if (!h7 || h7.status === "blocked") continue;
+    const g = env.get(c.host) ?? { pass: [], fail: [], collect: [], skip: [], h6Fail: 0, reason: "" };
+    if (h7.status === "pass") g.pass.push(c.id);
+    else if (h7.status === "fail") { g.fail.push(c.id); if (!g.reason) g.reason = h7.detail ?? ""; }
+    else if (h7.status === "skip") g.skip.push(c.id);
+    else g.collect.push(c.id);
+    // Cross-ref H6: accepted-but-incomplete (ids reach storage but most rows are
+    // self-derived h_) = "has the envelope, one channel wired wrong" (#8100 class).
+    if (h7.status === "pass" && v?.layers?.H?.H6?.status === "fail") g.h6Fail++;
+    env.set(c.host, g);
+  }
+  push(`## Envelope coverage（#8117，按宿主）`);
+  push("");
+  push("> H7 证据只取服务端（recorder 永远看不到 envelope——它在转发模型前被剥离）：客户端自铸 id 落库 egress_flow/egress_state/messages = 被接受；bili.log [msgid]/[2x2] 行检测\"发了但接不住\"（R3 identity fault / rollout off / pin rejected / stage-0 failed）。GA wire 按设计内容派生 skip（#6525 v1）。只统计已跑格；未跑宿主不在本表。");
+  push("");
+  push(`| 宿主 | Envelope 结论 | 依据 |`);
+  push(`|---|---|---|`);
+  for (const [host, g] of [...env.entries()].sort()) {
+    let verdict, why;
+    if (g.fail.length) { verdict = "🔴 有但接入不对（服务端拒收/信号异常）"; why = `${g.fail.length} 格 fail（${g.reason}）`; }
+    else if (g.pass.length && g.h6Fail > 0) { verdict = "🟡 有但部分通道坏（#8100 类）"; why = `${g.pass.length} 格 pass，其中 ${g.h6Fail} 格 H6 红（id 落库不全：工具消息缺宿主 id → 降级 h_）`; }
+    else if (g.pass.length) { verdict = "✅ 有（被接受且落库完整）"; why = `${g.pass.length} 格 pass${g.collect.length ? ` · ${g.collect.length} 格无 envelope 观察（collect）` : ""}`; }
+    else if (g.collect.length === 0 && g.skip.length) { verdict = "⊝ 仅 GA wire（按设计内容派生）"; why = `${g.skip.length} 格 skip`; }
+    else { verdict = "⬜ 没有（未观察到 envelope）"; why = `${g.collect.length} 格 collect${g.skip.length ? ` · ${g.skip.length} 格 skip(GA)` : ""}`; }
+    push(`| ${host} | ${verdict} | ${why} |`);
+  }
   push("");
 
   if (notRun.length) {
