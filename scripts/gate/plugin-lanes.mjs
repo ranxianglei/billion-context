@@ -97,6 +97,14 @@ const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Bo
 // in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
 // scripts keep importing it from here.
 export { gateRolloutCfg };
+
+// GATE_SNAPBASE on/off check — same semantics as the snap check inside
+// gateRolloutCfg (rollout-cfg.mjs). The phase-4 DB verdict uses it so the
+// gate stays byte-identical to the old gate when the plane is off.
+function snapbaseOn() {
+  const snap = String(process.env.GATE_SNAPBASE || "");
+  return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
+}
 const MODEL_MAIN = MODEL_IDS[0];
 const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -115,6 +123,13 @@ const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
 const MID_WINDOW = Number(process.env.GATE_MID_WINDOW || 58368);
 const SMALL_WINDOW = Number(process.env.GATE_SMALL_WINDOW || 24576);
+// phase-4 fold marathon (the egress-plane DB verdict): the lane's own session
+// answers one FRESH file-read turn per chunk at a small window, so folds fire
+// repeatedly, then scripts/gate/egress-db-assert.mjs checks the plane's rows
+// row-for-row (>= MARATHON_MIN_FOLDS folds booked with joinable coords, no
+// h_ ids, state==flow replay — the #8098/#8152 failure classes).
+const MARATHON_WINDOW = Number(process.env.GATE_MARATHON_WINDOW || 12288);
+const MARATHON_MIN_FOLDS = Number(process.env.GATE_MARATHON_MIN_FOLDS || 5);
 const CORPUS_TOKENS = Number(process.env.GATE_CORPUS_TOKENS || 25000);
 // #3475: output budget (bili.json `output` reservation + dsh cordis maxTokens).
 // Thinking models can spend the whole budget on reasoning and end the turn with
@@ -198,9 +213,37 @@ export function buildCorpus(targetTokens) {
   return out.join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// shared lane machinery
-// ---------------------------------------------------------------------------
+// phase-4 fixture: one chunk file per marathon turn, ~3.5k tokens (114 lines),
+// marker on line 3. The marker is the turn's ONLY recall target — fresh-read
+// evidence, not memory. The anti-memory prompt in the turn text exists because
+// a folded session answers a plausible-but-WRONG marker from its compressed
+// summary (2026-12-03 local run: chunks 4-8 all hallucinated codewords until
+// the prompt forced a real read tool call every turn). The marker itself is a
+// deterministic 64-bit hex token per chunk index, NOT a codeword from the
+// gate pool: a same-shape codeword ("GATE-CHUNK-C04-<word>") gets confabulated
+// from memory of the pattern (observed words like ALDANEI/VOCHTLEI exist in no
+// file), but a 64-bit hex token cannot be invented — a correct answer is
+// proof of a real read.
+const fnv = (seed, mult) => {
+  let h = seed >>> 0;
+  for (let r = 0; r < 4; r++) { h ^= (h << mult.a) >>> 0; h ^= (h >>> mult.b) >>> 0; h ^= (h << mult.c) >>> 0; h >>>= 0; }
+  return h;
+};
+export const chunkMarker = (i) =>
+  `GATE-CHUNK-C${String(i + 1).padStart(2, "0")}-` +
+  fnv((0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0, { a: 13, b: 7, c: 17 }).toString(16).padStart(8, "0") +
+  fnv((0xc2b2ae35 ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0, { a: 11, b: 19, c: 29 }).toString(16).padStart(8, "0");
+export function buildChunk(i) {
+  const out = [`# MARATHON CHUNK ${i + 1}`, "", `MARKER: ${chunkMarker(i)}`, ""];
+  for (let l = 0; l < 111; l++) {
+    const n = (i * 613 + l * 97) % 37;
+    out.push(
+      `Row ${l + 1} of chunk ${i + 1}: metric${n}, signal-${(n * 7) % 23}, lane${(n * 5) % 19} holder${(l + i) % 13} ` +
+        `drift${(n * 3) % 11} rank${(l * 11) % 29} settle. The chunk ${i + 1} marker stays canonical; quote it verbatim when asked.`,
+    );
+  }
+  return out.join("\n");
+}
 const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached — compress now/;
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
 // A refusal that quotes the marker prefix ("I won't invent a `GATE-MARK-S07-…` word")
@@ -246,7 +289,7 @@ function hashStr(s) {
 function cleanEnv(extra = {}) {
   // hermetic env — mirror tests/e2e/e2e-opencode-responses-ws.test.ts:91:
   // strip everything bili/host-ambient, then add ONLY what this lane needs.
-  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb", ...extra };
+  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb" };
   for (const [k, v] of Object.entries(process.env)) {
     if (/^(BILI|BILLION_CONTEXT|ACP_|OPENCODE|OPENAI|ANTHROPIC|NODE_TEST_CONTEXT|DSH_|PI_|CODEX|CLAUDE)/.test(k)) continue;
     if (/(?:API_KEY|TOKEN|SECRET|PASSWORD)$/i.test(k)) continue;
@@ -256,6 +299,14 @@ function cleanEnv(extra = {}) {
     if (/^(http_proxy|https_proxy|all_proxy|no_proxy)$/i.test(k)) continue;
     env[k] = v;
   }
+  // explicit lane values WIN over ambient — 2026-12-03 local-gate smoke: the
+  // opencode host profile exports HOME/XDG_CONFIG_HOME/XDG_DATA_HOME (a
+  // per-profile state dir), and spreading `extra` BEFORE this loop let the
+  // ambient XDG_DATA_HOME clobber the lane's: the lane's bili proxy resolved
+  // its sessions index to the HOST's live DB (integrity refusal, whole lane
+  // dead). In the gate container those vars are usually unset so the bug only
+  // bites hermetic runs that inherit a profile-ized host env.
+  Object.assign(env, extra);
   env.NO_PROXY = "127.0.0.1,localhost";
   env.no_proxy = "127.0.0.1,localhost";
   return env;
@@ -525,6 +576,69 @@ async function runLane(agent, recipe) {
       t4 = await recipe.turn(ctx, warm4 + `Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with ONLY the TITLE line of section S07.`, sid, "t4");
     fs.writeFileSync(path.join(ctx.laneDir, `turn-t4.txt`), t4.out || "");
     record(agent, "t4 completes", t4.ok, t4.why.slice(0, 160));
+
+    // ---- phase 4: fold marathon — repeated folds under a small window ----
+    // One fresh-read turn per chunk file: payload grows, folds fire (preflight
+    // or model-side), the egress plane must book every fold. The DB half of
+    // the verdict runs after killInstances() below (WAL must be settled).
+    // Active only with the plane armed (GATE_SNAPBASE) — the old gate stays
+    // byte-identical, and without the plane the turns would only burn budget.
+    if (recipe.marathon && snapbaseOn()) {
+      const n = Math.max(1, Math.floor(recipe.marathon));
+      // Adaptive fold budget: degraded model runs book fewer folds per turn
+      // (2026-12-03 local smoke under GPU contention: 2 folds in 12 turns vs
+      // 5 in 12 in a clean run), so the base n turns are a floor, not a
+      // guarantee. After the base, keep going (fresh chunk + marker each
+      // turn) until >= MARATHON_MIN_FOLDS blocks are booked in the plane's
+      // own DB, capped at maxTurns so a stuck plane fails the verdict
+      // instead of burning the gate budget forever.
+      const maxTurns = Math.max(n, Number(process.env.GATE_MARATHON_MAX_TURNS) || 24);
+      const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      const blocksBooked = () => {
+        if (!fs.existsSync(dbFile)) return 0;
+        const a = spawnSync("node", ["--input-type=module", "-e", `
+          import {DatabaseSync} from "node:sqlite";
+          const db = new DatabaseSync(${JSON.stringify(dbFile)}, {readOnly: true});
+          process.stdout.write(String(db.prepare("SELECT count(*) c FROM egress_block_state").get().c));
+        `], { encoding: "utf8", timeout: 10_000 });
+        const v = Number((a.stdout || "").trim());
+        return Number.isFinite(v) ? v : 0;
+      };
+      writeWindow(MARATHON_WINDOW);
+      if (recipe.setWindow) await recipe.setWindow(ctx, MARATHON_WINDOW);
+      await restartLaneProxy(ctx, recipe);
+      await new Promise((r) => setTimeout(r, 1000));
+      let done = 0, correct = 0, retried = 0, attempts = 0;
+      const bad = [];
+      for (let i = 0; i < maxTurns && (i < n || blocksBooked() < MARATHON_MIN_FOLDS); i++) {
+        attempts++;
+        const file = `chunk-m${i + 1}.md`;
+        fs.writeFileSync(path.join(ctx.workDir, file), buildChunk(i));
+        const prompt = `IMPORTANT: do NOT answer from memory — earlier compressed summaries are unreliable. Call the read tool on ${file} in your cwd right now, then reply with ONLY the MARKER line you actually see in the file. Do not run any other tool or command.`;
+        const hitRe = new RegExp(`MARKER:\\s*${chunkMarker(i).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+        // one retry per turn: small-window client models occasionally degenerate
+        // on a single shot (empty / prompt-echo / wrong-file answer — observed
+        // 2026-12-03: qwen3.8-27b @ 12k window, 3/12 empty + 2/12 wrong marker).
+        // The retry is the same prompt as a fresh --continue turn, so the egress
+        // plane books it like any other turn.
+        let tm = await recipe.turn(ctx, prompt, sid, `t5m${i + 1}`);
+        if (!(tm.ok && tm.out.trim() && hitRe.test(tm.out))) {
+          tm = await recipe.turn(ctx, prompt, sid, `t5m${i + 1}r`);
+          retried++;
+        }
+        fs.writeFileSync(path.join(ctx.laneDir, `turn-t5m${i + 1}.txt`), tm.out || "");
+        const ok = !!(tm.ok && tm.out.trim());
+        const hit = hitRe.test(tm.out || "");
+        if (ok) done++;
+        if (ok && hit) correct++;
+        else if (bad.length < 3) bad.push(`${file}:"${(tm.out || "").trim().slice(0, 60)}"`);
+      }
+      const blocks = blocksBooked();
+      const extended = attempts - n;
+      record(agent, `marathon fresh-read turns @ window ${MARATHON_WINDOW} (fold pressure)`, done === attempts && attempts > 0, `${done}/${attempts} completed (base ${n}${extended > 0 ? `, ${extended} extended` : ""}), ${retried} retried${bad.length ? " — " + bad.join(" | ") : ""}`);
+      record(agent, "marathon markers answered from the file (anti-memory)", correct === done && done > 0, `${correct}/${done} correct${correct < done ? " — " + bad.join(" | ") : ""}`);
+      record(agent, `folds booked >= ${MARATHON_MIN_FOLDS} before the DB verdict`, blocks >= MARATHON_MIN_FOLDS, `${blocks} block(s) booked — one compress call books >= 1 block, so this is a lower bound on compressions`);
+    }
   } catch (e) {
     record(agent, "lane driver", false, String(e).slice(0, 400));
   }
@@ -775,6 +889,24 @@ async function runLane(agent, recipe) {
   if (exec) record(agent, "model invoked plugin tool", true, exec[0].slice(0, 120));
 
   ctx.killInstances();
+  // ---- phase-4 DB verdict — egress plane rows row-for-row -----------------
+  // Only when the plane was armed (GATE_SNAPBASE): the old gate stays
+  // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
+  // WAL right after a kill reads torn rows). Verdict = scripts/gate/
+  // egress-db-assert.mjs: >= MARATHON_MIN_FOLDS folds booked, block coords
+  // join real flow rids (#8098), no h_ ids, no U on frozen rows, state ==
+  // flow replay (#8152 brick class).
+  if (recipe.marathon && snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (!fs.existsSync(dbFile)) {
+      record(agent, `egress DB rows row-for-row (>=${MARATHON_MIN_FOLDS} folds)`, false, "index.db missing — no egress session recorded");
+    } else {
+      const a = spawnSync("node", [path.join(HERE, "egress-db-assert.mjs"), dbFile, "--min-folds", String(MARATHON_MIN_FOLDS), "--json", path.join(ctx.laneDir, "egress-assert.json")], { encoding: "utf8", timeout: 60_000 });
+      const lines = (a.stdout || "").trim().split("\n").filter(Boolean);
+      record(agent, `egress DB rows row-for-row (>=${MARATHON_MIN_FOLDS} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
@@ -994,6 +1126,9 @@ const RECIPES = {
   // ---- pi: native lane, three wires possible — drive openai-chat ---------
   pi: {
     type: "native", pluginAgent: "pi",
+    // phase-4 fold marathon: 12 fresh-read chunk turns at a small window so
+    // the session folds >= 5 times, then the egress DB rows are asserted.
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 12),
     async setup(ctx) {
       const piDir = path.join(ctx.laneDir, "pi-dir");
       fs.mkdirSync(piDir, { recursive: true });
@@ -1269,7 +1404,7 @@ async function main() {
   // Blocked lanes drop turn-dependent records from the tally: env-blocked
   // lanes keep their observable hard assertions (traffic, wire shape, tools,
   // claim), client-blocked lanes ran nothing so the whole lane drops out.
-  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked/.test(name);
+  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows/.test(name);
   const counted = results.filter((r) => {
     const b = BLOCKED.get(r.lane);
     if (!b) return true;
