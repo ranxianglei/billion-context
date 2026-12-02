@@ -4562,7 +4562,10 @@ function buildSession(parsed: PersistedSession): Session {
             compressCreditTokens: 0,
             contextTokens: Math.max(0, stats.contextTokens ?? parsed.contextTokens ?? 0),
             // #1839: display provenance — legacy files lack it; absent = no marker.
-            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
+            // #8136: the overflow-arm value survived the #2129-style drop this
+            // whitelist exists to prevent — a reload must not launder the arm's
+            // provenance back into an unmarked (display-usage-grade) reading.
+            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" || stats.contextTokensSource === "overflow-arm" ? stats.contextTokensSource : undefined,
             // #2129: measurement-state fields buildRecord persists via spread but this
             // reader used to drop — after a restart the preflight gate judged on the
             // UNCALIBRATED local estimate (k̂ lost → folded fitting payloads) and nudge
@@ -4571,6 +4574,12 @@ function buildSession(parsed: PersistedSession): Session {
             // discipline as the entries above: corrupt values are rejected outright.
             localInputEstimate: typeof stats.localInputEstimate === "number" && Number.isFinite(stats.localInputEstimate) && stats.localInputEstimate > 0 ? stats.localInputEstimate : undefined,
             lastUsageGradeTokens: typeof stats.lastUsageGradeTokens === "number" && Number.isFinite(stats.lastUsageGradeTokens) && stats.lastUsageGradeTokens >= 0 ? stats.lastUsageGradeTokens : undefined,
+            // #8136 (D): buildRecord persists this via spread and the
+            // anchorImpossible guard (server.ts) reads it, but this whitelist
+            // dropped it — after a restart the side-lane anchor pollution
+            // guard (#4805) silently disarmed. Same validation as the
+            // lastUsageGradeTokens entry above.
+            lastUsagePayloadUpper: typeof stats.lastUsagePayloadUpper === "number" && Number.isFinite(stats.lastUsagePayloadUpper) && stats.lastUsagePayloadUpper >= 0 ? stats.lastUsagePayloadUpper : undefined,
             lastInputTokensOrigin: typeof stats.lastInputTokensOrigin === "string" && stats.lastInputTokensOrigin.trim().length > 0 ? stats.lastInputTokensOrigin : undefined,
             calibratedEstimate: restoreCalibratedEstimate(stats.calibratedEstimate),
             calibratedEstimateOrigin: typeof stats.calibratedEstimateOrigin === "string" && stats.calibratedEstimateOrigin.trim().length > 0 ? stats.calibratedEstimateOrigin : undefined,
