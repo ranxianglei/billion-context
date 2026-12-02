@@ -511,22 +511,22 @@
 | dsh-AM-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| dsh-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| dsh-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| dsh-AM-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| dsh-AM-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| dsh-AM-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| dsh-AM-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| dsh-AM-IR-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| dsh-AM-IR-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| dsh-AM-IR-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| dsh-AM-IR-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ⬜ |
-| dsh-AM-IR-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| dsh-AM-IR-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| dsh-AM-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| dsh-AM-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| dsh-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
+| dsh-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| dsh-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| dsh-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| dsh-AM-IR-S6-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
+| dsh-AM-IR-S6-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| dsh-AM-IR-S6-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| dsh-AM-IR-S6-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| dsh-AM-IR-S6-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| dsh-AM-IR-S6-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| dsh-AM-IR-S6-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| dsh-AM-IR-S6-CB | B6 (切出站 wire 后缓存恢复（切换后稳态 hit) | ✅ |
+| dsh-AM-IR-S6-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| dsh-AM-IR-S6-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| dsh-AM-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| dsh-AM-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| dsh-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -3220,5 +3220,4 @@
 | amp (ext3) | 2 | 0 |
 | kiro (ext3) | 2 | 0 |
 
-**格级点亮: 364/1045 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
-
+**格级点亮: 373/1061 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
