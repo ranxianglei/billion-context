@@ -459,9 +459,15 @@ export function hideConsumedCompressCalls(
   // #8153: recall-pointer retirement of AGED successful line-form pairs.
   // The LATEST successful pair stays intact — its receipt is how the model
   // confirms its own compress worked, and stripping it makes the next model
-  // turn re-issue the call believing it failed. Pairs are matched by the
-  // block ledger: call id first, quoted range second (plugin carriers carry
-  // synthetic compressCallIds — identity-by-range, #2970).
+  // turn re-issue the call believing it failed. A pair is stubbed ONLY when
+  // its claim on every block is UNIQUE: the call is the sole claimant of each
+  // block it touches, whether by the ledger's direct id (block.compressCallId,
+  // recorded from the call's toolCallId in every lane — proxy and plugin,
+  // #2970) or by the block's quoted range. #8082 invariant: two visible calls
+  // can quote the same range (a legacy fold the host resends twice) — then
+  // nothing is guessed and the record is left alone, even if the ledger has
+  // since attributed the block to the first of them. Under-stubbing only
+  // costs the savings on those rare pairs.
   const blockIdsByCallId = new Map<string, string[]>();
   const blockIdsByRangeKey = new Map<string, string[]>();
   for (const block of state.blocks) {
@@ -503,22 +509,41 @@ export function hideConsumedCompressCalls(
     (pairedResultText(index, message.toolCallId!) ?? "").startsWith(
       "[Compressed ",
     );
-  const staleBlockIds = (callId: string, text: string | undefined): string => {
+  const staleBlockIds = (callId: string): string => {
     const direct = blockIdsByCallId.get(callId);
-    if (direct && direct.length > 0) return direct.join(", ");
-    const viaRange: string[] = [];
-    for (const k of quotedRangeKeys(text)) {
-      const ids = blockIdsByRangeKey.get(k);
-      if (ids) for (const id of ids) if (!viaRange.includes(id)) viaRange.push(id);
+    return direct && direct.length > 0 ? direct.join(", ") : "";
+  };
+  const claimedBlocks = (index: number, callId: string): string[] => {
+    const out: string[] = [];
+    const direct = blockIdsByCallId.get(callId);
+    if (direct) for (const bid of direct) if (!out.includes(bid)) out.push(bid);
+    for (const k of quotedRangeKeys(messages[index]!.text)) {
+      const byRange = blockIdsByRangeKey.get(k);
+      if (byRange) for (const bid of byRange) if (!out.includes(bid)) out.push(bid);
     }
-    return viaRange.join(", ");
+    return out;
   };
   let newestLineFormSuccess = -1;
+  const successLineFormIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const info = infos[i]!;
     if (!info.isCompressCall || hiddenCallIds.has(messages[i]!.toolCallId ?? ""))
       continue;
-    if (isSuccessfulLineForm(i, messages[i]!)) newestLineFormSuccess = i;
+    if (isSuccessfulLineForm(i, messages[i]!)) {
+      newestLineFormSuccess = i;
+      successLineFormIndices.push(i);
+    }
+  }
+  // Per-block claimants across ALL visible successful line-form calls (direct
+  // ledger id or quoted block range), used for the #8082 uniqueness gate.
+  const claimants = new Map<string, Set<string>>();
+  for (const i of successLineFormIndices) {
+    const callId = messages[i]!.toolCallId!;
+    for (const bid of claimedBlocks(i, callId)) {
+      const s = claimants.get(bid) ?? new Set<string>();
+      s.add(callId);
+      claimants.set(bid, s);
+    }
   }
   const staleLineFormCallIds = new Set<string>();
   const staleBlockIdsByCall = new Map<string, string>();
@@ -528,13 +553,20 @@ export function hideConsumedCompressCalls(
       const message = messages[i]!;
       if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
         continue;
-      if (isSuccessfulLineForm(i, message)) {
-        staleLineFormCallIds.add(message.toolCallId!);
-        staleBlockIdsByCall.set(
-          message.toolCallId!,
-          staleBlockIds(message.toolCallId!, message.text),
-        );
-      }
+      if (!isSuccessfulLineForm(i, message)) continue;
+      const callId = message.toolCallId!;
+      const blocks = claimedBlocks(i, callId);
+      // #8082: stub only when this call is the SOLE claimant of every block it
+      // claims — a shared claimant (e.g. a clone quoting the same range of a
+      // resent legacy fold) means the record is left alone.
+      if (blocks.length === 0) continue;
+      const unique = blocks.every((bid) => {
+        const s = claimants.get(bid);
+        return s !== undefined && s.size === 1 && s.has(callId);
+      });
+      if (!unique) continue;
+      staleLineFormCallIds.add(callId);
+      staleBlockIdsByCall.set(callId, staleBlockIds(callId) || blocks.join(", "));
     }
   }
 

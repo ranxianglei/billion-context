@@ -282,3 +282,38 @@ test("#8153 C: tag-prefixed line-form calls are recognized too", () => {
     assert.ok(staleCall.text!.includes("[stale compress"), staleCall.text);
     assert.ok(staleCall.text!.startsWith("<acp "), "the ref tag prefix survives");
 });
+
+test("#8153 C × #8082: two calls quoting the same range → nothing is guessed, both left alone", () => {
+    // A legacy fold the host resends twice: the ledger may attribute the
+    // block to the FIRST resent call by id, while a CLONE quoting the same
+    // range is also visible. The #8082 invariant forbids guessing which one
+    // is the carrier — so NEITHER pair may be retired, even the one the
+    // ledger names.
+    const state = createInitialState();
+    state.blocks.push(
+        block({
+            blockId: "b1",
+            compressCallId: "call_legacy_8082",
+            startRef: "m00001",
+            endRef: "m00003",
+        }),
+    );
+    const msgs = [
+        textMsg("u1", "work"),
+        lineCall("call_legacy_8082", "m00001", "m00003", "setup questions", "S".repeat(50)),
+        receipt("call_legacy_8082", "b1", "m00001–m00003 setup questions → 1 block(s), ~7215 tokens saved."),
+        lineCall("call_clone_8082", "m00001", "m00003", "setup questions", "S".repeat(50)),
+        receipt("call_clone_8082", "b1", "m00001–m00003 setup questions → 1 block(s), ~7215 tokens saved."),
+    ];
+    const { messages } = hideConsumedCompressCalls(state, msgs);
+    for (const callId of ["call_legacy_8082", "call_clone_8082"]) {
+        const call = messages.find(
+            (m) => m.toolCallId === callId && m.contentType === "tool-call",
+        )!;
+        assert.ok(
+            !call.text!.includes("[stale compress"),
+            `${callId} must stay untouched in the ambiguous case, got: ${call.text}`,
+        );
+        assert.ok(call.text!.includes("setup questions"), `${callId} args intact`);
+    }
+});
