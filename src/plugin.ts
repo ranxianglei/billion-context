@@ -87,13 +87,17 @@ import { isExternalSummaryBlock } from "./external-summary-marker.js";
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
 // billion-context-pi's `billion-context-pi@<version>` format.
 const PROXY_VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 // Cooperative plugin protocol ("内外呼应", issue #1): an agent-side plugin
@@ -254,13 +258,16 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
 }
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe, same depth ladder as PROXY_VERSION above.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
