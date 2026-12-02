@@ -22,6 +22,8 @@ import { evaluate } from "./assert.mjs";
 import { expandCells } from "./matrix.mjs";
 import * as s4 from "./drivers/s4-dsh.mjs";
 import * as s6 from "./drivers/s6-dsh.mjs";
+import * as s4pi from "./drivers/s4-pi.mjs";
+import * as s4omp from "./drivers/s4-omp.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..", "..");
@@ -172,6 +174,18 @@ const s6set = cells.filter((c) => s6.match(c));
 ok(s4set.length === 8, "S4 match = 8 diagonal non-PRX dsh cells", JSON.stringify(s4set.map((c) => c.id)));
 ok(s6set.length === 12, "S6 match = 12 off-diagonal CB non-PRX dsh cells", JSON.stringify(s6set.map((c) => c.id)));
 ok(s4set.every((c) => !c.na && c.ew === c.doorShape && c.door !== "PRX"), "S4 cells all diagonal, non-PRX, valid");
+const s4piset = cells.filter((c) => s4pi.match(c));
+const PI_S4_IDS = ["IC", "IR", "AM"].flatMap((w) => [`pi-${w}-${w}-S4-CA`, `pi-${w}-${w}-S4-CB`]);
+ok(s4piset.length === 6, "S4 pi match = 6 diagonal non-PRX pi cells (IC/IR/AM × CA/CB)", JSON.stringify(s4piset.map((c) => c.id)));
+ok([...s4piset.map((c) => c.id)].sort().join("|") === [...PI_S4_IDS].sort().join("|"),
+  "S4 pi ids exactly pi-{IC,IR,AM}-{IC,IR,AM}-S4-{CA,CB}", JSON.stringify(s4piset.map((c) => c.id)));
+ok(s4piset.every((c) => !c.na && c.ew === c.doorShape && c.door !== "PRX"), "S4 pi cells all diagonal, non-PRX, valid");
+const s4ompset = cells.filter((c) => s4omp.match(c));
+ok(s4ompset.length === 2, "S4 omp match = 2 IC-diagonal cells (CA/CB)", JSON.stringify(s4ompset.map((c) => c.id)));
+ok([...s4ompset.map((c) => c.id)].sort().join("|") === "omp-IC-IC-S4-CA|omp-IC-IC-S4-CB",
+  "S4 omp ids exactly omp-IC-IC-S4-CA + omp-IC-IC-S4-CB", JSON.stringify(s4ompset.map((c) => c.id)));
+ok(!cells.some((c) => s4.match(c) && s4pi.match(c)), "cross-claim: no cell claimed by both s4-dsh and s4-pi");
+ok(!cells.some((c) => s4pi.match(c) && s4omp.match(c)), "cross-claim: no cell claimed by both s4-pi and s4-omp");
 ok(s6set.every((c) => !c.na && c.ew !== c.doorShape && c.c === "CB" && c.door !== "PRX"), "S6 cells all off-diagonal, CB, non-PRX, valid");
 
 // ----------------------------------------------------------- S4 assertions --
@@ -194,6 +208,15 @@ const s4d = run(
   "dsh-IC-IC-S4-CA", s4Calls(true), s4Bililog);
 ok(s4d.layers.H.H5.status === "fail" && s4d.layers.H.H5.value?.drift?.[0]?.why === "sha differs across restart rounds",
   "H5 = fail (block file sha drift across restart rounds)", JSON.stringify(s4d.layers.H.H5.value ?? {}));
+
+// S4 scenario shape is host-agnostic: the same evidence evaluates under a pi
+// cell id (only the run-start cell id + ledger cell change).
+console.log("S4 green under a pi cell id (same scenario shape, pi-IC-IC-S4-CA):");
+const s4piScenario = s4Scenario.map((e) => (e.kind === "run-start" ? { ...e, cell: "pi-IC-IC-S4-CA" } : e));
+const s4pg = run(s4piScenario, "pi-IC-IC-S4-CA", s4Calls(true), s4Bililog);
+ok(s4pg.layers.B.B4.status === "pass", "B4 = pass (pi cell id)", `got ${s4pg.layers.B.B4.status} ${JSON.stringify(s4pg.layers.B.B4.value ?? {})}`);
+ok(s4pg.layers.H.H5.status === "pass" && s4pg.layers.H.H5.value?.blockFiles === 1,
+  "H5 = pass (pi cell id)", `got ${s4pg.layers.H.H5.status} ${JSON.stringify(s4pg.layers.H.H5.value ?? {})}`);
 
 // ----------------------------------------------------------- S6 assertions --
 console.log("S6 green (two wire-switch + post-switch recovery ≥50%):");
