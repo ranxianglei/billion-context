@@ -234,7 +234,7 @@ async function main() {
     push("");
     push(`| 宿主 | 结论 | 依据 |`);
     push(`|---|---|---|`);
-    push(...(rows.length ? rows : ["| — | 无已跑格 | — |"]));
+    for (const r of (rows.length ? rows : ["| — | 无已跑格 | — |"])) push(r);
     push("");
   }
 

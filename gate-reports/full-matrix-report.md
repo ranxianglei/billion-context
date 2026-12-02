@@ -1,11 +1,11 @@
-# bili gate 全矩阵报告 — 2026-12-02 首轮全矩阵 + H7 Envelope 离线重判
+# bili gate 全矩阵报告 — 2026-12-02 H7/H8 双位 + envelope wave（BILI_ROLLOUT_PLUGIN_ENVELOPE=1, tarball 230753fc）
 
-> 生成: `scripts/gate/ledger/full-report.mjs --manifest /home/dog/tmp/batch-d/manifest.tsv --manifest /home/dog/tmp/batch-resume/manifest.tsv`（多个 manifest 按顺序合并，每格取最后一行；scratch verdicts.json 提供逐位明细）。
+> 生成: `scripts/gate/ledger/full-report.mjs --manifest /home/dog/tmp/batch-d/manifest.tsv --manifest /home/dog/tmp/batch-resume/manifest.tsv --manifest /home/dog/tmp/batch-envelope/manifest.tsv`（多个 manifest 按顺序合并，每格取最后一行；scratch verdicts.json 提供逐位明细）。
 > 模型 8299 `qwen3.8-27b-w8a16`（262k 窗）· 矩阵 **928 raw / 232 有效**（主流 182 + 扩展 50）· N-A 696（4×4 保线代理裁定 NA3/NA4）。
 
-**结果分布**（有效格 232）：✅ pass 1 · 🔴 fail 42 · ⚠ warn 1 · 🚫 ENV-BLOCKED 17 · not-built 158 · preflight 7 · crash 6 · ⬜ 未跑 0
+**结果分布**（有效格 232）：✅ pass 0 · 🔴 fail 43 · ⚠ warn 1 · 🚫 ENV-BLOCKED 18 · not-built 158 · preflight 6 · crash 6 · ⬜ 未跑 0
 
-**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 `D:A:B:G:H` 顺序为该格 owned bits（H 列含 H6/H7）。
+**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 `D:A:B:G:H` 顺序为该格 owned bits（H 列含 H6/H7/H8）。
 **†** = 该格跑批早于 H6/H7 位上线且未离线重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。本报告已对全部存活 scratch 离线重判，† 只标记 scratch 已被清理、无法重判的格。
 
 **红灯归因**（fail 不是 0 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。
@@ -14,34 +14,34 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (B1,G1,G2,H6) | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✗✓✓⊙ G:✗✗ H:✓⊙✗✓✓⊙ | 13 | 2 | 43.4 | 12448 | 61483 | 290 | `bili-cell-1796174647600` |
-| `dsh-IC-IC-S0-CB` | IC→IC | CB | 🔴 fail (A1,A2,A3,B1,B2,H6) | D:✓✓⊙✓✓✓ A:✗✗✗⊙⊙ B:✗✗✓⊙ G:⊙⊙ H:✓⊙✗✓✓⊙ | 19 | 2 | 33.5 | 25728 | 185812 | 730 | `bili-cell-1796174931783` |
-| `dsh-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A2,A3,H6) | D:✓✓⊙✓✗✓ A:✓✗✗⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙✗✓✓⊙ | 12 | 1 | — | 15042 | 25638 | 157 | `bili-cell-1796070235608` |
-| `dsh-IR-IR-S0-CB` | IR→IR | CB | 🔴 fail (A1,A2,A3,H6) | D:✓✓⊙✓✓✓ A:✗✗✗⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙✗✓✓⊙ | 14 | 2 | — | 10490 | 80149 | 259 | `bili-cell-1796070393159` |
-| `dsh-AM-AM-S0-CA` | AM→AM | CA | 🔴 fail (D6,A1,A2,A3,B1,G1,G2,H6) | D:✓✓⊙✓✗✓ A:✗✗✗⊙⊙ B:✗✓✓✓ G:✗✗ H:✓⊙✗✓✓⊙ | 13 | 2 | 39.8 | 17071 | 309069 | 485 | `bili-cell-1796070651649` |
-| `dsh-AM-AM-S0-CB` | AM→AM | CB | 🔴 fail (B1,G2,H6) | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✗✓✓✓ G:✓✗ H:✓⊙✗✓✓⊙ | 20 | 2 | 42.2 | 10649 | 30019 | 227 | `bili-cell-1796071136336` |
-| `dsh-GA-GA-S0-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚·✚✚ | 0 | 0 | — | — | — | 2 | `bili-cell-1796175661499` |
-| `dsh-GA-GA-S0-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚·✚✚ | 0 | 0 | — | — | — | 3 | `bili-cell-1796175663900` |
+| `dsh-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (B1,G1,G2,H6) | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✗✓✓⊙ G:✗✗ H:✓⊙✗–✓✓⊙ | 13 | 2 | 43.4 | 12448 | 61483 | 290 | `bili-cell-1796174647600` |
+| `dsh-IC-IC-S0-CB` | IC→IC | CB | 🔴 fail (B1,H6) | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✗✓✓⊙ G:⊙⊙ H:✓⊙✗⊙✓✓⊙ | 20 | 2 | 42.8 | 13729 | 53563 | 325 | `bili-cell-1796189292683` |
+| `dsh-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A2,A3,H6) | D:✓✓⊙✓✗✓ A:✓✗✗⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙✗–✓✓⊙ | 12 | 1 | — | 15042 | 25638 | 157 | `bili-cell-1796070235608` |
+| `dsh-IR-IR-S0-CB` | IR→IR | CB | 🔴 fail (A1,A2,A3,H6) | D:✓✓⊙✓✓✓ A:✗✗✗⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙✗–✓✓⊙ | 14 | 2 | — | 10490 | 80149 | 259 | `bili-cell-1796070393159` |
+| `dsh-AM-AM-S0-CA` | AM→AM | CA | 🔴 fail (D6,A1,A2,A3,B1,G1,G2,H6) | D:✓✓⊙✓✗✓ A:✗✗✗⊙⊙ B:✗✓✓✓ G:✗✗ H:✓⊙✗–✓✓⊙ | 13 | 2 | 39.8 | 17071 | 309069 | 485 | `bili-cell-1796070651649` |
+| `dsh-AM-AM-S0-CB` | AM→AM | CB | 🔴 fail (B1,G2,H6) | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✗✓✓✓ G:✓✗ H:✓⊙✗–✓✓⊙ | 20 | 2 | 42.2 | 10649 | 30019 | 227 | `bili-cell-1796071136336` |
+| `dsh-GA-GA-S0-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚··✚✚ | 0 | 0 | — | — | — | 2 | `bili-cell-1796175661499` |
+| `dsh-GA-GA-S0-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚··✚✚ | 0 | 0 | — | — | — | 3 | `bili-cell-1796175663900` |
 | `dsh-PRX-IC-S0-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-IC-S0-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
-| `pi-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (D6,A2,A3) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✓✓ H:✓⊙✓✓–– | 9 | 0 | 84.4 | 5843 | 9782 | 299 | `bili-cell-1796127842065` |
-| `pi-IC-IC-S0-CB` | IC→IC | CB | 🔴 fail (A2,A3,G2) | D:✓✓⊙–✓✓ A:✓✗✗–– B:✓✓✓⊙ G:✓✗ H:✓⊙✓✓–⊙ | 23 | 0 | 92 | 2170 | 24222 | 145 | `bili-cell-1796142062796` |
-| `pi-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A2,A3,B1,B2,G2,H6) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✗✗✓⊙ G:✓✗ H:✓⊙✗✓–– | 7 | 0 | 46.5 | 7823 | 42549 | 378 | `bili-cell-1796136922528` |
-| `pi-IR-IR-S0-CB` | IR→IR | CB | 🔴 fail (D6,A2,A3,G2,H6) | D:✓✓⊙✓✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✓✗ H:✓⊙✗✓–– | 20 | 0 | 89 | 5015 | 37588 | 161 | `bili-cell-1796137300690` |
-| `pi-AM-AM-S0-CA` | AM→AM | CA | 🔴 fail (D6,A1,A2,A3) | D:✓✓⊙–✗✓ A:✗✗✗⊙⊙ B:✓✓✓⊙ G:✓✓ H:✓⊙✓✓✓⊙ | 17 | 2 | 93.1 | 9348 | 74308 | 260 | `bili-cell-1796137462251` |
-| `pi-AM-AM-S0-CB` | AM→AM | CB | 🔴 fail (D6,A2,A3,G1,H6) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✗✓ H:✓⊙✗✓–⊙ | 10 | 0 | 75.3 | 16033 | 58526 | 197 | `bili-cell-1796137721656` |
-| `codex-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A1,A2,A3) | D:✓✓⊙⚠✗✓ A:✗✗✗⊙⊙ B:⊙⊙✓⊙ G:⊙⊙ H:✓⊙–⊙✓⊙ | 16 | 3 | — | 15260 | 104812 | 540 | `bili-cell-1796175666378` |
-| `codex-IR-IR-S0-CB` | IR→IR | CB | ⚠ warn | D:✓✓⊙⚠✓✓ A:✓✓✓⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙–⊙✓⊙ | 26 | 3 | — | 14413 | 20709 | 451 | `bili-cell-1796176206356` |
-| `codex-IC-IC-S0-CA` | IC→IC | CA | 💥 crash | — | — | — | — | — | — | 129 | `bili-cell-1796176658075` |
-| `codex-IC-IC-S0-CB` | IC→IC | CB | 💥 crash | — | — | — | — | — | — | 224 | `bili-cell-1796176786972` |
+| `pi-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (D6,A2,A3) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✓✓ H:✓⊙✓–✓–– | 9 | 0 | 84.4 | 5843 | 9782 | 299 | `bili-cell-1796127842065` |
+| `pi-IC-IC-S0-CB` | IC→IC | CB | 🔴 fail (D6,A2,A3,G1) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✗✓ H:✓⊙✓✓✓–⊙ | 6 | 0 | 98.5 | 8868 | 17366 | 54 | `bili-cell-1796189238741` |
+| `pi-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A2,A3,B1,B2,G2,H6) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✗✗✓⊙ G:✓✗ H:✓⊙✗–✓–– | 7 | 0 | 46.5 | 7823 | 42549 | 378 | `bili-cell-1796136922528` |
+| `pi-IR-IR-S0-CB` | IR→IR | CB | 🔴 fail (D6,A2,A3,G2,H6) | D:✓✓⊙✓✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✓✗ H:✓⊙✗–✓–– | 20 | 0 | 89 | 5015 | 37588 | 161 | `bili-cell-1796137300690` |
+| `pi-AM-AM-S0-CA` | AM→AM | CA | 🔴 fail (D6,A1,A2,A3) | D:✓✓⊙–✗✓ A:✗✗✗⊙⊙ B:✓✓✓⊙ G:✓✓ H:✓⊙✓–✓✓⊙ | 17 | 2 | 93.1 | 9348 | 74308 | 260 | `bili-cell-1796137462251` |
+| `pi-AM-AM-S0-CB` | AM→AM | CB | 🔴 fail (D6,A2,A3,G1,H6) | D:✓✓⊙–✗✓ A:✓✗✗–– B:✓✓✓⊙ G:✗✓ H:✓⊙✗–✓–⊙ | 10 | 0 | 75.3 | 16033 | 58526 | 197 | `bili-cell-1796137721656` |
+| `codex-IR-IR-S0-CA` | IR→IR | CA | 🔴 fail (D6,A1,A2,A3) | D:✓✓⊙⚠✗✓ A:✗✗✗⊙⊙ B:⊙⊙✓⊙ G:⊙⊙ H:✓⊙––⊙✓⊙ | 16 | 3 | — | 15260 | 104812 | 540 | `bili-cell-1796175666378` |
+| `codex-IR-IR-S0-CB` | IR→IR | CB | ⚠ warn | D:✓✓⊙⚠✓✓ A:✓✓✓⊙⊙ B:⊙⊙✓✓ G:⊙⊙ H:✓⊙––⊙✓⊙ | 26 | 3 | — | 14413 | 20709 | 451 | `bili-cell-1796176206356` |
+| `codex-IC-IC-S0-CA` | IC→IC | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ A:✚✚✚✚✚ B:✚✚✚✚ G:✚✚ H:✚✚✚✚✚✚✚ | 0 | 0 | — | — | — | 2 | `bili-cell-1796199902770` |
+| `codex-IC-IC-S0-CB` | IC→IC | CB | 💥 crash | — | — | — | — | — | — | 6 | `bili-cell-1796190454202` |
 | `opencode-IC-IC-S0-CA` | IC→IC | CA | 💥 crash | — | — | — | — | — | — | 655 | `bili-cell-1796177010458` |
-| `opencode-IC-IC-S0-CB` | IC→IC | CB | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
+| `opencode-IC-IC-S0-CB` | IC→IC | CB | 💥 crash | — | — | — | — | — | — | 543 | `bili-cell-1796189617865` |
 | `opencode2-IR-IR-S0-CA` | IR→IR | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `opencode2-IR-IR-S0-CB` | IR→IR | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `claude-AM-AM-S0-CA` | AM→AM | CA | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
 | `claude-AM-AM-S0-CB` | AM→AM | CB | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
-| `omp-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (A1,A2,A3,G2) | D:✓✓⊙✓✓✓ A:✗✗✗⊙⊙ B:✓✓✓⊙ G:✓✗ H:✓⊙–✓✓⊙ | 12 | 2 | 65.9 | 24190 | 45843 | 307 | `bili-cell-1796141282214` |
-| `omp-IC-IC-S0-CB` | IC→IC | CB | ✅ pass | D:✓✓⊙✓✓✓ A:✓✓✓⊙⊙ B:✓✓✓⊙ G:✓✓ H:✓⊙–✓✓⊙ | 24 | 3 | 71.1 | 15870 | 66109 | 429 | `bili-cell-1796141588654` |
+| `omp-IC-IC-S0-CA` | IC→IC | CA | 🔴 fail (A1,A2,A3,G2) | D:✓✓⊙✓✓✓ A:✗✗✗⊙⊙ B:✓✓✓⊙ G:✓✗ H:✓⊙––✓✓⊙ | 12 | 2 | 65.9 | 24190 | 45843 | 307 | `bili-cell-1796141282214` |
+| `omp-IC-IC-S0-CB` | IC→IC | CB | 🔴 fail (D6,A1,A2,A3,G2) | D:✓✓⊙✓✗✓ A:✗✗✗⊙⊙ B:✓✓✓✓ G:✓✗ H:✓⊙–⊙✓✓⊙ | 36 | 15 | 92.4 | 9835 | 31263 | 294 | `bili-cell-1796190160657` |
 | `zcode-IC-IC-S0-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `zcode-IC-IC-S0-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `kimi-IC-IC-S0-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -88,14 +88,14 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IC-S2-CA` | IC→IC | CA | 🔴 fail (B5,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✗ G:✓✓ H:✓⊙✗✓ | 43 | 25 | 84.4 | 11671 | 69079 | 700 | `bili-cell-1796101106054` |
-| `dsh-IC-IC-S2-CB` | IC→IC | CB | 🔴 fail (B5,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✗ G:✓✓ H:✓⊙✗✓ | 47 | 27 | 84.3 | 13176 | 336400 | 1088 | `bili-cell-1796101806600` |
-| `dsh-IR-IR-S2-CA` † | IR→IR | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚·· | 0 | 0 | — | — | — | 2 | `bili-cell-1796102893479` |
-| `dsh-IR-IR-S2-CB` † | IR→IR | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796102895990` |
-| `dsh-AM-AM-S2-CA` † | AM→AM | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚·· | 0 | 0 | — | — | — | 2 | `bili-cell-1796102898500` |
-| `dsh-AM-AM-S2-CB` † | AM→AM | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796102901053` |
-| `dsh-GA-GA-S2-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 16 | `bili-cell-1796177800773` |
-| `dsh-GA-GA-S2-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177803203` |
+| `dsh-IC-IC-S2-CA` | IC→IC | CA | 🔴 fail (B5,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✗ G:✓✓ H:✓⊙✗–✓ | 43 | 25 | 84.4 | 11671 | 69079 | 700 | `bili-cell-1796101106054` |
+| `dsh-IC-IC-S2-CB` | IC→IC | CB | 🔴 fail (B5,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✗ G:✓✓ H:✓⊙✗⊙✓ | 47 | 27 | 84.3 | 13176 | 336400 | 1088 | `bili-cell-1796101806600` |
+| `dsh-IR-IR-S2-CA` † | IR→IR | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚··· | 0 | 0 | — | — | — | 2 | `bili-cell-1796102893479` |
+| `dsh-IR-IR-S2-CB` † | IR→IR | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚··· | 0 | 0 | — | — | — | 3 | `bili-cell-1796102895990` |
+| `dsh-AM-AM-S2-CA` † | AM→AM | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚··· | 0 | 0 | — | — | — | 2 | `bili-cell-1796102898500` |
+| `dsh-AM-AM-S2-CB` † | AM→AM | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚··· | 0 | 0 | — | — | — | 3 | `bili-cell-1796102901053` |
+| `dsh-GA-GA-S2-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 16 | `bili-cell-1796177800773` |
+| `dsh-GA-GA-S2-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177803203` |
 | `dsh-PRX-IC-S2-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-IC-S2-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `pi-IC-IC-S2-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -119,14 +119,14 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IC-S3-CA` | IC→IC | CA | 🔴 fail (D6,B7,H6) | D:✓✓⊙✓✗✓ B:✓✓✓✓✗ G:⊙⊙ H:✓⊙✗✓ | 41 | 13 | 84.5 | 6897 | 80315 | 435 | `bili-cell-1796071815968` |
-| `dsh-IC-IC-S3-CB` | IC→IC | CB | 🔴 fail (B1,B7,H6) | D:✓✓⊙✓✓✓ B:✗✓✓✓✗ G:⊙⊙ H:✓⊙✗✓ | 17 | 2 | 15 | 11309 | 18252 | 188 | `bili-cell-1796072250632` |
-| `dsh-IR-IR-S3-CA` | IR→IR | CA | 🔴 fail (D6,B7,G1,G2,H6) | D:✓✓⊙✓✗✓ B:⊙⊙✓✓✗ G:✗✗ H:✓⊙✗⊙ | 7 | 1 | — | 15862 | 22777 | 411 | `bili-cell-1796072438846` |
-| `dsh-IR-IR-S3-CB` | IR→IR | CB | 🔴 fail (B7,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓✓✗ G:⊙⊙ H:✓⊙✗✓ | 22 | 4 | — | 8553 | 41741 | 262 | `bili-cell-1796072850021` |
-| `dsh-AM-AM-S3-CA` | AM→AM | CA | 🔴 fail (D6,B7,H6) | D:✓✓⊙✓✗✓ B:✓✓✓✓✗ G:⊙⊙ H:✓⊙✗✓ | 37 | 13 | 83.8 | 3604 | 41188 | 290 | `bili-cell-1796073112155` |
-| `dsh-AM-AM-S3-CB` | AM→AM | CB | 🔴 fail (B1,B3,B7,H6) | D:✓✓⊙✓✓✓ B:✗✓✗✓✗ G:⊙⊙ H:✓⊙✗✓ | 23 | 5 | 14 | 12031 | 33410 | 325 | `bili-cell-1796073401553` |
-| `dsh-GA-GA-S3-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177806224` |
-| `dsh-GA-GA-S3-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177808642` |
+| `dsh-IC-IC-S3-CA` | IC→IC | CA | 🔴 fail (D6,B7,H6) | D:✓✓⊙✓✗✓ B:✓✓✓✓✗ G:⊙⊙ H:✓⊙✗–✓ | 41 | 13 | 84.5 | 6897 | 80315 | 435 | `bili-cell-1796071815968` |
+| `dsh-IC-IC-S3-CB` | IC→IC | CB | 🔴 fail (B1,B7,H6) | D:✓✓⊙✓✓✓ B:✗✓✓✓✗ G:⊙⊙ H:✓⊙✗⊙✓ | 17 | 2 | 15 | 11309 | 18252 | 188 | `bili-cell-1796072250632` |
+| `dsh-IR-IR-S3-CA` | IR→IR | CA | 🔴 fail (D6,B7,G1,G2,H6) | D:✓✓⊙✓✗✓ B:⊙⊙✓✓✗ G:✗✗ H:✓⊙✗–⊙ | 7 | 1 | — | 15862 | 22777 | 411 | `bili-cell-1796072438846` |
+| `dsh-IR-IR-S3-CB` | IR→IR | CB | 🔴 fail (B7,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓✓✗ G:⊙⊙ H:✓⊙✗–✓ | 22 | 4 | — | 8553 | 41741 | 262 | `bili-cell-1796072850021` |
+| `dsh-AM-AM-S3-CA` | AM→AM | CA | 🔴 fail (D6,B7,H6) | D:✓✓⊙✓✗✓ B:✓✓✓✓✗ G:⊙⊙ H:✓⊙✗–✓ | 37 | 13 | 83.8 | 3604 | 41188 | 290 | `bili-cell-1796073112155` |
+| `dsh-AM-AM-S3-CB` | AM→AM | CB | 🔴 fail (B1,B3,B7,H6) | D:✓✓⊙✓✓✓ B:✗✓✗✓✗ G:⊙⊙ H:✓⊙✗–✓ | 23 | 5 | 14 | 12031 | 33410 | 325 | `bili-cell-1796073401553` |
+| `dsh-GA-GA-S3-CA` | GA→GA | CA | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177806224` |
+| `dsh-GA-GA-S3-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796177808642` |
 | `dsh-PRX-IC-S3-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-IC-S3-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `pi-IC-IC-S3-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -150,14 +150,14 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IC-S4-CA` | IC→IC | CA | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗✓⊙ | 12 | 1 | 66.3 | 5471 | 30319 | 164 | `bili-cell-1796087403955` |
-| `dsh-IC-IC-S4-CB` | IC→IC | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗✓⊙ | 39 | 3 | 56.5 | 17654 | 75460 | 742 | `bili-cell-1796087567539` |
-| `dsh-IR-IR-S4-CA` | IR→IR | CA | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:✓✗ H:✓⊙✗✓⊙ | 13 | 1 | — | 21453 | 86241 | 349 | `bili-cell-1796088311107` |
-| `dsh-IR-IR-S4-CB` | IR→IR | CB | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:✓✗ H:✓⊙✗✓⊙ | 15 | 3 | — | 9216 | 41788 | 218 | `bili-cell-1796091619593` |
-| `dsh-AM-AM-S4-CA` | AM→AM | CA | 🔴 fail (G1,G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✗✗ H:✓⊙✗✓⊙ | 12 | 1 | 56.2 | 5949 | 44506 | 163 | `bili-cell-1796091838060` |
-| `dsh-AM-AM-S4-CB` | AM→AM | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗✓⊙ | 39 | 3 | 56.3 | 15474 | 64894 | 625 | `bili-cell-1796092000682` |
+| `dsh-IC-IC-S4-CA` | IC→IC | CA | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗–✓⊙ | 12 | 1 | 66.3 | 5471 | 30319 | 164 | `bili-cell-1796087403955` |
+| `dsh-IC-IC-S4-CB` | IC→IC | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗⊙✓⊙ | 39 | 3 | 56.5 | 17654 | 75460 | 742 | `bili-cell-1796087567539` |
+| `dsh-IR-IR-S4-CA` | IR→IR | CA | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:✓✗ H:✓⊙✗–✓⊙ | 13 | 1 | — | 21453 | 86241 | 349 | `bili-cell-1796088311107` |
+| `dsh-IR-IR-S4-CB` | IR→IR | CB | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:✓✗ H:✓⊙✗–✓⊙ | 15 | 3 | — | 9216 | 41788 | 218 | `bili-cell-1796091619593` |
+| `dsh-AM-AM-S4-CA` | AM→AM | CA | 🔴 fail (G1,G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✗✗ H:✓⊙✗–✓⊙ | 12 | 1 | 56.2 | 5949 | 44506 | 163 | `bili-cell-1796091838060` |
+| `dsh-AM-AM-S4-CB` | AM→AM | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗–✓⊙ | 39 | 3 | 56.3 | 15474 | 64894 | 625 | `bili-cell-1796092000682` |
 | `dsh-GA-GA-S4-CA` | GA→GA | CA | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
-| `dsh-GA-GA-S4-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·✚ | 0 | 0 | — | — | — | 12 | `bili-cell-1796177851807` |
+| `dsh-GA-GA-S4-CB` | GA→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚··✚ | 0 | 0 | — | — | — | 12 | `bili-cell-1796177851807` |
 | `dsh-PRX-IC-S4-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-IC-S4-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 1 | `—` |
 | `pi-IC-IC-S4-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -206,16 +206,16 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IC-S5-CA` | IC→IC | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:✓✓ H:✓⊙✗✓ | 27 | 1 | 89.4 | 2500 | 71858 | 236 | `bili-cell-1796095381479` |
-| `dsh-IC-IC-S5-CB` | IC→IC | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:✓✓ H:✓⊙✗✓ | 34 | 1 | 93.5 | 2164 | 50972 | 284 | `bili-cell-1796102910528` |
-| `dsh-IR-IR-S5-CA` | IR→IR | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:⊙⊙✓⊙ G:✓✓ H:✓⊙✗✓ | 30 | 1 | — | 2081 | 28408 | 262 | `bili-cell-1796095800401` |
-| `dsh-IR-IR-S5-CB` | IR→IR | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:⊙⊙✓⊙ G:✓✗ H:✓⊙✗✓ | 33 | 1 | — | 1407 | 78112 | 276 | `bili-cell-1796103194921` |
-| `dsh-AM-AM-S5-CA` | AM→AM | CA | 🔴 fail (D6,H6) | D:✓✓⊙✓✗✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗✓ | 32 | 2 | 90 | 3763 | 221861 | 468 | `bili-cell-1796096419520` |
-| `dsh-AM-AM-S5-CB` | AM→AM | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗✓ | 39 | 4 | 90.9 | 3920 | 217665 | 574 | `bili-cell-1796096887593` |
+| `dsh-IC-IC-S5-CA` | IC→IC | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:✓✓ H:✓⊙✗–✓ | 27 | 1 | 89.4 | 2500 | 71858 | 236 | `bili-cell-1796095381479` |
+| `dsh-IC-IC-S5-CB` | IC→IC | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:✓✓ H:✓⊙✗⊙✓ | 34 | 1 | 93.5 | 2164 | 50972 | 284 | `bili-cell-1796102910528` |
+| `dsh-IR-IR-S5-CA` | IR→IR | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:⊙⊙✓⊙ G:✓✓ H:✓⊙✗–✓ | 30 | 1 | — | 2081 | 28408 | 262 | `bili-cell-1796095800401` |
+| `dsh-IR-IR-S5-CB` | IR→IR | CB | 🔴 fail (G2,H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:⊙⊙✓⊙ G:✓✗ H:✓⊙✗–✓ | 33 | 1 | — | 1407 | 78112 | 276 | `bili-cell-1796103194921` |
+| `dsh-AM-AM-S5-CA` | AM→AM | CA | 🔴 fail (D6,H6) | D:✓✓⊙✓✗✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗–✓ | 32 | 2 | 90 | 3763 | 221861 | 468 | `bili-cell-1796096419520` |
+| `dsh-AM-AM-S5-CB` | AM→AM | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗–✓ | 39 | 4 | 90.9 | 3920 | 217665 | 574 | `bili-cell-1796096887593` |
 | `dsh-GA-GA-S5-CA` | GA→GA | CA | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
 | `dsh-GA-GA-S5-CB` | GA→GA | CB | 🚫 preflight | — | — | — | — | — | — | 30 | `—` |
-| `dsh-PRX-IC-S5-CA` | IC→IC | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗✓ | 30 | 1 | 92.6 | 2339 | 66485 | 379 | `bili-cell-1796177916479` |
-| `dsh-PRX-IC-S5-CB` | IC→IC | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗✓ | 28 | 1 | 90.8 | 1923 | 105398 | 492 | `bili-cell-1796178293673` |
+| `dsh-PRX-IC-S5-CA` | IC→IC | CA | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗–✓ | 30 | 1 | 92.6 | 2339 | 66485 | 379 | `bili-cell-1796177916479` |
+| `dsh-PRX-IC-S5-CB` | IC→IC | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ A:✓✓⊙✓ B:✓✓✓⊙ G:⊙⊙ H:✓⊙✗⊙✓ | 28 | 1 | 90.8 | 1923 | 105398 | 492 | `bili-cell-1796178293673` |
 | `pi-IC-IC-S5-CA` | IC→IC | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `pi-IC-IC-S5-CB` | IC→IC | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `pi-IR-IR-S5-CA` | IR→IR | CA | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -237,18 +237,18 @@
 
 | 格 | 入→出 | 配置 | 结果 | 逐位 (D A B G H) | 调用 | fold | 稳态% | p50 ms | 峰值 ms | 耗时 s | scratch |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `dsh-IC-IR-S6-CB` | IC→IR | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗✓ | 29 | 3 | 70.2 | 16287 | 135838 | 933 | `bili-cell-1796097463547` |
-| `dsh-IC-AM-S6-CB` | IC→AM | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗✓ | 40 | 3 | 56.3 | 16529 | 101766 | 974 | `bili-cell-1796098394520` |
-| `dsh-IC-GA-S6-CB` | IC→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178786055` |
-| `dsh-IR-IC-S6-CB` | IR→IC | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:⊙⊙ H:✓⊙✗✓ | 25 | 3 | — | 10622 | 33908 | 294 | `bili-cell-1796099368770` |
-| `dsh-IR-AM-S6-CB` | IR→AM | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓✓⊙ G:⊙⊙ H:✓⊙✗✓ | 24 | 3 | — | 15596 | 46780 | 408 | `bili-cell-1796099662639` |
-| `dsh-IR-GA-S6-CB` | IR→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178788666` |
-| `dsh-AM-IC-S6-CB` | AM→IC | CB | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗✓ | 35 | 3 | 65.8 | 14876 | 143200 | 960 | `bili-cell-1796100070853` |
-| `dsh-AM-IR-S6-CB` | AM→IR | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗✓ | 32 | 3 | 56.3 | 10827 | 29423 | 369 | `bili-cell-1796173382005` |
-| `dsh-AM-GA-S6-CB` | AM→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178791240` |
-| `dsh-GA-IC-S6-CB` | GA→IC | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178793974` |
-| `dsh-GA-IR-S6-CB` | GA→IR | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178796367` |
-| `dsh-GA-AM-S6-CB` | GA→AM | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178798759` |
+| `dsh-IC-IR-S6-CB` | IC→IR | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗–✓ | 29 | 3 | 70.2 | 16287 | 135838 | 933 | `bili-cell-1796097463547` |
+| `dsh-IC-AM-S6-CB` | IC→AM | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗–✓ | 40 | 3 | 56.3 | 16529 | 101766 | 974 | `bili-cell-1796098394520` |
+| `dsh-IC-GA-S6-CB` | IC→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178786055` |
+| `dsh-IR-IC-S6-CB` | IR→IC | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓⊙⊙ G:⊙⊙ H:✓⊙✗⊙✓ | 25 | 3 | — | 10622 | 33908 | 294 | `bili-cell-1796099368770` |
+| `dsh-IR-AM-S6-CB` | IR→AM | CB | 🔴 fail (H6) | D:✓✓⊙✓✓✓ B:⊙⊙✓✓⊙ G:⊙⊙ H:✓⊙✗–✓ | 24 | 3 | — | 15596 | 46780 | 408 | `bili-cell-1796099662639` |
+| `dsh-IR-GA-S6-CB` | IR→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178788666` |
+| `dsh-AM-IC-S6-CB` | AM→IC | CB | 🔴 fail (G2,H6) | D:✓✓⊙✓✓✓ B:✓✓✓⊙✓ G:✓✗ H:✓⊙✗⊙✓ | 35 | 3 | 65.8 | 14876 | 143200 | 960 | `bili-cell-1796100070853` |
+| `dsh-AM-IR-S6-CB` | AM→IR | CB | 🔴 fail (H6) | D:✓✓⊙⚠✓✓ B:✓✓✓⊙✓ G:⊙⊙ H:✓⊙✗–✓ | 32 | 3 | 56.3 | 10827 | 29423 | 369 | `bili-cell-1796173382005` |
+| `dsh-AM-GA-S6-CB` | AM→GA | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178791240` |
+| `dsh-GA-IC-S6-CB` | GA→IC | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 3 | `bili-cell-1796178793974` |
+| `dsh-GA-IR-S6-CB` | GA→IR | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178796367` |
+| `dsh-GA-AM-S6-CB` | GA→AM | CB | 🚫 ENV-BLOCKED | D:✚✚✚✚✚✚ B:✚✚✚✚✚ G:✚✚ H:✚✚✚·· | 0 | 0 | — | — | — | 2 | `bili-cell-1796178798759` |
 | `dsh-PRX-IR-S6-CB` | IC→IR | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-AM-S6-CB` | IC→AM | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
 | `dsh-PRX-GA-S6-CB` | IC→GA | CB | ⬜ not-built | — | — | — | — | — | — | 0 | `—` |
@@ -327,13 +327,24 @@
 | zcode · NA3 | 12 |
 | zed · NA3 | 6 |
 
-## Envelope coverage（#8117，按宿主）
+## Envelope coverage（#8117，按宿主，新老两代分开）
 
-> H7 证据只取服务端（recorder 永远看不到 envelope——它在转发模型前被剥离）：客户端自铸 id 落库 egress_flow/egress_state/messages = 被接受；bili.log [msgid]/[2x2] 行检测"发了但接不住"（R3 identity fault / rollout off / pin rejected / stage-0 failed）。GA wire 按设计内容派生 skip（#6525 v1）。只统计已跑格；未跑宿主不在本表。
+> 证据都只取服务端（两代字段都在转发模型前被剥离，recorder 永远看不到）。**H7=新 Envelope**（PR #7983 v5，body `x_bili_env`）：接受=bili.log `envelope: create/append/minimal body spliced`；reanchor/replay=设计内恢复；collect「no x_bili_env」=该宿主不 attach（缺件答案，v1 范围仅 IC wire + egress-on，当前 master 仅 pi 宿主 attach——src/agent/pi.ts:755）。**H8=旧 msgid 通道**（#5874/#5825：body `biliMsgIds`/header `x-bili-msg-ids`/loopback harvest）：客户端自铸 id 落库 + [msgid]/[2x2] 信号；GA wire 按设计内容派生 skip（#6525 v1）。只统计已跑格。
 
-| 宿主 | Envelope 结论 | 依据 |
+### 新 Envelope（H7，x_bili_env）
+
+| 宿主 | 结论 | 依据 |
 |---|---|---|
-| codex | ⬜ 没有（未观察到 envelope） | 2 格 collect |
+| codex | ⊝ 仅 out-of-scope 格（按设计 skip） | 2 格 skip |
+| dsh | ⬜ 没有（未 attach 新 Envelope） | 8 格 collect · 26 格 skip |
+| omp | ⬜ 没有（未 attach 新 Envelope） | 1 格 collect · 1 格 skip |
+| pi | ✅ 有（被接受且落库完整） | 1 格 pass |
+
+### 旧 msgid 通道（H8，biliMsgIds / x-bili-msg-ids / harvest）
+
+| 宿主 | 结论 | 依据 |
+|---|---|---|
+| codex | ⬜ 没有（未观察到旧通道） | 2 格 collect |
 | dsh | 🟡 有但部分通道坏（#8100 类） | 33 格 pass，其中 33 格 H6 红（id 落库不全：工具消息缺宿主 id → 降级 h_） |
 | omp | ✅ 有（被接受且落库完整） | 2 格 pass |
 | pi | 🟡 有但部分通道坏（#8100 类） | 6 格 pass，其中 3 格 H6 红（id 落库不全：工具消息缺宿主 id → 降级 h_） |

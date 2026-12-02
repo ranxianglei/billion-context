@@ -29,7 +29,8 @@
 | dsh-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -38,13 +39,13 @@
 | dsh-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | dsh-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | dsh-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
-| dsh-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ❌ |
-| dsh-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ❌ |
-| dsh-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ❌ |
+| dsh-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
+| dsh-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ✅ |
+| dsh-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ✅ |
 | dsh-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | 🔵 |
 | dsh-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | 🔵 |
 | dsh-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
-| dsh-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ❌ |
+| dsh-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
 | dsh-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
 | dsh-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
 | dsh-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
@@ -52,7 +53,8 @@
 | dsh-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -70,7 +72,8 @@
 | dsh-IC-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IC-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-IC-IC-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -87,7 +90,8 @@
 | dsh-IC-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -104,7 +108,8 @@
 | dsh-IC-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -121,7 +126,8 @@
 | dsh-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -138,7 +144,8 @@
 | dsh-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -155,7 +162,8 @@
 | dsh-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -173,7 +181,8 @@
 | dsh-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -194,7 +203,8 @@
 | dsh-IC-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -214,7 +224,8 @@
 | dsh-IC-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IC-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -231,7 +242,8 @@
 | dsh-IC-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -248,7 +260,8 @@
 | dsh-IC-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IC-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IC-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -265,7 +278,8 @@
 | dsh-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-IC-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-IR-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -282,7 +296,8 @@
 | dsh-IR-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -303,7 +318,8 @@
 | dsh-IR-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -326,7 +342,8 @@
 | dsh-IR-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -344,7 +361,8 @@
 | dsh-IR-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-IR-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-IR-IR-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -361,7 +379,8 @@
 | dsh-IR-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-IR-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-IR-IR-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -378,7 +397,8 @@
 | dsh-IR-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-IR-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-IR-IR-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -395,7 +415,8 @@
 | dsh-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | 🔵 |
+| dsh-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| dsh-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | dsh-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -412,7 +433,8 @@
 | dsh-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -429,7 +451,8 @@
 | dsh-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -447,7 +470,8 @@
 | dsh-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -468,7 +492,8 @@
 | dsh-IR-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -488,7 +513,8 @@
 | dsh-IR-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-IR-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -505,7 +531,8 @@
 | dsh-IR-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-IR-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-IR-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -522,7 +549,8 @@
 | dsh-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-IR-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-AM-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -539,7 +567,8 @@
 | dsh-AM-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -556,7 +585,8 @@
 | dsh-AM-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -577,7 +607,8 @@
 | dsh-AM-AM-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -600,7 +631,8 @@
 | dsh-AM-AM-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | dsh-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -618,7 +650,8 @@
 | dsh-AM-AM-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-AM-AM-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-AM-AM-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -635,7 +668,8 @@
 | dsh-AM-AM-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-AM-AM-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-AM-AM-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -652,7 +686,8 @@
 | dsh-AM-AM-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-AM-AM-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-AM-AM-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -669,7 +704,8 @@
 | dsh-AM-AM-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -686,7 +722,8 @@
 | dsh-AM-AM-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -703,7 +740,8 @@
 | dsh-AM-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -721,7 +759,8 @@
 | dsh-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
 | dsh-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -742,7 +781,8 @@
 | dsh-AM-AM-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -762,7 +802,8 @@
 | dsh-AM-AM-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-AM-AM-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-AM-AM-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -779,7 +820,8 @@
 | dsh-AM-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-AM-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-AM-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -796,7 +838,8 @@
 | dsh-GA-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -813,7 +856,8 @@
 | dsh-GA-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -830,7 +874,8 @@
 | dsh-GA-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -851,7 +896,8 @@
 | dsh-GA-GA-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | dsh-GA-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
 | dsh-GA-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
@@ -874,7 +920,8 @@
 | dsh-GA-GA-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | dsh-GA-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
 | dsh-GA-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
@@ -892,7 +939,8 @@
 | dsh-GA-GA-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-GA-GA-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -909,7 +957,8 @@
 | dsh-GA-GA-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -926,7 +975,8 @@
 | dsh-GA-GA-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -943,7 +993,8 @@
 | dsh-GA-GA-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -960,7 +1011,8 @@
 | dsh-GA-GA-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -977,7 +1029,8 @@
 | dsh-GA-GA-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-GA-GA-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
 | dsh-GA-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
@@ -995,7 +1048,8 @@
 | dsh-GA-GA-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
-| dsh-GA-GA-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
 | dsh-GA-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
@@ -1016,7 +1070,8 @@
 | dsh-GA-GA-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-GA-GA-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1036,7 +1091,8 @@
 | dsh-GA-GA-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-GA-GA-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-GA-GA-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-GA-GA-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-GA-GA-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-GA-GA-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1057,7 +1113,8 @@
 | dsh-PRX-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | dsh-PRX-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | dsh-PRX-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -1080,7 +1137,8 @@
 | dsh-PRX-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | dsh-PRX-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | dsh-PRX-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -1098,7 +1156,8 @@
 | dsh-PRX-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1115,7 +1174,8 @@
 | dsh-PRX-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1132,7 +1192,8 @@
 | dsh-PRX-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1149,7 +1210,8 @@
 | dsh-PRX-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1166,7 +1228,8 @@
 | dsh-PRX-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1183,7 +1246,8 @@
 | dsh-PRX-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | dsh-PRX-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -1201,7 +1265,8 @@
 | dsh-PRX-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IC-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | dsh-PRX-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-PRX-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
@@ -1222,7 +1287,8 @@
 | dsh-PRX-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-PRX-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-PRX-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-PRX-IC-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-PRX-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| dsh-PRX-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-PRX-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-PRX-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-PRX-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1242,7 +1308,8 @@
 | dsh-PRX-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | dsh-PRX-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | dsh-PRX-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| dsh-PRX-IC-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| dsh-PRX-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
+| dsh-PRX-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-PRX-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1259,7 +1326,8 @@
 | dsh-PRX-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1276,7 +1344,8 @@
 | dsh-PRX-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | dsh-PRX-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | dsh-PRX-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-PRX-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-PRX-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1293,7 +1362,8 @@
 | dsh-PRX-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
 | dsh-PRX-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
 | dsh-PRX-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| dsh-PRX-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| dsh-PRX-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| dsh-PRX-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ### pi（3 门 × 4 出站 × 7 场景 × 2 配置，有效 42 格）
 
@@ -1319,14 +1389,15 @@
 | pi-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
-| pi-IC-IC-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-IC-IC-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | — |
 | pi-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
 | pi-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
-| pi-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
 | pi-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ❌ |
@@ -1337,12 +1408,13 @@
 | pi-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
 | pi-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
 | pi-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
-| pi-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ✅ |
-| pi-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ❌ |
+| pi-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ❌ |
+| pi-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ✅ |
 | pi-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
-| pi-IC-IC-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-IC-IC-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | pi-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -1360,7 +1432,8 @@
 | pi-IC-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1377,7 +1450,8 @@
 | pi-IC-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1394,7 +1468,8 @@
 | pi-IC-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1411,7 +1486,8 @@
 | pi-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1428,7 +1504,8 @@
 | pi-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1445,7 +1522,8 @@
 | pi-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -1463,7 +1541,8 @@
 | pi-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -1484,7 +1563,8 @@
 | pi-IC-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1504,7 +1584,8 @@
 | pi-IC-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1521,7 +1602,8 @@
 | pi-IC-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1538,7 +1620,8 @@
 | pi-IC-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1555,7 +1638,8 @@
 | pi-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1572,7 +1656,8 @@
 | pi-IR-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1593,7 +1678,8 @@
 | pi-IR-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IR-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-IR-IR-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| pi-IR-IR-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-IR-IR-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | — |
 | pi-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -1616,7 +1702,8 @@
 | pi-IR-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IR-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-IR-IR-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| pi-IR-IR-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-IR-IR-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | — |
 | pi-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -1634,7 +1721,8 @@
 | pi-IR-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1651,7 +1739,8 @@
 | pi-IR-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1668,7 +1757,8 @@
 | pi-IR-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1685,7 +1775,8 @@
 | pi-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1702,7 +1793,8 @@
 | pi-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1719,7 +1811,8 @@
 | pi-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -1737,7 +1830,8 @@
 | pi-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -1758,7 +1852,8 @@
 | pi-IR-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1778,7 +1873,8 @@
 | pi-IR-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-IR-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1795,7 +1891,8 @@
 | pi-IR-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1812,7 +1909,8 @@
 | pi-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IR-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1829,7 +1927,8 @@
 | pi-AM-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1846,7 +1945,8 @@
 | pi-AM-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1867,7 +1967,8 @@
 | pi-AM-AM-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-AM-AM-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-AM-AM-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
-| pi-AM-AM-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-AM-AM-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | pi-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | pi-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -1890,7 +1991,8 @@
 | pi-AM-AM-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-AM-AM-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | pi-AM-AM-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
-| pi-AM-AM-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ✅ |
+| pi-AM-AM-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
+| pi-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | pi-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -1908,7 +2010,8 @@
 | pi-AM-AM-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1925,7 +2028,8 @@
 | pi-AM-AM-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1942,7 +2046,8 @@
 | pi-AM-AM-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1959,7 +2064,8 @@
 | pi-AM-AM-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1976,7 +2082,8 @@
 | pi-AM-AM-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1993,7 +2100,8 @@
 | pi-AM-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2011,7 +2119,8 @@
 | pi-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | pi-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2032,7 +2141,8 @@
 | pi-AM-AM-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2052,7 +2162,8 @@
 | pi-AM-AM-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-AM-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-AM-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | pi-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2069,7 +2180,8 @@
 | pi-AM-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | pi-AM-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | pi-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-AM-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| pi-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| pi-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ### codex（2 门 × 4 出站 × 7 场景 × 2 配置，有效 28 格）
 
@@ -2091,7 +2203,8 @@
 | codex-IR-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | codex-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | codex-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -2112,7 +2225,8 @@
 | codex-IR-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | codex-IR-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | codex-IR-IR-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | — |
-| codex-IR-IR-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | 🔵 |
+| codex-IR-IR-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| codex-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | codex-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | codex-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | codex-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
@@ -2135,7 +2249,8 @@
 | codex-IR-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | codex-IR-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
 | codex-IR-IR-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | — |
-| codex-IR-IR-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | 🔵 |
+| codex-IR-IR-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
+| codex-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | codex-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | codex-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | codex-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -2153,7 +2268,8 @@
 | codex-IR-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2170,7 +2286,8 @@
 | codex-IR-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2187,7 +2304,8 @@
 | codex-IR-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2204,7 +2322,8 @@
 | codex-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2221,7 +2340,8 @@
 | codex-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2238,7 +2358,8 @@
 | codex-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | codex-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2256,7 +2377,8 @@
 | codex-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | codex-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2277,7 +2399,8 @@
 | codex-IR-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2297,7 +2420,8 @@
 | codex-IR-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-IR-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2314,7 +2438,8 @@
 | codex-IR-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2331,53 +2456,56 @@
 | codex-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IR-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
-| codex-IC-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| codex-IC-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| codex-IC-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| codex-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| codex-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| codex-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| codex-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| codex-IC-IC-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| codex-IC-IC-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| codex-IC-IC-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| codex-IC-IC-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| codex-IC-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| codex-IC-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| codex-IC-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| codex-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| codex-IC-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| codex-IC-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| codex-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| codex-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| codex-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
-| codex-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| codex-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
-| codex-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
-| codex-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
-| codex-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
-| codex-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⬜ |
-| codex-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⬜ |
-| codex-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⬜ |
-| codex-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⬜ |
-| codex-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⬜ |
-| codex-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⬜ |
-| codex-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⬜ |
-| codex-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⬜ |
-| codex-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⬜ |
-| codex-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⬜ |
-| codex-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⬜ |
-| codex-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⬜ |
-| codex-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⬜ |
-| codex-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⬜ |
-| codex-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
-| codex-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
-| codex-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
-| codex-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
-| codex-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| codex-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| codex-IC-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| codex-IC-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| codex-IC-IC-S0-CA | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| codex-IC-IC-S0-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| codex-IC-IC-S0-CA | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| codex-IC-IC-S0-CA | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| codex-IC-IC-S0-CA | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| codex-IC-IC-S0-CA | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| codex-IC-IC-S0-CA | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| codex-IC-IC-S0-CA | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| codex-IC-IC-S0-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| codex-IC-IC-S0-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| codex-IC-IC-S0-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| codex-IC-IC-S0-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| codex-IC-IC-S0-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| codex-IC-IC-S0-CA | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| codex-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| codex-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| codex-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
+| codex-IC-IC-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
+| codex-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| codex-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| codex-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| codex-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
+| codex-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
+| codex-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
+| codex-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
+| codex-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
+| codex-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
+| codex-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
+| codex-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
+| codex-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
+| codex-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
+| codex-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
+| codex-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
+| codex-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
+| codex-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
+| codex-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
+| codex-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
+| codex-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
+| codex-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
+| codex-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
+| codex-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
+| codex-IC-IC-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
+| codex-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| codex-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
+| codex-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
 | codex-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2393,7 +2521,8 @@
 | codex-IC-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2410,7 +2539,8 @@
 | codex-IC-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2427,7 +2557,8 @@
 | codex-IC-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2444,7 +2575,8 @@
 | codex-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2461,7 +2593,8 @@
 | codex-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2478,7 +2611,8 @@
 | codex-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | codex-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2496,7 +2630,8 @@
 | codex-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | codex-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2517,7 +2652,8 @@
 | codex-IC-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2537,7 +2673,8 @@
 | codex-IC-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IC-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2554,7 +2691,8 @@
 | codex-IC-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2571,7 +2709,8 @@
 | codex-IC-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2588,7 +2727,8 @@
 | codex-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | codex-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | codex-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| codex-IC-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| codex-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| codex-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ### opencode（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -2614,7 +2754,8 @@
 | opencode-IC-IC-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | opencode-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -2637,7 +2778,8 @@
 | opencode-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | opencode-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -2655,7 +2797,8 @@
 | opencode-IC-IC-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2672,7 +2815,8 @@
 | opencode-IC-IC-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2689,7 +2833,8 @@
 | opencode-IC-IC-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2706,7 +2851,8 @@
 | opencode-IC-IC-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2723,7 +2869,8 @@
 | opencode-IC-IC-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2740,7 +2887,8 @@
 | opencode-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | opencode-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2758,7 +2906,8 @@
 | opencode-IC-IC-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | opencode-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -2779,7 +2928,8 @@
 | opencode-IC-IC-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2799,7 +2949,8 @@
 | opencode-IC-IC-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IC-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IC-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2816,7 +2967,8 @@
 | opencode-IC-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2833,7 +2985,8 @@
 | opencode-IC-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2850,7 +3003,8 @@
 | opencode-IC-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode-IC-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode-IC-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ### opencode2（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -2872,7 +3026,8 @@
 | opencode2-IR-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2893,7 +3048,8 @@
 | opencode2-IR-IR-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode2-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | opencode2-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -2916,7 +3072,8 @@
 | opencode2-IR-IR-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode2-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | opencode2-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -2934,7 +3091,8 @@
 | opencode2-IR-IR-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2951,7 +3109,8 @@
 | opencode2-IR-IR-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2968,7 +3127,8 @@
 | opencode2-IR-IR-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2985,7 +3145,8 @@
 | opencode2-IR-IR-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3002,7 +3163,8 @@
 | opencode2-IR-IR-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3019,7 +3181,8 @@
 | opencode2-IR-IR-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | opencode2-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -3037,7 +3200,8 @@
 | opencode2-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | opencode2-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -3058,7 +3222,8 @@
 | opencode2-IR-IR-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3078,7 +3243,8 @@
 | opencode2-IR-IR-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-IR-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-IR-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3095,7 +3261,8 @@
 | opencode2-IR-AM-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-AM-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-AM-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3112,7 +3279,8 @@
 | opencode2-IR-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | opencode2-IR-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | opencode2-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| opencode2-IR-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| opencode2-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| opencode2-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ### claude（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -3134,7 +3302,8 @@
 | claude-AM-IC-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-IC-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-IC-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3151,7 +3320,8 @@
 | claude-AM-IR-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-IR-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-IR-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3172,7 +3342,8 @@
 | claude-AM-AM-S0-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S0-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S0-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S0-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | claude-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | claude-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -3195,7 +3366,8 @@
 | claude-AM-AM-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S0-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S0-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | claude-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
 | claude-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
@@ -3213,7 +3385,8 @@
 | claude-AM-AM-S1-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S1-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S1-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3230,7 +3403,8 @@
 | claude-AM-AM-S2-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S2-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S2-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3247,7 +3421,8 @@
 | claude-AM-AM-S2-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S2-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S2-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3264,7 +3439,8 @@
 | claude-AM-AM-S3-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S3-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S3-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3281,7 +3457,8 @@
 | claude-AM-AM-S3-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S3-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S3-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3298,7 +3475,8 @@
 | claude-AM-AM-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S4-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | claude-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -3316,7 +3494,8 @@
 | claude-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S4-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
 | claude-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
@@ -3337,7 +3516,8 @@
 | claude-AM-AM-S5-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S5-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S5-CA | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3357,7 +3537,8 @@
 | claude-AM-AM-S5-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-AM-S5-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-AM-S5-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3374,13 +3555,14 @@
 | claude-AM-GA-S6-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⬜ |
 | claude-AM-GA-S6-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⬜ |
 | claude-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| claude-AM-GA-S6-CB | H7 (Envelope 检测（#8117：客户端是否发) | ⬜ |
+| claude-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
+| claude-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 
 ## 扩展宿主（50 格，S0+S4 × 4 出站 × 2 配置）
 
 | 宿主 | 格数 | 已点亮断言数 |
 |---|---|---|
-| omp (ext1) | 4 | 28 |
+| omp (ext1) | 4 | 25 |
 | zcode (ext1) | 4 | 0 |
 | kimi (ext1) | 4 | 0 |
 | hermes (ext1) | 4 | 0 |
@@ -3402,4 +3584,4 @@
 | amp (ext3) | 2 | 0 |
 | kiro (ext3) | 2 | 0 |
 
-**格级点亮: 479/1236 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
+**格级点亮: 510/1328 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。

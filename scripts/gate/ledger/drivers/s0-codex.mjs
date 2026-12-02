@@ -36,6 +36,12 @@ export async function run(ctx) {
 
   if (!checkCodex()) throw new EnvBlocked(`codex binary not available (GATE_CODEX_BIN || codex)`);
 
+  // codex-cli >= 0.147 removed the chat wire (wire_api="chat" is rejected at
+  // startup: "wire_api = \"chat\" is no longer supported"). The codex IC
+  // door needs chat — host-level unavailability, not a bili defect.
+  if (cell.ew === "IC")
+    throw new EnvBlocked("codex-cli (>=0.147) removed the chat wire — wire_api=\"chat\" rejected at startup; the codex IC door is host-level unavailable");
+
   // Wire availability up front: the gate must not paint a cell red because
   // the local upstream deployment cannot serve the cell's wire.
   if (!(await wireProbe(G.sglangUrl, model, cell.ew, 60_000)))
