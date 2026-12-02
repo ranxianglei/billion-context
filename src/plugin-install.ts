@@ -2127,13 +2127,63 @@ function kimiRemove(): string {
     return removed ? `removed the billion-context plugin${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — start a new Kimi Code session to finish` : "not installed";
 }
 
+/** #8133: true when the on-disk manifest no longer matches the shape the
+ *  CURRENT installer writes — an older bili left the pre-#8126 absolute dist/
+ *  entry (dead on Kimi >= 2.8, #8128) or the root-local shims are missing.
+ *  Comparing against kimiPluginManifest() (not a hardcoded entry string) keeps
+ *  the check correct if the manifest shape ever changes again; the
+ *  version/description fields are deliberately NOT compared (they move every
+ *  release and are not shape). */
+export function kimiManifestStale(manifestFile: string): boolean {
+    let existing: Record<string, unknown>;
+    try {
+        existing = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
+    } catch {
+        return true; // unparseable manifest = broken lane
+    }
+    const expected = kimiPluginManifest();
+    const gotMcp = (existing.mcpServers as Record<string, unknown> | undefined)?.bili as Record<string, unknown> | undefined;
+    if (!gotMcp) return true;
+    if (gotMcp.command !== expected.mcpServers.bili.command) return true;
+    const gotArgs = Array.isArray(gotMcp.args) ? (gotMcp.args as unknown[]) : null;
+    if (!gotArgs || gotArgs.length !== expected.mcpServers.bili.args.length) return true;
+    for (let i = 0; i < expected.mcpServers.bili.args.length; i++) {
+        if (gotArgs[i] !== expected.mcpServers.bili.args[i]) return true;
+    }
+    if (gotMcp.cwd !== expected.mcpServers.bili.cwd) return true;
+    const gotHooks = Array.isArray(existing.hooks) ? (existing.hooks as Array<Record<string, unknown>>) : null;
+    if (!gotHooks || gotHooks.length !== expected.hooks.length) return true;
+    for (let i = 0; i < expected.hooks.length; i++) {
+        if (gotHooks[i]?.command !== expected.hooks[i].command) return true;
+        if (gotHooks[i]?.timeout !== expected.hooks[i].timeout) return true;
+    }
+    // The relative shim args only resolve if the shim files exist in the
+    // managed dir — a manifest with the new shape but missing shims is still a
+    // dead lane (deleted by hand, or a half-finished install).
+    const dir = kimiManagedDir();
+    if (!fs.existsSync(path.join(dir, KIMI_MCP_SHIM))) return true;
+    if (!fs.existsSync(path.join(dir, KIMI_HOOK_SHIM))) return true;
+    return false;
+}
+
 function kimiStatus(): string {
-    const manifestOk = fs.existsSync(path.join(kimiManagedDir(), "kimi.plugin.json"));
+    const manifestFile = path.join(kimiManagedDir(), "kimi.plugin.json");
+    const manifestOk = fs.existsSync(manifestFile);
     let registered = false;
     try {
         registered = readKimiInstalledRegistry(kimiRegistryFile()).plugins.some((p) => p.id === KIMI_PLUGIN_ID);
     } catch {}
-    if (manifestOk && registered) return "installed";
+    if (manifestOk && registered) {
+        // #8133: manifest + registry both present, but the manifest SHAPE may
+        // be stale — an older bili wrote the pre-#8126 absolute dist/ entry
+        // (dead on Kimi >= 2.8) or the root-local shims were removed. The
+        // exists+registered check above can't see that, so the user would get
+        // "installed" with a dead lane and no hint to re-run install.
+        if (kimiManifestStale(manifestFile)) {
+            return "installed (stale manifest — rerun 'bili plugin install kimi')";
+        }
+        return "installed";
+    }
     if (manifestOk || registered) return "partially installed — rerun 'bili plugin install kimi' to fix";
     return "not installed";
 }
