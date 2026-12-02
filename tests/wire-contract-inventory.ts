@@ -100,6 +100,11 @@ function buildKernelGolden(): Record<string, unknown> {
                 ACP_TEXT_CLOSE: K.ACP_TEXT_CLOSE,
                 ABSORB_PROMPT_MARKER: K.ABSORB_PROMPT_MARKER,
                 DEFAULT_STEERING_SENTINEL: K.DEFAULT_STEERING_SENTINEL,
+                // #8118: the host's #2749 resubmission band keys off this
+                // marker byte-for-byte (src/stream.ts visibleSummaryStubs) —
+                // pin it so a kernel-side wording change cannot silently
+                // degrade the retired-stub guard.
+                LINE_CARRIER_RETIRE_MARKER: K.LINE_CARRIER_RETIRE_MARKER,
             },
         },
     };

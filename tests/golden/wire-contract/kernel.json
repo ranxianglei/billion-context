@@ -1220,7 +1220,8 @@
       "ACP_TEXT_OPEN": "<acp_compress>",
       "ACP_TEXT_CLOSE": "</acp_compress>",
       "ABSORB_PROMPT_MARKER": "[ACP absorb]",
-      "DEFAULT_STEERING_SENTINEL": "<acp_output_steering>"
+      "DEFAULT_STEERING_SENTINEL": "<acp_output_steering>",
+      "LINE_CARRIER_RETIRE_MARKER": "(summary retired"
     }
   }
 }
