@@ -260,13 +260,17 @@ small node scripts that do the work around the client:
 
 - **Install:** `bili plugin install kimi` writes
   `$KIMI_CODE_HOME/plugins/managed/billion-context/kimi.plugin.json`
-  declaring a stdio MCP server (`node <root>/dist/kimi/native-mcp.js`) plus a
-  `SessionStart` hook (`node <root>/dist/kimi/bootstrap-hook.js`, 30 s
-  timeout), and registers the plugin in
-  `$KIMI_CODE_HOME/plugins/installed.json`. The installer requires
-  `kimi --version` ≥ 2.0.0 and refuses below that (the launcher still works
-  either way). Remove with `bili plugin remove kimi` (managed dir + registry
-  record + config restore).
+  declaring a stdio MCP server (`node ./native-mcp.js`) plus a `SessionStart`
+  hook (`node ./bootstrap-hook.js`, 30 s timeout), and registers the plugin in
+  `$KIMI_CODE_HOME/plugins/installed.json`. The entries are root-local SHIMS in
+  the managed dir, not the dist files themselves: Kimi Code ≥ 2.8 refuses any
+  plugin node entry that resolves outside `KIMI_PLUGIN_ROOT` (the managed
+  copy), so an absolute path into the global package's `dist/` dies at spawn
+  (#8126). Each shim imports THIS install's dist entry by file URL, so the
+  "one authoritative copy" contract holds — a global self-update moves the
+  dist the shims point at. The installer requires `kimi --version` ≥ 2.0.0 and
+  refuses below that (the launcher still works either way). Remove with
+  `bili plugin remove kimi` (managed dir + registry record + config restore).
 - **Per-session bootstrap:** kimi spawns the MCP server as a direct child for
   each session; at startup it attaches to a healthy proxy
   (`BILLION_CONTEXT_PROXY`) or spawns its own on an ephemeral port, then

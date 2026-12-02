@@ -2029,24 +2029,65 @@ function selfVersion(): string {
     }
 }
 
-function kimiPluginManifest(root: string): Record<string, unknown> {
+// #8126: Kimi Code >= 2.8 refuses any plugin node entry that resolves outside
+// KIMI_PLUGIN_ROOT (the managed copy) — an absolute path into the global
+// package's dist is exactly that escape, so the stdio MCP server died at spawn
+// on every session (a silent dead lane: the install "succeeds", the lane never
+// loads). The manifest therefore names root-local SHIMS; each shim imports THIS
+// install's dist entry, so the "one authoritative copy" contract (#963) holds —
+// a global self-update moves the dist the shims point at. The shims keep the
+// dist entries' basenames ON PURPOSE: the dist entries run their main logic only
+// when process.argv[1] matches their own basename (native-mcp.ts /
+// bootstrap-hook.ts), and argv[1] is the shim's path — a differently-named shim
+// would import the entry but never start it.
+const KIMI_MCP_SHIM = "native-mcp.js";
+const KIMI_HOOK_SHIM = "bootstrap-hook.js";
+
+/** Source of a root-local shim that imports one installed dist entry. CJS on
+ *  purpose: the managed plugin dir has no package.json, so a .js file there is
+ *  CommonJS by default, and `require` + dynamic import() is the one spelling
+ *  that loads an ESM dist entry from a CJS context. Silent on stdout (the MCP
+ *  stdio protocol is the child's), loud on stderr + exit(1) on failure. */
+export function kimiShimSource(distEntry: string): string {
+    return `"use strict";
+const { pathToFileURL } = require("node:url");
+import(pathToFileURL(${JSON.stringify(distEntry)}).href).catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+`;
+}
+
+export interface KimiManifest {
+    name: string;
+    version: string;
+    description: string;
+    mcpServers: { bili: { command: string; args: string[]; cwd: string } };
+    hooks: Array<{ event: string; command: string; timeout: number }>;
+}
+
+export function kimiPluginManifest(): KimiManifest {
     return {
         name: KIMI_PLUGIN_ID,
         version: selfVersion(),
         description: "billion-context: ACP context-compression proxy (native mode)",
-        mcpServers: { bili: { command: "node", args: [path.join(root, "dist", "kimi", "native-mcp.js")], cwd: "./" } },
-        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [path.join(root, "dist", "kimi", "bootstrap-hook.js")]), timeout: 30 }],
+        mcpServers: { bili: { command: "node", args: [`./${KIMI_MCP_SHIM}`], cwd: "./" } },
+        hooks: [{ event: "SessionStart", command: portableHookCommand("node", [`./${KIMI_HOOK_SHIM}`]), timeout: 30 }],
     };
 }
 
 function kimiInstall(): string {
     const root = selfPackageRoot();
-    requireDistFile(path.join(root, "dist", "kimi", "native-mcp.js"));
-    requireDistFile(path.join(root, "dist", "kimi", "bootstrap-hook.js"));
+    const mcpEntry = path.join(root, "dist", "kimi", KIMI_MCP_SHIM);
+    const hookEntry = path.join(root, "dist", "kimi", KIMI_HOOK_SHIM);
+    requireDistFile(mcpEntry);
+    requireDistFile(hookEntry);
     const version = detectKimiVersion();
     const dir = kimiManagedDir();
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(root), null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, KIMI_MCP_SHIM), kimiShimSource(mcpEntry));
+    fs.writeFileSync(path.join(dir, KIMI_HOOK_SHIM), kimiShimSource(hookEntry));
+    fs.writeFileSync(path.join(dir, "kimi.plugin.json"), `${JSON.stringify(kimiPluginManifest(), null, 2)}\n`);
     const file = kimiRegistryFile();
     backupBeforeWrite(file);
     const reg = readKimiInstalledRegistry(file);

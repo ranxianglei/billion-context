@@ -1,0 +1,76 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { kimiPluginManifest, kimiShimSource, type KimiManifest } from "../src/plugin-install.ts";
+
+// #8126 regression: Kimi Code >= 2.8 refuses any plugin node entry that
+// resolves outside KIMI_PLUGIN_ROOT (the managed copy). The manifest must name
+// root-local shims (never a dist/ path), and each shim must import the
+// installed dist entry by file URL. The shim keeps the dist entry's basename on
+// purpose: the dist entries run their main logic only when process.argv[1]
+// matches their own basename (native-mcp.ts / bootstrap-hook.ts), and argv[1]
+// is the shim's path when Kimi spawns it.
+
+test("kimiPluginManifest names root-local shims, never a dist/ path (#8126)", () => {
+    const manifest: KimiManifest = kimiPluginManifest();
+    assert.equal(manifest.name, "billion-context");
+    assert.ok(manifest.version.length > 0);
+    // The stdio MCP entry and the SessionStart hook both resolve under the
+    // plugin root (cwd "./" = KIMI_PLUGIN_ROOT), so Kimi >= 2.8 accepts them.
+    assert.equal(manifest.mcpServers.bili.command, "node");
+    assert.deepEqual(manifest.mcpServers.bili.args, ["./native-mcp.js"]);
+    assert.equal(manifest.mcpServers.bili.cwd, "./");
+    assert.equal(manifest.hooks.length, 1);
+    assert.equal(manifest.hooks[0].event, "SessionStart");
+    assert.equal(manifest.hooks[0].command, "node ./bootstrap-hook.js");
+    assert.equal(manifest.hooks[0].timeout, 30);
+    // The whole point of the fix: no absolute dist/ path anywhere in the
+    // manifest — that is the escape Kimi >= 2.8 rejects at spawn.
+    assert.ok(!JSON.stringify(manifest).includes("dist"), JSON.stringify(manifest));
+    // The shims keep the dist entries' basenames so process.argv[1] (the shim's
+    // path) passes the dist entries' main-gate. Renaming a shim to e.g.
+    // "mcp-shim.js" would import the module but never start it.
+    assert.equal(path.basename(manifest.mcpServers.bili.args[0]), "native-mcp.js");
+    assert.equal(path.basename(manifest.hooks[0].command.split(" ").pop() ?? ""), "bootstrap-hook.js");
+});
+
+test("kimiShimSource emits a CJS file-URL import, silent on stdout (#8126)", () => {
+    const entry = "/opt/node/lib/node_modules/billion-context/dist/kimi/native-mcp.js";
+    const src = kimiShimSource(entry);
+    // CJS on purpose: the managed plugin dir has no package.json, so a .js file
+    // there is CommonJS by default, and require + dynamic import() is the one
+    // spelling that loads an ESM dist entry from a CJS context.
+    assert.ok(src.startsWith('"use strict";'), "CJS shim");
+    assert.ok(src.includes('require("node:url")'), "uses node:url");
+    // The dist entry is embedded via pathToFileURL so Windows drive paths
+    // import correctly (a bare import("C:\\...") is not a valid specifier).
+    assert.ok(src.includes(`pathToFileURL(${JSON.stringify(entry)})`), "imports the dist entry via pathToFileURL");
+    assert.ok(src.includes("process.exit(1)"), "exits non-zero on import failure");
+    // The child's stdout is the MCP stdio protocol — the shim must never write
+    // to it (errors go to stderr).
+    assert.ok(!src.includes("stdout"), "never writes to stdout");
+});
+
+test("kimiShimSource really loads the dist entry when run (#8126)", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "bili-kimi-shim-"));
+    try {
+        // The real managed plugin dir has no package.json, so a .js file there
+        // is CommonJS by default — pin that context (the test temp dir may sit
+        // under a "type":"module" tree, which would mis-load the CJS shim).
+        writeFileSync(path.join(tmp, "package.json"), '{\n  "type": "commonjs"\n}\n');
+        // A fake ESM entry that records it ran (marker file, not stdout).
+        const entry = path.join(tmp, "native-mcp.mjs");
+        const marker = path.join(tmp, "ran.txt");
+        writeFileSync(entry, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "RAN");\n`);
+        const shim = path.join(tmp, "native-mcp.js");
+        writeFileSync(shim, kimiShimSource(entry));
+        const r = spawnSync(process.execPath, [shim], { encoding: "utf8", timeout: 10_000 });
+        assert.equal(r.status, 0, `shim exited ${r.status}: ${r.stderr}`);
+        assert.equal(readFileSync(marker, "utf8"), "RAN", "the imported entry actually ran");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
