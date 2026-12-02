@@ -466,6 +466,28 @@ jobs:
       - run: npm pack --silent
       - run: node scripts/gate/ledger/selftest-dsh-extensions.mjs
 
+  # #8117 / owner decision 2026-12-02: protocol-conversion gate (协议转换门禁).
+  # Per-leg wire-shape probes (GA :generateContent model-in-path, AM
+  # thinking+signature byte-fidelity, #2645 pck A/B-withhold) plus two
+  # by-design GATE-RED legs (off-diagonal egress rendering) that fail the
+  # DESIRED contract on purpose — tracked, reported, never failing CI, to
+  # force the feature (用回归倒逼功能完善).
+  gate-wire-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-wire-matrix.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as
