@@ -102,16 +102,19 @@ type FakeProxy = {
 };
 
 /** A proxy whose status route answers one payload per conversation id (an
- * undefined payload = 404 "unknown plugin conversation"). */
-async function startProxy(statusFor: (conversationId: string) => StatusPayload): Promise<FakeProxy> {
+ * undefined payload = 404 "unknown plugin conversation"). `delayMs` holds a
+ * conversation's answer back, so two calls can be in flight at once. */
+async function startProxy(statusFor: (conversationId: string) => StatusPayload, delayMs: (conversationId: string) => number = () => 0): Promise<FakeProxy> {
     const statusReads: FakeProxy["statusReads"] = [];
-    const server = http.createServer((req, res) => {
+    const server = http.createServer(async (req, res) => {
         const url = req.url ?? "";
         if (url.startsWith("/__bili/plugin/status")) {
             const query = url.slice(url.indexOf("?") + 1);
             const conversationId = new URLSearchParams(query).get("conversationId") ?? "";
             statusReads.push({ conversationId });
             const payload = statusFor(conversationId);
+            const delay = delayMs(conversationId);
+            if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
             if (payload === undefined) {
                 res.writeHead(404, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: false, error: "unknown plugin conversation" }));
@@ -281,12 +284,17 @@ test("#7060: the omp identity stamp does not skip the budget evidence", async ()
     }
 });
 
-test("#7060: parallel omp agents decide independently", async () => {
+test("#7060: two omp conversations decided at the same time stay independent", async () => {
     // Two conversations on one proxy: one whose fold holds the window and
     // one whose fold does not. The decision is per conversation — the
     // over-budget agent must not drag the healthy one into a native
     // compaction, and the healthy one must not cancel the other's.
-    const proxy = await startProxy((conversationId) => (conversationId === "sess-over" ? overBudget() : withinBudget()));
+    // Both passes are in flight together (the healthy one's status answer is
+    // held back), so a payload shared between them would show up here.
+    const proxy = await startProxy(
+        (conversationId) => (conversationId === "sess-over" ? overBudget() : withinBudget()),
+        (conversationId) => (conversationId === "sess-healthy" ? 250 : 0),
+    );
     try {
         await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
             const omp = makeFakePi();
@@ -294,10 +302,12 @@ test("#7060: parallel omp agents decide independently", async () => {
             const handler = omp.events.get("session_before_compact")!;
 
             await announce(omp);
-            assert.deepEqual(await handler({}, ctxFor("sess-healthy")), { cancel: true }, "healthy agent keeps the takeover");
-
-            await announce(omp);
-            assert.equal(await handler({}, ctxFor("sess-over")), undefined, "over-budget agent releases the pass");
+            const [healthy, over] = await Promise.all([
+                handler({}, ctxFor("sess-healthy")),
+                handler({}, ctxFor("sess-over")),
+            ]);
+            assert.deepEqual(healthy, { cancel: true }, "healthy agent keeps the takeover");
+            assert.equal(over, undefined, "over-budget agent releases the pass");
         });
     } finally {
         await proxy.close();
