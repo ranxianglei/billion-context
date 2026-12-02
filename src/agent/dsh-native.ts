@@ -2793,6 +2793,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // the header alone and keys declared main traffic on the raw session
         // id (no persona-order ladder); the sentinel itself is not a side.
         const declaredPurpose = attr.purpose ?? "conversation";
+        const dispatch = dispatchScope.getStore();
+        if (compactionGenerationIsolation() && dispatch?.sid === sid && !dispatch.nativeCompaction &&
+            declaredPurpose === "conversation" && dispatch.msgIds?.length && dispatch.conversationId === headers["x-bili-plugin-conversation"]) {
+            headers["x-bili-dsh-generation-owner"] = sid;
+        }
         const purposeHeader = asciiHeaderValue(declaredPurpose);
         if (purposeHeader !== undefined) headers["x-bili-plugin-purpose"] = purposeHeader;
         // #3370: the incremental-turn marker (and, since #3329, the turn id)
