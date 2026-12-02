@@ -873,6 +873,20 @@ function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> 
 }
 
 const PARALLEL_COMPRESS_GUARD_PREFIX = "[Compression refused";
+const COMPRESS_SOLO_TURN_NOTE =
+    " NEVER call compress in parallel with any other tool call in the same assistant turn — always invoke compress alone in its own dedicated turn.";
+
+function withPiCompressSoloTurnNote(description: string | undefined): string {
+    const base = description ?? "";
+    if (base.includes("NEVER call compress in parallel")) return base;
+    if (base.length === 0) return COMPRESS_SOLO_TURN_NOTE.trimStart();
+    const attributionAnchor = " Context management is provided by billion-context";
+    const idx = base.indexOf(attributionAnchor);
+    if (idx >= 0) {
+        return base.slice(0, idx) + COMPRESS_SOLO_TURN_NOTE + base.slice(idx);
+    }
+    return base + COMPRESS_SOLO_TURN_NOTE;
+}
 
 function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string): string[] {
     if (!Array.isArray(branchEntries) || toolCallId.length === 0) return [];
@@ -900,7 +914,7 @@ function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string):
 function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): ToolDefinition {
     return {
         name: tool.name,
-        description: tool.description,
+        description: tool.name === "compress" ? withPiCompressSoloTurnNote(tool.description) : tool.description,
         parameters: tool.inputSchema,
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {

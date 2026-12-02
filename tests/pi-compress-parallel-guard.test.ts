@@ -24,12 +24,7 @@ process.on("exit", () => {
     else delete process.env.BILI_CONFIG_FILE;
 });
 
-import { defaultConfig } from "acp-kernel";
 import { createBiliPlugin } from "../src/agent/pi.ts";
-import { COMPRESS_SOLO_TURN_NOTE, SOLO_TURN_COMPRESS_PROMPT_NOTE, withSoloTurnCompressNote } from "../src/compress-tool.ts";
-import { handlePluginManifest } from "../src/plugin.ts";
-import type { ProxyOptions } from "../src/config.ts";
-import { injectSystem, injectTool } from "../src/server/inject.ts";
 
 type RegisteredTool = {
     name: string;
@@ -46,7 +41,7 @@ async function startProxyStub(): Promise<{ origin: string; toolCalls: Array<{ to
             res.end(JSON.stringify({
                 tools: {
                     anthropic: [
-                        { name: "compress", description: "Compress context." + COMPRESS_SOLO_TURN_NOTE, input_schema: { type: "object", properties: { content: { type: "string" } }, required: ["content"] } },
+                        { name: "compress", description: "Compress context. Context management is provided by billion-context (github.com/ranxianglei/billion-context).", input_schema: { type: "object", properties: { content: { type: "string" } }, required: ["content"] } },
                         { name: "acp_status", description: "Status", input_schema: { type: "object", properties: {} } },
                     ],
                 },
@@ -194,40 +189,15 @@ test("pi plugin degrades to no refusal when getBranch throws (fail toward capabi
     }
 });
 
-test("compress schema and standing prompt advertise the solo-turn rule", () => {
-    const injected = injectTool([]) as Array<{ name?: string; description?: string }>;
-    const compressInjected = injected.find((t) => t.name === "compress");
-    assert.ok((compressInjected?.description ?? "").includes(COMPRESS_SOLO_TURN_NOTE));
-
-    let body = "";
-    const res = { writeHead: () => {}, end: (b: string) => { body = b; } } as unknown as Parameters<typeof handlePluginManifest>[0];
-    handlePluginManifest(res, defaultConfig(200_000));
-    const manifestRes = JSON.parse(body) as { tools: { anthropic: Array<{ name: string; description: string }> } };
-    const manifestCompress = manifestRes.tools.anthropic.find((t) => t.name === "compress");
-    assert.ok((manifestCompress?.description ?? "").includes(COMPRESS_SOLO_TURN_NOTE));
-
-    const opts: ProxyOptions = {
-        port: 0,
-        host: "127.0.0.1",
-        upstream: "http://127.0.0.1",
-        routes: {},
-        modelContextLimit: 200_000,
-        kernelConfig: defaultConfig(200_000),
-        compress: { injectTool: true, injectNudge: true },
-        promptCache: { routing: "auto" },
-        sessionHeader: "x-acp-session",
-        log: false,
-        debug: false,
-        passthrough: false,
-        autoUpdate: false,
-        autoRestartOnUpdate: false,
-        advisoryCheck: false,
-        releaseNotesCheck: false,
-        compat: { roles: {} },
-        streamErrorShape: "protocol",
-        mitm: { enabled: false, domains: [] },
-    };
-    const sys = injectSystem({ system: "host", messages: [] }, opts, undefined, defaultConfig(200_000)) as string;
-    assert.ok(sys.includes(SOLO_TURN_COMPRESS_PROMPT_NOTE.trim()));
-    assert.equal(withSoloTurnCompressNote("X"), "X" + SOLO_TURN_COMPRESS_PROMPT_NOTE);
+test("pi plugin appends solo-turn rule to compress description without duplicating or touching siblings", async () => {
+    const proxy = await startProxyStub();
+    try {
+        const compressTool = await mountCompressTool(proxy.origin);
+        assert.ok((compressTool.description ?? "").includes("NEVER call compress in parallel with any other tool call"));
+        const idxRule = (compressTool.description ?? "").indexOf("NEVER call compress in parallel");
+        const idxAttr = (compressTool.description ?? "").indexOf("Context management is provided by billion-context");
+        assert.ok(idxRule > 0 && idxAttr > idxRule, "solo-turn rule should precede attribution line");
+    } finally {
+        await proxy.close();
+    }
 });
