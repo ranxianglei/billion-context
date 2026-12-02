@@ -499,12 +499,12 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  Rows copied from the pre-rename egress_flow table carry gen=0 (their
  *  writer's law is gone with the old code; same boundary semantics). Probe-
  *  first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_num is the INT part ordinal when the row is a #pN part of the element ("clearly flagged p1 p2", owner ruling 2026-11-29; INT not string, owner re-ruling 2026-12-02 — #8098: the loose string key was what the boundary-parse bug matched against). The wire id is RENDERED at read time (renderCoreId(msgid, part_num)); the cold-load refs map must key the rendered part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for head rows / single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS eg_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
-    part_id TEXT,
+    part_num INTEGER,
     pos INTEGER NOT NULL,
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
@@ -522,7 +522,7 @@ CREATE TABLE IF NOT EXISTS eg_flow (
     row_type TEXT NOT NULL CHECK (row_type IN ('G','I','D','U')),
     rid INTEGER,
     msgid TEXT,
-    part_id TEXT,
+    part_num INTEGER,
     payload TEXT NOT NULL,
     bytes TEXT,
     gen INTEGER NOT NULL DEFAULT 1,
@@ -775,14 +775,14 @@ export function migrateSchema(db: {
             db.transaction(() => {
                 db.exec(EGRESS_STATE_DDL);
                 if (oldStCnt > 0) {
-                    // op_seq (#7943) and part_id (#7944) are ADDITIVE columns:
+                    // op_seq (#7943) and part_num (#8098) are ADDITIVE columns:
                     // present in newer dev tables, absent in older ones. The
                     // copy branches on each column's presence independently (a
                     // version axis, not a shape axis) — a missing column lands
-                    // at the DDL default (op_seq 0, part_id NULL), the right
+                    // at the DDL default (op_seq 0, part_num NULL), the right
                     // value for rows whose writer never stamped it.
                     const stCopy = ["session_id", "rid", "msgid"];
-                    if (stCols.includes("part_id")) stCopy.push("part_id");
+                    if (stCols.includes("part_num")) stCopy.push("part_num");
                     stCopy.push("pos");
                     if (stCols.includes("op_seq")) stCopy.push("op_seq");
                     stCopy.push("tokens", "type", "role", "ts", "sys_in", "bytes", "created_at");
@@ -790,12 +790,12 @@ export function migrateSchema(db: {
                     db.exec(`INSERT OR IGNORE INTO eg_state (${stColList}) SELECT ${stColList} FROM egress_state`);
                 }
                 if (oldFlCnt > 0) {
-                    // part_id (#7944) is additive on the flow too: branch on
+                    // part_num (#8098) is additive on the flow too: branch on
                     // presence (missing => NULL), gen is always stamped 0 for
                     // copied rows (their writer's law is gone — same boundary
                     // semantics as the G row).
                     const flCopy = ["session_id", "op_seq", "row_type", "rid", "msgid"];
-                    if (tableCols("egress_flow").includes("part_id")) flCopy.push("part_id");
+                    if (tableCols("egress_flow").includes("part_num")) flCopy.push("part_num");
                     flCopy.push("payload", "bytes", "created_at");
                     const flColList = flCopy.join(", ");
                     db.exec(`INSERT OR IGNORE INTO eg_flow (${flColList}, gen) SELECT ${flColList}, 0 FROM egress_flow`);
@@ -876,7 +876,7 @@ export function migrateSchema(db: {
         // 7439/7773/rid rulings: the OLD shapes are (a) the pre-7773
         // op-copy state shape (it carried the retired number columns
         // log_seq/num/ref), (b) a state table lacking a REQUIRED identity
-        // column — pos, rid, op_seq (#7943), or part_id (#7944) (an
+        // column — pos, rid, op_seq (#7943), or part_num (#8098) (an
         // interrupted or pre-that-build dev table), (c) any flow whose
         // row_type CHECK still names the retired 'B', and (d) since 7896:
         // a flow without the `gen` column (dev DBs from the pre-generation
@@ -888,7 +888,7 @@ export function migrateSchema(db: {
         const egressFlowCols = (db.prepare("PRAGMA table_info(eg_flow)").all() as unknown as { name?: unknown }[])
             .map((c) => c.name);
         const egressFlowSql = tableSqlOf("eg_flow");
-        const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id")
+        const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id")
             || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
             || egressFlowSql.includes("('B','I','D','U')")
             || (egressFlowCols.length > 0 && !egressFlowCols.includes("gen"));

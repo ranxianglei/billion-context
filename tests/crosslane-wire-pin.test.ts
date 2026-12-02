@@ -11,8 +11,13 @@
 //      switch — the op-log swap matches by id, the op-log is served, and
 //      the upstream body keeps correct tool_use/tool_result PLACEMENT
 //      (the original symptom: 切换后消息错位).
-//   C. a declared id array that matches NEITHER form degrades (200, no
-//      pin) — drift class, never a 400.
+//   C. a declared id array that matches NEITHER form: on an UNSTAMPED
+//      session this degrades (200, no pin). On a STAMPED session the
+//      no-form turn mints h_ ids over IDENTICAL ledger content — the
+//      #8098 identity-swap shape — so the hard gate rejects it: 400 with
+//      x-bili-env-fault: egress_identity, ledger untouched (the client
+//      re-pins on its next turn). #8098 supersedes #7439's "degrade,
+//      never a 400" for stamped sessions (owner ruling, 2026-12-02).
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -100,14 +105,14 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
             path: string,
             sessionId: string,
             body: Record<string, unknown>,
-        ): Promise<{ status: number; body: string }> => {
+        ): Promise<{ status: number; body: string; headers: Headers }> => {
             const resp = await fetch(`${base}${path}`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-acp-session": sessionId },
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(30_000),
             });
-            return { status: resp.status, body: await resp.text() };
+            return { status: resp.status, body: await resp.text(), headers: resp.headers };
         };
         const settle = async (sessionId: string): Promise<void> => {
             const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
@@ -181,10 +186,18 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         assert.ok(toolResultIdx >= 0, `the tool_result block must be present (got: ${JSON.stringify(umsgs).slice(0, 400)})`);
         assert.ok(newIdx >= toolResultIdx, `the NEW client message must come after the tool_result (new=${newIdx} toolResult=${toolResultIdx})`);
 
-        // C. Neither form (2 ids for 5 elements / 6 cores): degrade, never
-        //    reject.
+        // C. Neither form (2 ids for 4 elements / 5 cores): on a STAMPED
+        //    session the no-form turn mints h_ ids over IDENTICAL ledger
+        //    content — the #8098 identity-swap shape. The hard gate must
+        //    reject it loudly (400, x-bili-env-fault: egress_identity)
+        //    and leave the ledger untouched (no silent h_ rebase). #8098
+        //    supersedes #7439's "degrade, never a 400" here (owner
+        //    ruling, 2026-12-02).
         const r3 = await post("/v1/chat/completions", "conv-split", { model: MODEL, stream: false, messages: [...oaiHist, { role: "user", content: "again" }], biliMsgIds: ["x1", "x2"] });
-        assert.equal(r3.status, 200, `the no-form turn must degrade to 200 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.status, 400, `the h_ re-mint over ledger content must be a loud 400 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.headers.get("x-bili-env-fault"), "egress_identity", `fault header must name the identity gate (headers: ${JSON.stringify([...r3.headers.entries()])})`);
+        assert.match(r3.body, /re-minted over ledger row/);
+        assert.deepEqual(store!.snapPinLiveIds("conv-split").filter((id) => id && !id.startsWith("h_") && id !== "egress-system").sort(), ["host-0", "host-1", "host-1#p1", "host-2", "host-3"], "the ledger must be untouched by the rejected turn (no silent h_ rebase)");
 
         // D. The pi/qwen regression shape: a REASONING conversation on the
         //    openai wire (assistant text + reasoning_content from turn 2

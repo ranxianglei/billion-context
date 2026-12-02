@@ -53,7 +53,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { recordEgressTurn, EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
@@ -585,7 +585,19 @@ export async function prepareOpenai(
         // Bootstrap: an armed turn with an EMPTY flow is the turn-1 cold start
         // the ruling allows — the client bytes enter the flow exactly once
         // (the record below), from turn 2 the log is the content source.
-        egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen });
+        // #8098 (T1 review finding 1): arm on the SESSION authority latch, not
+        // only on this request's pin. The incident this gate exists to stop —
+        // a degraded full-body turn that mints h_ ids and silently re-bases a
+        // stamped session — arrives exactly when the per-request pin is ABSENT
+        // (egressArmed=false, every gate skipped, the permissive record-only
+        // diff executes the re-base). Once the session has latched
+        // egressAuthority (KDD#25: egress-on is a session-level commitment),
+        // every subsequent plugin-lane turn stays gated while the global gate
+        // is on: a healthy log swap makes the client's degraded bytes inert
+        // (existing rows keep their ledger ids), and the I-gate 400s a
+        // content remint instead of recording it.
+        egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen })
+            || (pluginMode && egressPlaneGateOn() && session.metadata["egressAuthority"] === true);
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -954,6 +966,8 @@ export async function prepareOpenai(
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
+                        armed: egressArmed,
+                        reanchor: envDebug?.cmd === "create",
                     });
                     const reb = rebuildOutboundFromLog(view);
                     if (reb !== null) {
@@ -962,6 +976,15 @@ export async function prepareOpenai(
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
                     }
                 } catch (err) {
+                    // #8098: the hard-assertion faults propagate (400 → the envelope
+                    // client forgets its ack and reanchors next turn; 500 = a
+                    // server-side record regression — a loud failure).
+                    if (err instanceof EgressIdentityFaultError) {
+                        throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+                    }
+                    if (err instanceof EgressInvariantFaultError) {
+                        throw err;
+                    }
                     egressServedFromLog = false;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
                 }
@@ -1092,6 +1115,9 @@ export async function prepareOpenai(
         // fail (500 + x-bili-egress: unreadable) — the generic forward
         // below would send the CLIENT'S bytes, which the ruling forbids.
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8098: a server-side egress invariant fault is a loud 500 — the
+        // generic forward below would serve the client's bytes on a regression.
+        if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
@@ -1218,9 +1244,19 @@ export async function prepareOpenai(
                     systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
+                    armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
                 });
             }
         } catch (err) {
+            // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
+            // server-side record regression — never the warn-and-keep going).
+            if (err instanceof EgressIdentityFaultError) {
+                throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+            }
+            if (err instanceof EgressInvariantFaultError) {
+                throw err;
+            }
             if (err instanceof EgressConcurrentWriteError) {
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
             } else {
