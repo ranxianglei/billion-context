@@ -285,6 +285,11 @@ export function renderNudgeText(
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
   const isEmergency =
     !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
+  // #8153 mechanism 2: the emergency BAND (70-75%: at/above maxContextLimitPct
+  // − 0.05 but below the pressure line) names a T2/T3 distillation without the
+  // limit having been reached — render the honest "Context at N%" voice, never
+  // the "limit reached" emergency line.
+  const isEmergencyBand = !!decision.breakdown?.emergencyBand;
 
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
@@ -293,9 +298,12 @@ export function renderNudgeText(
     const startId = targets[0]?.blockId ?? "b1";
     const endId = targets[targets.length - 1]?.blockId ?? "b5";
     const voice: NudgeVoice = isEmergency ? "emergency" : "gentle";
+    const pct = Math.round(decision.contextUsage * 100);
     const triggerLine = isEmergency
       ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
-      : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
+      : isEmergencyBand
+        ? `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} — CONTEXT AT ${pct}%] Context at ${pct}% — distill the tier-${decision.tier} summaries now to reclaim headroom.`
+        : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
     const guidance = tierGuidance(isT2 ? 2 : 3, sections);
     const head = efficiencyNote(prompts, sections);
     return {

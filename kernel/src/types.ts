@@ -624,6 +624,15 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
+  /** Denominator for the nudge PERCENTAGE bands (maxContextLimitPct /
+   *  emergencyThresholdPct / the emergency-band clause) — the FULL upstream
+   *  window, before any output-headroom reservation. The host writes the
+   *  pre-reservation native window here so the 70%/75% lines arm against the
+   *  whole window instead of the shrunk judging window (#8153 mechanism 1).
+   *  Absent = fall back to modelContextLimit (byte-identical to before).
+   *  Other consumers (status/absorb/truncate/preflight wall) keep judging
+   *  against modelContextLimit. */
+  bandBaseLimit?: number;
   /** Instant tool-result absorption (see absorb.ts). Absent/disabled = feature off. */
   absorb?: AbsorbConfig;
   /** #5765: block-lifecycle tools (acp_retire/acp_restore/acp_rewrite).
@@ -790,6 +799,11 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
+   *   - emergencyBand (1/0): the injection came from the emergency-band
+   *     clause (#8153 mechanism 2) — a named T2/T3 distillation in the
+   *     70-75% band where the limit was NOT reached. The renderer uses it to
+   *     emit the honest "Context at N%" voice instead of the "limit reached"
+   *     emergency line. Absent on hand-built decisions — pre-fix semantics.
    */
   [key: string]: number;
 }

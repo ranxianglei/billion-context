@@ -3253,7 +3253,14 @@ async function handleRequest(
                 if (provenWindow < reserved) reserved = provenWindow;
             }
             if (reserved !== reqConfig.modelContextLimit) {
-                reqConfig = { ...reqConfig, modelContextLimit: reserved };
+                // #8153 mechanism 1: the nudge percentage bands (70%/75%) must
+                // judge against the FULL upstream window, not the reserved
+                // judging window — otherwise reserved sessions arm the bands
+                // 34K-47K early and stall in a "compression won't move" loop.
+                // bandBaseLimit = the pre-reservation native window; absent on
+                // no-reservation requests (branch skipped) so those stay
+                // byte-identical.
+                reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: nativeWindow };
                 // #2096: the [window] line above already went out with the
                 // pre-reservation base — surface the value nudge/preflight
                 // actually judge against, once per model|value. The clamp's

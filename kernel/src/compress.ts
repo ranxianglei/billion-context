@@ -2274,7 +2274,14 @@ function pendingByTier(
 function decideNudge(input: NudgeInput): NudgeDecision {
   const { config, state, tokenCount, recommendation, countTokens } = input;
   const limit = config.modelContextLimit;
-  const usage = limit > 0 ? tokenCount / limit : 0;
+  // #8153 mechanism 1: the nudge percentage bands judge against the FULL
+  // upstream window (bandBaseLimit, the pre-reservation native window the host
+  // writes), not the output-headroom-reserved judging window — otherwise the
+  // 70%/75% lines arm 34K-47K early on reserved sessions. Absent = reserved
+  // window (byte-identical to before). `limit` stays the reserved window for
+  // the growth/pressure-benefit consumers below.
+  const bandBaseLimit = config.bandBaseLimit ?? limit;
+  const usage = bandBaseLimit > 0 ? tokenCount / bandBaseLimit : 0;
 
   const nudgeGrowthTokens = resolveAdaptiveGrowth(limit, config.nudge);
   const minPressureBenefit = resolveMinPressureBenefit(limit, config.nudge);
@@ -2375,6 +2382,10 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   let injectedTier: CompressionTier | null = null;
   let injectedReason = "";
   let bestPending = 0;
+  // #8153 mechanism 2: set when the emergency-band clause (below) injects a
+  // named T2/T3 distillation in the 70-75% band — the renderer uses it to emit
+  // the honest "Context at N%" voice instead of the "limit reached" emergency line.
+  let emergencyBand = false;
   const t1Eff = tiers[1]?.pending ?? 0;
   const t2Pen = tiers[2]?.pending ?? 0;
   const t3Pen = tiers[3]?.pending ?? 0;
@@ -2561,6 +2572,23 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           : `T3 condense ready: ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens) >= ${tierThresholds[3]}${config.nudge.tierGrowthTokens?.t3 === undefined ? " (1.5x)" : ""} and > T2 ${t2Pen} and > T1 effective ${t1Eff}, usage ${Math.round(usage * 100)}%`;
       }
     }
+  } else if (
+    usage >= config.nudge.maxContextLimitPct - 0.05 &&
+    config.tiers.enabled &&
+    Math.max(t2Pen, t3Pen) >= 0.5 * tierThresholds[1]
+  ) {
+    // #8153 mechanism 2: the emergency band (70-75% — usage at/above
+    // maxContextLimitPct − 0.05 but below the pressure line, reached only when
+    // both the pressure and growth branches above declined). If a distillation
+    // tier has accumulated a substantial mass (≥ half the T1 threshold, default
+    // 25,000), name it explicitly so the model distills the standing summary
+    // stock instead of churning small T1 folds that can't pull usage out of the
+    // band. T3 wins ties. No cadence (pressure-branch parity); below the band /
+    // below the mass bar / tiers off decides byte-identically to before.
+    const tier: CompressionTier = t3Pen >= t2Pen ? 3 : 2;
+    injectedTier = tier;
+    emergencyBand = true;
+    injectedReason = `EMERGENCY-BAND T${tier} distill: max pending ${Math.max(t2Pen, t3Pen)} (T2 ${t2Pen}, T3 ${t3Pen}) >= half T1 threshold ${Math.round(0.5 * tierThresholds[1])}, usage ${Math.round(usage * 100)}%`;
   }
 
   const shouldInject = injectedTier !== null;
@@ -2671,6 +2699,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       hasPendingNudge: hasPendingNudge ? 1 : 0,
       overLimit: overLimit ? 1 : 0,
       emergencyOverride: emergencyOverride ? 1 : 0,
+      emergencyBand: emergencyBand ? 1 : 0,
       pressureDeferredNoSample: pressureDeferredNoSample ? 1 : 0,
       estimateHoldStreak,
       minPressureBenefit,

@@ -80,6 +80,12 @@ export function validateConfig(config: Config): string[] {
   ) {
     errors.push("modelContextLimit must be a positive number");
   }
+  if (
+    config.bandBaseLimit !== undefined &&
+    (!Number.isFinite(config.bandBaseLimit) || config.bandBaseLimit <= 0)
+  ) {
+    errors.push("bandBaseLimit must be a positive number when set");
+  }
   if (config.nudge.minContextLimitPct > config.nudge.maxContextLimitPct) {
     errors.push(
       "nudge.minContextLimitPct must not exceed nudge.maxContextLimitPct",
