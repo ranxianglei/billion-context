@@ -657,6 +657,56 @@ function stripJsonWrapperResidue(s: string): string {
   return t.trim();
 }
 
+// #8118: structural view of a bare line-form content string, for the outbound
+// summary stub in hide-consumed.ts. Reuses the SAME ref grammar as
+// parseCompressArgs's line-form path (splitLineEntries + REF_PAIR_IN_LINE /
+// SINGLE_REF_IN_LINE / UNRECOGNIZED_REF_SEP_RE + normalizeLineRef) so the
+// stub's range recognition cannot drift off what the kernel will execute
+// (#7487). The header line is preserved verbatim so a re-serialization stays
+// byte-stable; an entry whose refs refuse to parse (unrecognized separator)
+// carries undefined refs and the stub leaves it untouched.
+export interface LineFormEntry {
+  /** First line verbatim (refs + optional topic). */
+  header: string;
+  /** Summary body after the header line (trimmed). */
+  summary: string;
+  /** Normalized refs; undefined when the header's refs refuse to parse. */
+  startRef: string | undefined;
+  endRef: string | undefined;
+}
+
+export function parseLineFormContent(content: string): LineFormEntry[] {
+  const bare = stripJsonWrapperResidue(content);
+  const out: LineFormEntry[] = [];
+  for (const e of splitLineEntries(bare)) {
+    if (typeof e !== "string") continue;
+    const nl = e.indexOf("\n");
+    const header = (nl === -1 ? e : e.slice(0, nl)).trim();
+    const summary = (nl === -1 ? "" : e.slice(nl + 1)).trim();
+    const pair = REF_PAIR_IN_LINE.exec(header);
+    let startRef: string | undefined;
+    let endRef: string | undefined;
+    if (pair !== null) {
+      startRef = normalizeLineRef(pair[1]!);
+      endRef = normalizeLineRef(pair[2]!);
+    } else {
+      const single = SINGLE_REF_IN_LINE.exec(header);
+      if (single !== null) {
+        // Mirror parseLineEntry's guard: a second ref behind an unrecognized
+        // separator means this was meant to be a PAIR — refuse to narrow it
+        // to one ref (leave the refs undefined so the stub leaves it alone).
+        const rest = header.slice(single.index + single[0].length);
+        if (!UNRECOGNIZED_REF_SEP_RE.test(rest)) {
+          startRef = normalizeLineRef(single[1]!);
+          endRef = startRef;
+        }
+      }
+    }
+    out.push({ header, summary, startRef, endRef });
+  }
+  return out;
+}
+
 function validateEntry(
   entry: unknown,
   callId: string | undefined,

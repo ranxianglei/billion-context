@@ -1,7 +1,11 @@
 import { clampPrefix } from "./truncate.js";
 import { BLOCKED_REF } from "./refs.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tools.js";
-import { parseCompressArgs } from "./parse-compress-input.js";
+import {
+  parseCompressArgs,
+  parseLineFormContent,
+} from "./parse-compress-input.js";
+import { collectAgedCompressCallIds } from "./protected.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 // Orphaned compress calls (no matching block — failed attempts, or historical
@@ -229,6 +233,106 @@ function compactCompressText(text: string | undefined): string | null {
   return changed ? prefix + out : null;
 }
 
+// --- Line-form (plain-string content) carrier retirement (#8118) ----------
+//
+// The current wire shape for compress calls is a single plain-string content
+// ("m00150–m00220 topic\n<summary>"), which parseCallText (the JSON-array
+// parser) cannot see — so the #336 stub never applied and every successful
+// fold left a full-arg pair on the wire forever (measured ~40% of a long
+// session's outbound context, #8118). This path recognizes the line form
+// through the SAME canonical grammar parseCompressArgs uses (parseLineForm-
+// Content) and retires the summary bodies of AGED exchanges: the newest
+// COMPRESS_EXCHANGE_KEEP_RECENT keep their full args (the model's working
+// memory), older ones are stubbed to a 200-char prefix plus a recall pointer
+// naming the REAL block id. The rewrite is a one-time byte change at the
+// moment a call turns aged (same model as the #3769 orphan sweep) and is
+// idempotent thereafter: an already-stubbed body sits in the #2749 structural
+// band (199/200 chars ending in U+2026) and is left byte-stable.
+//
+// MODEL-FACING TEXT CHANGE: the pointer is prompt surface. It carries only the
+// real block id of the entry's active block — never a fabricated ref. Entries
+// whose range maps to no active block get the bare 200-char stub (no pointer),
+// so no phantom ref can be introduced. The pointer is embedded BEFORE the
+// terminal U+2026 so the stub stays inside the #2749 structural band and the
+// host's stub-resubmission guard harvests it exactly like the JSON-array stub.
+
+const lineStubPointer = (blockId: string): string =>
+  ` (full summary in block ${blockId} — decompress ${blockId})`;
+
+function parseLineFormCallText(
+  text: string | undefined,
+): { prefix: string; obj: Record<string, unknown>; content: string } | null {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const obj = parsed as Record<string, unknown>;
+  const content = obj.content;
+  if (typeof content !== "string") return null;
+  // The stringified-JSON-array shape belongs to the JSON-array path
+  // (parseCallText); only a bare line-form string reaches the stub here.
+  try {
+    const inner: unknown = JSON.parse(content);
+    if (Array.isArray(inner)) return null;
+  } catch {
+    // not JSON → line-form candidate
+  }
+  return { prefix: raw.slice(0, start), obj, content };
+}
+
+function stubLineFormCompressText(
+  text: string | undefined,
+  liveKeys: Set<string> | null,
+  blockIdByRangeKey: Map<string, string>,
+  aged: boolean,
+): string | null {
+  if (!aged) return null; // newest exchanges keep their full args
+  const parsed = parseLineFormCallText(text);
+  if (!parsed) return null;
+  const { prefix, obj, content } = parsed;
+  const entries = parseLineFormContent(content);
+  if (entries.length === 0) return null; // not line-form → leave untouched
+  const kept: string[] = [];
+  let changed = false;
+  for (const e of entries) {
+    const key =
+      e.startRef !== undefined && e.endRef !== undefined
+        ? rangeKey(e.startRef, e.endRef)
+        : undefined;
+    // A non-legacy call with live ranges drops entries whose range is no
+    // longer live (consistent with the JSON-array rewriteCompressText); a
+    // legacy call (liveKeys null) keeps every entry.
+    if (liveKeys !== null && (key === undefined || !liveKeys.has(key))) {
+      changed = true;
+      continue;
+    }
+    // A body at or under the stub window is either a legitimate short summary
+    // or a kernel-emitted stub from an earlier pass (stubs are always ≤
+    // SUMMARY_STUB_CHARS, sitting in the #2749 199/200-char U+2026 band) —
+    // leave it byte-stable (idempotency).
+    if (e.summary.length <= SUMMARY_STUB_CHARS) {
+      kept.push(`${e.header}\n${e.summary}`);
+      continue;
+    }
+    const blockId = key !== undefined ? blockIdByRangeKey.get(key) : undefined;
+    const pointer = blockId !== undefined ? lineStubPointer(blockId) : "";
+    const stub =
+      clampPrefix(e.summary, SUMMARY_STUB_CHARS - pointer.length - 1) +
+      pointer +
+      "\u2026";
+    changed = true;
+    kept.push(`${e.header}\n${stub}`);
+  }
+  if (!changed || kept.length === 0) return null;
+  return prefix + JSON.stringify({ ...obj, content: kept.join("\n") });
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
@@ -265,6 +369,21 @@ export function hideConsumedCompressCalls(
     }
     keys.add(rangeKey(block.startRef, block.endRef));
   }
+
+  // #8118: active block id by range key — the line-form stub's recall pointer
+  // must name the REAL block the entry's range maps to (never a fabricated
+  // ref). First active block wins on a (should-not-happen) range collision.
+  const blockIdByRangeKey = new Map<string, string>();
+  for (const block of state.blocks) {
+    if (!block.active) continue;
+    if (block.startRef === undefined || block.endRef === undefined) continue;
+    const key = rangeKey(block.startRef, block.endRef);
+    if (!blockIdByRangeKey.has(key)) blockIdByRangeKey.set(key, block.blockId);
+  }
+  // #8118: aged compress exchanges (all but the newest
+  // COMPRESS_EXCHANGE_KEEP_RECENT, #4348) — only their line-form args are
+  // retired; the newest keep their full args as the model's working memory.
+  const agedCallIds = collectAgedCompressCallIds(messages, { isCompressTool });
 
   type Fate = "active" | "inactive" | "orphan";
   const resolveFate = (message: CoreMessage): Fate => {
@@ -413,6 +532,25 @@ export function hideConsumedCompressCalls(
       const compacted = compactCompressText(message.text);
       if (compacted !== null) {
         result.push({ ...message, text: compacted });
+        continue;
+      }
+      // #8118: line-form (plain-string content) carrier retirement — the
+      // JSON-array parser above cannot see it. Aged exchanges only; the newest
+      // COMPRESS_EXCHANGE_KEEP_RECENT keep their full args.
+      const effectiveLiveKeys =
+        liveKeys &&
+        liveKeys.size > 0 &&
+        !legacyLiveByCallId.has(message.toolCallId)
+          ? liveKeys
+          : null;
+      const lineStubbed = stubLineFormCompressText(
+        message.text,
+        effectiveLiveKeys,
+        blockIdByRangeKey,
+        agedCallIds.has(message.toolCallId),
+      );
+      if (lineStubbed !== null) {
+        result.push({ ...message, text: lineStubbed });
         continue;
       }
     }
