@@ -453,27 +453,94 @@ function h6Eval(roots, cell) {
   return { status: "pass", value, detail: `all identity rows carry client/kernel ids (client=${cls.client}, kernel=${cls.kernel})` };
 }
 
-// ---------------------------------------------- H7: Envelope detection ------
-// issue #8117 — the msgid Envelope is the common client↔bili protocol: the
-// client ships msgid+message and bili decides. The gate detects per cell:
-//   1. does the client send an Envelope at all?
-//   2. if it does, is the wiring accepted by bili?
-// The envelope is stripped before the model upstream (the recorder never sees
-// it — verified: 0 biliMsgIds / x-bili-msg-ids in every upstream.jsonl), so
-// the evidence is server-side:
-//   - storage: client-minted ids in egress_flow/egress_state/messages = the
-//     Envelope was ACCEPTED (pinned) — uniform across wires and hosts
-//   - bili.log [msgid]/[2x2] diagnostics (stage0.ts):
-//       "R3 identity fault"            → declared dual-channel, broken (400s)
-//       "rollout is off"               → sent, but the install flag is off
-//       "pin rejected (…)"             → sent, rejected (degraded turn)
-//       "stage-0 failed (…)"           → sent, egress stage crashed → legacy
-//       "stage-0 anchor (…)"           → accepted (positive log evidence)
-//       "tail form on an empty ledger" → sent (tail), nothing to anchor (#7574)
+// ------------------------------------- H7: NEW plugin envelope (x_bili_env)
+// issue #8117 — the NEW Envelope (PR #7983 / discussions #7978 v5): a single
+// body field `x_bili_env` {v:1, cmd: create|append, anchorId?, entries:[{id,
+// msg: <OpenAI wire msg>}]}. The client only COLLECTS ids; bili ALIGNS-AND-
+// AUTHORIZES. v5: no h_ fallback — malformed → 400 envelope_malformed (client
+// permanently bails to the legacy lane, an explicit one-way degrade).
+// The field is DELETED from the body unconditionally before the model (the
+// recorder never sees it), so — like H8 — evidence is server-side only:
+//   accepted (info, prepare-openai.ts):
+//     "envelope: create entries=N element(s)"
+//     "envelope: append anchor=<id> tail=N element(s)"
+//     "envelope: minimal body spliced"
+//   rejected (400, envelope.ts / prepare-openai.ts):
+//     "envelope_malformed"  — version skew / wrong shape / system-in-entries
+//     "envelope_reanchor"   — anchor not in the live ledger, or whole-append
+//                             replay (DESIGNED recovery: the client re-creates)
+//     "x_bili_env present while the egress envelope gate is off" — rollout drift
+//     "x_bili_env is only accepted on the OpenAI lane (v1)"       — wrong wire
+// Scope (v1): the envelope rides ONLY the OpenAI (IC) lane and needs the
+// egress plane on (egressPlane + pluginEnvelope rollout). Non-IC cells and
+// CA (egress-off) cells are skip by design.
+// Ladder: gate-off drift → fail; wrong-lane → fail; malformed (other) → fail
+// (wiring/version wrong); accepted>0 → pass (reanchor alongside accepted =
+// normal fold recovery, counted in value); reanchor/replay only, no accepted
+// → fail (stuck re-looping); nothing observed → collect (host does not
+// attach the new envelope in this build — the "which clients lack it" answer).
+const H7_ENV_SIGNALS = [
+  ["envCreate", /envelope: create entries=/],
+  ["envAppend", /envelope: append anchor=/],
+  ["envSpliced", /envelope: minimal body spliced/],
+  ["envMalformed", /envelope_malformed/],
+  ["envReanchor", /envelope_reanchor|not in the live ledger|replay: all \d+ append id/],
+  ["envGateOff", /x_bili_env present while the egress envelope gate is off/],
+  ["envWrongLane", /x_bili_env is only accepted on the OpenAI lane/],
+];
+
+function h7EnvScanLog(roots) {
+  const sig = { envCreate: 0, envAppend: 0, envSpliced: 0, envMalformed: 0, envReanchor: 0, envGateOff: 0, envWrongLane: 0 };
+  let log = null;
+  for (const r of roots) {
+    const p = path.join(r, "bili.log");
+    if (!fs.existsSync(p)) continue;
+    log = p;
+    for (const line of fs.readFileSync(p, "utf8").split("\n"))
+      for (const [k, re] of H7_ENV_SIGNALS) if (re.test(line)) sig[k]++;
+  }
+  return { sig, log };
+}
+
+function h7Eval(roots, cell) {
+  const { host, ew, c } = h6CellInfo(cell);
+  if (!host) return { status: "collect", value: {}, detail: "cell id does not parse to a host" };
+  const value = { host, ew, c };
+  const { sig, log } = h7EnvScanLog(roots);
+  value.signals = sig;
+  if (log) value.log = path.basename(path.dirname(log));
+  const accepted = sig.envCreate + sig.envAppend + sig.envSpliced;
+  // Miswiring is detectable on ANY wire/config — a client that sends the
+  // envelope where the server rejects it (wrong wire, gate off, skew) is
+  // exactly the "has it but wired wrong" case. Judge these first.
+  if (sig.envGateOff > 0)
+    return { status: "fail", value, detail: `client sends x_bili_env but the pluginEnvelope/egress gate is off in this install (×${sig.envGateOff}) — 400 config-drift, client bails to the legacy lane (host ${host})` };
+  if (sig.envWrongLane > 0)
+    return { status: "fail", value, detail: `client sends x_bili_env on a non-OpenAI lane (×${sig.envWrongLane}) — v1 accepts the envelope on the IC wire only (host ${host})` };
+  if (sig.envMalformed > 0)
+    return { status: "fail", value, detail: `client sends x_bili_env but bili rejected it as malformed (×${sig.envMalformed}) — version skew / bad shape, 400 envelope_malformed (host ${host})` };
+  if (accepted > 0)
+    return { status: "pass", value, detail: `new envelope accepted (create=${sig.envCreate}, append=${sig.envAppend}, spliced=${sig.envSpliced})${sig.envReanchor ? `, ${sig.envReanchor} reanchor/replay recovery turn(s)` : ""} (host ${host})` };
+  if (sig.envReanchor > 0)
+    return { status: "fail", value, detail: `client sends x_bili_env but every turn 400s reanchor/replay with no accepted create (×${sig.envReanchor}) — stuck re-looping, wiring broken (host ${host})` };
+  // No envelope traffic at all. Only an in-scope cell (IC wire + egress on)
+  // can "lack" the envelope; out-of-scope cells simply don't use it.
+  if (ew !== "IC" || c === "CA")
+    return { status: "skip", value, detail: `envelope out of scope for this cell (v1: OpenAI/IC lane + egress plane on; got wire=${ew}, config=${c}) — no envelope traffic observed` };
+  return { status: "collect", value, detail: `no x_bili_env observed — host ${host} does not attach the new envelope in this build (coverage gap, #8117)` };
+}
+
+// ------------------------------------- H8: LEGACY msgid channel (#5874/5825)
+// issue #8117 (legacy half) — the OLD msgid channels the pre-envelope plugins
+// stamp: body `biliMsgIds` / header `x-bili-msg-ids` / loopback harvest. Same
+// server-side-only evidence model: client-minted ids in the identity tables =
+// accepted; bili.log [msgid]/[2x2] diagnostics (stage0.ts) catch sent-but-
+// rejected wiring ("R3 identity fault" / "rollout is off" / "pin rejected" /
+// "stage-0 failed" / "stage-0 anchor" / "tail form on an empty ledger").
 // Unlike H6 there is NO host expectation: a collect "no envelope" is exactly
 // the "which clients lack it" detection on plugin hosts, and the expected
 // state on non-plugin hosts (codex/claude/ext).
-const H7_SIGNALS = [
+const H8_SIGNALS = [
   ["r3Fault", /R3 identity fault/],
   ["rolloutOff", /rollout is off/],
   ["pinRejected", /pin rejected \(/],
@@ -482,7 +549,7 @@ const H7_SIGNALS = [
   ["tailEmpty", /tail form on an empty ledger/],
 ];
 
-function h7ScanLog(roots) {
+function h8ScanLog(roots) {
   const sig = { r3Fault: 0, rolloutOff: 0, pinRejected: 0, stage0Failed: 0, stage0Anchor: 0, tailEmpty: 0 };
   let log = null;
   for (const r of roots) {
@@ -490,18 +557,18 @@ function h7ScanLog(roots) {
     if (!fs.existsSync(p)) continue;
     log = p;
     for (const line of fs.readFileSync(p, "utf8").split("\n"))
-      for (const [k, re] of H7_SIGNALS) if (re.test(line)) sig[k]++;
+      for (const [k, re] of H8_SIGNALS) if (re.test(line)) sig[k]++;
   }
   return { sig, log };
 }
 
-function h7Eval(roots, cell) {
+function h8Eval(roots, cell) {
   const { host, ew } = h6CellInfo(cell);
   if (!host) return { status: "collect", value: {}, detail: "cell id does not parse to a host" };
   if (ew === "GA")
     return { status: "skip", value: {}, detail: "GA wire stays content-derived by owner ruling (#6525 v1)" };
   const value = { host };
-  const { sig, log } = h7ScanLog(roots);
+  const { sig, log } = h8ScanLog(roots);
   value.signals = sig;
   if (log) value.log = path.basename(path.dirname(log));
   // Accepted-Envelope evidence #1: client-minted ids in the identity tables
@@ -552,7 +619,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -600,9 +667,10 @@ function evalH(ledger, b, cell, storageDir) {
   // H6: msgid identity plane (independent of the H1/H5 block logic — run
   // before H5's early return so it is always judged).
   out.H6 = h6Eval(roots, cell);
-  // H7: Envelope detection (#8117) — same position: always judged, storage
-  // + bili.log evidence.
+  // H7 (new x_bili_env envelope) + H8 (legacy msgid channel) — both always
+  // judged, storage + bili.log evidence (#8117, two generations).
   out.H7 = h7Eval(roots, cell);
+  out.H8 = h8Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"
   // via block markers when the run folded. H5 (restart consistency) is S4-only.

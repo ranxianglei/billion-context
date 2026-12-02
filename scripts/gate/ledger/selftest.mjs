@@ -139,7 +139,7 @@ const expect = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "skip", H8: "collect" },
 };
 for (const [layer, asserts] of Object.entries(expect))
   for (const [id, status] of Object.entries(asserts))
@@ -275,26 +275,32 @@ if (!h6Writer) {
   // non-mint host: the bit is neutral regardless of what is in storage
   const h6na = runCell("claude-AM-AM-S0-CA", path.join(tmp, "h6-raw"));
   ok(h6na.layers.H.H6.status === "skip", "H6 = skip for non-mint host (claude)", h6na.layers.H.H6.status);
-  // H7 (Envelope detection) on the same synthetic storage: client ids =
-  // accepted; h_-only / no signal = collect; and — unlike H6 — H7 is judged
-  // for EVERY host (a "no envelope" collect on claude is the #8117 coverage
-  // answer, not a skip).
-  ok(h6ok.layers.H.H7.status === "pass", "H7 = pass (client ids reached storage)", `${h6ok.layers.H.H7.status} ${h6ok.layers.H.H7.detail ?? ""}`);
-  ok(h6raw.layers.H.H7.status === "collect", "H7 = collect (no envelope observed, h_-only storage)", h6raw.layers.H.H7.status);
-  ok(h6leg.layers.H.H7.status === "collect", "H7 = collect (legacy lane, no envelope signal)", h6leg.layers.H.H7.status);
-  ok(h6na.layers.H.H7.status === "collect", "H7 = collect for non-mint host too (no skip — it IS the detection)", h6na.layers.H.H7.status);
+  // H8 (LEGACY msgid channel) on the same synthetic storage: client ids =
+  // accepted; h_-only / no signal = collect; judged for EVERY host (a "no
+  // envelope" collect on claude is the #8117 coverage answer, not a skip).
+  ok(h6ok.layers.H.H8.status === "pass", "H8 = pass (legacy channel: client ids reached storage)", `${h6ok.layers.H.H8.status} ${h6ok.layers.H.H8.detail ?? ""}`);
+  ok(h6raw.layers.H.H8.status === "collect", "H8 = collect (no legacy envelope observed, h_-only storage)", h6raw.layers.H.H8.status);
+  ok(h6leg.layers.H.H8.status === "collect", "H8 = collect (h_ rows only — content-derived, no legacy envelope)", h6leg.layers.H.H8.status);
+  ok(h6na.layers.H.H8.status === "collect", "H8 = collect for non-mint host too (no skip — it IS the detection)", h6na.layers.H.H8.status);
+  // H7 (NEW x_bili_env envelope) on the same storage: no envelope log lines
+  // anywhere in BILILOG → in-scope cells (IC + egress-on) collect "no
+  // x_bili_env", out-of-scope (CA = egress off) skip by design.
+  ok(h6ok.layers.H.H7.status === "collect", "H7 = collect (in scope, no x_bili_env traffic)", `${h6ok.layers.H.H7.status} ${h6ok.layers.H.H7.detail ?? ""}`);
+  ok(h6raw.layers.H.H7.status === "collect", "H7 = collect (no x_bili_env traffic)", h6raw.layers.H.H7.status);
+  ok(h6leg.layers.H.H7.status === "skip", "H7 = skip (CA cell — envelope needs the egress plane)", h6leg.layers.H.H7.status);
+  ok(h6na.layers.H.H7.status === "skip", "H7 = skip (CA cell, non-mint host)", h6na.layers.H.H7.status);
 }
 
-// ---- case 8: H7 Envelope detection — bili.log signal paths (#8117) -----------
-// The envelope is stripped before the model upstream (verified: 0 biliMsgIds /
-// x-bili-msg-ids in every recorder upstream.jsonl), so the evidence is
-// server-side: storage ids OR [msgid]/[2x2] log signals in bili.log under the
-// storage roots.
-console.log("case 8: H7 Envelope detection (log-signal paths):");
+// ---- case 8: H8 LEGACY msgid channel — bili.log signal paths (#8117) ---------
+// The legacy channel is stripped before the model upstream (verified: 0
+// biliMsgIds / x-bili-msg-ids in every recorder upstream.jsonl), so the
+// evidence is server-side: storage ids OR [msgid]/[2x2] log signals in
+// bili.log under the storage roots.
+console.log("case 8: H8 legacy msgid channel (log-signal paths):");
 {
-  const h7Ledger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
-  const runH7 = (cellId, dir) =>
-    evaluate({ ledger: h7Ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: dir, scenario: scenBase });
+  const h8Ledger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
+  const runH8 = (cellId, dir) =>
+    evaluate({ ledger: h8Ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: dir, scenario: scenBase });
   const mkLog = (name, lines) => {
     const dir = path.join(tmp, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -303,28 +309,82 @@ console.log("case 8: H7 Envelope detection (log-signal paths):");
   };
   const L = (s) => `2026-12-02T10:00:00.000 [info] [v=0.1.218] [2x2:openai] ${s}`;
   // (a) stage-0 anchor log, no db → accepted via log evidence → pass
-  const va = runH7("dsh-IC-IC-S0-CB", mkLog("h7-a", [L("stage-0 anchor (new=3, gone=0) — anchor: egress-on, 3/8 ids new (msg frontier 5)")]));
-  ok(va.layers.H.H7.status === "pass", "H7 = pass (stage-0 anchor log, no db)", `${va.layers.H.H7.status} ${va.layers.H.H7.detail ?? ""}`);
+  const va = runH8("dsh-IC-IC-S0-CB", mkLog("h8-a", [L("stage-0 anchor (new=3, gone=0) — anchor: egress-on, 3/8 ids new (msg frontier 5)")]));
+  ok(va.layers.H.H8.status === "pass", "H8 = pass (stage-0 anchor log, no db)", `${va.layers.H.H8.status} ${va.layers.H.H8.detail ?? ""}`);
   // (b) R3 identity fault → fail (declared dual-channel, wiring broken)
-  const vb = runH7("pi-IC-IC-S0-CB", mkLog("h7-b", [L("R3 identity fault — strike 1/3 in window (len 5 != 4) — 400 sent; the sid latches to the legacy path after 2 more")]));
-  ok(vb.layers.H.H7.status === "fail" && /R3/.test(vb.layers.H.H7.detail ?? ""), "H7 = fail (R3 identity fault)", `${vb.layers.H.H7.status}`);
-  ok(vb.overall === "fail", "H7 fail sinks overall", vb.overall);
+  const vb = runH8("pi-IC-IC-S0-CB", mkLog("h8-b", [L("R3 identity fault — strike 1/3 in window (len 5 != 4) — 400 sent; the sid latches to the legacy path after 2 more")]));
+  ok(vb.layers.H.H8.status === "fail" && /R3/.test(vb.layers.H.H8.detail ?? ""), "H8 = fail (R3 identity fault)", `${vb.layers.H.H8.status}`);
+  ok(vb.overall === "fail", "H8 fail sinks overall", vb.overall);
   // (c) rollout off → fail (client sends, install flag off)
-  const vc = runH7("dsh-IC-IC-S0-CB", mkLog("h7-c", ["2026-12-02T10:00:00.000 [info] [v=0.1.218] [msgid] openai-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stamped, not pinned"]));
-  ok(vc.layers.H.H7.status === "fail" && /rollout/.test(vc.layers.H.H7.detail ?? ""), "H7 = fail (rollout off)", `${vc.layers.H.H7.status}`);
+  const vc = runH8("dsh-IC-IC-S0-CB", mkLog("h8-c", ["2026-12-02T10:00:00.000 [info] [v=0.1.218] [msgid] openai-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stamped, not pinned"]));
+  ok(vc.layers.H.H8.status === "fail" && /rollout/.test(vc.layers.H.H8.detail ?? ""), "H8 = fail (rollout off)", `${vc.layers.H.H8.status}`);
   // (d) pin rejected, never pinned → fail (sent but wiring wrong)
-  const vd = runH7("opencode-IC-IC-S0-CB", mkLog("h7-d", ["2026-12-02T10:00:00.000 [warn] [v=0.1.218] [msgid] openai-wire pin rejected (length 5 != 4) — falling back to content-derived ids (#4491/#5825)"]));
-  ok(vd.layers.H.H7.status === "fail" && /wiring wrong/.test(vd.layers.H.H7.detail ?? ""), "H7 = fail (sent but never pinned)", `${vd.layers.H.H7.status} ${vd.layers.H.H7.detail ?? ""}`);
+  const vd = runH8("opencode-IC-IC-S0-CB", mkLog("h8-d", ["2026-12-02T10:00:00.000 [warn] [v=0.1.218] [msgid] openai-wire pin rejected (length 5 != 4) — falling back to content-derived ids (#4491/#5825)"]));
+  ok(vd.layers.H.H8.status === "fail" && /wiring wrong/.test(vd.layers.H.H8.detail ?? ""), "H8 = fail (sent but never pinned)", `${vd.layers.H.H8.status} ${vd.layers.H.H8.detail ?? ""}`);
   // (e) tail form on an empty ledger only → collect (#7574 benign, not a fault)
-  const ve = runH7("dsh-IC-IC-S0-CB", mkLog("h7-e", ["2026-12-02T10:00:00.000 [warn] [v=0.1.218] [msgid] openai-wire tail form on an empty ledger — nothing to anchor against"]));
-  ok(ve.layers.H.H7.status === "collect", "H7 = collect (tail-only, not a fault)", `${ve.layers.H.H7.status}`);
+  const ve = runH8("dsh-IC-IC-S0-CB", mkLog("h8-e", ["2026-12-02T10:00:00.000 [warn] [v=0.1.218] [msgid] openai-wire tail form on an empty ledger — nothing to anchor against"]));
+  ok(ve.layers.H.H8.status === "collect", "H8 = collect (tail-only, not a fault)", `${ve.layers.H.H8.status}`);
   // (f) no log, no db → collect "no envelope" (the non-plugin-host answer)
-  fs.mkdirSync(path.join(tmp, "h7-f"), { recursive: true });
-  const vf = runH7("claude-AM-AM-S0-CA", path.join(tmp, "h7-f"));
-  ok(vf.layers.H.H7.status === "collect" && /no Envelope observed/.test(vf.layers.H.H7.detail ?? ""), "H7 = collect (no envelope observed)", `${vf.layers.H.H7.status} ${vf.layers.H.H7.detail ?? ""}`);
+  fs.mkdirSync(path.join(tmp, "h8-f"), { recursive: true });
+  const vf = runH8("claude-AM-AM-S0-CA", path.join(tmp, "h8-f"));
+  ok(vf.layers.H.H8.status === "collect" && /no Envelope observed/.test(vf.layers.H.H8.detail ?? ""), "H8 = collect (no legacy envelope observed)", `${vf.layers.H.H8.status} ${vf.layers.H.H8.detail ?? ""}`);
   // (g) GA wire → skip (content-derived by design, #6525 v1)
-  const vg = runH7("dsh-GA-GA-S0-CA", path.join(tmp, "h7-f"));
-  ok(vg.layers.H.H7.status === "skip", "H7 = skip (GA wire)", vg.layers.H.H7.status);
+  const vg = runH8("dsh-GA-GA-S0-CA", path.join(tmp, "h8-f"));
+  ok(vg.layers.H.H8.status === "skip", "H8 = skip (GA wire)", vg.layers.H.H8.status);
+}
+
+// ---- case 9: H7 NEW x_bili_env envelope — bili.log ladder (#8117) ------------
+// PR #7983 / discussions #7978 v5. Server-side observable surface (verified
+// against origin/master): accepted turns log "envelope: create/append/
+// minimal body spliced" (info); reanchor/replay log warns (envelope.ts);
+// the 400 FAULT bodies (malformed / gate-off drift / wrong-lane) are written
+// to the response but NOT logged as of origin/master — those ladder branches
+// are synthetic here (dormant until the owner adds the log line, #8117).
+console.log("case 9: H7 new x_bili_env envelope (log ladder):");
+{
+  const b9 = { ...baseline, perf: {} };
+  const h9Ledger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
+  const runH9 = (cellId, dir) =>
+    evaluate({ ledger: h9Ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline: b9, storageDir: dir, scenario: scenBase });
+  const EL = (lvl, s) => `2026-12-02T10:00:00.000 [${lvl}] [v=0.1.218] [sess=pfa-test] [2x2:openai] ${s}`;
+  const mkEnvLog = (name, lines) => {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir, { recursive: true });
+    if (lines.length) fs.writeFileSync(path.join(dir, "bili.log"), lines.join("\n") + "\n");
+    return dir;
+  };
+  // (a) accepted create → pass (H8 collects alongside). Note: overall is NOT
+  // asserted here — the log-only fixture has no session storage, so H1 (S0
+  // storage-content bit) is red by environment; case 9 isolates the H7 ladder.
+  const a = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-a", [EL("info", "envelope: create entries=5 element(s) — ids pinned positionally (#7978 v5, no h_ fallback)")]));
+  ok(a.layers.H.H7.status === "pass", "H7 = pass (envelope create accepted)", `${a.layers.H.H7.status} ${a.layers.H.H7.detail ?? ""}`);
+  ok(a.layers.H.H8.status === "collect", "H8 = collect alongside (no legacy signals in the same log)", a.layers.H.H8.status);
+  // (b) append + a reanchor recovery turn → pass (reanchor alongside accepted = normal fold recovery)
+  const b = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-b", [
+    EL("warn", "[envelope][pfa-test] anchor x_abc123 not in the live ledger (40 rows) — 400, client re-creates"),
+    EL("info", "envelope: create entries=5 element(s) — ids pinned positionally (#7978 v5, no h_ fallback)"),
+    EL("info", "envelope: append anchor=x_abc123 tail=2 element(s) — ids anchored at the tail"),
+  ]));
+  ok(b.layers.H.H7.status === "pass" && /reanchor/.test(b.layers.H.H7.detail ?? ""), "H7 = pass with reanchor recovery noted", `${b.layers.H.H7.status} ${b.layers.H.H7.detail ?? ""}`);
+  // (c) malformed → fail (wiring/version wrong; client bails to legacy lane)
+  const c9 = runH9("pi-IC-IC-S0-CB", mkEnvLog("h9-c", [EL("warn", "envelope_malformed — entry 2: msg must be an OpenAI wire message (client/server version skew)")]));
+  ok(c9.layers.H.H7.status === "fail" && /malformed/.test(c9.layers.H.H7.detail ?? ""), "H7 = fail (envelope_malformed)", `${c9.layers.H.H7.status} ${c9.layers.H.H7.detail ?? ""}`);
+  ok(c9.overall === "fail", "H7 fail sinks overall", c9.overall);
+  // (d) gate-off drift → fail (client sends the envelope where the gate is off)
+  const d9 = runH9("pi-IC-IC-S0-CB", mkEnvLog("h9-d", [EL("warn", "envelope_malformed — x_bili_env present while the egress envelope gate is off")]));
+  ok(d9.layers.H.H7.status === "fail" && /gate is off/.test(d9.layers.H.H7.detail ?? ""), "H7 = fail (gate-off config drift)", `${d9.layers.H.H7.status} ${d9.layers.H.H7.detail ?? ""}`);
+  // (e) wrong lane → fail (envelope on a non-OpenAI wire)
+  const e9 = runH9("pi-AM-AM-S0-CB", mkEnvLog("h9-e", [EL("warn", "envelope_malformed — x_bili_env is only accepted on the OpenAI lane (v1)")]));
+  ok(e9.layers.H.H7.status === "fail" && /OpenAI lane/.test(e9.layers.H.H7.detail ?? ""), "H7 = fail (wrong lane)", `${e9.layers.H.H7.status} ${e9.layers.H.H7.detail ?? ""}`);
+  // (f) reanchor only, never accepted → fail (stuck re-looping)
+  const f9 = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-f", [EL("warn", "[envelope][pfa-test] replay: all 3 append id(s) already in the ledger — 400, client re-syncs")]));
+  ok(f9.layers.H.H7.status === "fail" && /stuck/.test(f9.layers.H.H7.detail ?? ""), "H7 = fail (reanchor-only, never accepted)", `${f9.layers.H.H7.status} ${f9.layers.H.H7.detail ?? ""}`);
+  // (g) in-scope cell (IC + egress on), no envelope traffic → collect (the "which clients lack it" answer)
+  const g9 = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-g", []));
+  ok(g9.layers.H.H7.status === "collect" && /no x_bili_env observed/.test(g9.layers.H.H7.detail ?? ""), "H7 = collect (host does not attach the envelope)", `${g9.layers.H.H7.status} ${g9.layers.H.H7.detail ?? ""}`);
+  // (h) out-of-scope cell (CA = egress off), no traffic → skip by design
+  const h9 = runH9("dsh-IC-IC-S0-CA", mkEnvLog("h9-h", []));
+  ok(h9.layers.H.H7.status === "skip", "H7 = skip (egress-off cell)", h9.layers.H.H7.status);
 }
 
 // ---- report rendering smoke --------------------------------------------------

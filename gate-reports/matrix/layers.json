@@ -69,7 +69,8 @@
         "H3",
         "H4",
         "H6",
-        "H7"
+        "H7",
+        "H8"
       ],
       "perScenario": {
         "S0": [
@@ -267,7 +268,12 @@
       "status": "enforced"
     },
     "H7": {
-      "desc": "Envelope 检测（#8117：客户端是否发送 msgid Envelope 且接入被 bili 接受）。证据=服务端（recorder 只见出站，Envelope 转发前已被剥离）：① 存储中客户端自铸 id 落库=被接受→pass；② bili.log [msgid]/[2x2] 信号：R3 identity fault（声明双通道但身份错）→fail；rollout is off（发了但安装开关关）→fail；pin rejected/stage-0 failed 且零落库=发了没接住→fail；stage-0 anchor=接受正证据；tail form on empty ledger 单独不判错（#7574 首轮无锚）。无任何观察=collect「该宿主不发 Envelope」（插件宿主=缺件检测，非插件宿主=预期状态）。GA wire 按设计 skip。与 H6 不同：不设宿主预期，collect 本身是覆盖结论。",
+      "desc": "新 Envelope 覆盖（#8117 新协议, PR #7983 / discussions #7978 v5）：客户端在 body 顶层发 x_bili_env {v:1, cmd: create|append, anchorId?, entries:[{id, msg}]}——只采集不做判断, bili 对齐并授权。v5 无 h_ 降级：malformed→400(x-bili-env-fault: malformed), 客户端据此永久退 legacy lane；reanchor（锚点不在活账本/整段重放）→400, 客户端重发 create 恢复。字段转发模型前无条件剥离 → recorder 永不可见, 证据=服务端。bili.log 可观测面（源码核实 origin/master）：接受=info 三选一（「envelope: create entries=N」/「envelope: append anchor=…」/「envelope: minimal body spliced」, prepare-openai.ts）；reanchor/replay=warn 两行（envelope.ts「anchor … not in the live ledger — 400, client re-creates」/「replay: all N append id(s) already in the ledger — 400, client re-syncs」）。⚠ 400 拒收面（malformed/gate-off 漂移/wrong-lane）server.ts 836-845 只写响应头不落 log → 服务端不可观测（已提请 owner 补一行 warn, 见 #8117 评论）。阶梯：接受>0→pass（伴随 reanchor=fold/compaction 后设计内恢复, 记 value）；仅 reanchor 无接受→fail「卡死重锚循环」；无任何 envelope 流量：范围外（非 IC wire 或 egress-off, v1 仅 OpenAI lane + egress plane on）→skip；范围内→collect「该宿主不发新 Envelope（#8117 缺件答案; 当前 master 仅 pi 宿主 attach——src/agent/pi.ts:755）」",
+      "source": "bililog",
+      "status": "enforced"
+    },
+    "H8": {
+      "desc": "旧 Envelope 覆盖（#8117 旧协议, 信封前的 msgid 外挂通道）：body biliMsgIds / header x-bili-msg-ids / loopback harvest。证据同 H7=服务端：① 存储中客户端自铸 id 落库（egress_flow/egress_state.msgid ∪ messages.msg_id）=被接受→pass；② bili.log [msgid]/[2x2] 信号：R3 identity fault（声明双通道但身份错）→fail；rollout is off（发了但安装开关关）→fail；pin rejected/stage-0 failed 且零落库=发了没接住→fail；stage-0 anchor=接受正证据；tail form on empty ledger 单独不判错（#7574 首轮无锚）。无任何观察=collect「该宿主不发旧 msgid 通道」（插件宿主=缺件检测, 非插件宿主=预期状态）。GA wire 按设计内容派生 skip（#6525 v1）。与 H6 不同：不设宿主预期, collect 本身是覆盖结论。",
       "source": "storage+bililog",
       "status": "enforced"
     }

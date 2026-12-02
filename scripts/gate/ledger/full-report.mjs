@@ -111,7 +111,7 @@ async function main() {
   distIdx = L.length;
   push(`__DIST__`);
   push("");
-  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits（H 列含 H6/H7）。`);
+  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits（H 列含 H6/H7/H8）。`);
   push(`**†** = 该格跑批早于 H6/H7 位上线且未离线重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。本报告已对全部存活 scratch 离线重判，† 只标记 scratch 已被清理、无法重判的格。`);
   push("");
   push(`**红灯归因**（fail 不是 ${rows.fail} 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。`);
@@ -174,44 +174,69 @@ async function main() {
   for (const [k, n] of [...naGroup.entries()].sort()) push(`| ${k} | ${n} |`);
   push("");
 
-  // Envelope coverage (#8117) — host-level classification from H7 verdicts:
-  //   has it            = any H7 pass (client ids pinned / stage-0 anchor)
-  //   has it, miswired  = any H7 fail (declared-but-broken / sent-but-rejected)
-  //   lacks it          = only H7 collect (no envelope observed)
-  // Executed cells only — hosts without runs are out of coverage scope here.
-  const env = new Map(); // host -> { pass: [], fail: [], collect: [], skip: [], h6Fail: n, reason }
-  for (const c of eff) {
-    const e = man.get(c.id);
-    if (!e) continue;
-    const v = vCache.get(c.id);
-    const h7 = v?.layers?.H?.H7;
-    if (!h7 || h7.status === "blocked") continue;
-    const g = env.get(c.host) ?? { pass: [], fail: [], collect: [], skip: [], h6Fail: 0, reason: "" };
-    if (h7.status === "pass") g.pass.push(c.id);
-    else if (h7.status === "fail") { g.fail.push(c.id); if (!g.reason) g.reason = h7.detail ?? ""; }
-    else if (h7.status === "skip") g.skip.push(c.id);
-    else g.collect.push(c.id);
-    // Cross-ref H6: accepted-but-incomplete (ids reach storage but most rows are
-    // self-derived h_) = "has the envelope, one channel wired wrong" (#8100 class).
-    if (h7.status === "pass" && v?.layers?.H?.H6?.status === "fail") g.h6Fail++;
-    env.set(c.host, g);
+  // Envelope coverage (#8117) — TWO generations of the protocol, two tables:
+  //   H7 = NEW envelope (PR #7983 / discussions #7978 v5): body field
+  //        x_bili_env, evidence = bili.log "envelope: create/append/…" (info)
+  //        and reanchor/replay warns. collect "no x_bili_env" in an in-scope
+  //        cell (IC + egress-on) = the host does not attach it (lack answer).
+  //   H8 = LEGACY msgid channel (#5874/#5825): body biliMsgIds / header
+  //        x-bili-msg-ids / loopback harvest; evidence = client-minted ids in
+  //        storage + [msgid]/[2x2] log signals. collect = host does not send
+  //        it (lack answer). GA wire skip by design (#6525 v1).
+  // Both bits are server-side-only (the fields are stripped before the model —
+  // the recorder never sees them). Executed cells only.
+  const envStats = (bitKey) => {
+    const env = new Map(); // host -> { pass: [], fail: [], collect: [], skip: [], h6Fail: n, reason }
+    for (const c of eff) {
+      const e = man.get(c.id);
+      if (!e) continue;
+      const v = vCache.get(c.id);
+      const bit = v?.layers?.H?.[bitKey];
+      if (!bit || bit.status === "blocked") continue;
+      const g = env.get(c.host) ?? { pass: [], fail: [], collect: [], skip: [], h6Fail: 0, reason: "" };
+      if (bit.status === "pass") g.pass.push(c.id);
+      else if (bit.status === "fail") { g.fail.push(c.id); if (!g.reason) g.reason = bit.detail ?? ""; }
+      else if (bit.status === "skip") g.skip.push(c.id);
+      else g.collect.push(c.id);
+      // Cross-ref H6: accepted-but-incomplete (ids reach storage but most rows
+      // are self-derived h_) = "has the channel, one path wired wrong" (#8100).
+      if (bit.status === "pass" && v?.layers?.H?.H6?.status === "fail") g.h6Fail++;
+      env.set(c.host, g);
+    }
+    return env;
+  };
+  const envTable = (env, lackText) => {
+    const rows = [];
+    for (const [host, g] of [...env.entries()].sort()) {
+      let verdict, why;
+      if (g.fail.length) { verdict = "🔴 有但接入不对（服务端拒收/信号异常）"; why = `${g.fail.length} 格 fail（${g.reason}）`; }
+      else if (g.pass.length && g.h6Fail > 0) { verdict = "🟡 有但部分通道坏（#8100 类）"; why = `${g.pass.length} 格 pass，其中 ${g.h6Fail} 格 H6 红（id 落库不全：工具消息缺宿主 id → 降级 h_）`; }
+      else if (g.pass.length) { verdict = "✅ 有（被接受且落库完整）"; why = `${g.pass.length} 格 pass${g.collect.length ? ` · ${g.collect.length} 格无观察（collect）` : ""}`; }
+      else if (g.collect.length === 0 && g.skip.length) { verdict = "⊝ 仅 out-of-scope 格（按设计 skip）"; why = `${g.skip.length} 格 skip`; }
+      else { verdict = `⬜ ${lackText}`; why = `${g.collect.length} 格 collect${g.skip.length ? ` · ${g.skip.length} 格 skip` : ""}`; }
+      rows.push(`| ${host} | ${verdict} | ${why} |`);
+    }
+    return rows;
+  };
+  const envH7 = envStats("H7");
+  const envH8 = envStats("H8");
+  push(`## Envelope coverage（#8117，按宿主，新老两代分开）`);
+  push("");
+  push("> 证据都只取服务端（两代字段都在转发模型前被剥离，recorder 永远看不到）。**H7=新 Envelope**（PR #7983 v5，body `x_bili_env`）：接受=bili.log `envelope: create/append/minimal body spliced`；reanchor/replay=设计内恢复；collect「no x_bili_env」=该宿主不 attach（缺件答案，v1 范围仅 IC wire + egress-on，当前 master 仅 pi 宿主 attach——src/agent/pi.ts:755）。**H8=旧 msgid 通道**（#5874/#5825：body `biliMsgIds`/header `x-bili-msg-ids`/loopback harvest）：客户端自铸 id 落库 + [msgid]/[2x2] 信号；GA wire 按设计内容派生 skip（#6525 v1）。只统计已跑格。");
+  push("");
+  const h7Rows = envTable(envH7, "没有（未 attach 新 Envelope）");
+  const h8Rows = envTable(envH8, "没有（未观察到旧通道）");
+  for (const [title, rows] of [
+    ["### 新 Envelope（H7，x_bili_env）", h7Rows],
+    ["### 旧 msgid 通道（H8，biliMsgIds / x-bili-msg-ids / harvest）", h8Rows],
+  ]) {
+    push(title);
+    push("");
+    push(`| 宿主 | 结论 | 依据 |`);
+    push(`|---|---|---|`);
+    push(...(rows.length ? rows : ["| — | 无已跑格 | — |"]));
+    push("");
   }
-  push(`## Envelope coverage（#8117，按宿主）`);
-  push("");
-  push("> H7 证据只取服务端（recorder 永远看不到 envelope——它在转发模型前被剥离）：客户端自铸 id 落库 egress_flow/egress_state/messages = 被接受；bili.log [msgid]/[2x2] 行检测\"发了但接不住\"（R3 identity fault / rollout off / pin rejected / stage-0 failed）。GA wire 按设计内容派生 skip（#6525 v1）。只统计已跑格；未跑宿主不在本表。");
-  push("");
-  push(`| 宿主 | Envelope 结论 | 依据 |`);
-  push(`|---|---|---|`);
-  for (const [host, g] of [...env.entries()].sort()) {
-    let verdict, why;
-    if (g.fail.length) { verdict = "🔴 有但接入不对（服务端拒收/信号异常）"; why = `${g.fail.length} 格 fail（${g.reason}）`; }
-    else if (g.pass.length && g.h6Fail > 0) { verdict = "🟡 有但部分通道坏（#8100 类）"; why = `${g.pass.length} 格 pass，其中 ${g.h6Fail} 格 H6 红（id 落库不全：工具消息缺宿主 id → 降级 h_）`; }
-    else if (g.pass.length) { verdict = "✅ 有（被接受且落库完整）"; why = `${g.pass.length} 格 pass${g.collect.length ? ` · ${g.collect.length} 格无 envelope 观察（collect）` : ""}`; }
-    else if (g.collect.length === 0 && g.skip.length) { verdict = "⊝ 仅 GA wire（按设计内容派生）"; why = `${g.skip.length} 格 skip`; }
-    else { verdict = "⬜ 没有（未观察到 envelope）"; why = `${g.collect.length} 格 collect${g.skip.length ? ` · ${g.skip.length} 格 skip(GA)` : ""}`; }
-    push(`| ${host} | ${verdict} | ${why} |`);
-  }
-  push("");
 
   if (notRun.length) {
     push(`## 未跑有效格清单（${notRun.length}）`);
