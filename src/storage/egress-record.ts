@@ -295,6 +295,37 @@ export function recordEgressTurn(args: {
     // spent forever, and an I takes a FRESH number above every number ever
     // issued — the old cited-number collision class is impossible.
     const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0);
+    // #8098: egress-on hard assertions — the op log is the sole source of
+    // truth for a pinned session, and three row shapes are CORRUPTION in
+    // that context (the pin restamps ids position-for-position, so a
+    // healthy egress-on turn only appends I rows and, on a fold, a D run
+    // followed by the fold summary's I). A violation means the session is
+    // already lost (the log can no longer replay to the client's view) —
+    // hard-fail, never silently write.
+    if (args.blockLedger && ops.length > 0) {
+        for (const op of ops) {
+            if ((op.type === "I" || op.type === "U") && op.msgid.startsWith("h_")) {
+                throw new EgressStateCorruptError(
+                    sessionId,
+                    `egress-on: ${op.type} row with h_ msgid "${op.msgid}" — pinned sessions must never write content-hash mints to the op log (pin failed or msgid collision; session unrecoverable)`
+                );
+            }
+            if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
+                throw new EgressStateCorruptError(
+                    sessionId,
+                    `egress-on: U row for msgid "${op.msgid}" — pinned sessions must never emit content edits (a U means a msgid collision or a non-pinned turn wrote into the egress-on log; session unrecoverable)`
+                );
+            }
+        }
+        const hasD = ops.some((op) => op.type === "D");
+        const hasFoldSummary = ops.some((op) => op.type === "I" && op.typeTag === "acp_summary");
+        if (hasD && !hasFoldSummary) {
+            throw new EgressStateCorruptError(
+                sessionId,
+                "egress-on: D row without a fold summary I in the same batch — D rows only appear on compression (a fold deletes a range and inserts the summary); a D without a summary I is a move or a corruption"
+            );
+        }
+    }
     let stamped: EgressViewRow[];
     if (ops.length === 0) {
         stamped = prev;
