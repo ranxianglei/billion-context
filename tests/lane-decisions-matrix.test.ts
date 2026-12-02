@@ -306,6 +306,16 @@ const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; t
     { name: "pi compress-on-wire keeps the surface (#4998: healthy steady-state)", lane: "pi", tools: ["compress", "get_weather"], expect: () => ({ nudge: true, standingPrompt: true }) },
     { name: "opencode no-tools drops the surface (#4998: observed reachability)", lane: "opencode", tools: [], expect: () => ({ nudge: false, standingPrompt: false }) },
     { name: "opencode compress-on-wire keeps the surface (#4998: healthy steady-state)", lane: "opencode", tools: ["compress", "get_weather"], expect: () => ({ nudge: true, standingPrompt: true }) },
+    // #4998 real instance (opencode 2.x explore subagent): a tool-stripped
+    // lane that holds on EVERY request, not a round-1 registration race.
+    // opencode's explore agent is deny-by-default (its plugin permission
+    // wildcard filters out bili's registered tools), so its tool table is
+    // host-tools-only — non-empty, but with no compress. Observation-only
+    // reachability must read "non-empty table" as "still no compress" and go
+    // silent, not treat a non-empty table as "the host knows what it's doing".
+    // Pins the third opencode shape: [] (row above), compress+host (row above),
+    // and host-tools-only (this row).
+    { name: "opencode explore subagent: host tools only, no compress (#4998 real instance: tool-stripped lane)", lane: "opencode", tools: ["read", "shell", "grep", "glob", "webfetch", "websearch"], expect: () => ({ nudge: false, standingPrompt: false }) },
     // Named-tool precision survives the #4998 flip: a regular tool that is
     // neither compress nor an omnibus is not evidence of reachability.
     { name: "omp single regular tool still drops the surface (#4998 precision retained)", lane: "omp", tools: ["get_weather"], expect: () => ({ nudge: false, standingPrompt: false }) },
