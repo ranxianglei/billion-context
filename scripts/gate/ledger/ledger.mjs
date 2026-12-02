@@ -142,7 +142,7 @@ function budgetOf(body) {
 // maxAttempts=1 only ever issues it).
 export const DEGENERATE_RETRY_MARKER =
   "[billion-context] Your previous response ended without a tool call";
-export function isDegenerateRetry(body) {
+function isDegenerateRetry(body) {
   if (!body) return false;
   let s;
   try { s = typeof body === "string" ? body : JSON.stringify(body); } catch { return false; }
