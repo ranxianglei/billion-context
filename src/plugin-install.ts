@@ -2043,15 +2043,19 @@ function selfVersion(): string {
 const KIMI_MCP_SHIM = "native-mcp.js";
 const KIMI_HOOK_SHIM = "bootstrap-hook.js";
 
-/** Source of a root-local shim that imports one installed dist entry. CJS on
- *  purpose: the managed plugin dir has no package.json, so a .js file there is
- *  CommonJS by default, and `require` + dynamic import() is the one spelling
- *  that loads an ESM dist entry from a CJS context. Silent on stdout (the MCP
- *  stdio protocol is the child's), loud on stderr + exit(1) on failure. */
+/** Source of a root-local shim that imports one installed dist entry.
+ *  Dual-format on purpose (no require, no exports, no top-level await): the
+ *  managed plugin dir normally has no package.json (→ CJS), but an ancestor
+ *  package.json with "type":"module" would load the shim as ESM and a CJS
+ *  `require` would crash it — the async-IIFE + dynamic-import form is valid in
+ *  both. Silent on stdout (the MCP stdio protocol is the child's), loud on
+ *  stderr + exit(1) on failure. */
 export function kimiShimSource(distEntry: string): string {
     return `"use strict";
-const { pathToFileURL } = require("node:url");
-import(pathToFileURL(${JSON.stringify(distEntry)}).href).catch((err) => {
+(async () => {
+    const { pathToFileURL } = await import("node:url");
+    await import(pathToFileURL(${JSON.stringify(distEntry)}).href);
+})().catch((err) => {
     console.error(err);
     process.exit(1);
 });
