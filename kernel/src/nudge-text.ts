@@ -292,10 +292,16 @@ export function renderNudgeText(
     const blockList = formatTierTargetBlocks(targets);
     const startId = targets[0]?.blockId ?? "b1";
     const endId = targets[targets.length - 1]?.blockId ?? "b5";
+    // #8153: escalation band (70%–75% with a qualifying distill tier) —
+    // honest wording: the limit is NOT reached yet, the standing summary
+    // mass is the named target. Emergency and plain-growth keep their text.
+    const isEscalation = !!decision.breakdown?.escalationBand;
     const voice: NudgeVoice = isEmergency ? "emergency" : "gentle";
     const triggerLine = isEmergency
       ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
-      : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
+      : isEscalation
+        ? `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} — ESCALATION BAND] Context at ${Math.round((decision.contextUsage ?? 0) * 100)}%: the standing summary blocks listed below are the heaviest reclaimable content — distill them NOW into one denser block.`
+        : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
     const guidance = tierGuidance(isT2 ? 2 : 3, sections);
     const head = efficiencyNote(prompts, sections);
     return {

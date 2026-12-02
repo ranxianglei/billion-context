@@ -266,6 +266,65 @@ function isSignatureAnchorAt(
   );
 }
 
+// #8153: the LINE FORM is the current compress contract ("m00150–m0220 topic\n
+// <summary>" as one `content` string). It is a fold's SUMMARY CARRIER exactly
+// like the array form, but every legacy path in this file (parseCallText,
+// rewrite/compact) only sees the array form — so a successful line-form pair
+// lands in history verbatim and stays there for the life of the session:
+// the cached prefix ratchets ~10-45KB per fold (measured: 44 pairs, 172KB of
+// args + 49KB of receipts standing in one session's every outgoing request).
+// Recognition MUST use the canonical compress-args grammar (parseCompressArgs)
+// so carrier recognition cannot drift off what the kernel executes (#7487),
+// and unparseable args fail safe as NOT a carrier (under-retire is safe,
+// over-retire is not — a retired pair the model still needs is content loss).
+function isLineFormCall(text: string | undefined): boolean {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.content !== "string") return false;
+  const content = obj.content;
+  if (content.trim().length === 0) return false;
+  // A stringified JSON array is the qwen #230 shape, not the line form.
+  try {
+    if (Array.isArray(JSON.parse(content))) return false;
+  } catch {
+    // not JSON at all — line-form candidate; the grammar below decides.
+  }
+  try {
+    // The grammar takes the FULL args text (same input shape as
+    // quotedRangeKeys' canonical leg), not the bare content string.
+    return parseCompressArgs(raw.slice(start)).ranges.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// #8153: recall-pointer rewrites for an AGED successful line-form pair. The
+// call args become a stub pointing at the block ledger (decompress restores
+// the exact summary text), and the receipt keeps the success prefix the
+// carrier regime reads (invariant-judge COMPRESS_RECEIPT_PREFIX, #4401) while
+// dropping the per-block lines that duplicate the block ledger. Both stubs
+// are byte-stable: a stub is not re-recognized as a line-form carrier (its
+// content quotes no refs), so the next pass leaves it untouched.
+function staleCallStub(blockIds: string): string {
+  const first = blockIds.split(", ")[0] ?? "";
+  return JSON.stringify({
+    content: `[stale compress — summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}${first ? `; restore with decompress({ blockId: "${first}" })` : ""}]`,
+  });
+}
+
+function staleResultStub(blockIds: string): string {
+  return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
@@ -397,6 +456,88 @@ export function hideConsumedCompressCalls(
     if (info.isCompressCall && callId) fateByCallId.set(callId, info.fate);
   }
 
+  // #8153: recall-pointer retirement of AGED successful line-form pairs.
+  // The LATEST successful pair stays intact — its receipt is how the model
+  // confirms its own compress worked, and stripping it makes the next model
+  // turn re-issue the call believing it failed. Pairs are matched by the
+  // block ledger: call id first, quoted range second (plugin carriers carry
+  // synthetic compressCallIds — identity-by-range, #2970).
+  const blockIdsByCallId = new Map<string, string[]>();
+  const blockIdsByRangeKey = new Map<string, string[]>();
+  for (const block of state.blocks) {
+    if (!block.blockId) continue;
+    if (block.compressCallId) {
+      const byId = blockIdsByCallId.get(block.compressCallId) ?? [];
+      byId.push(block.blockId);
+      blockIdsByCallId.set(block.compressCallId, byId);
+    }
+    if (block.startRef !== undefined && block.endRef !== undefined) {
+      const k = rangeKey(block.startRef, block.endRef);
+      const byRange = blockIdsByRangeKey.get(k) ?? [];
+      byRange.push(block.blockId);
+      blockIdsByRangeKey.set(k, byRange);
+    }
+  }
+  const pairedResultText = (
+    index: number,
+    callId: string,
+  ): string | undefined => {
+    // The pair's result carries the call's unique toolCallId; the search is
+    // over the whole remainder of the view, so no early-break is needed.
+    for (let j = index + 1; j < messages.length; j++) {
+      const m = messages[j]!;
+      if (m.contentType !== "tool-result") continue;
+      if (m.toolCallId === callId) return m.text;
+    }
+    return undefined;
+  };
+  // Bare-name only: foreign-name (MCP-dialect) receipts are host-shaped and
+  // stay under the existing array-form/visibility rules.
+  const isSuccessfulLineForm = (
+    index: number,
+    message: CoreMessage,
+  ): boolean =>
+    message.toolName === COMPRESS_TOOL_NAME &&
+    !!message.toolCallId &&
+    isLineFormCall(message.text) &&
+    (pairedResultText(index, message.toolCallId!) ?? "").startsWith(
+      "[Compressed ",
+    );
+  const staleBlockIds = (callId: string, text: string | undefined): string => {
+    const direct = blockIdsByCallId.get(callId);
+    if (direct && direct.length > 0) return direct.join(", ");
+    const viaRange: string[] = [];
+    for (const k of quotedRangeKeys(text)) {
+      const ids = blockIdsByRangeKey.get(k);
+      if (ids) for (const id of ids) if (!viaRange.includes(id)) viaRange.push(id);
+    }
+    return viaRange.join(", ");
+  };
+  let newestLineFormSuccess = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const info = infos[i]!;
+    if (!info.isCompressCall || hiddenCallIds.has(messages[i]!.toolCallId ?? ""))
+      continue;
+    if (isSuccessfulLineForm(i, messages[i]!)) newestLineFormSuccess = i;
+  }
+  const staleLineFormCallIds = new Set<string>();
+  const staleBlockIdsByCall = new Map<string, string>();
+  if (newestLineFormSuccess >= 0) {
+    for (let i = 0; i < newestLineFormSuccess; i++) {
+      const info = infos[i]!;
+      const message = messages[i]!;
+      if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
+        continue;
+      if (isSuccessfulLineForm(i, message)) {
+        staleLineFormCallIds.add(message.toolCallId!);
+        staleBlockIdsByCall.set(
+          message.toolCallId!,
+          staleBlockIds(message.toolCallId!, message.text),
+        );
+      }
+    }
+  }
+
   let hidden = 0;
   const hiddenOrphanRefs: string[] = [];
   const rememberHiddenRef = (message: CoreMessage): void => {
@@ -428,6 +569,37 @@ export function hideConsumedCompressCalls(
     ) {
       hidden++;
       rememberHiddenRef(message);
+      continue;
+    }
+    // #8153: retire an AGED successful line-form pair to a recall pointer
+    // (boundary and recognition above). The call's args become a stub; the
+    // receipt keeps the "[Compressed " success prefix the carrier regime
+    // reads (invariant-judge, #4401) so the fold's regime marking survives.
+    if (
+      info.isCompressCall &&
+      message.toolCallId &&
+      staleLineFormCallIds.has(message.toolCallId)
+    ) {
+      // Preserve any pre-JSON prefix (adapters persist the rendered ref tag
+      // in front of the args, same as parseCallText's prefix handling).
+      const raw = message.text ?? "";
+      const start = raw.indexOf("{");
+      const prefix = start > 0 ? raw.slice(0, start) : "";
+      result.push({
+        ...message,
+        text: prefix + staleCallStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
+      continue;
+    }
+    if (
+      message.contentType === "tool-result" &&
+      message.toolCallId &&
+      staleLineFormCallIds.has(message.toolCallId)
+    ) {
+      result.push({
+        ...message,
+        text: staleResultStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
       continue;
     }
     if (
