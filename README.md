@@ -507,6 +507,7 @@ bili pin [duration]          # pin the current version (1h/12h/1d/7d/30d/forever
 bili unpin                   # release the pin (same as: bili pin --clear)
 bili install <ref> [duration] [--force]  # build + install from a git ref (branch / tag / PR number / PR URL); auto-pinned (default 30d, #7806); --force rebuilds even when that ref is already installed
 bili install status          # show the installed version and its git source
+bili plugin install <agent> [spec] [--force] [--home <dir>]  # native plugin into a host; [spec] (opencode/pi/dsh) pins WHICH build — npm version / PR (pr/N or N) / branch / tag / sha, same grammar as bili install; --force rebuilds the local copy; --home <dir> targets another local profile (e.g. an opencode wrapper dir)
 bili doctor --fix            # converge drifted dsh profile ledgers (manifest spec / lockfile record / bundle copy) to the on-disk version (#3496)
 bili --no-auto-update        # disable self-update for this run
 bili --auto-restart-on-update   # self-restart when a new version is installed (default off)

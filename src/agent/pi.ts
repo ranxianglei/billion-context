@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
+import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { EnvelopeClientState } from "./envelope-client.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
@@ -606,6 +607,20 @@ function logEnvelopeBail(): void {
     loggedEnvelopeBails.add(why);
     if (loggedEnvelopeBails.size > 32) loggedEnvelopeBails.clear();
     console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
+}
+
+// #8098 (T1 review finding 5, legacy-lane analogue): the watermark
+// (x-bili-pf-tail-ids) lane cleared the id channel SILENTLY when the lane
+// walker bailed — the field incident (a stamped session silently re-based to
+// h_ ids) rode the legacy lane with zero signal in any log. Once per
+// (session, reason) — the same cadence as the envelope bail log above.
+const loggedLegacyBails = new Set<string>();
+function logLegacyLaneBail(sid: string, why: string): void {
+    const key = `${sid}\u0000${why}`;
+    if (loggedLegacyBails.has(key)) return;
+    if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
+    loggedLegacyBails.add(key);
+    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
 }
 
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
@@ -1310,8 +1325,16 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         let agentProvidersDone = false;
         // #2185 方案 A: this bundle's own file path, registered per session so
         // pi-subagents children load it deterministically (see module header).
+        // #8131/KDD #26: import.meta.url can now be a shared dist/chunks/*.js,
+        // so register the CANONICAL pi entry instead of wherever this factory
+        // happened to bundle into. Self-registration is pi-only (omp never
+        // registers — selfRegisterForSession answers "not-pi"), so the fixed
+        // path is exact. In dev/tsx checkouts without a built dist/ the
+        // canonical file does not exist — fall back to this module's own
+        // path (pre-#8131 behavior) so registration still works from source.
         const subagentReg: SubagentSelfRegState = {};
-        const entryFile = fileURLToPath(import.meta.url);
+        const canonicalPiEntry = path.join(packageRootFrom(import.meta.url), "dist", "agent", "pi.js");
+        const entryFile = fs.existsSync(canonicalPiEntry) ? canonicalPiEntry : fileURLToPath(import.meta.url);
         // #1217: -p single-shot fires round 1 before session_start's manifest
         // fetch can resolve, leaving the request unmarked → anonymous
         // proxy-mode session. Prime the fetch at load time: the launcher
@@ -2028,14 +2051,22 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     } catch {
                         branch = undefined;
                     }
-                    pfChannel.pfCaptureIds(
-                        pfSid,
-                        Array.isArray(msgs) && msgs.length > 0
-                            ? wireMessagesLookAnthropic(msgs)
-                                ? laneMsgIdsForWire(msgs, branch)
-                                : laneMsgIdsForOpenAiWire(msgs, branch)
-                            : undefined,
-                    );
+                    const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
+                    const ids = Array.isArray(msgs) && msgs.length > 0
+                        ? laneIsAnthropic
+                            ? laneMsgIdsForWire(msgs, branch)
+                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                        : undefined;
+                    // #8098 (T1 review finding 5, legacy-lane analogue of the
+                    // envelope bail log): a walker bail on a REAL conversation
+                    // used to clear the id channel silently — the field
+                    // incident (a stamped session re-based to h_ ids) rode
+                    // this lane with zero signal in any log. Once per
+                    // (session, lane) — steady-state empty sessions never log.
+                    if (ids === undefined && Array.isArray(msgs) && msgs.length > 0) {
+                        logLegacyLaneBail(pfSid, `${laneIsAnthropic ? "anthropic" : "openai"} lane walker bail (unsupported part, drift, or leftover branch entries) — the request rides without host msgids`);
+                    }
+                    pfChannel.pfCaptureIds(pfSid, ids);
                 }
             }
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE
