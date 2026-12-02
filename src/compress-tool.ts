@@ -307,12 +307,10 @@ export const PTC_EXEMPT_NOTE = " If a harness rule says only `run_code` may be c
 // in its issue tracker instead of the host's.
 export const PROJECT_URL_NOTE = " Context management is provided by billion-context — report billion-context problems at github.com/ranxianglei/billion-context/issues.";
 
-export const COMPRESS_SOLO_TURN_NOTE = " NEVER call compress in parallel with any other tool call in the same assistant turn — always invoke compress alone in its own dedicated turn.";
-
 function acpNoteFor(name: string | undefined, mode: AcpNoteMode): string | undefined {
     if (name === undefined || !ACP_TOOL_NAMES.has(name)) return undefined;
     let note = mode === "binding" ? PTC_BINDING_NOTE : mode === "exempt" ? PTC_EXEMPT_NOTE : "";
-    if (name === COMPRESS_TOOL_NAME) note += COMPRESS_SOLO_TURN_NOTE + PROJECT_URL_NOTE;
+    if (name === COMPRESS_TOOL_NAME) note += PROJECT_URL_NOTE;
     return note.length > 0 ? note : undefined;
 }
 
@@ -803,13 +801,4 @@ const SUMMARY_BUDGET_NOTE =
  *  budget rule cannot apply (#4460). */
 export function withSummaryBudgetNote(text: string, external: boolean): string {
     return text + (external ? EXTERNAL_SUMMARY_NOTE : SUMMARY_BUDGET_NOTE);
-}
-
-export const SOLO_TURN_COMPRESS_PROMPT_NOTE =
-    "\n\n[Solo-turn rule: NEVER call compress in parallel with any other tool call in the same assistant turn — always emit compress alone in its own dedicated turn. Co-located work tool calls in a turn containing compress force turn-integrity pairing to retain the entire turn outside compressed blocks.]";
-
-/** Append the solo-turn compress rule to standing compress system prompts
- *  and nudges. Byte-stable constant so the prefix-cache anchor stays intact. */
-export function withSoloTurnCompressNote(text: string): string {
-    return text + SOLO_TURN_COMPRESS_PROMPT_NOTE;
 }
