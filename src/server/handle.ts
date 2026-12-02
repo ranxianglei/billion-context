@@ -3268,7 +3268,17 @@ async function handleRequest(
                 if (provenWindow < reserved) reserved = provenWindow;
             }
             if (reserved !== reqConfig.modelContextLimit) {
-                reqConfig = { ...reqConfig, modelContextLimit: reserved };
+                // #8153: the nudge percentage bands (usage / pressure /
+                // escalation) judge against the UNRESERVED window — a 48K
+                // output reservation must not pull the 70%/75% lines down by
+                // the same amount (measured: a 145K prompt read 67% against
+                // the reserved 212992 and tripped the 70% ESC line, while the
+                // client and the upstream both saw ~55% of the declared
+                // 262144). The kernel keeps the reserved window for its
+                // absolute token budgets (truncate thresholds); bandBaseLimit
+                // is band-only. Absent bandBaseLimit = legacy (bands judge
+                // modelContextLimit), so non-reserved paths are byte-identical.
+                reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
                 // #2096: the [window] line above already went out with the
                 // pre-reservation base — surface the value nudge/preflight
                 // actually judge against, once per model|value. The clamp's
@@ -3277,7 +3287,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153), absolute budgets/preflight against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
                 }
             }
         }
