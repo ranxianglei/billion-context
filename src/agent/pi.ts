@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
+import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { EnvelopeClientState } from "./envelope-client.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
@@ -1310,8 +1311,16 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         let agentProvidersDone = false;
         // #2185 方案 A: this bundle's own file path, registered per session so
         // pi-subagents children load it deterministically (see module header).
+        // #8131/KDD #26: import.meta.url can now be a shared dist/chunks/*.js,
+        // so register the CANONICAL pi entry instead of wherever this factory
+        // happened to bundle into. Self-registration is pi-only (omp never
+        // registers — selfRegisterForSession answers "not-pi"), so the fixed
+        // path is exact. In dev/tsx checkouts without a built dist/ the
+        // canonical file does not exist — fall back to this module's own
+        // path (pre-#8131 behavior) so registration still works from source.
         const subagentReg: SubagentSelfRegState = {};
-        const entryFile = fileURLToPath(import.meta.url);
+        const canonicalPiEntry = path.join(packageRootFrom(import.meta.url), "dist", "agent", "pi.js");
+        const entryFile = fs.existsSync(canonicalPiEntry) ? canonicalPiEntry : fileURLToPath(import.meta.url);
         // #1217: -p single-shot fires round 1 before session_start's manifest
         // fetch can resolve, leaving the request unmarked → anonymous
         // proxy-mode session. Prime the fetch at load time: the launcher
