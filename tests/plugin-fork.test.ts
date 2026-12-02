@@ -1784,6 +1784,8 @@ test(
                     env: {
                         ...process.env,
                         TMPDIR: dir,
+                        TEMP: dir,
+                        TMP: dir,
                         BILI_SESSIONS_DIR: dir + "/sessions",
                         XDG_DATA_HOME: dir,
                         XDG_STATE_HOME: dir,
@@ -1867,8 +1869,8 @@ test(
             base = await start(24000);
             await turn(base, child, "system after upgrade");
             const original = await tool(base, child, "decompress", { blockId: "b1", full: true });
-            const exported = /written to: ([^\n]+)/.exec(original)?.[1];
-            assert.ok(exported?.startsWith(dir + "/acp-decompress-"));
+            const exported = /written to: ([^\r\n]+)/.exec(original)?.[1];
+            assert.ok(exported?.startsWith(join(dir, "acp-decompress-")));
             assert.ok(readFileSync(exported!, "utf8").includes(messages[2]!.content));
             const snapshot = await fetch(base + "/__bili/plugin/snapshot?conversationId=" + encodeURIComponent(child));
             const s = (await snapshot.json()) as SnapshotResponse;
