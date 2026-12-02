@@ -93,9 +93,17 @@ export const PLUGIN_AGENTS = ["pi", "omp", "claude", "codex", "opencode", "dsh",
 export type PluginAgent = (typeof PLUGIN_AGENTS)[number];
 
 export function selfPackageRoot(): string {
-    // dist/plugin-install.js -> package root two levels up.
-    const here = fileURLToPath(import.meta.url);
-    return path.resolve(path.dirname(here), "..");
+    // #8131 / KDD #26: chunk-safe — this function now lives in a shared
+    // dist/chunks/*.js, so the old fixed `dirname/..` (written for a flat
+    // dist/plugin-install.js) resolved to dist/, not the package root.
+    // Walk up until package.json (bounded); dev checkouts land at the repo
+    // root, which carries it too.
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 6; hops++) {
+        if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+        dir = path.dirname(dir);
+    }
+    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 }
 
 function homeFile(rel: string, envOverride?: string): string {
