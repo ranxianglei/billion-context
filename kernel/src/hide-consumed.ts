@@ -459,10 +459,14 @@ export function hideConsumedCompressCalls(
     ids.push(block.blockId);
   }
   // Successful compress exchanges (call + success receipt), in message order.
+  // Only VISIBLE (kept) exchanges count: a hidden exchange's receipt is not
+  // seen by the model, so the "latest" that must keep a full receipt is the
+  // latest one that actually rides the wire.
   const successCallIds: string[] = [];
   for (const m of messages) {
     if (m.contentType !== "tool-call" || !m.toolCallId || !m.toolName) continue;
     if (!isCompressTool(m.toolName)) continue;
+    if (!keepCallIds.has(m.toolCallId)) continue;
     const receipt = receiptByCallId.get(m.toolCallId);
     if (receipt !== undefined && receipt.startsWith(COMPRESS_SUCCESS_PREFIX)) {
       successCallIds.push(m.toolCallId);

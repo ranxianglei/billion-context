@@ -467,6 +467,34 @@ test("MECH3: failed receipts are untouched (not stubbed, not hidden)", () => {
   );
 });
 
+test("MECH3: the 'latest' is the latest VISIBLE exchange — a hidden (inactive) newest does not steal the keep", () => {
+  // b1 (call1) is ACTIVE → kept; b2 (call2) is INACTIVE → hidden. call2 is the
+  // newest in message order but hidden, so call1 is the latest VISIBLE success
+  // and must keep full args + receipt (not be stubbed).
+  const state = createInitialState();
+  state.blocks.push(
+    block({ blockId: "b1", compressCallId: "call1", startRef: "m00001", endRef: "m00010", active: true }),
+    block({ blockId: "b2", compressCallId: "call2", startRef: "m00011", endRef: "m00020", active: false }),
+  );
+  const longSummary = "S".repeat(4000);
+  const messages: CoreMessage[] = [
+    callMsg(lineFormCall("m00001", "m00010", "T1", longSummary), "call1", "mc1"),
+    receiptMsg("[Compressed m00001-m00010 → 1 block(s), ~1000 tokens saved.]", "call1", "mr1"),
+    callMsg(lineFormCall("m00011", "m00020", "T2", longSummary), "call2", "mc2"),
+    receiptMsg("[Compressed m00011-m00020 → 1 block(s), ~1000 tokens saved.]", "call2", "mr2"),
+  ];
+
+  const { messages: out } = hideConsumedCompressCalls(state, messages);
+  // call2 + receipt2 are hidden (b2 inactive) → only call1 + receipt1 remain.
+  assert.equal(out.length, 2, "inactive exchange hidden");
+  const call1 = out.find((m) => m.toolCallId === "call1" && m.contentType === "tool-call")!;
+  assert.equal(
+    call1.text,
+    lineFormCall("m00001", "m00010", "T1", longSummary),
+    "latest VISIBLE success keeps full args (a hidden newer one does not steal the keep)",
+  );
+});
+
 test("MECH3: array-form (legacy) line-form-untouched — still goes through the old stub path", () => {
   const state = twoSuccessState();
   const longSummary = "S".repeat(4000);
