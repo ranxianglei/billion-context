@@ -998,7 +998,12 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        if (!p || (p.messages !== null && !Array.isArray(p.messages))) {
+        // An envelope conversation (x_bili_env) has NO vendor `messages` —
+        // the conversation rides the envelope itself, and prepare-openai
+        // splices it back into the wire before the kernel runs. Relaying it
+        // verbatim here would skip the whole envelope/egress pipeline.
+        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        if (!envelopeConversation && (!p || (p.messages !== null && !Array.isArray(p.messages)))) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
