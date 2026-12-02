@@ -19,10 +19,16 @@ test("kimiPluginManifest names root-local shims, never a dist/ path (#8126)", ()
     assert.equal(manifest.name, "billion-context");
     assert.ok(manifest.version.length > 0);
     // The stdio MCP entry and the SessionStart hook both resolve under the
-    // plugin root (cwd "./" = KIMI_PLUGIN_ROOT), so Kimi >= 2.8 accepts them.
+    // plugin root, so Kimi >= 2.8 accepts them. cwd is OMITTED on purpose:
+    // Kimi's withPluginMcpRuntime then defaults the child's cwd to the plugin
+    // root (config.cwd ?? pluginRoot), so the relative arg resolves inside
+    // KIMI_PLUGIN_ROOT. An explicit cwd: "./" is truthy, survives that
+    // fallback, and is resolved against the SESSION cwd (client-stdio
+    // path.resolve(base, "./")) — the entry would ENOENT in the user's
+    // project dir.
     assert.equal(manifest.mcpServers.bili.command, "node");
     assert.deepEqual(manifest.mcpServers.bili.args, ["./native-mcp.js"]);
-    assert.equal(manifest.mcpServers.bili.cwd, "./");
+    assert.equal(manifest.mcpServers.bili.cwd, undefined);
     assert.equal(manifest.hooks.length, 1);
     assert.equal(manifest.hooks[0].event, "SessionStart");
     assert.equal(manifest.hooks[0].command, "node ./bootstrap-hook.js");
@@ -74,3 +80,5 @@ test("kimiShimSource really loads the dist entry when run (#8126)", () => {
         rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+

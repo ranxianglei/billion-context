@@ -441,7 +441,7 @@ test("pluginInstall / pluginRemove round-trip for kimi under a fake home (#963)"
         const dir = path.join(fake.home, "plugins", "managed", "billion-context");
         interface KimiManifest {
             name: string;
-            mcpServers: { bili: { command: string; args: string[]; cwd: string } };
+            mcpServers: { bili: { command: string; args: string[]; cwd?: string } };
             hooks: Array<{ event: string; command: string; timeout: number }>;
         }
         const manifest = JSON.parse(readFileSync(path.join(dir, "kimi.plugin.json"), "utf8")) as KimiManifest;
@@ -452,7 +452,11 @@ test("pluginInstall / pluginRemove round-trip for kimi under a fake home (#963)"
         // the manifest names root-local shims; the dist path moves into the shim
         // files and must never appear in the manifest itself.
         assert.equal(manifest.mcpServers.bili.args[0], "./native-mcp.js");
-        assert.equal(manifest.mcpServers.bili.cwd, "./");
+        // cwd must stay ABSENT: Kimi then defaults the child's cwd to the
+        // plugin root (config.cwd ?? pluginRoot), keeping the relative arg
+        // inside KIMI_PLUGIN_ROOT; cwd: "./" would resolve against the
+        // session cwd instead.
+        assert.equal(manifest.mcpServers.bili.cwd, undefined);
         assert.equal(manifest.hooks[0].event, "SessionStart");
         assert.equal(manifest.hooks[0].command, portableHookCommand("node", ["./bootstrap-hook.js"]));
         assert.ok(!manifest.hooks[0].command.includes("\\"), manifest.hooks[0].command);
