@@ -379,7 +379,11 @@ test("#8153 C × review: the recall pointer prefers the live (active) block", ()
     ];
     const { messages } = hideConsumedCompressCalls(state, msgs);
     const staleCall = messages.find((m) => m.toolCallId === "callA")!;
-    assert.ok(staleCall.text!.includes("[stale compress"), staleCall.text);
-    assert.ok(staleCall.text!.includes('decompress({ blockId: "b2" })'), `pointer leads with the live block, got: ${staleCall.text}`);
-    assert.ok(!staleCall.text!.includes("b1, "), `dead block must not lead the pointer, got: ${staleCall.text}`);
+    // The stub is a JSON args envelope; assert on the parsed content so the
+    // block id is read with plain quotes (the raw text carries JSON-escaped
+    // quotes that would make a naive substring check fail).
+    const staleContent = (JSON.parse(staleCall.text!) as { content: string }).content;
+    assert.ok(staleContent.includes("[stale compress"), staleCall.text);
+    assert.ok(staleContent.includes('decompress({ blockId: "b2" })'), `pointer leads with the live block, got: ${staleCall.text}`);
+    assert.ok(!staleContent.includes("b1, "), `dead block must not lead the pointer, got: ${staleCall.text}`);
 });
