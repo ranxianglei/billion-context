@@ -43,14 +43,16 @@ test("kimiPluginManifest names root-local shims, never a dist/ path (#8126)", ()
     assert.equal(path.basename(manifest.hooks[0].command.split(" ").pop() ?? ""), "bootstrap-hook.js");
 });
 
-test("kimiShimSource emits a CJS file-URL import, silent on stdout (#8126)", () => {
+test("kimiShimSource emits a dual-format file-URL import, silent on stdout (#8126)", () => {
     const entry = "/opt/node/lib/node_modules/billion-context/dist/kimi/native-mcp.js";
     const src = kimiShimSource(entry);
-    // CJS on purpose: the managed plugin dir has no package.json, so a .js file
-    // there is CommonJS by default, and require + dynamic import() is the one
-    // spelling that loads an ESM dist entry from a CJS context.
-    assert.ok(src.startsWith('"use strict";'), "CJS shim");
-    assert.ok(src.includes('require("node:url")'), "uses node:url");
+    // Dual-format on purpose: the managed plugin dir normally has no
+    // package.json (→ CJS), but an ancestor package.json with
+    // "type":"module" would load the shim as ESM — no require, no exports, no
+    // top-level await, so the same file is valid in both.
+    assert.ok(src.startsWith('"use strict";'), "strict shim");
+    assert.ok(src.includes('await import("node:url")'), "uses node:url via dynamic import");
+    assert.ok(!src.includes("require("), "no CJS require — must also load as ESM");
     // The dist entry is embedded via pathToFileURL so Windows drive paths
     // import correctly (a bare import("C:\\...") is not a valid specifier).
     assert.ok(src.includes(`pathToFileURL(${JSON.stringify(entry)})`), "imports the dist entry via pathToFileURL");
@@ -68,6 +70,25 @@ test("kimiShimSource really loads the dist entry when run (#8126)", () => {
         // under a "type":"module" tree, which would mis-load the CJS shim).
         writeFileSync(path.join(tmp, "package.json"), '{\n  "type": "commonjs"\n}\n');
         // A fake ESM entry that records it ran (marker file, not stdout).
+        const entry = path.join(tmp, "native-mcp.mjs");
+        const marker = path.join(tmp, "ran.txt");
+        writeFileSync(entry, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "RAN");\n`);
+        const shim = path.join(tmp, "native-mcp.js");
+        writeFileSync(shim, kimiShimSource(entry));
+        const r = spawnSync(process.execPath, [shim], { encoding: "utf8", timeout: 10_000 });
+        assert.equal(r.status, 0, `shim exited ${r.status}: ${r.stderr}`);
+        assert.equal(readFileSync(marker, "utf8"), "RAN", "the imported entry actually ran");
+    } finally {
+        rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test("kimiShimSource loads under an ancestor type:module tree too (#8126)", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "bili-kimi-shim-esm-"));
+    try {
+        // An ancestor package.json declaring "type":"module" makes the .js
+        // shim an ES module — the dual-format shim must still start the entry.
+        writeFileSync(path.join(tmp, "package.json"), '{\n  "type": "module"\n}\n');
         const entry = path.join(tmp, "native-mcp.mjs");
         const marker = path.join(tmp, "ran.txt");
         writeFileSync(entry, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "RAN");\n`);
