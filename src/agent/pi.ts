@@ -1442,14 +1442,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // cancel overflows the session. The handlers are async on purpose —
         // pi's runner awaits session_before_compact handlers (verified in
         // pi-coding-agent dist) before consulting .cancel/.compaction.
-        // #7060: the status probe is the only place the plugin can see whether
-        // bili's own fold is holding this session inside the window, so the
-        // payload of the probe that just ran is kept for the omp takeover
-        // decision below. It is reset per call — a pass that never probes
-        // (the local-evidence fast path) must not read a STALE payload.
-        let probedStatus: Record<string, unknown> | undefined;
         const ownsCompaction = async (ctx: Ctx | undefined, branchEntries?: unknown): Promise<boolean> => {
-            probedStatus = undefined;
             const proxyBase = proxyBaseForCtx(ctx, branchEntries);
             if (proxyBase === undefined) return false;
             const baseUrl = ctx?.model?.baseUrl;
@@ -1466,8 +1459,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             if (sid === undefined || sid.length === 0) return true;
             if (agent === "pi" ? state.carriedSids?.has(sid) === true : state.identityAt === sid) return true;
             try {
-                probedStatus = await fetchStatus(proxyBase, sid);
-                return probedStatus !== undefined;
+                return (await fetchStatus(proxyBase, sid)) !== undefined;
             } catch (err) {
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): compaction ownership probe failed (${err instanceof Error ? err.message : String(err)}) — leaving native compaction enabled`);
                 return false;
@@ -1475,13 +1467,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         };
         /** #7060: the budget evidence for the omp takeover — the status
          * payload that carries bili's own view of this conversation
-         * (`contextTokens` / `contextLimit`). Reuses the read the ownership
-         * gate just made; reads it itself when the ownership gate answered
-         * from the local fast path (the omp identity stamp), so the evidence
-         * exists on every omp pass and not only on the probed ones. Never
-         * throws — a failed read is "no evidence", never a release. */
+         * (`contextTokens` / `contextLimit`). Read fresh on every omp pass —
+         * it is never shared between calls: two passes on different
+         * conversations in flight at once would otherwise be able to read
+         * each other's payload and decide on the wrong one (the very failure
+         * this gate exists to prevent). Never throws — a failed read is "no
+         * evidence", never a release. */
         const ompBudgetEvidence = async (ctx: Ctx | undefined): Promise<Record<string, unknown> | undefined> => {
-            if (probedStatus !== undefined) return probedStatus;
             const proxyBase = proxyBaseForCtx(ctx);
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
             if (proxyBase === undefined || sid === undefined || sid.length === 0) return undefined;
