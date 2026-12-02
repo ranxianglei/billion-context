@@ -1,4 +1,4 @@
-// #8157: the plugin manifest's capabilities.externalSummary.maxToolDurationMs was
+// #8156: the plugin manifest's capabilities.externalSummary.maxToolDurationMs was
 // built from the GLOBAL compress config only, while the executor honours the
 // global→provider→model cascade per request. A provider- or model-level budget
 // longer than the global one therefore left the agent-side bridge on the
@@ -51,12 +51,12 @@ function capsOf(body: Record<string, unknown>): { enabled?: boolean; maxToolDura
     return (body.capabilities as { externalSummary?: { enabled?: boolean; maxToolDurationMs?: number } }).externalSummary ?? {};
 }
 
-test("#8157 helper returns the global budget when only the global chain is enabled", () => {
+test("#8156 helper returns the global budget when only the global chain is enabled", () => {
     const global: CompressSettings = { externalSummary: chain(100_000) };
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, {}), 100_000);
 });
 
-test("#8157 helper returns the max when a provider chain has a longer budget", () => {
+test("#8156 helper returns the max when a provider chain has a longer budget", () => {
     const global: CompressSettings = { externalSummary: chain(100_000) };
     const routes: ProviderRoutes = {
         "https://example.com": { compress: { externalSummary: chain(300_000) } },
@@ -64,7 +64,7 @@ test("#8157 helper returns the max when a provider chain has a longer budget", (
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, routes), 300_000);
 });
 
-test("#8157 helper returns the max when a model chain has a longer budget", () => {
+test("#8156 helper returns the max when a model chain has a longer budget", () => {
     const global: CompressSettings = { externalSummary: chain(100_000) };
     const routes: ProviderRoutes = {
         "https://example.com": { models: { "model-a": { compress: { externalSummary: chain(400_000) } } } },
@@ -72,7 +72,7 @@ test("#8157 helper returns the max when a model chain has a longer budget", () =
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, routes), 400_000);
 });
 
-test("#8157 helper returns the global budget when a provider chain is shorter", () => {
+test("#8156 helper returns the global budget when a provider chain is shorter", () => {
     const global: CompressSettings = { externalSummary: chain(100_000) };
     const routes: ProviderRoutes = {
         "https://example.com": { compress: { externalSummary: chain(50_000) } },
@@ -80,7 +80,7 @@ test("#8157 helper returns the global budget when a provider chain is shorter", 
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, routes), 100_000);
 });
 
-test("#8157 helper returns undefined when no chain is enabled", () => {
+test("#8156 helper returns undefined when no chain is enabled", () => {
     const global: CompressSettings = { externalSummary: chain(100_000, false) };
     const routes: ProviderRoutes = {
         "https://example.com": { compress: { externalSummary: chain(300_000, false) } },
@@ -88,16 +88,16 @@ test("#8157 helper returns undefined when no chain is enabled", () => {
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, routes), undefined);
 });
 
-test("#8157 helper returns undefined when no chain is configured at all", () => {
+test("#8156 helper returns undefined when no chain is configured at all", () => {
     assert.equal(externalSummaryMaxToolDurationMsAcross(undefined, {}), undefined);
 });
 
-test("#8157 helper falls back to the default budget when an enabled chain has no budget", () => {
+test("#8156 helper falls back to the default budget when an enabled chain has no budget", () => {
     const global: CompressSettings = { externalSummary: chain(undefined) };
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, {}), DEFAULT_BUDGET_TOTAL_TIMEOUT_MS);
 });
 
-test("#8157 helper ignores a disabled provider chain even with a long budget", () => {
+test("#8156 helper ignores a disabled provider chain even with a long budget", () => {
     const global: CompressSettings = { externalSummary: chain(100_000) };
     const routes: ProviderRoutes = {
         "https://example.com": { compress: { externalSummary: chain(300_000, false) } },
@@ -105,7 +105,7 @@ test("#8157 helper ignores a disabled provider chain even with a long budget", (
     assert.equal(externalSummaryMaxToolDurationMsAcross(global, routes), 100_000);
 });
 
-test("#8157 manifest advertises the cascade max when the raw cascade is passed", () => {
+test("#8156 manifest advertises the cascade max when the raw cascade is passed", () => {
     const config = {
         ...defaultConfig(100_000),
         externalSummary: { enabled: true, targets: [], budget: { totalTimeoutMs: 100_000, targetTimeoutMs: 50_000, maxSummaryBytes: 64 * 1024 } },
@@ -121,7 +121,7 @@ test("#8157 manifest advertises the cascade max when the raw cascade is passed",
     assert.equal(caps.maxToolDurationMs, 300_000);
 });
 
-test("#8157 manifest falls back to the resolved global config when the cascade is not passed", () => {
+test("#8156 manifest falls back to the resolved global config when the cascade is not passed", () => {
     const config = {
         ...defaultConfig(100_000),
         externalSummary: { enabled: true, targets: [], budget: { totalTimeoutMs: 180_000, targetTimeoutMs: 90_000, maxSummaryBytes: 64 * 1024 } },
@@ -132,7 +132,7 @@ test("#8157 manifest falls back to the resolved global config when the cascade i
     assert.equal(caps.maxToolDurationMs, 180_000);
 });
 
-test("#8157 manifest omits the capability when the global chain is disabled", () => {
+test("#8156 manifest omits the capability when the global chain is disabled", () => {
     const config = { ...defaultConfig(100_000) } as Config;
     const body = captureManifestBody(config, 300_000);
     assert.equal((body.capabilities as { externalSummary?: unknown }).externalSummary, undefined);

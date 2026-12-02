@@ -62,7 +62,7 @@ export function externalSummaryMaxToolDurationMs(config: unknown): number | unde
     return ext?.enabled === true && typeof total === "number" && Number.isFinite(total) && total > 0 ? total : undefined;
 }
 
-/** #8157: the manifest is served BEFORE any request arrives, so it cannot know
+/** #8156: the manifest is served BEFORE any request arrives, so it cannot know
  *  which provider/model rail a future request will ride — it must advertise an
  *  upper bound over EVERY statically-known external-summary chain, not just the
  *  global one. The executor honours the global→provider→model cascade per

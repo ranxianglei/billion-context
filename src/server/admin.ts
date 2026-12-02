@@ -528,7 +528,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // tool descriptions follow the top-level promptPack while per-request system prompts
         // may still honor deeper provider/model levels.
         const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        // #8157: the manifest is static (served before any request), so it must
+        // #8156: the manifest is static (served before any request), so it must
         // advertise an upper bound over EVERY statically-known external-summary
         // chain — global + every provider/model — not just the global one. The
         // executor honours the per-request cascade, so a deeper chain with a

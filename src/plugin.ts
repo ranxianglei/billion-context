@@ -1201,7 +1201,7 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         // #2652: maxToolDurationMs = the budget's totalTimeoutMs ceiling, so agent-side
         // bridges size their compress-call HTTP wait to the real server bound instead of a
         // fixed constant. Absent when the chain is off (classic summaries commit locally).
-        // #8157: the caller passes the max over ALL statically-known chains (global +
+        // #8156: the caller passes the max over ALL statically-known chains (global +
         // every provider/model) when it has the raw cascade; the fallback reads the
         // resolved global config only (test harnesses / embeds without route context).
         capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: maxToolDurationMs ?? externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
