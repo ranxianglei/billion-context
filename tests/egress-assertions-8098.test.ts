@@ -223,15 +223,15 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     const st = openStore();
     const sid = "s-parttrim";
     // a multi-part assistant element: the reasoning head (msgid c1, no partId)
-    // plus two parts that share the element msgid (partId c1#p1 / c1#p2)
+    // plus two parts that share the element msgid (partNum 1/2 — wire ids c1#p1 / c1#p2)
     turn(st, sid, [M("c1", "head reasoning"), M("c1#p1", "text"), M("c1#p2", "tool-call"), M("t1", "tool result", "tool")]);
     // pi's openai-completions converter sends reasoning_content only for the
     // LATEST turn — the NEXT request's view lacks the head row but keeps the
     // element's parts → the head D's, its element msgid still has live siblings
     const before = flowCount(dbOf(st), sid);
     const view = turn(st, sid, [M("c1#p1", "text"), M("c1#p2", "tool-call"), M("t1", "tool result", "tool")]);
-    assert.ok(view.some((r) => r.msgid === "c1" && r.partId === "c1#p1"), "the element's surviving part stayed live");
-    assert.ok(!view.some((r) => r.msgid === "c1" && r.partId === undefined), "the volatile head row retired from the LIVE view");
+    assert.ok(view.some((r) => r.msgid === "c1" && r.partNum === 1), "the element's surviving part stayed live");
+    assert.ok(!view.some((r) => r.msgid === "c1" && r.partNum === undefined), "the volatile head row retired from the LIVE view");
     // no fault fired: the D gate saw siblings under the same element msgid →
     // a part-trim, not a deletion. (The head row's bytes remain in the
     // append-only flow — D only removes it from the live state.)
@@ -284,10 +284,10 @@ test("#8098-9: the system row is the one designed U (cache-anchor refresh — ow
 });
 
 test("#8098-10: buildEgressBlockSnapshots — #pN part ids resolve by int part number (startSeq/endSeq are real rids, not 0/0)", { timeout: 60_000 }, () => {
-    const row = (rid: number, msgid: string, partId: string | undefined, bytes = "x"): EgressViewRow =>
-        ({ rid, msgid, ...(partId ? { partId } : {}), tokens: 1, type: "text", bytes });
+    const row = (rid: number, msgid: string, partNum: number | undefined, bytes = "x"): EgressViewRow =>
+        ({ rid, msgid, ...(partNum !== undefined ? { partNum } : {}), tokens: 1, type: "text", bytes });
     // sys(0) + u1(1) + the assistant element a1: head(2) + two parts(3,4)
-    const view = [row(0, EGRESS_SYSTEM_MSGID, undefined, "SYS"), row(1, "u1", undefined), row(2, "a1", undefined), row(3, "a1", "a1#p1"), row(4, "a1", "a1#p2")];
+    const view = [row(0, EGRESS_SYSTEM_MSGID, undefined, "SYS"), row(1, "u1", undefined), row(2, "a1", undefined), row(3, "a1", 1), row(4, "a1", 2)];
     const snap = (blockId: string, ids: string[], retired?: EgressViewRow[]) =>
         buildEgressBlockSnapshots(fold(blockId, ids), view, retired).get(blockId)!;
     // part-level ids: exact resolution
@@ -362,18 +362,18 @@ test("#8098-12: sidecar-only drift (wireIndex restamped, content identical) — 
     assert.ok(flowCount(db, sid) > before, "the turn's fresh rows recorded normally");
 });
 
-test("#8098-13: part-structure change (1 row → 2 parts, drifted bytes) — D+I, not a U-500 (T1 review finding 4: the diff spine must key by (msgid, partId), not msgid alone)", { timeout: 60_000 }, () => {
+test("#8098-13: part-structure change (1 row → 2 parts, drifted bytes) — D+I, not a U-500 (T1 review finding 4: the diff spine must key by (msgid, partNum), not msgid alone)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-partsplit";
     turn(st, sid, [M("a1", "alpha"), M("y1", "tail")]);
     // the element a1 now arrives as two parts whose bytes differ from the
     // old single row: the old (msgid-only) spine would have matched a1 →
-    // byte drift → U op → the U-gate 500. The (msgid, partId) spine sees a
+    // byte drift → U op → the U-gate 500. The (msgid, partNum) spine sees a
     // retirement (D) + two insertions (I) instead; the D gate exempts it
     // (the element's siblings survive).
     const before = flowCount(dbOf(st), sid);
     const view = turn(st, sid, [M("a1#p1", "ALPHA part 1"), M("a1#p2", "ALPHA part 2"), M("y1", "tail")]);
-    assert.ok(view.some((r) => r.partId === "a1#p1") && view.some((r) => r.partId === "a1#p2"), "both parts recorded");
+    assert.ok(view.some((r) => r.partNum === 1) && view.some((r) => r.partNum === 2), "both parts recorded");
     assert.equal(uRows(dbOf(st), sid).length, 0, "no U op for a part-structure change (D+I instead)");
     assert.ok(flowCount(dbOf(st), sid) > before, "the turn recorded (no invariant fault)");
 });

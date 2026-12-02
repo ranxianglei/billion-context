@@ -45,7 +45,7 @@
 import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
-import { elementOfCore } from "../msgid-pin.js";
+import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -107,9 +107,10 @@ export class EgressInvariantFaultError extends Error {
  * update command — a non-system U is therefore impossible by design). So:
  *
  *  - a next row that already exists in the ledger (matched on the FULL WIRE
- *    id — the element msgid, or its #pN part id stored explicitly in
- *    part_id), same (role, type), bytes drifted  → the row is FROZEN: the
- *    ledger's bytes win and the client's drift is dropped. The next row is
+ *    id — the element msgid, or its #pN part rendered from the INT part_num
+ *    column, renderCoreId(msgid, partNum)), same (role, type), bytes drifted
+ *    → the row is FROZEN: the ledger's bytes win and the client's drift is
+ *    dropped. The next row is
  *    rewritten to the ledger bytes BEFORE the diff, so the diff sees equal
  *    bytes and emits no U — replay stays exact and the upstream prefix is
  *    byte-stable no matter how the client's copy drifted (a drifted client
@@ -133,17 +134,17 @@ export class EgressInvariantFaultError extends Error {
 function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[]): void {
     if (prev.length === 0) return;
     const ledgerById = new Map<string, EgressViewRow>();
-    for (const r of prev) ledgerById.set(`${r.msgid}\u0000${r.partId ?? ""}`, r);
+    for (const r of prev) ledgerById.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r);
     for (const row of next) {
         // The system row is the ONE designed exception: its byte change is
         // the cache-anchor refresh (a +U carrying the new system text —
         // owner-confirmed 2026-12-02). Freeze only client-message rows.
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const led = ledgerById.get(`${row.msgid}\u0000${row.partId ?? ""}`);
+        const led = ledgerById.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
         if (led === undefined || led.bytes === row.bytes) continue;
         if (led.role !== row.role || led.type !== row.type) {
             throw new EgressIdentityFaultError(
-                `wire id "${row.partId ?? row.msgid}" was reused for a different message (ledger row: ${led.role}/${led.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
+                `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${led.role}/${led.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
             );
         }
         // Sidecar-only drift (wireIndex/ts/ledgerSeq restamped, content
@@ -160,10 +161,10 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             continue;
         }
         row.bytes = led.bytes; // frozen: ledger bytes win, client drift dropped
-        if (!EGRESS_DRIFT_LOGGED.has(`${sessionId}\u0000${row.partId ?? row.msgid}`)) {
+        if (!EGRESS_DRIFT_LOGGED.has(`${sessionId}\u0000${renderCoreId(row.msgid, row.partNum ?? 0)}`)) {
             if (EGRESS_DRIFT_LOGGED.size >= 4096) EGRESS_DRIFT_LOGGED.clear();
-            EGRESS_DRIFT_LOGGED.add(`${sessionId}\u0000${row.partId ?? row.msgid}`);
-            loggerLog("warn", `[storage] egress session=${sessionId}: wire id "${row.partId ?? row.msgid}" drifted from the accepted ledger bytes — FROZEN (ledger bytes win; the client's copy can no longer corrupt the ledger or the upstream prefix)`);
+            EGRESS_DRIFT_LOGGED.add(`${sessionId}\u0000${renderCoreId(row.msgid, row.partNum ?? 0)}`);
+            loggerLog("warn", `[storage] egress session=${sessionId}: wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" drifted from the accepted ledger bytes — FROZEN (ledger bytes win; the client's copy can no longer corrupt the ledger or the upstream prefix)`);
         }
     }
 }
@@ -389,8 +390,8 @@ function assertEgressOpsInvariants(
     }
     if (reanchor) return;
     // Fold coverage: every wire id any in-memory block covers (full wire-id
-    // space — element msgid or #pN part id, the same space the ledger rows'
-    // part_id stores).
+    // space — element msgid or #pN part id; the ledger rows store the same
+    // space rendered, renderCoreId(msgid, part_num)).
     const covered = new Set<string>();
     if (blockLedger) {
         for (const b of blockLedger.state.blocks) {
@@ -474,7 +475,7 @@ function assertEgressOpsInvariants(
                 }
                 continue;
             }
-            if (covered.has(r.partId ?? r.msgid)) continue;
+            if (covered.has(renderCoreId(r.msgid, r.partNum ?? 0))) continue;
             if (egressIsCompressExchangeRow(r, compressEx)) {
                 // (d) COMPRESS EXCHANGE the kernel hid after its fold
                 // materialized (hideConsumedCompressCalls, #3769): the
@@ -517,7 +518,7 @@ function assertEgressOpsInvariants(
                 EGRESS_FAULT_DIAG_LOGGED.add(`${sessionId}\u0001${r.rid}:${r.msgid}`);
                 loggerLog(
                     "warn",
-                    `[diag] D-gate fault session=${sessionId} row=${r.rid ?? "?"}:${r.msgid}${r.partId ? `#${r.partId}` : ""} | next-view=[${next.map((n) => `${n.rid ?? "?"}:${n.msgid}${n.partId ? "#" + n.partId : ""}`).join(", ")}] | run=[${rows.map((x) => `${x.rid}:${x.msgid}`).join(", ")}]`,
+                    `[diag] D-gate fault session=${sessionId} row=${r.rid ?? "?"}:${r.msgid}${r.partNum ? `#p${r.partNum}` : ""} | next-view=[${next.map((n) => `${n.rid ?? "?"}:${n.msgid}${n.partNum ? "#p" + n.partNum : ""}`).join(", ")}] | run=[${rows.map((x) => `${x.rid}:${x.msgid}`).join(", ")}]`,
                 );
             }
             throw new EgressInvariantFaultError(
@@ -597,15 +598,15 @@ export function buildEgressViewRows(
         // 2026-11-28: no num/ref stamping — every part row gets its own rid
         // (its own message number) exactly like the head part.
         // 2026-11-29 (owner ruling — "clearly flagged p1 p2"): the wire id is
-        // stored EXPLICITLY in the part_id column when it differs from the
-        // element id (no implicit parsing of the bytes). The kernel looks its
+        // stored EXPLICITLY as the INT part_num ordinal when the row is a
+        // #pN part of the element (no implicit parsing of the bytes). The kernel looks its
         // ref map up by the wire id; the cold-load overlay keys BOTH the
         // element and the part id, or a part-suffixed message re-mints its
         // number on every restart (every restart became a byte-changing U).
-        const elementId = elementOfCore(m.id).element;
+        const { element: elementId, ordinal } = elementOfCore(m.id);
         rows.push({
             msgid: elementId,
-            ...(m.id !== elementId ? { partId: m.id } : {}),
+            ...(ordinal > 0 ? { partNum: ordinal } : {}),
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
             role: m.role,

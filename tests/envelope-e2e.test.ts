@@ -128,10 +128,10 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
                 db.close();
             }
         };
-        const stateParts = (msgid: string): (string | null)[] => {
+        const stateParts = (msgid: string): (number | null)[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT part_id FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_id: string | null }[]).map((r) => r.part_id);
+                return (db.prepare("SELECT part_num FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_num: number | null }[]).map((r) => r.part_num);
             } finally {
                 db.close();
             }
@@ -254,16 +254,16 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         );
         assert.equal(stateParts("a4").length, 3, `the split element has three core rows (got ${JSON.stringify(stateParts("a4"))})`);
         assert.ok(
-            stateParts("a4").filter((p) => p !== null && p !== "a4").sort().join(",") === "a4#p1,a4#p2",
-            `sibling cores carry the derived #pN ids (got ${JSON.stringify(stateParts("a4"))})`,
+            stateParts("a4").filter((p): p is number => p !== null).map((p) => `a4#p${p}`).sort().join(",") === "a4#p1,a4#p2",
+            `sibling cores carry the #pN ordinals (part_num INT, #8098; got ${JSON.stringify(stateParts("a4"))})`,
         );
         const ops6 = flowOpsSince(seqBefore);
         assert.ok(ops6.length > 0, "the append recorded ops");
         assert.ok(ops6.every((op) => op === "I"), `an append only INSERTS — zero U ops (got ${JSON.stringify(ops6)})`);
         const db6 = new DatabaseSync(dbPath, { readOnly: true });
         try {
-            const all = db6.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
-            assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `no hash ids in msgid or part_id (got ${JSON.stringify(all)})`);
+            const all = db6.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
+            assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids in msgid (part_num is INT — it cannot carry one; got ${JSON.stringify(all)})`);
         } finally {
             db6.close();
         }
@@ -341,8 +341,8 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.ok(ops6d.every((op) => op === "I"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
         const db6d = new DatabaseSync(dbPath, { readOnly: true });
         try {
-            const all = db6d.prepare("SELECT msgid, part_id FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_id: string | null }[];
-            assert.ok(!all.some((r) => r.msgid.startsWith("h_") || (r.part_id !== null && r.part_id.startsWith("h_"))), `no hash ids minted by the convergence (got ${JSON.stringify(all)})`);
+            const all = db6d.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
+            assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids minted by the convergence (got ${JSON.stringify(all)})`);
         } finally {
             db6d.close();
         }
