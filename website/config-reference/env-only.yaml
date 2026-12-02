@@ -678,3 +678,12 @@ entries:
     desc_en: "Keep each session's CCR content store ({byRef}/{byHash} originals) RESIDENT in memory instead of folding it away after its save lands (#4788 phase 2, discussion #3916-E); the store re-materializes on first touch from the unified ccr mirror or the .content-store.json sidecar. Unset, 0/false or any other value = fold (the default). Env-only by design."
     desc_zh: "让每个会话的 CCR 内容存储（{byRef}/{byHash} 原文）常驻内存，而不是在落盘后折叠掉（#4788 二期，讨论 #3916-E）；存储会在首次触及时从统一 ccr 镜像或 .content-store.json 侧车重新物化。未设置、0/false 或其他值 = 折叠（默认）。设计上仅环境变量。"
     desc_ja: "各セッションの CCR コンテンツストア（{byRef}/{byHash} の原文）を、保存完了後に折りたたむ代わりにメモリにレジデントのまま保持します（#4788 フェーズ 2、ディスカッション #3916-E）。ストアは初回アクセス時に統一 ccr ミラーまたは .content-store.json サイドカーから再マテリアライズされます。未設定、0/false、その他の値 = 折りたたみ（デフォルト）。設計上、環境変数のみ。"
+  - key: BILI_REGISTRY_SNAPSHOT
+    type: string
+    default: "shipped dist/registry-snapshot.json"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Override the path of the bundled model registry snapshot (the models.dev snapshot read at runtime since #8131/KDD#26 — it is no longer inlined into every entry bundle). Unset: resolved relative to the importing entry at dist/registry-snapshot.json or dist/agent/../registry-snapshot.json. Missing/unreadable file degrades to an empty bundled snapshot (same discipline as lazy zod/jimp) — the live registry sources still apply."
+    desc_zh: "内置模型快照文件的路径覆盖（#8131/KDD#26 起快照在运行时读盘、不再内联进每个入口 bundle）。缺省：按导入方入口深度解析 dist/registry-snapshot.json（dist/agent/* 入口取其上一级）。文件缺失/不可读时降级为空内置快照（同 zod/jimp 纪律），实时 registry 来源不受影响。"
+    desc_ja: "バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。"
