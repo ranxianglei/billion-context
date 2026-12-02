@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, LINE_CARRIER_RETIRE_MARKER, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -1056,6 +1056,14 @@ export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionS
             // summary never targets an exact 200-char cut mid-word, so this
             // band cannot false-positive on real prose.
             if ((s.length === 199 || s.length === 200) && s.endsWith("\u2026")) stubs.add(s);
+            else if (s.includes(LINE_CARRIER_RETIRE_MARKER)) stubs.add(s);
+            // #8118 second band: the line-form carrier retirement writes
+            // "…(summary retired — full text in block bN — recall via
+            // decompress or search_context)" behind the same 199-char stub.
+            // The marker is kernel-controlled and no legitimate summary
+            // contains it; a model re-submitting a retired stub verbatim is
+            // rejected here instead of folding the range under the truncated
+            // record (the same worst case #2749 blocks for the JSON path).
         }
     }
     return stubs;

@@ -479,7 +479,7 @@ function validateEntries(
   return { ranges, invalid, reasons };
 }
 
-type EntryOutcome = { range: CompressRangeSpec } | { reason: string };
+export type EntryOutcome = { range: CompressRangeSpec } | { reason: string };
 
 // Line-form entries (non-strict-tool providers): each entry is ONE string —
 // first line "m00150–m00220 optional topic", remaining lines the markdown
@@ -505,9 +505,13 @@ function normalizeLineRef(raw: string): string {
   return lower[0]! === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
 }
 
-function parseLineEntry(
+/** Parse one line-form entry ("m00150–m00220 optional topic" first line,
+ *  remaining lines the markdown summary verbatim). Exported so the carrier
+ *  retirement pass (#8118, hide-consumed.ts) reuses the EXACT eligibility
+ *  grammar the kernel executes — recognition and execution cannot drift. */
+export function parseLineEntry(
   entry: string,
-  callId: string | undefined,
+  callId?: string,
 ): EntryOutcome {
   const nl = entry.indexOf("\n");
   const head = (nl === -1 ? entry : entry.slice(0, nl)).trim();
@@ -638,6 +642,39 @@ function splitLineEntries(content: string): unknown[] {
     )
     .filter((p) => p.length > 0);
   return parts.length > 0 ? parts : [content.trim()];
+}
+
+export interface LineEntrySpan {
+  start: number;
+  end: number;
+}
+
+/** Offset-preserving twin of splitLineEntries: the `[start, end)` span of
+ *  each line-form entry inside `content`, using the SAME boundary detection
+ *  (a line that starts a ref pair begins a new entry; quote/comma residue
+ *  before a header is tolerated). Consecutive spans are separated by exactly
+ *  the newline at the split point; the final span runs to the end of the
+ *  string. The first span may be a headerless prologue — the caller
+ *  distinguishes by parsing the span text. #8118: the line-form carrier
+ *  retirement pass rewrites entries in place, which needs spans, not the
+ *  stripped chunks splitLineEntries returns. */
+export function splitLineEntrySpans(content: string): LineEntrySpan[] {
+  const spans: LineEntrySpan[] = [];
+  let start = 0;
+  let nl = content.indexOf("\n");
+  while (nl !== -1) {
+    const runEnd = skipWhitespace(content, nl + 1);
+    if (startsLineEntry(content, runEnd)) {
+      for (let p = nl; p < runEnd; p++) {
+        if (content[p] !== "\n") continue;
+        spans.push({ start, end: p });
+        start = p + 1;
+      }
+    }
+    nl = content.indexOf("\n", runEnd);
+  }
+  spans.push({ start, end: content.length });
+  return spans.filter((span) => span.end > span.start);
 }
 
 // Remove the leftover shell of a stringified-but-unescaped array/element:

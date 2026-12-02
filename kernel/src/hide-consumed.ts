@@ -1,8 +1,17 @@
 import { clampPrefix } from "./truncate.js";
-import { BLOCKED_REF } from "./refs.js";
+import { BLOCKED_REF, refToIndex } from "./refs.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tools.js";
-import { parseCompressArgs } from "./parse-compress-input.js";
-import type { CompressionState, CoreMessage } from "./types.js";
+import {
+  parseCompressArgs,
+  parseLineEntry,
+  splitLineEntrySpans,
+} from "./parse-compress-input.js";
+import { collectAgedCompressCallIds } from "./protected.js";
+import type {
+  CompressionBlock,
+  CompressionState,
+  CoreMessage,
+} from "./types.js";
 
 // Orphaned compress calls (no matching block — failed attempts, or historical
 // calls whose blocks predate compressCallId recording) stay visible until a REAL
@@ -229,6 +238,175 @@ function compactCompressText(text: string | undefined): string | null {
   return changed ? prefix + out : null;
 }
 
+// #8118: line-form carriers of aged folds retire to recall stubs.
+//
+// The current compress contract sends the whole batch as ONE plain string —
+// "m00150–m00220 optional topic" header lines, each followed by its summary
+// markdown. #336's stub pass never sees that shape: parseCallText only
+// recovers a JSON-encoded content array, so every successful fold leaves its
+// 1–16 KB full summary in the re-sent call args forever. The #4311 anchor
+// suppression then keeps the block's rendered summary off the wire while the
+// originating call is visible — the carrier args are the summary's only
+// resident copy — and the pair itself rarely folds away (too-small /
+// none-resolved / no-net-shrink gates). Measured on a stuck production
+// session: 29 stale pairs ≈ 113 KB ≈ 51 K tokens, 40 % of a 131 K token
+// request, and the floor never dropped.
+//
+// Retirement: for carriers of exchanges OLD enough to fold (the #4348
+// boundary — the newest COMPRESS_EXCHANGE_KEEP_RECENT exchanges stay full so
+// the model still sees what it just did), each line entry whose range
+// matches an ACTIVE block keeps its header line verbatim and its summary
+// becomes the same 199-char stub the JSON path already uses, plus a recall
+// pointer to the block id. The full text stays durably in the block store —
+// decompress / search_context read stored content, not the wire — so
+// retirement only removes the DUPLICATE resident copy. Deterministic and
+// idempotent: every render re-derives the rewrite from the host's original
+// args (the rewrite is never persisted), and the marker makes a
+// double-rewrite a no-op. Every unrecognized shape (no matching block,
+// short body, unparseable entry, JSON-object content) fails safe to the
+// unchanged full text.
+export const LINE_CARRIER_RETIRE_MARKER = "(summary retired";
+
+function carrierRetiredEntry(
+  head: string,
+  summary: string,
+  blockIds: string[],
+): string {
+  const stub = clampPrefix(summary, SUMMARY_STUB_CHARS - 1);
+  return (
+    `${head}\n${stub}\u2026${LINE_CARRIER_RETIRE_MARKER} \u2014 full text in ` +
+    `block ${blockIds.join("+")} \u2014 recall via decompress or search_context)`
+  );
+}
+
+// Active blocks whose folded range is exactly the entry's range (numeric
+// ref comparison, so m5 and m00005 match). Empty when the entry's refs do
+// not normalize (b-refs, malformed) — the caller then keeps the full text.
+function findCarrierBlocks(
+  blocks: readonly CompressionBlock[],
+  startRef: string,
+  endRef: string,
+): CompressionBlock[] {
+  const s = refToIndex(startRef);
+  const e = refToIndex(endRef);
+  if (s === null || e === null) return [];
+  return blocks.filter(
+    (b) =>
+      b.active &&
+      refToIndex(b.startRef ?? "") === s &&
+      refToIndex(b.endRef ?? "") === e,
+  );
+}
+
+function retireLineContent(
+  content: string,
+  blocks: readonly CompressionBlock[],
+): string | null {
+  const spans = splitLineEntrySpans(content);
+  if (spans.length === 0) return null;
+  const out: string[] = [];
+  let changed = false;
+  for (const span of spans) {
+    const rawSpan = content.slice(span.start, span.end);
+    // The same normalization splitLineEntries applies before parsing: trim
+    // plus stringified-element residue.
+    const entryText = rawSpan
+      .trim()
+      .replace(/^(?:["']\s*,?\s*)+/, "")
+      .replace(/["']\s*$/, "");
+    const parsed = parseLineEntry(entryText);
+    if (!("range" in parsed)) {
+      // Headerless prologue or invalid entry: keep verbatim (fail safe).
+      out.push(rawSpan);
+      continue;
+    }
+    const { startRef, endRef, summary } = parsed.range;
+    if (summary.length <= SUMMARY_STUB_CHARS) {
+      out.push(rawSpan);
+      continue;
+    }
+    if (summary.includes(LINE_CARRIER_RETIRE_MARKER)) {
+      out.push(rawSpan); // already retired — idempotent
+      continue;
+    }
+    const matched = findCarrierBlocks(blocks, startRef, endRef);
+    if (matched.length === 0) {
+      // No active block holds the full text (failed fold, consumed block,
+      // or foreign shape): the carrier is the only copy — keep it resident.
+      out.push(rawSpan);
+      continue;
+    }
+    const nl = entryText.indexOf("\n");
+    const head = nl === -1 ? entryText : entryText.slice(0, nl);
+    out.push(carrierRetiredEntry(head, summary, matched.map((b) => b.blockId)));
+    changed = true;
+  }
+  if (!changed) return null;
+  return out.join("\n");
+}
+
+/** Rewrite the LINE-FORM half of a compress call's args: each entry whose
+ *  range matches an active block becomes header + 200-char stub + recall
+ *  pointer (#8118). Returns null (keep the original) whenever the text is
+ *  not a recognizable line form or nothing qualifies for retirement. The
+ *  JSON-object shapes belong to the #336/#6965 rewrite paths and are
+ *  left alone here. */
+function retireLineFormCarrier(
+  text: string | undefined,
+  blocks: readonly CompressionBlock[],
+): string | null {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const prefix = raw.slice(0, start);
+  const content = obj.content;
+  if (typeof content === "string") {
+    // A stringified JSON array of OBJECTS is the #336/#230 shape — its
+    // rewrite path owns it; only the bare line form (inner parse is not an
+    // object array) retires here.
+    try {
+      const inner: unknown = JSON.parse(content);
+      if (
+        Array.isArray(inner) &&
+        inner.some((el) => el !== null && typeof el === "object")
+      )
+        return null;
+    } catch {
+      // not JSON — the line form
+    }
+    const retired = retireLineContent(content, blocks);
+    if (retired === null) return null;
+    return prefix + JSON.stringify({ ...obj, content: retired });
+  }
+  if (Array.isArray(content)) {
+    if (content.some((el) => el !== null && typeof el === "object"))
+      return null; // JSON-object entries: the #336 path owns them
+    // An array of strings is the other line-form transport: retire per
+    // element.
+    let changed = false;
+    const outContent = content.map((el) => {
+      if (typeof el !== "string") return el;
+      const retired = retireLineContent(el, blocks);
+      if (retired !== null) {
+        changed = true;
+        return retired;
+      }
+      return el;
+    });
+    if (!changed) return null;
+    return prefix + JSON.stringify({ ...obj, content: outContent });
+  }
+  return null;
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
@@ -305,6 +483,14 @@ export function hideConsumedCompressCalls(
   const sweptSet = new Set(state.sweptOrphanCallIds ?? []);
   const foldMinRef = state.pendingOrphanSweepMinRef;
   const newlySweptCallIds: string[] = [];
+
+  // #8118: line-form carriers of AGED folds retire to recall stubs (see the
+  // block above retireLineFormCarrier for the mechanism). The aged set is the
+  // #4348 boundary — the newest COMPRESS_EXCHANGE_KEEP_RECENT compress
+  // exchanges keep their full text on the wire.
+  const agedLineCallIds = collectAgedCompressCallIds(messages, {
+    isCompressTool,
+  });
 
   const keepCallIds = new Set<string>();
   const hiddenCallIds = new Set<string>();
@@ -384,6 +570,17 @@ export function hideConsumedCompressCalls(
       message.toolCallId &&
       keepCallIds.has(message.toolCallId)
     ) {
+      if (agedLineCallIds.has(message.toolCallId)) {
+        // #8118: aged line-form carrier → recall stub. The #336 paths below
+        // cannot see the line form (parseCallText returns null for it), so
+        // this is the only rewrite that reaches it; recent exchanges and
+        // every unrecognized shape fall through unchanged.
+        const retired = retireLineFormCarrier(message.text, state.blocks);
+        if (retired !== null) {
+          result.push({ ...message, text: retired });
+          continue;
+        }
+      }
       let liveKeys = liveRangeKeysByCallId.get(message.toolCallId);
       if (
         !liveKeys &&

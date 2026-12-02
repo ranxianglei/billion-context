@@ -162,7 +162,10 @@ export type {
 export { renderHandoff, renderMessage, matchSession } from "./handoff.js";
 export type { HandoffInput, HandoffMeta, HandoffBlockFull } from "./handoff.js";
 export { isToolMessage } from "./message-kind.js";
-export { hideConsumedCompressCalls } from "./hide-consumed.js";
+export {
+  hideConsumedCompressCalls,
+  LINE_CARRIER_RETIRE_MARKER,
+} from "./hide-consumed.js";
 export type { HideConsumedResult } from "./hide-consumed.js";
 export {
   ABSORB_TOOL_NAME,
@@ -264,11 +267,17 @@ export type {
 } from "./rules.js";
 export { rebuildCompressionState } from "./rebuild.js";
 export type { RebuildResult, RebuildPorts } from "./rebuild.js";
-export { parseCompressArgs } from "./parse-compress-input.js";
+export {
+  parseCompressArgs,
+  parseLineEntry,
+  splitLineEntrySpans,
+} from "./parse-compress-input.js";
 export type {
   CompressParseDiagnostics,
   CompressParseKind,
   ParsedCompressInput,
+  EntryOutcome,
+  LineEntrySpan,
 } from "./parse-compress-input.js";
 export {
   renderVisibleRefs,
