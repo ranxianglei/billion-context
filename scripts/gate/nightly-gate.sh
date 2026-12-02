@@ -58,9 +58,22 @@ for CELL in $CELLS; do
   # pull overall from the last verdicts.json the runner printed / from log
   OVERALL="$(grep -o '"overall": *"[a-z]*"' "$LOG" | tail -1 | grep -o '[a-z]*"$' | head -1)"
   [ -z "$OVERALL" ] && OVERALL="rc$RC"
-  echo "$TS $CELL $OVERALL rc=$RC $((END - START))s" >> "$REPO/gate-reports/nightly/$TS.nightly.tsv"
+  # scratch column: lets perf-baseline.mjs --auto map this row to its run dir
+  SCRATCH="$(grep -o '/tmp/bili-cell-[0-9]*' "$LOG" | tail -1 || true)"
+  [ -n "$SCRATCH" ] || SCRATCH="-"
+  printf '%s\t%s\t%s\trc=%s\t%s\t%s\n' "$TS" "$CELL" "$OVERALL" "$RC" "$((END - START))s" "$SCRATCH" >> "$REPO/gate-reports/nightly/$TS.nightly.tsv"
   echo "nightly: $CELL $OVERALL rc=$RC $((END - START))s"
 done
+
+# 2b) B-10: auto-promote performance baselines for cells that just ran green
+# (no perf entry + overall pass/warn + D/A/B no-fail). Best-effort — a failure
+# here must not mask the nightly report.
+if [ -s "$REPO/gate-reports/nightly/$TS.nightly.tsv" ]; then
+  node "$REPO/scripts/gate/ledger/perf-baseline.mjs" --auto \
+    --manifest "$REPO/gate-reports/nightly/$TS.nightly.tsv" --update \
+    >>"$REPO/gate-reports/nightly/$TS.perf.log" 2>&1 || \
+    echo "nightly: perf auto-promotion failed (see $TS.perf.log)" >&2
+fi
 
 # 3) rotate: keep the 14 most recent nightly files.
 ls -1t "$REPO"/gate-reports/nightly/*.nightly.tsv 2>/dev/null | tail -n +15 | xargs -r rm -f

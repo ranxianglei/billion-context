@@ -431,6 +431,55 @@ console.log("case 11: A11 degenerate-terminal retry (recovered → pass / reject
   ok(r11b.overall === "fail", "overall = fail (A11 is an owned perCell bit)", r11b.overall);
 }
 
+// ---- case 12: B-10 perf baseline auto-promotion (manifest scan) -------------
+// perf-baseline.mjs --auto must promote a baseline ONLY for cells that
+// (a) have no perf entry yet, (b) ended overall pass/warn, and (c) show no
+// fail bit in D/A/B — perf numbers from a functionally red run must not
+// become the gate bar. Dry-run mode: nothing may be written to baseline.json.
+console.log("case 12: B-10 perf-baseline --auto promotion filters:");
+{
+  const PERF = path.join(HERE, "perf-baseline.mjs");
+  const mkRun = (dir, cellId, verdict, redD2) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const calls = [
+      { t: "2026-12-02T00:00:00.000Z", kind: "call", seq: 1, path: "/v1/chat/completions", wire: "IC", ms: 1000, promptChars: 1000 },
+      { t: "2026-12-02T00:00:05.000Z", kind: "call", seq: 2, path: "/v1/chat/completions", wire: "IC", ms: 2000, promptChars: 1000 },
+      { t: "2026-12-02T00:00:10.000Z", kind: "call", seq: 3, path: "/v1/chat/completions", wire: "IC", ms: 3000, promptChars: 40000 },
+      { t: "2026-12-02T00:00:15.000Z", kind: "call", seq: 4, path: "/v1/chat/completions", wire: "IC", ms: 4000, promptChars: 40000 },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n";
+    fs.writeFileSync(path.join(dir, "run.jsonl"), calls);
+    // cell field mirrors assert.mjs's verdicts layout (assert.mjs:869)
+    fs.writeFileSync(path.join(dir, "verdicts.json"), JSON.stringify({
+      cell: cellId,
+      overall: verdict,
+      layers: { D: redD2 ? { D2: { status: "fail" } } : {} },
+    }));
+  };
+  const gDir = path.join(tmp, "b10-green");
+  const rDir = path.join(tmp, "b10-red");
+  mkRun(gDir, "alpha-IC-IC-S4-CA", "pass", false);
+  mkRun(rDir, "beta-IC-IC-S4-CB", "fail", true);
+  const tsv = path.join(tmp, "b10-manifest.tsv");
+  fs.writeFileSync(tsv,
+    `alpha-IC-IC-S4-CA\t0\tpass\t60s\t${gDir}\n` +
+    `beta-IC-IC-S4-CB\t1\tfail\t60s\t${rDir}\n` +
+    `gamma-IC-IC-S5-CA\t1\tfail\t60s\t${path.join(tmp, "b10-missing")}\n`);
+  const before = fs.readFileSync(path.join(REPO, "gate-reports", "baseline.json"), "utf8");
+  const run12 = spawnSync(process.execPath, [PERF, "--auto", "--manifest", tsv], { encoding: "utf8" });
+  ok(run12.status === 0, "perf-baseline --auto exits 0 (dry run)", `rc=${run12.status} ${run12.stderr?.slice(0, 200)}`);
+  ok(run12.stdout.includes("alpha-IC-IC-S4-CA"), "green cell (pass, D/A/B clean) is promotable", run12.stdout.slice(0, 300));
+  ok(!run12.stdout.includes("beta-IC-IC-S4-CB"), "functionally red cell is NOT promoted", "");
+  ok(!run12.stdout.includes("gamma-IC-IC-S5-CA"), "cell without run artifacts is NOT promoted", "");
+  ok(run12.stdout.includes("1 promotable"), "promotion count line reports exactly 1", run12.stdout.split("\n")[0]);
+  const after = fs.readFileSync(path.join(REPO, "gate-reports", "baseline.json"), "utf8");
+  ok(before === after, "dry-run mode writes nothing to baseline.json", "");
+  // a manifest with only non-promotable rows → "nothing to do"
+  const tsv2 = path.join(tmp, "b10-manifest2.tsv");
+  fs.writeFileSync(tsv2, `beta-IC-IC-S4-CB\t1\tfail\t60s\t${rDir}\n`);
+  const run12b = spawnSync(process.execPath, [PERF, "--auto", "--manifest", tsv2], { encoding: "utf8" });
+  ok(run12b.status === 0 && run12b.stdout.includes("nothing to do"), "all-blocked manifest → nothing to do, exit 0", `rc=${run12b.status}`);
+}
+
 // ---- report rendering smoke --------------------------------------------------
 console.log("report rendering:");
 const sum = renderSummary(g);
