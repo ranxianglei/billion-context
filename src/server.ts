@@ -4258,8 +4258,15 @@ export async function preflightCompressIfNeeded(
     // attempt: its spent state is re-armed at the latch site (fold-reconcile),
     // and once the new fold commits the latch clears on the first clean pass,
     // so this gate blocks again on the fresh committed count.
+    // #8127: a fork child that starts over the window can never fold — the
+    // inherited count blocks this gate AND the #1195 in-request refold (same
+    // gate), so the only remaining remedy (EMERGENCY T1 nudge) rides the very
+    // request upstream rejects. The child applied ZERO folds itself; the
+    // inherited count is the parent's work. Allow the fork child its own
+    // one-shot fold; preflightSpent below still blocks subsequent attempts.
+    const isForkChild = !!session.metadata?.derivedFromSessionId;
     const epochReplaced = epochConfirmPending(session);
-    const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
+    const compressionCommitted = !epochReplaced && !isForkChild && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
     if (compressionCommitted || preflightSpent) {
         if (!preflightGateBlockedLogged.has(session.id)) {
