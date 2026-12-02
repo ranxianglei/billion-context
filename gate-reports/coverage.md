@@ -1251,28 +1251,28 @@
 | pi-IC-IC-S0-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | — |
-| pi-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
-| pi-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
-| pi-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
-| pi-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⛔ |
-| pi-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ⛔ |
-| pi-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ⛔ |
-| pi-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ⛔ |
-| pi-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ⛔ |
-| pi-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ⛔ |
-| pi-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | ⛔ |
-| pi-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | ⛔ |
-| pi-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ⛔ |
-| pi-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ⛔ |
-| pi-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ⛔ |
-| pi-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | ⛔ |
-| pi-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | ⛔ |
-| pi-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | ⛔ |
-| pi-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ⛔ |
-| pi-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | ⛔ |
-| pi-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
-| pi-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
-| pi-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| pi-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
+| pi-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
+| pi-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
+| pi-IC-IC-S0-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IC-IC-S0-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IC-IC-S0-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
+| pi-IC-IC-S0-CB | A1 (不该压时不压（新读内容在 protected z) | ✅ |
+| pi-IC-IC-S0-CB | A2 (该压时压（超阈值场景 fold fires）) | ❌ |
+| pi-IC-IC-S0-CB | A3 (多次压缩正常（二次注入后再次 fold，状态回收) | ❌ |
+| pi-IC-IC-S0-CB | A7 (每次回收大小符合推荐（每 fold 的 shri) | — |
+| pi-IC-IC-S0-CB | A9 (无碎压缩（单 turn 内 fold 次数 ≤2) | — |
+| pi-IC-IC-S0-CB | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
+| pi-IC-IC-S0-CB | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-IC-IC-S0-CB | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
+| pi-IC-IC-S0-CB | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
+| pi-IC-IC-S0-CB | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
+| pi-IC-IC-S0-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
+| pi-IC-IC-S0-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
+| pi-IC-IC-S0-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
+| pi-IC-IC-S0-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
+| pi-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
+| pi-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
 | pi-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3198,7 +3198,7 @@
 
 | 宿主 | 格数 | 已点亮断言数 |
 |---|---|---|
-| omp (ext1) | 4 | 0 |
+| omp (ext1) | 4 | 23 |
 | zcode (ext1) | 4 | 0 |
 | kimi (ext1) | 4 | 0 |
 | hermes (ext1) | 4 | 0 |
@@ -3220,5 +3220,5 @@
 | amp (ext3) | 2 | 0 |
 | kiro (ext3) | 2 | 0 |
 
-**格级点亮: 331/1042 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
+**格级点亮: 364/1045 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
 
