@@ -80,6 +80,36 @@ async function harness() {
     return { request, messages, forwarded, dshSend, upstreamUrl: upstream.url, origin, close: async () => { store.cancelAll(); proxy.close(); upstream.close(); await new Promise((r2) => setTimeout(r2, 50)); } };
 }
 
+test("a full-history DSH title replay cannot overwrite the main generation witness", async () => {
+    const h = await harness();
+    const sid = "session-generation-side";
+    const previous = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
+        const send = async (purpose: string, messages: typeof h.messages) => {
+            const response = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid,
+                    "x-bili-dsh-generation-owner": sid, "x-bili-plugin-purpose": purpose },
+                body: JSON.stringify({ model: "claude-test", max_tokens: 4096, messages }),
+            });
+            assert.equal(response.status, 200, await response.text());
+        };
+        await send("conversation", h.messages);
+        const session = resolveConversation(sid).session!;
+        const witness = structuredClone(session.metadata.dshGenerationWitness);
+        assert.ok(witness, "the equivalent main request records its evidence");
+        const before = session.stats.requests;
+        await send("session-title", [...h.messages, { role: "user", content: "Give this conversation a title." }]);
+        assert.equal(session.stats.requests, before);
+        assert.deepEqual(session.metadata.dshGenerationWitness, witness, "a side replay cannot replace proof of the main history");
+    } finally {
+        if (previous === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = previous;
+        await h.close();
+    }
+});
+
 test("fork-child title-gen rides the #388 passthrough and never pollutes the child's main session", async () => {
     const h = await harness();
     try {
