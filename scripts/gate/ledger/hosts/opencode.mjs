@@ -184,9 +184,9 @@ export async function turnOpencode(ctx, label, prompt) {
   });
   let r = runOnce();
   if (r.status === null || !(r.stdout || "").trim()) {
-    log(`opencode turn ${label} degraded (status=${r.status}, empty=${!(r.stdout || "").trim()}) — grace 5s, retrying once …`);
-    ctx.scen({ kind: "turn-retry", turn: label, status: r.status, note: "transient hang policy: one retry after grace (b143)" });
-    await new Promise((res) => setTimeout(res, 5000));
+    log(`opencode turn ${label} degraded (status=${r.status}, empty=${!(r.stdout || "").trim()}) — grace 60s, retrying once …`);
+    ctx.scen({ kind: "turn-retry", turn: label, status: r.status, note: "opencode 1.14.47 intermittent bootstrap hang on this host (window can last minutes; b145) — one retry after grace" });
+    await new Promise((res) => setTimeout(res, 60000));
     r = runOnce();
   }
   fs.writeFileSync(path.join(baseDir, `opencode-${label}.jsonl`), r.stdout || "");
