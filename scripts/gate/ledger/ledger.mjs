@@ -188,6 +188,11 @@ export function buildLedger({ recorder, bililog, scenario, cell }) {
           // Output-budget fields stamped on the egress body (same field set as
           // src/server/budget.ts). D10 judges per-wire canonicity against this.
           budget: budgetOf(req.body),
+          // prompt_cache_key as forwarded to the upstream (the #5079 pck plane).
+          // D8 judges whose key it is (client-forwarded vs bili-minted) per
+          // wire: IC/IR may carry the client's own key, AM must not (the proxy
+          // consumes it), GA has no such field.
+          pck: typeof req.body?.prompt_cache_key === "string" && req.body.prompt_cache_key ? req.body.prompt_cache_key : undefined,
           // True when this request is a #7666 degenerate-terminal retry
           // (carries the continuation nudge). A11 judges its recovery.
           degenerateRetry: isDegenerateRetry(req.body),

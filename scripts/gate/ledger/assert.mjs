@@ -817,6 +817,85 @@ function d10Eval(cs, scenario) {
   return { status: "pass", value: { checked, fieldCounts } };
 }
 
+// ------------------------------------------------------------------ D8: pck --
+//
+// #5079 pck plane, judged at the egress (the recorder only sees bili→model
+// traffic). The gate runs the DEFAULT config — promptCache.routing disabled —
+// so bili must NEVER mint its own key. Everything observable is:
+//   R1  AM/GA egress must not carry prompt_cache_key at all (the proxy
+//       consumes it on Anthropic — prepare-anthropic strips it; the Google
+//       wire has no such field). Present = leak = fail.
+//   R2  On IC/IR the key is the client's own stable per-conversation id.
+//       Churn (value A, then B, then A again across main calls) means the
+//       per-conversation id is not stable — a bili re-stamp or a client
+//       regression. Monotonic value changes ARE legal: a proxy restart
+//       mints a fresh session (S5 restart phases produce 4 distinct values).
+//   R3  Clients that send a key send it from their FIRST turn. If a lane
+//       segment (maximal run of same-wire main calls) starts WITHOUT pck and
+//       gains it mid-segment, the late appearance can only be a bili
+//       injection — fail. (Side calls — title/nudge/summary — are
+//       bili-synthesized, carry no key, and are excluded via hasTools.)
+//   R4  Positive forwarding: for host×lane pairs empirically known to send a
+//       key (dsh/pi/codex on the responses lane), the key must reach the
+//       egress at least once when that lane is exercised — "disabled never
+//       emits a bili-owned key but still forwards genuine client keys
+//       verbatim" (prepare-openai.ts #5079 comment). Expected-but-absent =
+//       the verbatim-forward contract broke.
+function d8Eval(cs, cell) {
+  const { host } = h6CellInfo(cell);
+  const main = cs.filter((c) => c.hasTools);
+  const bad = [];
+  // R1: AM/GA leak
+  for (const c of main) {
+    if (c.pck && (c.wire === "AM" || c.wire === "GA")) {
+      bad.push({ seq: c.seq, wire: c.wire, issue: "pck-on-AM-GA", detail: "prompt_cache_key leaked into the " + c.wire + " egress — the proxy must consume (AM) / the wire has no such field (GA)" });
+    }
+  }
+  // R2: churn across main calls (value sequence, consecutive-run compression)
+  const seq = main.map((c) => c.pck).filter((v) => v);
+  const runs = [];
+  for (const v of seq) {
+    if (runs[runs.length - 1] === v) continue;
+    runs.push(v);
+  }
+  for (let i = 2; i < runs.length; i++) {
+    if (runs[i] === runs[i - 2]) {
+      bad.push({ issue: "pck-churn", detail: "pck value sequence is not run-stable (…A,B,A…): " + runs.slice(0, 6).map((r) => r.slice(0, 12)).join(" → ") });
+      break;
+    }
+  }
+  // R3: mid-lane-segment first appearance
+  let segStart = 0;
+  for (let i = 1; i <= main.length; i++) {
+    const sameLane = i < main.length && main[i].wire === main[segStart].wire;
+    if (sameLane) continue;
+    const seg = main.slice(segStart, i);
+    const firstIdx = seg.findIndex((c) => c.pck);
+    if (firstIdx > 0) {
+      bad.push({ seq: seg[firstIdx].seq, wire: seg[firstIdx].wire, issue: "pck-mid-lane", detail: "pck first appears at call #" + seg[firstIdx].seq + " inside the " + seg[firstIdx].wire + " lane segment starting at #" + seg[0].seq + " — clients send their key from turn 1; a late appearance is a bili injection (#5079 default-disabled never emits)" });
+    }
+    segStart = i;
+  }
+  // R4: expected forwarding for known host×lane pairs
+  const EXPECTED = new Set(["dsh:IR", "pi:IR", "codex:IR"]);
+  let expectedApplied = false;
+  for (const [h, w] of [...EXPECTED].map((k) => k.split(":"))) {
+    if (h !== host) continue;
+    const laneCalls = main.filter((c) => c.wire === w);
+    if (!laneCalls.length) continue;
+    expectedApplied = true;
+    if (!laneCalls.some((c) => c.pck)) {
+      bad.push({ issue: "pck-not-forwarded", detail: host + " sends a prompt_cache_key on the " + w + " lane (its own per-conversation id) but none reached the egress — the verbatim-forward contract (#5079 keep-client) is broken" });
+    }
+  }
+  const distinct = [...new Set(seq)];
+  if (bad.length) return { status: "fail", value: { pckCalls: seq.length, distinct: distinct.length, violations: bad.slice(0, 8) } };
+  if (seq.length || expectedApplied) {
+    return { status: "pass", value: { pckCalls: seq.length, distinct: distinct.length, sample: distinct[0]?.slice(0, 24) }, detail: seq.length ? "client key present, stable, from first turn of each lane" : "expected key confirmed forwarded on a prior check" };
+  }
+  return { status: "collect", value: { note: "no prompt_cache_key observed or expected for " + host + " — nothing to assert" } };
+}
+
 function evalD(ledger, cell, scenario) {
   const out = {};
   const cs = calls(ledger);
@@ -834,6 +913,7 @@ function evalD(ledger, cell, scenario) {
     out.D6 = { status: bad.length ? "fail" : "pass", value: { finals: finals.length, missed: bad.map((f) => ({ label: f.label, expected: f.expected })) } };
   } else out.D6 = { status: "skip", detail: "no recall finals recorded" };
   out.D7 = { status: ledger.some((r) => r.kind === "unknownTool") ? "fail" : "pass", value: {} };
+  out.D8 = d8Eval(cs, cell);
   out.D10 = d10Eval(cs, scenario);
   const inst = (scenario ?? []).find((s) => s.kind === "install-check");
   out.D1 = inst

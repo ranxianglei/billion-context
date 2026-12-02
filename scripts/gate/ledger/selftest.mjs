@@ -135,7 +135,7 @@ fs.writeFileSync(recFileNU,
 console.log("case 1: green S0 run → expect overall pass:");
 const g = run(scenBase, "dsh-IC-IC-S0-CA", recFile, { ...baseline, perf: {} });
 const expect = {
-  D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass", D10: "pass" },
+  D: { D1: "pass", D2: "pass", D3: "pass", D4: "collect", D5: "pass", D6: "pass", D7: "pass", D8: "collect", D10: "pass" },
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip", A11: "collect" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
@@ -478,6 +478,57 @@ console.log("case 12: B-10 perf-baseline --auto promotion filters:");
   fs.writeFileSync(tsv2, `beta-IC-IC-S4-CB\t1\tfail\t60s\t${rDir}\n`);
   const run12b = spawnSync(process.execPath, [PERF, "--auto", "--manifest", tsv2], { encoding: "utf8" });
   ok(run12b.status === 0 && run12b.stdout.includes("nothing to do"), "all-blocked manifest → nothing to do, exit 0", `rc=${run12b.status}`);
+}
+
+// ---- case 13: D8 pck (prompt_cache_key) egress plane (gate B-5) -------------
+// The gate always runs the DEFAULT config (promptCache.routing disabled), so
+// bili must never mint its own key. R1: AM egress must not carry pck (leak).
+// R2: churn (A,B,A across main calls) = the per-conversation id is not stable.
+// R3: a key that first appears MID-lane-segment is a bili injection (clients
+// send from turn 1). R4: dsh/pi/codex send their own key on the responses
+// lane — expected-but-absent breaks the verbatim-forward contract.
+console.log("case 13: D8 pck plane (leak / churn / mid-lane / not-forwarded):");
+{
+  const pckBody = (c, v) => ({ ...c.req, body: { ...c.req.body, ...(v ? { prompt_cache_key: v } : {}) } });
+  const runD8 = (rec, id) => {
+    const l = buildLedger({ recorder: readScen(rec), bililog: biliFile, scenario: scenBase, cell: id });
+    return evaluate({ ledger: l, cell: { id, s: "S0", c: "CA" }, baseline: { ...baseline, perf: {} }, storageDir: path.join(tmp, "storage"), scenario: scenBase });
+  };
+  // a) IR lane, stable client key from the first call → pass.
+  const recA = path.join(tmp, "upstream-d8a.jsonl");
+  fs.writeFileSync(recA, CALLS.map((c) => pckBody(c, "pi-uuid-1")).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rA = runD8(recA, "dsh-IR-IR-S0-CA");
+  ok(rA.layers.D.D8.status === "pass", "D8 = pass (stable client pck from first IR call)", `${rA.layers.D.D8.status} ${rA.layers.D.D8.detail ?? ""}`);
+  ok(rA.layers.D.D8.value?.pckCalls === CALLS.length, "D8 counts every pck call", String(rA.layers.D.D8.value?.pckCalls));
+  // b) AM lane carrying pck → fail (the proxy must consume it; leak = corruption).
+  const recB = path.join(tmp, "upstream-d8b.jsonl");
+  fs.writeFileSync(recB, CALLS.map((c) => ({ ...pckBody(c, "sess-1"), path: "/v1/messages" })).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rB = runD8(recB, "claude-AM-AM-S0-CA");
+  ok(rB.layers.D.D8.status === "fail", "D8 = fail (pck on AM egress = leak)", `${rB.layers.D.D8.status}`);
+  ok((rB.layers.D.D8.value?.violations ?? []).some((v) => v.issue === "pck-on-AM-GA"), "D8 violation = pck-on-AM-GA", JSON.stringify(rB.layers.D.D8.value?.violations?.[0]));
+  // c) mid-lane first appearance → fail (bili injection under default-disabled).
+  const recC = path.join(tmp, "upstream-d8c.jsonl");
+  fs.writeFileSync(recC, CALLS.map((c, i) => pckBody(c, i >= 3 ? "sess-1" : undefined)).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rC = runD8(recC, "dsh-IC-IC-S0-CA");
+  ok(rC.layers.D.D8.status === "fail", "D8 = fail (pck appears mid-lane = injection)", `${rC.layers.D.D8.status}`);
+  ok((rC.layers.D.D8.value?.violations ?? []).some((v) => v.issue === "pck-mid-lane"), "D8 violation = pck-mid-lane", JSON.stringify(rC.layers.D.D8.value?.violations?.[0]));
+  // d) churn A,B,A → fail (per-conversation id not stable).
+  const recD = path.join(tmp, "upstream-d8d.jsonl");
+  fs.writeFileSync(recD, CALLS.map((c, i) => pckBody(c, ["a", "a", "b", "a"][Math.min(i, 3)])).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rD = runD8(recD, "dsh-IR-IR-S0-CA");
+  ok(rD.layers.D.D8.status === "fail", "D8 = fail (pck churn A,B,A)", `${rD.layers.D.D8.status}`);
+  ok((rD.layers.D.D8.value?.violations ?? []).some((v) => v.issue === "pck-churn"), "D8 violation = pck-churn", JSON.stringify(rD.layers.D.D8.value?.violations?.[0]));
+  // e) dsh on the IR lane but the client key never reaches the egress → fail (verbatim-forward broken).
+  const recE = path.join(tmp, "upstream-d8e.jsonl");
+  fs.writeFileSync(recE, CALLS.map((c) => ({ ...c.req, path: "/v1/responses" })).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rE = runD8(recE, "dsh-IR-IR-S0-CA");
+  ok(rE.layers.D.D8.status === "fail", "D8 = fail (dsh IR lane, key never forwarded)", `${rE.layers.D.D8.status}`);
+  ok((rE.layers.D.D8.value?.violations ?? []).some((v) => v.issue === "pck-not-forwarded"), "D8 violation = pck-not-forwarded", JSON.stringify(rE.layers.D.D8.value?.violations?.[0]));
+  // f) monotonic value change across a session restart is LEGAL (no churn) → pass.
+  const recF = path.join(tmp, "upstream-d8f.jsonl");
+  fs.writeFileSync(recF, CALLS.map((c, i) => pckBody(c, i < 4 ? "sess-1" : "sess-2")).concat(CALLS.map((c) => c.resp)).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const rF = runD8(recF, "pi-IR-IR-S4-CA");
+  ok(rF.layers.D.D8.status === "pass", "D8 = pass (monotonic session-restart value change is legal)", `${rF.layers.D.D8.status} ${rF.layers.D.D8.detail ?? ""}`);
 }
 
 // ---- report rendering smoke --------------------------------------------------
