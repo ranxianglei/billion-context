@@ -19,7 +19,7 @@ function footprint(db: SqliteDatabase) {
         session_ext: ["value_json"],
         egress_state: ["bytes", "sys_in"], egress_flow: ["payload", "bytes"],
         egress_block_state: ["payload"], egress_block_flow: ["payload", "kstate_json"],
-        egress_usage: ["payload"], eg_debug: ["inc_headers"],
+        egress_usage: ["payload"], egress_debug: ["inc_headers"],
     };
     let rows = 0;
     let bytes = 0;
@@ -75,7 +75,7 @@ for (const legacyTables of [false, true]) {
             assert.equal(removal.code, 0, removal.text);
             const after = footprint(db);
             assert.ok(after.rows > 1 && after.bytes > 0);
-            assert.ok(db.prepare("SELECT 1 FROM eg_debug WHERE session_id = 'target'").get());
+            assert.ok(db.prepare("SELECT 1 FROM egress_debug WHERE session_id = 'target'").get());
             assert.ok(db.prepare("SELECT 1 FROM egress_flow WHERE session_id = 'survivor'").get());
             const { dbRowsReleased, dbBytesReleased } = JSON.parse(removal.text);
             assert.deepEqual(
