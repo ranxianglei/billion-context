@@ -507,6 +507,48 @@ test("refuses adoption when the raw key itself is egress-armed", async () => {
     }
 });
 
+test("refuses adoption when the raw key is incremental-lane-owned", async () => {
+    const dir = makeScratchDir("lane-owned-raw");
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    try {
+        const rawId = "sess-lane-owned-raw";
+        const laneId = `${rawId}|sub:0123456789abcdef:fedcba9876543210`;
+        const allMsgs = makeCoreMessages(10, "lane-owned-history");
+        const now = Date.now();
+
+        await seedSession(store, makePersistedSession({ id: rawId, messages: allMsgs.slice(0, 4), blockCount: 2, updatedAt: now - 120_000, requests: 20 }));
+        await sleep(5);
+        await seedSession(store, makePersistedSession({ id: laneId, messages: allMsgs.slice(0, 8), blockCount: 5, updatedAt: now - 20_000, requests: 50 }));
+
+        // An "inc:"-prefixed session_ext key is exactly what hasLaneExt probes:
+        // it marks a session whose messages table the incremental lane consumes
+        // positionally and does not resync on cold-load adoption (#8212).
+        store.setSessionExt(rawId, "inc:base-seq", 0);
+
+        const loaded = await store.loadAsync(rawId);
+        assert.ok(loaded);
+
+        const logs: { level: string; msg: string }[] = [];
+        const outcome = await maybeAdoptLegacyForkLaneForSession({
+            session: loaded,
+            incoming: allMsgs,
+            store,
+            log: (level, msg) => logs.push({ level, msg }),
+        });
+
+        assert.equal(outcome.status, "warned");
+        assert.equal(loaded.state.blocks.length, 2, "raw key blocks must stay untouched");
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0]!.level, "warn");
+        assert.ok(logs[0]!.msg.includes(laneId));
+        assert.ok(logs[0]!.msg.includes("incremental-lane-owned"));
+        assert.ok(logs[0]!.msg.includes("bili export"));
+    } finally {
+        store.closeQuietly();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("ignores :t: token lanes, |sub:aux, and |sub:task: lanes even when newer and overlapping", async () => {
     const dir = makeScratchDir("ignored-shapes");
     const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });

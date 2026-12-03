@@ -2514,6 +2514,19 @@ export class SessionStore {
         }
     }
 
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). */
+    async isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.isIncrementalLaneOwnedAsync(sessionId);
+        } catch {
+            return false;
+        }
+    }
+
     /** #8206: read-only full Session load for orphaned legacy-lane adoption.
      *  Never schedules a save, never mutates the legacy lane's files/rows,
      *  and never triggers cold-load heartbeat bookkeeping on the source id. */

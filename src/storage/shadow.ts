@@ -1752,6 +1752,15 @@ export class UnifiedShadow {
         return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
     }
 
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). Async backends have
+     *  no equivalent probe and report false (the gate is a safety net; the
+     *  sync SQLite path is the one that matters for cold-load adoption). */
+    isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        return this.viaAsync(false, () => this.sync!.hasLaneExt(sessionId), async () => false);
+    }
+
     sessionTipSeqAsync(sessionId: string): Promise<number> {
         return this.viaAsync(0, () => this.sessionTipSeq(sessionId), async () => {
             const max = await this.backend!.lastLiveSeq(sessionId);

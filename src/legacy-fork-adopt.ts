@@ -278,6 +278,16 @@ export async function maybeAdoptLegacyForkLaneForSession(args: {
         warnOrphanedLegacyForkLane(rawId, [winner.candidate], reason, log);
         return { status: "warned", laneId: winner.candidate.sessionId, blocks: winner.candidate.blocks, updatedAt: winner.candidate.updatedAt, reason };
     }
+    // #8212: a lane-owned raw key consumes its messages table positionally and
+    // does not resync on cold-load adoption, so the post-adoption full ingest
+    // skips the stale-row sweep (store.ts completeLog && !hasLaneExt) and the
+    // stale pre-adoption rows stay live — the unified replay becomes a union of
+    // stale + adopted rows. Refuse adoption; the orphaned lane stays inspectable.
+    if (await store.isIncrementalLaneOwnedAsync(rawId)) {
+        const reason = "raw key is incremental-lane-owned; adopting a messages-table lane would leave its stale rows live (the lane consumes the table positionally and does not resync on cold-load adoption)";
+        warnOrphanedLegacyForkLane(rawId, [winner.candidate], reason, log);
+        return { status: "warned", laneId: winner.candidate.sessionId, blocks: winner.candidate.blocks, updatedAt: winner.candidate.updatedAt, reason };
+    }
 
     applyAdoptedLegacyLane(session, source, meta);
     store.prepareForLegacyLaneAdoption(rawId);
