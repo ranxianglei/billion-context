@@ -277,6 +277,11 @@ export interface NudgeGateInputs {
     readonly suppressionBypassed: boolean;
     /** compressBreakerArmed(session). */
     readonly breakerArmed: boolean;
+    /** #8193: one-shot rescue permission — an armed breaker may still inject
+     * ONE emergency nudge that names foldable mass (breakerRescueAvailable
+     * && the plan is past the emergency bar). Absent / false keeps the
+     * pre-#8193 behavior: never inject while armed. */
+    readonly breakerRescue?: boolean;
     /** autoFoldEngaged(loopConfig, session). */
     readonly autoFoldEngaged: boolean;
     /** growthFoldingArmed(loopConfig, healthWindow?) — precomputed with the
@@ -288,8 +293,16 @@ export interface NudgeGateInputs {
 }
 
 export function nudgeOn(i: NudgeGateInputs): boolean {
+    // #8193: the armed breaker no longer blanket-suppresses EVERY nudge — it
+    // seals the one-shot rescue (breakerRescue) instead. Pre-#4812 the gate
+    // existed to stop an injection-driven compress loop, but that loop is now
+    // hard-refused at the call level; blanket suppression was left sealing
+    // the cross-tier emergency nudge (the only channel naming foldable mass)
+    // — incident: 132 emergency arms suppressed at 70→100% usage while the
+    // context bled to overflow. Normal-cadence nudges (modelWantsIt via
+    // shouldInject) stay gated by breakerArmed exactly as before.
     return i.injectNudge && i.hasNudgePlan && i.compressSurfaceOn && !i.compactionTrigger
-        && i.suppressionBypassed && !i.breakerArmed
+        && i.suppressionBypassed && (!i.breakerArmed || i.breakerRescue === true)
         && !(i.autoFoldEngaged && i.growthFoldingArmed)
         && i.modelWantsIt;
 }
