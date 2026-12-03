@@ -782,8 +782,17 @@ export async function prepareOpenai(
         // view (ids only), so its tail slice aligns position-for-position
         // with windowCores; the length guard falls back to the legacy cores
         // on any shape anomaly, and unpinned turns are byte-identical.
+        // The guard compares in CORE space: s0.pinned is the core array
+        // (split elements expanded — one assistant message with tool_calls
+        // is ONE wire element but several cores), while wpHit.totalT is the
+        // RAW wire element count (including the system row). Comparing them
+        // only held in tool-call-free conversations, so every agent session
+        // fell through to the h_ windowCores fallback — the exact drift this
+        // guard exists to prevent. On hit turns pinned derives from msgs,
+        // which IS wpHit.view (the fastpath rebind above), so view.length
+        // is the same-space shape check.
         const ledgerWindow =
-            wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.totalT
+            wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.view.length
                 ? s0.pinned.slice(s0.pinned.length - wpHit.windowCores.length)
                 : wpHit?.windowCores;
         snapshotMessages(session, ledgerWindow ?? originalMessages);
