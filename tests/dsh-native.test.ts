@@ -3627,3 +3627,38 @@ test("adapter updates refresh same-key limits before the first send and fence la
         _resetRegisterForTest(undefined);
     }
 });
+
+test("a stalled model-info resolver bounds the send wait and still warms the cache late", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-stall-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            let release: (() => void) | undefined;
+            ctx.setModelServices({
+                resolveModelInfo: () => new Promise<{ context: { contextWindow: number }; defaultMaxTokens: number }>(done => {
+                    release = () => done({ context: { contextWindow: 800_000 }, defaultMaxTokens: 80_000 });
+                }),
+            }, { currentSelection: () => ({ provider: "custom", model: "stalled" }) });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "registration");
+            ctx.setInitiator({ session: { id: "session-stalled" } });
+            const url = "http://example.test/v1/chat/completions";
+            const t0 = Date.now();
+            await _stateBeforeSendForTest()!(url, {});
+            const elapsed = Date.now() - t0;
+            assert.ok(elapsed >= 1000, `send waited out the resolve budget before degrading (elapsed ${elapsed}ms)`);
+            assert.ok(elapsed < 4000, `send did not block past the resolve budget (elapsed ${elapsed}ms)`);
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], undefined, "no window claim while the resolver stalls");
+            release!();
+            await new Promise(done => setImmediate(done));
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], "800000", "late result warmed the current generation");
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-max-output"], "80000", "late result warmed the output limit too");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
