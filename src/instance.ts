@@ -758,7 +758,7 @@ function liveOverlappingPeers(ownInstanceId: string, ownLane: string | undefined
  *  anyway, so there is nothing to exclude. */
 let ownInstanceId: string | undefined;
 
-export function setOwnInstanceId(id: string): void {
+function setOwnInstanceId(id: string): void {
     ownInstanceId = id;
 }
 

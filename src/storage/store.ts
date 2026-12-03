@@ -588,9 +588,9 @@ function processAlive(pid: number): boolean {
 
 /** #8176: canonical form of a sessions directory for identity comparison —
  *  realpath when the directory exists (symlink-insensitive), plain resolve
- *  otherwise; case-folded on win32, mirroring sessionsDirsDiffer. null =
- *  undecidable → the comparison yields no evidence (fail-open, the same
- *  posture as an unreadable lockfile). */
+ *  otherwise; case-folded on win32, mirroring sessionsDirsDiffer's fold.
+ *  resolve is pure string math and cannot fail, so this always yields a
+ *  value; the `null` in the return type is defensive only. */
 function normalizedSessionsDir(p: string): string | null {
     const fold = (r: string): string => (process.platform === "win32" ? r.toLowerCase() : r);
     try {
