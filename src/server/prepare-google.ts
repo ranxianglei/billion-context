@@ -423,7 +423,10 @@ export async function prepareGoogle(
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen });
+                // #8098: session-latch arming (KDD#25) — once latched, degraded
+                // turns stay gated (see the identical note in prepare-openai).
+                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen })
+                    || (pluginMode && session.metadata["egressAuthority"] === true);
                 // The reject check sits AFTER processTurn here (the openai
                 // lane has it pre-kernel, prepare-openai.ts:384): the decision
                 // does not depend on the turn content, but the record needs
@@ -431,7 +434,7 @@ export async function prepareGoogle(
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session));
+                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed);
                 if (served !== null) {
                     rebuiltContents = coreToGoogle(served, { model });
                 }

@@ -3268,7 +3268,17 @@ async function handleRequest(
                 if (provenWindow < reserved) reserved = provenWindow;
             }
             if (reserved !== reqConfig.modelContextLimit) {
-                reqConfig = { ...reqConfig, modelContextLimit: reserved };
+                // #8153: the nudge percentage bands (usage / pressure /
+                // escalation) judge against the UNRESERVED window — a 48K
+                // output reservation must not pull the 70%/75% lines down by
+                // the same amount (measured: a 145K prompt read 67% against
+                // the reserved 212992 and tripped the 70% ESC line, while the
+                // client and the upstream both saw ~55% of the declared
+                // 262144). The kernel keeps the reserved window for its
+                // absolute token budgets (truncate thresholds); bandBaseLimit
+                // is band-only. Absent bandBaseLimit = legacy (bands judge
+                // modelContextLimit), so non-reserved paths are byte-identical.
+                reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
                 // #2096: the [window] line above already went out with the
                 // pre-reservation base — surface the value nudge/preflight
                 // actually judge against, once per model|value. The clamp's
@@ -3277,7 +3287,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
                 }
             }
         }
@@ -3521,7 +3531,7 @@ async function handleRequest(
                                         const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
                                         const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
                                         const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
-                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session));
+                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), false);
                                     }
                                 }
                             }
@@ -3610,7 +3620,10 @@ async function handleRequest(
                 // "target 1048576" coexist in the same second). Downward only
                 // — a stated ceiling above the declaration never loosens it.
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
-                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
+                    // #8153: the band base moves with the wall — the %-bands
+                    // (nudge, host ESC, PRESSURE NOTE) must judge the same
+                    // one-wall-per-request window the preflight folds on.
+                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
                 prepared = await runPrepare();
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
