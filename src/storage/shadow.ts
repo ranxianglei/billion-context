@@ -172,6 +172,15 @@ const SLOW_INGEST_WARN_MS = 500;
  *  every save, and the first clean sample re-admits the session. */
 export const DRIFT_ESCALATE_STREAK = 3;
 
+/** #8210: the consecutive-ingest-failure counts at which a single loud ERROR
+ *  escalation is emitted. The per-failure log line is deduped (#5140: one
+ *  warn per distinct message), so a long persistence death left the host and
+ *  panel blind — the field case ran 3,460 failed ingests over ~12h with the
+ *  only signal being one warn. One line per threshold crossing keeps the log
+ *  honest without re-spamming every save; the status wire (ingestFailures +
+ *  sidecarLastError) carries the live count for the panel. */
+export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10000, 100000];
+
 /** #3823 + #4614: on win32 two open-time error strings are OS-level refusals,
  * not a corrupt index.db, so the generic "delete the file" recovery advice
  * misleads for that class — name the real suspects instead:
@@ -379,6 +388,15 @@ export class UnifiedShadow {
             integrityQuickCheckFailed = true;
             loggerLog("error", `[storage] index.db FAILED at an ingest write (${corruption}) — the integrity check has not run/landed yet (large store / cached verdict), so the corruption surfaced here instead of at quick_check. No file moved, no copy, no automatic rebuild (2026-10-30 owner policy): back up ${this.dbPath ?? "index.db"}{,-wal,-shm}, then MOVE those files aside by hand and start again (#7156)`);
         }
+        // #8210: the per-failure lines above are deduped (#5140) — a 12-hour
+        // persistence death (3,460 failed ingests in the field) left the host
+        // and panel blind because nothing RE-escalated. Cross a threshold and
+        // emit one clear ERROR so the streak is unmistakable in the log; the
+        // status wire (ingestFailures + sidecarLastError) carries the same
+        // fact for the panel. One line per threshold, not per failure.
+        if (INGEST_FAILURE_ESCALATION_STEPS.includes(this.consecutiveFailures)) {
+            loggerLog("error", `[storage] ${this.consecutiveFailures} CONSECUTIVE ingest failures on ${this.dbPath ?? "backend"} — persistence has been failing every save since the first one; the JSON envelope keeps serving but NOTHING new is being durably written. Check the panel's storage section (ingestFailures) and the first failure above for the cause.`);
+        }
     }
 
     /** #3931 step 3: true when this shadow rides a network backend (mysql).
@@ -393,6 +411,15 @@ export class UnifiedShadow {
         return this.sync
             ? { name: this.sync.engine, source: this.sync.engineSource }
             : { name: "mysql", source: "network" };
+    }
+
+    /** #8210: the current consecutive-ingest-failure streak, exposed for the
+     *  status wire. The per-failure log line is deduped (#5140) so a 12-hour
+     *  persistence death left the panel/host blind; the streak + latest error
+     *  on the wire is what makes "persistence is dead" visible without
+     *  re-reading the log. Resets to 0 on the next successful ingest. */
+    get ingestFailures(): number {
+        return this.consecutiveFailures;
     }
 
     /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.

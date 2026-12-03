@@ -299,6 +299,8 @@ interface StorageRuntimeStatus {
     frozenEnvelopeSessions: number;
     /** #5408: per-session detail behind the count — which sessions and since when. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    /** #8210: current consecutive-ingest-failure streak (0 = healthy). */
+    ingestFailures: number;
 }
 
 function getStorageRuntimeStatus(): StorageRuntimeStatus {
@@ -367,6 +369,7 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
         backup: state.backup,
         frozenEnvelopeSessions: sidecar?.frozenEnvelopeIds.size ?? 0,
         frozenEnvelopeDetails: sidecar?.frozenEnvelopeDetails() ?? [],
+        ingestFailures: sidecar?.ingestFailures ?? 0,
     };
 }
 
@@ -396,6 +399,14 @@ interface StorageStatusWire {
     frozenEnvelopeSessions: number;
     /** #5408: which sessions are frozen and since when — a bare count cannot be acted on. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    /** #8210: current consecutive-ingest-failure streak (0 = healthy). The
+     *  per-failure log line is deduped, so this is what makes a long
+     *  persistence death visible on the panel without re-reading the log. */
+    ingestFailures: number;
+    /** #8210: the latest ingest-failure detail (phase + session + cause).
+     *  Already carried by the runtime status; now on the wire so the panel
+     *  can show WHY persistence is failing, not just that it is. */
+    sidecarLastError: string | null;
 }
 
 function splitBrainWire(cur: SplitBrainContestInput | null): { sessionId: string; title?: string; self: SplitBrainIdentity; peer: SplitBrainIdentity; at: number } | null {
@@ -425,6 +436,8 @@ export function storageStatusWire(): StorageStatusWire {
         backup: st.backup,
         frozenEnvelopeSessions: st.frozenEnvelopeSessions,
         frozenEnvelopeDetails: st.frozenEnvelopeDetails,
+        ingestFailures: st.ingestFailures,
+        sidecarLastError: st.sidecarLastError,
     };
 }
 

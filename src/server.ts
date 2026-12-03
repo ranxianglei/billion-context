@@ -1883,6 +1883,26 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const onSigterm = () => shutdown("SIGTERM");
     const onSigint = () => shutdown("SIGINT");
     const onSigbreak = () => shutdown("SIGBREAK");
+    // #8210: the field case lost a sidecar with NO exit trace — the host only
+    // saw ECONNREFUSED and the user had to restart by hand 9 min later. The
+    // graceful path (shutdown/finishShutdown) logs, but a process that exits
+    // WITHOUT going through it (event-loop drain, a stray process.exit, a
+    // native engine crash that unwinds the JS stack) left nothing. The `exit`
+    // handler fires on every non-SIGKILL exit and is the one place that
+    // catches all of those, so it stamps a final line naming the exit code and
+    // whether a graceful shutdown was in flight. SIGKILL/power-loss still
+    // cannot log (nothing runs) — that is the host's liveness-check problem,
+    // not the sidecar's.
+    const onExit = (code: number): void => {
+        try {
+            const state = shuttingDown ? "graceful-shutdown-in-flight" : "NO graceful shutdown started";
+            log("info", `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — if the host kept dialing this origin after this line, the sidecar is gone and the host's liveness check should have surfaced it`);
+        } catch {
+            // logger already closed (finishShutdown closes it before
+            // process.exit) — a best-effort stderr trace is all that remains.
+            try { process.stderr.write(`[bili] process exiting (code ${code}; logger already closed)\n`); } catch { /* nothing left to write to */ }
+        }
+    };
     let processHandlersInstalled = false;
     function installProcessHandlers(): void {
         if (processHandlersInstalled) return;
@@ -1893,6 +1913,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.on("SIGINT", onSigint);
         // Windows service managers deliver SIGBREAK instead of SIGTERM.
         if (process.platform === "win32") process.on("SIGBREAK", onSigbreak);
+        process.on("exit", onExit);
     }
     const removeProcessHandlers = (): void => {
         if (!processHandlersInstalled) return;
@@ -1909,6 +1930,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.removeListener("SIGTERM", onSigterm);
         process.removeListener("SIGINT", onSigint);
         if (process.platform === "win32") process.removeListener("SIGBREAK", onSigbreak);
+        process.removeListener("exit", onExit);
     };
     // A closed embedded server must not retain signal-driven shutdown of the
     // hosting process. Port-claim retries can close and re-listen this server.
