@@ -153,7 +153,11 @@ async function runLane() {
   const biliLog = path.join(xdgState, "billion-context", "bili.log");
   const recOut = path.join(laneDir, "upstream.jsonl");
   const recPort = await freePort();
-  const recUrl = `http://127.0.0.1:${recPort}`;
+  // /v1 suffix: the model server (sglang/vLLM) only serves /v1/chat/completions
+  // (bare /chat/completions → 404, probed 2026-12-03), and the pi client appends
+  // /chat/completions to this base. Same shape as the proven dsh lane
+  // (`${recUrl}/v1`) and the live pi provider recipe (/bili/<upstream>/v1).
+  const recUrl = `http://127.0.0.1:${recPort}/v1`;
   const zonePort = 19600 + (hashStr("cache-" + agent) % 200);
 
   console.log(`-- lane C: installing candidate`);
@@ -226,8 +230,14 @@ async function runLane() {
   const piDir = path.join(laneDir, "pi-dir");
   fs.mkdirSync(piDir, { recursive: true });
   fs.writeFileSync(path.join(piDir, "settings.json"), "{}\n");
+  // Proven pi recipe (live v1–v3 runs of 2026-12-03): baseUrl is the daemon
+  // proxy's ZERO-CONFIG /bili/<absolute upstream URL> form, e.g.
+  // http://127.0.0.1:<proxy>/bili/http://127.0.0.1:<recorder>/v1 — the proxy
+  // strips the /bili/ prefix and forwards the bare path to that upstream.
+  // Hitting the proxy root directly (no /bili/ prefix) is an unroutable
+  // request → 403 "Request not allowed" (lane C run2 bug, probed same day).
   const writePiWindow = (w) => fs.writeFileSync(path.join(piDir, "models.json"), JSON.stringify({
-    providers: { gate: { baseUrl: `http://127.0.0.1:${proxyPort}`, api: "openai-completions", apiKey: "gate-local", models: MODEL_IDS.map((id) => ({ id, contextWindow: w, maxTokens: 4096 })) } },
+    providers: { gate: { baseUrl: `http://127.0.0.1:${proxyPort}/bili/${recUrl}`, api: "openai-completions", apiKey: "gate-local", models: MODEL_IDS.map((id) => ({ id, contextWindow: w, maxTokens: 4096 })) } },
   }, null, 2));
   writePiWindow(BIG_WINDOW);
   const ctxEnv = cleanEnv({
