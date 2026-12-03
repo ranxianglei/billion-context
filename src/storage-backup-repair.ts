@@ -397,13 +397,18 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
 
     const moved = quarantine(dbPath, ts);
     let sessionsVerified: number | null;
-    if (hasWal) {
-        renameSync(pending!, dbPath); // same directory as index.db: atomic
-        pending = null;
-        sessionsVerified = countSessions(dbPath);
-    } else {
-        copyFileSync(from, dbPath); // copy, never move — the backup stays intact
-        sessionsVerified = countSessions(dbPath);
+    try {
+        if (hasWal) {
+            renameSync(pending!, dbPath); // same directory as index.db: atomic
+            pending = null;
+            sessionsVerified = countSessions(dbPath);
+        } else {
+            copyFileSync(from, dbPath); // copy, never move — the backup stays intact
+            sessionsVerified = countSessions(dbPath);
+        }
+    } catch (err) {
+        discard(); // a mid-swap failure must not leave staging/pending debris
+        throw err;
     }
     discard(); // staging is surplus once the swap is done
     const after = quickCheckVerdict(dbPath);
