@@ -1898,9 +1898,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             const state = shuttingDown ? "graceful-shutdown-in-flight" : "NO graceful shutdown started";
             log("info", `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — if the host kept dialing this origin after this line, the sidecar is gone and the host's liveness check should have surfaced it`);
         } catch {
-            // logger already closed (finishShutdown closes it before
-            // process.exit) — a best-effort stderr trace is all that remains.
-            try { process.stderr.write(`[bili] process exiting (code ${code}; logger already closed)\n`); } catch { /* nothing left to write to */ }
+            // Defensive: log() normally never throws, but a rotation seal can
+            // fail mid-exit (disk full / perms) and bubble out — fall back to
+            // a raw stderr trace so the exit line still lands somewhere.
+            try { process.stderr.write(`[bili] process exiting (code ${code}; logger write failed)\n`); } catch { /* nothing left to write to */ }
         }
     };
     let processHandlersInstalled = false;
