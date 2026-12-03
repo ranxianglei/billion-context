@@ -44,9 +44,10 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
+import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -327,6 +328,7 @@ export function recordAuthorityTurn(
     systemText: string,
     log: LaneLog,
     blockLedger?: EgressBlockLedgerInput,
+    armed = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -339,8 +341,19 @@ export function recordAuthorityTurn(
             systemText,
             nowMs: Date.now(),
             blockLedger,
+            armed,
         });
     } catch (err) {
+        // #8098: the hard-assertion faults must NOT be swallowed. An identity
+        // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
+        // so the envelope client forgets its ack and reanchors next turn. An
+        // invariant fault is a server-side regression → loud 500.
+        if (err instanceof EgressIdentityFaultError) {
+            throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+        }
+        if (err instanceof EgressInvariantFaultError) {
+            throw err;
+        }
         if (err instanceof EgressConcurrentWriteError) {
             log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
         } else {
