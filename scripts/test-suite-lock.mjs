@@ -251,9 +251,12 @@ export function realSuiteArgs() {
 // pre-existing files only warn (a concurrently LIVE bili instance can touch
 // its own sessions mid-run without any test fault).
 
-/** The PRODUCTION sessions dir as seen by this wrapper (pre-isolation env),
- *  mirroring src/paths.ts sessionsDir(): BILI_SESSIONS_DIR first, then
- *  $XDG_DATA_HOME/billion-context/sessions, then ~/.local/share/.... */
+/** The PRODUCTION sessions dir as seen by this wrapper (pre-isolation env).
+ *  Deliberately pinned to the MAIN-channel root: BILI_SESSIONS_DIR first,
+ *  then $XDG_DATA_HOME/billion-context/sessions, then ~/.local/share/....
+ *  #8167 channel split — test suites run src/ (dev channel) and write to
+ *  billion-context-<channel>/sessions by design; this guard must keep
+ *  protecting the bare production tree the published builds share. */
 export function resolveProductionSessionsDir(env = process.env) {
     const explicit = env.BILI_SESSIONS_DIR;
     if (typeof explicit === "string" && explicit.length > 0) return path.resolve(explicit);

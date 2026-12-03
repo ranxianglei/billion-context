@@ -2,13 +2,20 @@
  * #6525: dsh full-resend envelope (carrier ①) — resolver tests.
  *
  * The envelope stamps the model body's own parallel id array
- * (`biliMsgIds`, core-aligned) so host-pinned prefixes exist on EVERY
- * full-resend turn, not only the anthropic-wire incremental lane.
- * Resolution never re-implements the host's wire transforms: the pi-ai
- * lockstep walkers prove wire-element ⇔ host-message pairing, and the
- * kernel's own converters prove core-alignment via the #3642 wireIndex
- * back-pointer. These tests pin the resulting accept/bail matrix against
- * REAL kernel + REAL walker behavior (no re-implementations).
+ * (`biliMsgIds`, WIRE-ELEMENT-aligned — #7439 follow-up: the kernel splits
+ * one element into N cores on agentic turns; the server dual-modes the pin,
+ * per-core when 1:1, wire-groups with derived sibling ids when split) so
+ * host-pinned prefixes exist on EVERY full-resend turn, not only the
+ * anthropic-wire incremental lane.
+ *
+ * #8098 REWRITE (2026-12-02 owner ruling): the walkers stamp POSITIONALLY —
+ * the client sends its msgids, it does not re-prove the content (the server
+ * ledger is authoritative: freeze + hard identity/invariant gates catch any
+ * drift loudly). Content fields (reasoning_content, byte drift) no longer
+ * bail; only STRUCTURAL mismatches do (missing id, mid-history system,
+ * exhausted pool, leftover, duplicates — the reject-class parity that keeps
+ * the all-or-nothing envelope honest). These tests pin that accept/bail
+ * matrix against REAL walker behavior (no re-implementations).
  */
 import assert from "node:assert";
 import { test } from "node:test";
@@ -41,22 +48,27 @@ test("openai: no leading system → every id", () => {
     assert.deepStrictEqual(resolve(wire, host), ["u1", "u2"]);
 });
 
-test("openai: user [text, image_url] → bail (kernel splits one element into N cores)", () => {
+test("openai: user [text, image_url] → element id (kernel splits one element into N cores; the server pins the split via wire groups)", () => {
     const wire = oai([{ role: "user", content: [{ type: "text", text: "see" }, { type: "image_url", image_url: { url: "x" } }] }]);
     const host = [user("u1", [text("see"), { type: "image", data: "x", mimeType: "image/png" }])];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["u1"]);
 });
 
-test("openai: assistant with parallel tool_calls → bail (N tool_call cores, one host id)", () => {
+test("openai: assistant with parallel tool_calls → element id (N tool_call cores, one host id; the server pins the split via wire groups)", () => {
     const wire = oai([{ role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }, { id: "c2", type: "function", function: { name: "g", arguments: "{}" } }] }]);
     const host = [asst("a1", [{ type: "toolCall", id: "c1", name: "f", arguments: {} }, { type: "toolCall", id: "c2", name: "g", arguments: {} }])];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["a1"]);
 });
 
-test("openai: reasoning_content anywhere → bail (walker refuse, conversion not statically provable)", () => {
+// #8098: content fields no longer gate the stamp. reasoning_content is a
+// content field, not a role — the openai walker classifies by role only and
+// stamps positionally. (The old fingerprint walker bailed here because the
+// conversion of reasoning_content was "not statically provable"; the server
+// ledger now owns byte authority, so the client just sends its ids.)
+test("openai: reasoning_content anywhere → stamps positionally (#8098)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "assistant", content: "hi", reasoning_content: "R" }]);
     const host = [user("u1", "a"), asst("a1", [text("hi")])];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1"]);
 });
 
 test("openai: non-leading system element → bail (ambiguous placement)", () => {
@@ -71,10 +83,14 @@ test("openai: host list shorter than the wire (dropped message) → bail (leftov
     assert.strictEqual(resolve(wire, host), undefined);
 });
 
-test("openai: host entry with a different byte stream → bail (fingerprint mismatch, never positional)", () => {
+// #8098: byte drift no longer gates the stamp — pairing is positional, never
+// a fingerprint match. The host's bytes and the wire bytes differ here, but
+// the ids still align positionally; the server-side freeze keeps the
+// accepted ledger bytes authoritative if the drift is real.
+test("openai: host entry with a different byte stream → stamps positionally (#8098)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "user", content: "b" }]);
     const host = [user("u1", "a"), user("u2", "c")];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "u2"]);
 });
 
 test("duplicate host ids → bail (reject-class parity with hostMsgIdsOf / validateMsgIds)", () => {
@@ -114,10 +130,10 @@ test("openai: dsh flat host shape (role tool + block tool-call) → core-aligned
     assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1", "a2"]);
 });
 
-test("openai: dsh parallel tool_calls still bail (one host id cannot cover N cores)", () => {
+test("openai: dsh parallel tool_calls → element id (dsh flat shape, one host id per wire element)", () => {
     const wire = oai([{ role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }, { id: "c2", type: "function", function: { name: "g", arguments: "{}" } }] }]);
     const host = [{ id: "a1", role: "assistant", content: [{ type: "tool-call", id: "c1", name: "f", arguments: "{}" }, { type: "tool-call", id: "c2", name: "g", arguments: "{}" }], timestamp: 1 }];
-    assert.strictEqual(resolve(wire, host), undefined);
+    assert.deepStrictEqual(resolve(wire, host), ["a1"]);
 });
 
 test("anthropic: system field separate, full conversation → 1:1 ids", () => {

@@ -255,14 +255,15 @@ export type RuntimeInfoReport = {
     source?: string;
 };
 
-// #2943: SessionStart hooks (zcode/kimi) are short-lived child processes the
+// #2943: SessionStart hooks (zcode/kimi/claude) are short-lived child processes the
 // client waits on. The old tail `void main().finally(() => process.exit(0))`
 // force-exited while an async handle was still open/mid-close — on Windows
-// Node 24.14.x that races libuv's win async-handle close path and aborts with
+// Node 24.x before the libuv restructure (24.14.x–24.18.x confirmed) that
+// races libuv's win async-handle close path and aborts with
 // `assert(!(handle->flags & UV_HANDLE_CLOSING))` (src/win/async.c) BEFORE any
 // stdout is written, silently killing the whole integration (newer Node ships
-// the libuv endgame restructure that removed this race, which is why only
-// 24.14.x hit it). Never call process.exit() on the normal path: tear down the
+// the libuv endgame restructure that removed this race; 24.21+ is clean).
+// Never call process.exit() on the normal path: tear down the
 // one handle we always open (stdin) and let the loop drain to a NATURAL exit
 // 0. An unref'd backstop force-exits ONLY if something unexpected keeps the
 // loop alive — by then every handle has long since settled, so the forced exit
@@ -378,7 +379,7 @@ export type ForwardedToolResult = { text: string; failed: boolean; outcome?: Too
 
 export async function forwardTool(proxyBase: string, conversationId: string, tool: string, args: unknown, signal?: AbortSignal, nativeCaller: boolean = false, toolCallId?: string): Promise<ForwardedToolResult> {
     const body: { conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string } = { conversationId, tool, args: args ?? {} };
-    if (toolCallId !== undefined) body.toolCallId = toolCallId;
+    if (typeof toolCallId === "string" && toolCallId.trim() !== "") body.toolCallId = toolCallId;
     // #2072: host-native agents (pi / dsh / opencode) stamp a per-call id minted
     // by the host's own session manager — declare it so a stale sibling witness
     // can neither redirect nor fail-closed the call (ladder rung 0, #2024/#2016).
@@ -501,7 +502,8 @@ export async function waitForProxyVersion(proxyBase: string): Promise<string | u
 }
 
 // Model-facing body for /acp status renders: the visible panel goes to the synthetic message's
-// description (TUI Notice cap ~1KB); this inert one-liner keeps the model context clean.
+// description (the V2 TUI renders it verbatim — no host length gate since 2.x stable); this inert
+// one-liner keeps the model context clean.
 export const V2_SYNTHETIC_TEXT = "[bili-acp-status] ACP status panel was displayed in your terminal; this line is not an instruction.";
 
 /** Armed-but-idle /acp notice (proxy live, no model request sent yet). One
@@ -515,11 +517,11 @@ export function noSessionWarning(): string {
     return "bili: no ACP session yet (send a model request first, then run /acp)";
 }
 
-// The OpenCode V2 TUI renders a synthetic message as a visible Notice row only while its display
-// text fits the timeline cap (~1KB); longer rows render nothing (#880). bili cannot change the
-// host cap, so overflow is handled at render time (#1602): the Web UI deep link is hoisted to
-// line one so it always survives truncation (the full panel stays reachable through the Web UI),
-// and leading WHOLE lines are kept within a budget that reserves room for the marker.
+// The OpenCode V2 TUI renders a synthetic message's description verbatim (no host length gate since
+// 2.x stable; the earlier ~1KB dev-build cap is superseded — #8171), so the `max` budget callers pass
+// is a self-imposed safety net: under it the text goes verbatim; over it, the Web UI deep link is
+// hoisted to line one so it always survives truncation (the full panel stays reachable through the
+// Web UI), and leading WHOLE lines are kept within a budget that reserves room for the marker (#1602).
 
 /** Fit report/panel text into a V2 synthetic notice description: verbatim under the hard cap;
  *  over it, hoist `webUrl` (the status endpoint's deep link; for cache reports the proxy already

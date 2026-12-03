@@ -311,7 +311,11 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
             // further folding is futile (each fold rewrites the prefix and
             // forfeits the cache hit for almost-nothing reclaimed).
             if (!nudge.shouldInject && nudge.contextUsage >= PRESSURE_NOTE_USAGE_FRACTION && nudge.breakdown.maxPending < nudge.breakdown.nudgeGrowthTokens) {
-                extra.push(`PRESSURE NOTE: billed input sits at ${Math.round(nudge.contextUsage * 100)}% of the ${ctx.config.modelContextLimit}-token limit while max compressible mass is only ~${nudge.breakdown.maxPending} tokens — little left to fold. Repeated small folds rewrite the prefix (forfeiting cache hits) while reclaiming almost nothing; continue the task instead of folding again unless pressure climbs further.`);
+                // #8153: contextUsage judges the band (unreserved) window when
+                // the host reserved output headroom — say the number it is a
+                // percentage OF, not the reserved judging window.
+                const usageBase = ctx.config.bandBaseLimit ?? ctx.config.modelContextLimit;
+                extra.push(`PRESSURE NOTE: billed input sits at ${Math.round(nudge.contextUsage * 100)}% of the ${usageBase}-token window while max compressible mass is only ~${nudge.breakdown.maxPending} tokens — little left to fold. Repeated small folds rewrite the prefix (forfeiting cache hits) while reclaiming almost nothing; continue the task instead of folding again unless pressure climbs further.`);
             }
             // #847: only advertise ranges the submit gate accepts — the gate
             // counts raw chars (minCompressRange), not tokens, so a range can

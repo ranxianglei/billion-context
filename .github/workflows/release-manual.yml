@@ -197,7 +197,8 @@ jobs:
         run: |
           npm ci
           npm run typecheck
-          npm run build
+          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          BILI_DATA_CHANNEL=main npm run build
 
       - name: Raw emergency publish (build only — NO typecheck, NO tests, NO CI, NO master push)
         id: rawpub
@@ -219,7 +220,8 @@ jobs:
           VER="${{ steps.version.outputs.version }}"
           echo "::warning::raw_publish=true EMERGENCY RAW PUBLISH at ${VER}: deps download + npm run build ONLY — no typecheck, no tests, no CI lanes, no push to master. This log line is the permanent audit record of the bypass."
           npm install --no-audit --no-fund
-          npm run build
+          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          BILI_DATA_CHANNEL=main npm run build
           if [ -n "$(npm view billion-context@${VER} version 2>/dev/null || true)" ]; then
             echo "::error::v${VER} already exists on npm — refusing a raw re-publish"
             exit 1
