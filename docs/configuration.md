@@ -16,7 +16,7 @@
 | **CLI flag** | `--config <NAME\|FILE>` (short: `-c`) | same as `BILI_CONFIG_FILE`; highest precedence for the file path |
 | **Session data** | `~/.local/share/billion-context/sessions/` | persisted compression state, grows over time |
 
-> **Data-dir channel:** the directory name above is the *released* (main-channel) root. Builds stamped with a non-main channel — e.g. local `tsx` runs and unstamped local builds, which resolve to `dev` — use `billion-context-<channel>/` instead (the stamp comes from `build-info.json` next to `dist/`, written by `npm run build`; see `src/paths.ts`). This keeps dev/test trees out of the production database that a released instance shares (#8167). An explicit `BILI_SESSIONS_DIR` or `sessions.dir` config still wins over both.
+> **Data-dir channel:** the directory name above is the *released* (main-channel) root. Builds stamped with a non-main channel — e.g. local `tsx` runs and unstamped local builds, which resolve to `dev` — use `billion-context-<channel>/` instead. The channel is a **build-time** property stamped into `build-info.json` next to `dist/` by `npm run build`: the five release workflows stamp `main`; set `BILI_DATA_CHANNEL=<name>` at build time to give a build its own isolated root (`billion-context-<name>/`), and any missing/invalid value falls back to `dev` — a corrupt stamp can never route into the production root (see `src/paths.ts`). This keeps dev/test trees out of the production database that a released instance shares (#8167). An explicit `BILI_SESSIONS_DIR` or `sessions.dir` config still wins over both.
 
 On first run, `billion-context` seeds an empty template (`{ "providers": {} }`) at the config path so you have something to edit. It never overwrites an existing file.
 
