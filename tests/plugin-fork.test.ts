@@ -422,6 +422,40 @@ function forkRequest(snapshot: { parentRevision: string; orderedMessages: unknow
     return { protocolVersion: 1, parentConversationId: "parent", childConversationId: child, parentRevision: snapshot.parentRevision, branchPoint: { messageCount: count, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: `fork-${child}` };
 }
 
+test("HTTP fork inherits raw provenance with the parent snapshot", { timeout: 60_000 }, async () => {
+    const h = await harness(false, false);
+    try {
+        const ids = ["prov-user", "prov-runtime", "prov-wrapper"];
+        const messages = h.messages.map((message, i) => ({ ...message, id: ids[i]! }));
+        const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": "dsh",
+                "x-bili-plugin-conversation": "parent",
+                "x-bili-msg-provenance": "prov-user:user,prov-runtime:runtime-context,prov-wrapper:",
+            },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 256, stream: false, messages, biliMsgIds: ids }),
+        });
+        assert.equal(response.status, 200, await response.text());
+        const parent = resolveConversation("parent").session!;
+        const provenance = [
+            ["prov-user", "user"],
+            ["prov-runtime", "runtime-context"],
+            ["prov-wrapper", null],
+        ] as const;
+        assert.deepEqual(parent.transient?.pluginMessages?.provenance, provenance);
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const fork = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "provenance-child", 3));
+        assert.equal(fork.status, 201, JSON.stringify(fork.body));
+        const child = resolveConversation("provenance-child").session!;
+        assert.deepEqual(child.transient?.pluginMessages?.provenance, provenance);
+        assert.notEqual(child.transient?.pluginMessages?.provenance, provenance);
+    } finally {
+        await h.close();
+    }
+});
+
 test("HTTP fork retains ref state in source order and removes only the excluded side", { timeout: 60_000 }, async () => {
     const h = await harness(false, false);
     try {

@@ -7,7 +7,7 @@ import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, se
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
 import { agentProviderRecipes } from "./agent-providers.js";
-import { durableMessageToolPaths, withDurableProtection } from "./durable-message-guards.js";
+import { durableMessageToolPaths, withDurableProtection, type MessageProvenanceEntries } from "./durable-message-guards.js";
 import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
@@ -324,7 +324,7 @@ export type PendingRetrieval = {
 export type Session = {
     /** 派生缓存随会话释放，供驻留字节计量遍历；不进入持久化投影或 wire。 */
     transient?: {
-        pluginMessages?: { processed: CoreMessage[]; original: CoreMessage[]; nudge?: NudgeDecision };
+        pluginMessages?: { processed: CoreMessage[]; original: CoreMessage[]; nudge?: NudgeDecision; provenance?: MessageProvenanceEntries };
         sentBody?: SeamSlot;
         settledBody?: SeamSlot;
         /** #3023 (cache-ledger): the CLIENT's resent message list of the
@@ -914,6 +914,8 @@ function liveFileOverlayConfig(base: Config): Config {
 
 export function effectiveConfig(session: Session | undefined, fallback: Config): Config {
     const stored = session?.metadata["effectiveConfig"];
+    const entries = session?.transient?.pluginMessages?.provenance;
+    const provenance = entries === undefined ? undefined : new Map(entries);
     // #2960⑥ stale-stamp guard: the snapshot was resolved from a config source
     // that has since changed (edited file / foreign lane). Serving it would
     // execute retired settings — the October externalSummary incident ran a
@@ -923,7 +925,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier, provenance) : live;
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -936,7 +938,7 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier, provenance) : restored;
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
