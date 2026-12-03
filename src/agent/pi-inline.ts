@@ -7,7 +7,9 @@
 // is the host's PRE-PATCH fetch — handed to the engine as its upstream
 // transport so pipeline egress never re-enters the chain.
 import { installFetchChain, isInlineOriginUrl } from "./fetch-chain/index.js";
-import { getInlineEngine, INLINE_ORIGIN, type InlineEngine } from "../inline-engine.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
+import type { InlineEngine } from "../inline-engine.js";
 import { logHostEvent } from "./host-log.js";
 
 const MODEL_PREFIX = `${INLINE_ORIGIN}/bili/`;

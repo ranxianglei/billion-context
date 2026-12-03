@@ -901,14 +901,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             gcDumpDirIfConfigured(path.dirname(rawBase));
         } catch (err) { logDumpFailure("REQ dump", err); }
     }
-    // eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+    // egress_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`
     // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
     // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
-    // ids are HEADERS. Never folded into the header JSON. Evidence table:
-    // never pruned, and this must NEVER break the request path.
+    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
+    // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
+    // count) plus its x-bili-ack reply header. Never folded into the header
+    // JSON. Evidence table: never pruned, and this must NEVER break the
+    // request path.
     let egDebugRowId = 0;
     try {
         const store = getStore();
@@ -925,6 +928,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
+            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
+            // during prepare (never forwarded upstream), so the regex above
+            // can never see it — the prepare lane hands its identity over via
+            // Prepared.envDebug. Identity only: cmd + anchorId + entry count.
+            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
+            // The matching ack (x-bili-ack, bili→client) is built at prepare
+            // time and rides responseExtraHeaders — the upstream reply never
+            // carries it, so it is recorded here too (it is the fence the
+            // client's next append anchors to).
+            const ack = prepared?.responseExtraHeaders?.["x-bili-ack"];
+            if (typeof ack === "string" && ack.length > 0) idsObj["resp.x-bili-ack"] = ack;
             egDebugRowId = store.egressOpLogStore()?.egDebugInsert({
                 sessionId: sid,
                 ts: Date.now(),
@@ -1948,17 +1962,16 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (UPSTREAM_HOP_HEADERS.has(lower) || RESPONSE_ONLY_STRIP_HEADERS.has(lower) || respConnNamed.has(lower)) return;
         respHeaders[k] = v;
     });
-    if (opts.debug) {
+    if (opts.debug || egDebugRowId > 0) {
         const respLog: Record<string, string> = {};
-        upstream.headers.forEach((v, k) => {
-            const lower = k.toLowerCase();
-            if (UPSTREAM_HOP_HEADERS.has(lower) || RESPONSE_ONLY_STRIP_HEADERS.has(lower) || respConnNamed.has(lower)) return;
+        for (const [k, v] of Object.entries(respHeaders)) {
             const masked = maskHeaderForLog(k, v);
             respLog[k] = masked.length > 300 ? masked.slice(0, 300) + "..." : masked;
-        });
-        log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${JSON.stringify(respLog)}`);
+        }
+        const responseHeaderJson = JSON.stringify(respLog);
+        if (opts.debug) log("info", `[${prepared?.session.id ?? "unknown"}] ← upstream response headers: ${responseHeaderJson}`);
         if (egDebugRowId > 0) {
-            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, JSON.stringify(respLog)); } catch { /* evidence table */ }
+            try { getStore()?.egressOpLogStore()?.egDebugSetResponse(egDebugRowId, upstream.status, responseHeaderJson); } catch { /* evidence table */ }
         }
     }
     if (rawBase) {
