@@ -80,6 +80,20 @@ export function validateConfig(config: Config): string[] {
   ) {
     errors.push("modelContextLimit must be a positive number");
   }
+  // #8153: the pre-reservation window the nudge percentage bands judge. The
+  // host stamps it with the declared window (>= the reserved
+  // modelContextLimit); anything else is a wiring bug — an invalid or
+  // inverted base would silently mute every percentage line in decideNudge.
+  if (
+    config.bandBaseLimit !== undefined &&
+    (!Number.isFinite(config.bandBaseLimit) ||
+      config.bandBaseLimit <= 0 ||
+      config.bandBaseLimit < config.modelContextLimit)
+  ) {
+    errors.push(
+      "bandBaseLimit must be a positive number not below modelContextLimit (pre-reservation window for the nudge percentage bands)",
+    );
+  }
   if (config.nudge.minContextLimitPct > config.nudge.maxContextLimitPct) {
     errors.push(
       "nudge.minContextLimitPct must not exceed nudge.maxContextLimitPct",

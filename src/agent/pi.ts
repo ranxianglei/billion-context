@@ -609,6 +609,20 @@ function logEnvelopeBail(): void {
     console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
 }
 
+// #8098 (T1 review finding 5, legacy-lane analogue): the watermark
+// (x-bili-pf-tail-ids) lane cleared the id channel SILENTLY when the lane
+// walker bailed — the field incident (a stamped session silently re-based to
+// h_ ids) rode the legacy lane with zero signal in any log. Once per
+// (session, reason) — the same cadence as the envelope bail log above.
+const loggedLegacyBails = new Set<string>();
+function logLegacyLaneBail(sid: string, why: string): void {
+    const key = `${sid}\u0000${why}`;
+    if (loggedLegacyBails.has(key)) return;
+    if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
+    loggedLegacyBails.add(key);
+    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
+}
+
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
     try {
         const fmt = detectWireFormat(parsed);
@@ -2037,14 +2051,22 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     } catch {
                         branch = undefined;
                     }
-                    pfChannel.pfCaptureIds(
-                        pfSid,
-                        Array.isArray(msgs) && msgs.length > 0
-                            ? wireMessagesLookAnthropic(msgs)
-                                ? laneMsgIdsForWire(msgs, branch)
-                                : laneMsgIdsForOpenAiWire(msgs, branch)
-                            : undefined,
-                    );
+                    const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
+                    const ids = Array.isArray(msgs) && msgs.length > 0
+                        ? laneIsAnthropic
+                            ? laneMsgIdsForWire(msgs, branch)
+                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                        : undefined;
+                    // #8098 (T1 review finding 5, legacy-lane analogue of the
+                    // envelope bail log): a walker bail on a REAL conversation
+                    // used to clear the id channel silently — the field
+                    // incident (a stamped session re-based to h_ ids) rode
+                    // this lane with zero signal in any log. Once per
+                    // (session, lane) — steady-state empty sessions never log.
+                    if (ids === undefined && Array.isArray(msgs) && msgs.length > 0) {
+                        logLegacyLaneBail(pfSid, `${laneIsAnthropic ? "anthropic" : "openai"} lane walker bail (unsupported part, drift, or leftover branch entries) — the request rides without host msgids`);
+                    }
+                    pfChannel.pfCaptureIds(pfSid, ids);
                 }
             }
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE

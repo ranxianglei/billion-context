@@ -20,6 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
+import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
@@ -647,6 +648,17 @@ export class UnifiedStore {
      *  twelve); fault → true (assume present = pre-gate behavior). */
     private legacyTablesPresent = true;
     private readonly dbPath: string;
+    /** #8167: true when this store sits at the ONE path every bili peer
+     *  resolves by default (the machine-global sessions dir's index.db) —
+     *  the only place another process can target the SAME file. There,
+     *  close() must skip the normal handle close: a kernel close of a
+     *  shared WAL connection can unlink a live peer's -wal/-shm (the
+     *  incident's misstep). A store on any other path (tests' tmp dirs,
+     *  per-lane scratch) has no possible peer, so it keeps the normal
+     *  close and releases its handle for the caller's cleanup (Windows
+     *  cannot delete a file a live handle pins, #2771/#4347). Static path
+     *  equality at open — no peer probing, no race. */
+    readonly sharedTopology: boolean;
     /** #4609: a check that RAN IN THIS LIFETIME (sync scan or background
      * verdict) said the file set is sound — a clean close then refreshes the
      * verdict cache onto the post-checkpoint stats so the next boot skips
@@ -677,6 +689,10 @@ export class UnifiedStore {
         this.lockPath = lockPath;
         this.foreignLockHolder = foreignLockHolder;
         this.dbPath = dbPath;
+        // #8167: the shared-topology class is a static fact about the PATH
+        // (is this the dir every peer's sessionsDir() resolves to?), never a
+        // probe for live peers — see the field comment above.
+        this.sharedTopology = dbPath === join(sessionsDir(), "index.db");
         // KDD #25: probe the legacy group ONCE per open (it is created
         // atomically, so one table answers for all twelve); a fault means
         // "assume present" (pre-gate behavior — every query stays live).
@@ -703,6 +719,10 @@ export class UnifiedStore {
         opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
+        // #8167: is THIS open at the shared sessions dir (the one path every
+        // peer resolves by default)? Failure paths below close the handle
+        // only when NO peer can be sharing the WAL — see close().
+        const sharedHere = path === join(sessionsDir(), "index.db");
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -779,8 +799,17 @@ export class UnifiedStore {
                 // shadow's integrity guard (#4175) and left the corrupt set in
                 // place forever. Transient shapes (BUSY/IOERR/CANTOPEN) stay raw:
                 // quarantining a locked-but-healthy index would be the bug.
+                // #8167: same shared-topology rule as close() — a normal close
+                // of a connection whose WAL may be shared can unlink the peer's
+                // -wal/-shm, and a corrupt file is exactly when a live peer (the
+                // writer doing the damage) is most likely to still hold it.
+                // PRIVATE path: close as before (pre-#8167 behavior — the
+                // #2771 move-aside flow relies on this failed open freeing the
+                // file; Windows EBUSY, #4347). SHARED path: the file stays
+                // open until PROCESS EXIT — acceptable, a corrupt index means
+                // this lane is down anyway and the operator restarts.
                 recordIntegrityOutcome(path, false, Date.now() - started, String(err).slice(0, 400));
-                db.close();
+                if (!sharedHere) db.close();
                 const detail = sqliteCorruptionDetail(err);
                 if (detail !== null) {
                     // 2026-10-30 owner policy (final form): this FRESH in-boot
@@ -798,8 +827,11 @@ export class UnifiedStore {
                 // Same policy as the throwing-scan branch above: throw the typed
                 // signal (shadow layer alarms + starts without the index),
                 // persist nothing — every future boot rechecks with its own
-                // live scan.
-                db.close();
+                // live scan. #8167 shared-topology rule as in close():
+                // PRIVATE path closes (frees the file), SHARED path keeps the
+                // handle open until process exit (a close could unlink a live
+                // peer's -wal/-shm).
+                if (!sharedHere) db.close();
                 throw new StorageIntegrityError(path, verdict.slice(0, 400));
             }
             // #7156 review: never cache an ok verdict stamped while a live
@@ -824,15 +856,24 @@ export class UnifiedStore {
         // withdrawn — no lane condition blocks anymore. The real hazard, two
         // instances writing the SAME session, has its own per-session alarm
         // (the #3923 split-brain contest). A dead pid means a stale lock:
-        // take it over.
+        // take it over. #8167: a LIVE foreign pid means the first writer owns
+        // the file — record it as our holder but do NOT overwrite it. The
+        // 12-02 incident: every opener re-stamped the lock with its own pid,
+        // so the file tracked the LAST writer; when the first instance exited
+        // the "who exists" record had silently followed the wrong process.
+        // Now the file records the FIRST live writer and its lifetime is that
+        // writer's lifetime (close() unlinks only a file that still records
+        // our own pid).
         const lockPath = `${path}.lock`;
         let foreignLockHolder: { pid: number } | null = null;
+        let stampLock = true;
         try {
             if (existsSync(lockPath)) {
                 const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
                 const pid = typeof parsed.pid === "number" ? parsed.pid : null;
                 if (pid !== null && pid !== process.pid && processAlive(pid)) {
                     foreignLockHolder = { pid };
+                    stampLock = false;
                     // When stale entries share the pid (restarted instance),
                     // the newest startedAt is the live one.
                     const peer = listInstances()
@@ -850,7 +891,7 @@ export class UnifiedStore {
                     recordSecondProcessOwner(pid, { lane: peer?.lane, instanceId: peer?.instanceId, benign: true });
                 }
             }
-            writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+            if (stampLock) writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
         } catch (err) {
             loggerLog("warn", `[storage] lockfile discipline skipped for ${path}: ${String(err)}`);
         }
@@ -911,16 +952,23 @@ export class UnifiedStore {
                 legacyTables: opts?.legacyTables ?? true,
             });
         } catch (err) {
-            // The handle we just opened must not leak when the file turns out
-            // to be corrupt: the #2771 fallback tells operators to MOVE the
-            // file aside by hand (backed up first) to reset the index — and
-            // Windows refuses to move a file a live process still holds open.
-            // Close, then rethrow — the shadow layer alarms and starts WITHOUT
-            // the index (files left exactly in place; no cache writes at all).
+            // #8167 shared-topology rule as in close(): a close of a WAL
+            // connection that may be SHARED can run the kernel's
+            // last-connection checkpoint+unlink of -wal/-shm, deleting a
+            // live peer's journal (the incident's misstep), and a file
+            // that is corrupt or schema-broken is exactly when a live
+            // peer may still hold it. PRIVATE path: close as before
+            // (pre-#8167 behavior — the #2771 move-aside flow relies on
+            // this failed open freeing the file; Windows EBUSY, #4347).
+            // SHARED path: PROCESS EXIT frees the file, not this failed
+            // open (deferred accordingly); a failed open means this lane
+            // is down anyway. The shadow layer alarms and starts WITHOUT
+            // the index (files left exactly in place; no cache writes at
+            // all).
+            if (!sharedHere) db.close();
             // #5108/#4816: large stores (> sync threshold) skip the pre-migration
             // scan, so a corruption can surface HERE first — classify it the same
             // way instead of letting an unexplained raw driver error out.
-            db.close();
             const detail = sqliteCorruptionDetail(err);
             if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
             throw err;
@@ -994,13 +1042,23 @@ export class UnifiedStore {
     /** Async callers need a separate connection: an await must not let a
      *  normal save on this store join the reader's transaction. */
     async readSnapshotAsync<T>(read: (reader: UnifiedStore) => Promise<T>): Promise<T> {
-        const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine);
+        // #8167: this helper connection opens READ-ONLY. A normal close of a
+        // writable WAL connection tries the main file's EXCLUSIVE lock and,
+        // if it wins, checkpoints and unlinks -wal/-shm — with a live peer
+        // that deletes the peer's journal (the incident's misstep). SQLite
+        // guarantees a read-only close never reaches that path, so the
+        // helper cannot delete shared state even though the #8167 hard exit
+        // leaves every other connection open. query_only stays as defense in
+        // depth on the reader store itself. NOTE: never add a checkpoint
+        // here — wal_checkpoint on a read-only connection fails with
+        // "disk I/O error" (probed 2026-12-03 against node:sqlite).
+        const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine, { readOnly: true });
         try {
             db.exec("PRAGMA query_only = ON; BEGIN DEFERRED");
             const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath);
             return await read(reader);
         } finally {
-            db.close(); // closing rolls back the read-only transaction
+            db.close(); // read-only close: rolls back the transaction; cannot delete shared state (#8167)
         }
     }
 
@@ -1021,7 +1079,35 @@ export class UnifiedStore {
         } catch (err) {
             loggerLog("warn", `[storage] WAL checkpoint on close failed: ${String(err)}`);
         }
-        this.db.close();
+        if (this.sharedTopology) {
+            // #8167: shared-topology store (the machine-global sessions dir —
+            // the one path another bili process can target) → HARD EXIT: the
+            // handle stays open and is reclaimed at process exit. SQLite's
+            // close of a WAL connection first tries to take the main file's
+            // EXCLUSIVE lock and, when it wins (its "I am the last connection"
+            // test), checkpoints and UNLINKS -wal/-shm. That test is
+            // unknowable from the app: other processes' locks on the file are
+            // not visible to us, so a close that believes it is last can delete
+            // a live peer's journal — the incident's exact misstep (instance
+            // B's exit unlinked instance A's -wal/-shm, inode 32, 32MB, while
+            // A still served). Making the test safe would require a kernel
+            // hook we do not have (node:sqlite exposes no pre-close fd check),
+            // so the only safe rule here is: never run a normal close on a
+            // connection whose WAL may be shared. The PASSIVE checkpoint above
+            // already converged the replay tail; the leftover -wal/-shm and
+            // the handle die with the last REAL holder of the directory, which
+            // is always the correct moment to reclaim them. opencode made the
+            // same hard exit for this bug class: its storage.ts keeps the
+            // index.db handle open until process exit (shutdown is an exit,
+            // not a dispose).
+        } else {
+            // #8167: a store on a private path has no possible peer (no other
+            // process resolves its sessionsDir() here), so the normal close is
+            // safe — and required: it releases the handle for the caller's
+            // cleanup (Windows cannot delete a file a live handle pins,
+            // #2771/#4347; closeQuietly's contract, persist.ts).
+            this.db.close();
+        }
         // #4609: a clean close of a VERIFIED store refreshes the PASS memo onto
         // post-checkpoint stats so the next boot skips the rescan. FAIL verdicts
         // are alarm-only by owner policy (2026-10-30) and are never cached,
@@ -1051,13 +1137,25 @@ export class UnifiedStore {
             }
         }
         // #4175: release the ownership lockfile on a clean close so the next
-        // open in another process is not told a dead pid holds it. When a
-        // foreign holder was reported at open we never owned the lock — leave it.
-        if (this.lockPath !== null && this.foreignLockHolder === null) {
+        // open in another process is not told a dead pid holds it. #8167:
+        // only a lockfile that still records US may be unlinked — the file
+        // records the FIRST live writer (later openers no longer overwrite
+        // it), so a content check subsumes the old foreignLockHolder test and
+        // removes the incident misstep: the first instance exiting must not
+        // delete a lockfile that records a different live instance, and a
+        // later instance must not delete the first writer's existence record.
+        // Whoever's pid the file holds owns its lifetime.
+        if (this.lockPath !== null) {
             try {
-                unlinkSync(this.lockPath);
+                const parsed = JSON.parse(readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
+                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
+                if (pid === process.pid) {
+                    unlinkSync(this.lockPath);
+                } else {
+                    loggerLog("info", `[storage] leaving ${this.lockPath} in place on close: it records pid ${pid}, not ours (${process.pid}) — the first live writer owns the file's lifetime (#8167)`);
+                }
             } catch {
-                /* best-effort: a stale lock is taken over at next open */
+                /* best-effort: a missing or unreadable lock needs no cleanup; a stale one is taken over at next open */
             }
         }
     }
@@ -1070,8 +1168,13 @@ export class UnifiedStore {
     /** #4612: a live pid besides ours currently writing this db — the union of
      *  two evidence sources: (1) the foreign holder captured at open, re-validated
      *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — every opener overwrites the lockfile with
-     *  its own pid on open, so this catches an instance that started AFTER us.
+     *  pointing at another live pid — #8167: the file records the FIRST live
+     *  writer (later openers no longer overwrite it), so this source proves the
+     *  first writer's liveness even when we opened second. A LATER writer is
+     *  invisible to the file, so this guard cannot see it: the #4612 refusal is
+     *  best-effort, only as strong as the two sources above. The #394 instance
+     *  warning and the per-session split-brain contest are informational alarms
+     *  — neither refuses a full VACUUM, so neither backs this guard up.
      *  Null when no live foreign writer is provably present; an unreadable
      *  lockfile means "no evidence" (fail-open) — callers need proof of
      *  liveness to refuse, not certainty of absence. */
@@ -3650,9 +3753,20 @@ export class UnifiedStore {
      *  (#2671/#394) may hold a read transaction; busy_timeout already
      *  absorbs most contention. Throws when all attempts fail: the deletion
      *  itself is already committed, the caller reports the shrink as
-     *  partial. #7674 note: this stays TRUNCATE — vacuum is an explicit
-     *  operator request, so the reclaim is a requested shrink, not the
-     *  implicit engine-internal truncate that the corruption came from. */
+     *  partial. #7674 note: with NO known live peer this stays TRUNCATE —
+     *  vacuum is an explicit operator request, so the reclaim is a
+     *  requested shrink, not the implicit engine-internal truncate that the
+     *  corruption came from. #8167 note: with a live bili peer PRESENT the
+     *  checkpoint degrades TRUNCATE→PASSIVE — the truncate could reclaim
+     *  journal frames the peer still reads (the #7156 "2nd reference to
+     *  page" signature is exactly what that produces); the cost is that the
+     *  file does not shrink below the peer's read horizon until the peer
+     *  exits and a later vacuum truncates. Known limit (same as the #7156
+     *  integrity-cache gate): detection is best-effort dual-evidence, so a
+     *  FIRST writer cannot see a LATER peer in the lockfile — the
+     *  unconditional fix for the delete class is the #8167 hard exit
+     *  (shared-topology close(): no db.close() while the WAL may be
+     *  shared; private stores close normally). */
     vacuum(mode: "full" | "incremental"): void {
         if (mode === "incremental") {
             this.db.exec("PRAGMA incremental_vacuum");
@@ -3662,7 +3776,12 @@ export class UnifiedStore {
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
                 this.db.exec("VACUUM");
-                this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                if (this.activeForeignWriter() === null) {
+                    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                } else {
+                    loggerLog("warn", `[storage] VACUUM checkpoint downgraded TRUNCATE→PASSIVE for ${this.dbPath}: a live bili peer may still need the WAL floor (#8167/#7156); the file will not shrink below its read horizon`);
+                    this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+                }
                 return;
             } catch (err) {
                 lastErr = err;

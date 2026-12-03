@@ -34,10 +34,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
+import { dataDirName } from "../src/paths.js";
 
 const ROOT = mkdtempSync(path.join(tmpdir(), "bili-cli-cflag-"));
 const CONFIG_DIR = path.join(ROOT, "config", "billion-context"); // configDir() appends "billion-context"
-const DATA_DIR = path.join(ROOT, "data"); // default store: <XDG_DATA_HOME>/billion-context/sessions
+const DATA_DIR = path.join(ROOT, "data"); // default store: <XDG_DATA_HOME>/<billion-context[-channel]>/sessions (channel from the dist stamp; unstamped local builds → -dev)
 const RELOCATED = path.join(ROOT, "relocated");
 const REPO = path.resolve(import.meta.dirname, "..");
 const ENTRY = path.join(REPO, "dist", "index.js");
@@ -98,7 +99,10 @@ function cli(args: string[], timeoutMs = 120_000): Promise<{ code: number | null
     });
 }
 
-const defaultStoreDb = () => path.join(DATA_DIR, "billion-context", "sessions", "index.db");
+// #8167: the default data root is channel-suffixed under local builds; the
+// child (dist) resolves the same channel stamp this process sees (an
+// unstamped tsup build and `npm run build` both default to "dev").
+const defaultStoreDb = () => path.join(DATA_DIR, dataDirName(), "sessions", "index.db");
 const relocatedDb = () => path.join(RELOCATED, "index.db");
 
 test("-c <name> sessions ls serves the config's sessions.dir, not the default store (#7858)", async () => {

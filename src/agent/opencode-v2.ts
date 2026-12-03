@@ -56,14 +56,16 @@ import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNot
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 
-// OpenCode V2 TUI renders a synthetic message as a visible Notice row only when its display text fits the
-// timeline cap (~1KB): longer text renders nothing (#880). Under the cap, panels go to description verbatim;
+// OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
+// length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
+// The ~1KB timeline cap was observed ONLY on 2026-09 2.x dev builds, which disagreed with each other
+// (#877/#880); it does not exist in stable releases. Under the cap, panels go to description verbatim;
 // over it, fitNoticeDescription hoists the Web UI deep link and keeps whole leading lines (#1602).
 // Body-rendering clients also receive the full report, excluded from outgoing context by its message ID.
-const V2_SYNTHETIC_VISIBLE_MAX = 1024;
+const V2_SYNTHETIC_VISIBLE_MAX = 16384;
 // /acp-cache renders a report the user explicitly asked to read — unlike the
 // status panel whose leading lines carry the essence, its tail (LINE ITEMS)
-// is the payload, so it gets a wider visible cap than V2_SYNTHETIC_VISIBLE_MAX.
+// is the payload, so it carries its own dedicated visible cap.
 const V2_CACHE_REPORT_VISIBLE_MAX = 8192;
 // #5315: dedicated id namespace of the auto-generated /acp + /acp-cache report messages — the
 // outgoing hooks filter by this exact id shape, so manually pasted reports can never be caught.
