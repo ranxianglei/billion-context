@@ -214,21 +214,26 @@ describe("createV1ServerHooks", () => {
         assert.deepEqual(deps.forwarded, [{ conversationId: "ses_1", tool: "compress", args: { range: "m1-m2" }, nativeCaller: true }]);
     });
 
-    it("#7505: forwards the host tool-call id (ctx.id) and omits it when absent", async () => {
+    it("#7505/#7478: forwards the host tool-call id — opencode 1.x passes it as ctx.callID — and omits it when absent", async () => {
         const deps = makeDeps();
         const hooks = createV1ServerHooks(() => origin, {}, deps);
         const cfg: V1Config = { provider: { o: { options: { baseURL: "https://api.openai.com/v1" } } } };
         await hooks.config?.(cfg);
         const compress = hooks.tool?.compress;
         assert.ok(compress);
-        await compress.execute({ range: "m1-m2" }, { sessionID: "ses_1", id: "call_77aa88" });
+        // The field opencode 1.x really sets is `callID` (Tool.Context.callID = the
+        // model's tool_call id, session/prompt.ts "callID: options.toolCallId").
+        await compress.execute({ range: "m1-m2" }, { sessionID: "ses_1", callID: "call_77aa88", messageID: "msg_1" });
+        // A build that names the same id `id` is still honoured.
+        await compress.execute({ range: "m1-m4" }, { sessionID: "ses_1", id: "call_99zz" });
         await compress.execute({ range: "m1-m3" }, { sessionID: "ses_1" });
-        // direction 1: host-minted id arrives on the wire
+        // direction 1: the host's id arrives on the wire
         assert.equal(deps.forwarded[0]?.toolCallId, "call_77aa88");
         assert.equal(deps.forwarded[0]?.conversationId, "ses_1");
         assert.equal(deps.forwarded[0]?.nativeCaller, true);
+        assert.equal(deps.forwarded[1]?.toolCallId, "call_99zz");
         // direction 2: no id in the context → no toolCallId key (no empty-string noise)
-        assert.equal("toolCallId" in (deps.forwarded[1] ?? {}), false);
+        assert.equal("toolCallId" in (deps.forwarded[2] ?? {}), false);
     });
 
     it("degrades to proxy mode (no headers, no tools) when zod is unavailable", async () => {
