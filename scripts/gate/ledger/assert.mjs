@@ -12,6 +12,9 @@
 // Usage:
 //   node assert.mjs --ledger run.jsonl --cell <cellId> --baseline \
 //       gate-reports/baseline.json [--storage <dir>] [--scenario scenario.jsonl]
+//       [--stub]
+//   --stub: Tier-1 model-free run — model-behavior bits (D3/D6/G1/G2) are
+//   excluded instead of enforced (see STUB_EXCLUDED).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -1041,7 +1044,19 @@ const round = (x) => Math.round(x * 10) / 10;
 
 // -------------------------------------------------------------------- main ---
 
-export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
+// Tier-1 stub upstream (GATE_STUB=1): the model's MIND is canned. Bits that
+// assert on model BEHAVIOR — not mechanism — are excluded: they would measure
+// the stub, not the product. Mechanism bits (egress wire shape, storage,
+// fold/nudge/retry mechanics, budget, pck, msgid plane, envelope) stay owned
+// and enforce exactly as on a real-model run.
+const STUB_EXCLUDED = {
+  D3: "stub upstream — host tool-usage is model behavior, excluded from this run",
+  D6: "stub upstream — codeword recall is model behavior, excluded from this run",
+  G1: "stub upstream — latency not comparable to the real-model baseline, excluded from this run",
+  G2: "stub upstream — latency not comparable to the real-model baseline, excluded from this run",
+};
+
+export function evaluate({ ledger, cell, baseline, storageDir, scenario, stub = false }) {
   const b = baseline;
   let owned = null;
   try { owned = new Set(layersForCell(cell, loadMatrix())); } catch { owned = null; }
@@ -1062,6 +1077,12 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
       P2: p2Eval(p2Roots, cell),
     },
   };
+  if (stub) {
+    for (const [id, why] of Object.entries(STUB_EXCLUDED)) {
+      const bits = layers[id[0]];
+      if (bits?.[id]) bits[id] = { status: "skip", detail: why };
+    }
+  }
   const all = Object.entries(layers).flatMap(([ln, bits]) => Object.entries(bits))
     // Overall = aggregation over the bits this cell OWNS (layers.json
     // assignment). Bits from non-applicable scenarios are computed as
@@ -1074,6 +1095,7 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
     cell: cell.id,
     ts: new Date().toISOString(),
     overall,
+    stub,
     enforcedBits: owned?.size ?? null,
     layers,
     summary: {
@@ -1097,6 +1119,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     baseline: JSON.parse(fs.readFileSync(arg("baseline", ""), "utf8")),
     storageDir: arg("storage", null),
     scenario: scenarioEvents,
+    stub: process.argv.includes("--stub"),
   });
   // G0: carry the build provenance (tarball sha256 + version + gate commit)
   // into the verdict so reports can pin every run to its exact bili build.
