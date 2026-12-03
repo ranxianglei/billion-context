@@ -74,12 +74,12 @@ for (const legacyTables of [false, true]) {
             const removal = await runSessionsCommand({ sub: "rm", target: "target", dir, json: true, noVacuum: true });
             assert.equal(removal.code, 0, removal.text);
             const after = footprint(db);
-             assert.ok(after.rows > 1 && after.bytes > 0);
-             // egress_debug, not eg_debug — the wire-evidence table was renamed
-             // in the 2026-11-30 owner ruling (src/storage/schema.ts DDL); this
-             // test was written against the pre-rename name and failed on first
-             // run ("no such table: eg_debug"). #8131: fixed while unred-ing CI.
-             assert.ok(db.prepare("SELECT 1 FROM egress_debug WHERE session_id = 'target'").get());
+            assert.ok(after.rows > 1 && after.bytes > 0);
+            // egress_debug, not eg_debug — the wire-evidence table was renamed
+            // in the 2026-11-30 owner ruling (src/storage/schema.ts DDL); this
+            // test was written against the pre-rename name and failed on first
+            // run ("no such table: eg_debug"). #8131: fixed while unred-ing CI.
+            assert.ok(db.prepare("SELECT 1 FROM egress_debug WHERE session_id = 'target'").get());
             assert.ok(db.prepare("SELECT 1 FROM egress_flow WHERE session_id = 'survivor'").get());
             const { dbRowsReleased, dbBytesReleased } = JSON.parse(removal.text);
             assert.deepEqual(
