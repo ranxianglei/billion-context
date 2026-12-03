@@ -28,7 +28,7 @@ import os from "node:os";
 import { once } from "node:events";
 import type { Server } from "node:http";
 import { defaultConfig } from "acp-kernel";
-import { UnifiedShadow } from "../src/storage/shadow.ts";
+import { UnifiedShadow, INGEST_FAILURE_ESCALATION_STEPS } from "../src/storage/shadow.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { storageStatusWire, recordSidecarInstance, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
 import { startServer } from "../src/server.ts";
@@ -95,20 +95,21 @@ test("ingestFailures getter tracks the consecutive-failure streak and resets on 
     }
 });
 
-test("escalation ERROR fires at the 100-streak step and NOT below it (#8210)", () => {
+test("escalation ERROR fires at the first step and NOT below it (#8210)", () => {
     const shadow = mkShadow();
     const lines: string[] = [];
     setLogCapture((level, msg) => { if (level === "error") lines.push(msg); });
+    const firstStep = INGEST_FAILURE_ESCALATION_STEPS[0];
     try {
-        // 99 failures: below the first escalation step — no ERROR line.
+        // firstStep - 1 failures: below the first escalation step — no ERROR line.
         const off = installFault(shadow, MALFORMED);
-        for (let i = 0; i < 99; i++) shadow.record(fix());
-        assert.equal(lines.filter((l) => /CONSECUTIVE ingest failures/.test(l)).length, 0, "99 failures: no escalation yet");
-        // The 100th failure: exactly at the first step — one ERROR line.
+        for (let i = 0; i < firstStep - 1; i++) shadow.record(fix());
+        assert.equal(lines.filter((l) => /CONSECUTIVE ingest failures/.test(l)).length, 0, `${firstStep - 1} failures: no escalation yet`);
+        // The firstStep-th failure: exactly at the first step — one ERROR line.
         shadow.record(fix());
         const escalation = lines.filter((l) => /CONSECUTIVE ingest failures/.test(l));
-        assert.equal(escalation.length, 1, "100th failure escalates exactly once");
-        assert.match(escalation[0], /100 CONSECUTING|100 CONSECUTIVE|100 CONSECUTIVE ingest failures/, "names the streak count");
+        assert.equal(escalation.length, 1, `${firstStep}th failure escalates exactly once`);
+        assert.match(escalation[0], new RegExp(`${firstStep} CONSECUTIVE ingest failures`), "names the streak count");
         off();
     } finally {
         setLogCapture(null);
