@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { splitMediaContent } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -1687,6 +1687,45 @@ export class UnifiedShadow {
 
     listSessionIdsAsync(): Promise<string[]> {
         return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
+    }
+
+    listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        const prefix = `${rawId}|sub:`;
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.listSubLanesAfter(rawId, afterUpdatedAt)),
+            async () => {
+                const rows = await this.backend!.sessionSummaries();
+                return rows
+                    .filter((r) => r.sessionId.startsWith(prefix) && r.updatedAt > afterUpdatedAt)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: r.blocks }));
+            },
+        );
+    }
+
+    tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.tailMessageIdentities(sessionId, limit)),
+            async () => {
+                if (limit <= 0) return [];
+                const rows = (await this.backend!.getMessages(sessionId))
+                    .filter((r) => r.retiredAt === null && !r.msgId.startsWith("acp_summary_"));
+                return rows.slice(-limit).map((r) => ({
+                    msgId: r.msgId,
+                    identity: identityOfStoredContent(splitMediaContent(r.content).content),
+                }));
+            },
+        );
+    }
+
+    clearIngestWatermark(sessionId: string): void {
+        if (this.sync !== null) {
+            this.sync.clearIngestWatermark(sessionId);
+        } else if (this.backend !== null) {
+            void this.enqueue(() => this.backend!.clearIngestWatermark(sessionId)).catch(() => {});
+        }
     }
 
     sessionSummariesAsync(): Promise<SessionSummaryRow[]> {

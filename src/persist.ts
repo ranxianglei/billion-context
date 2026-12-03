@@ -2484,6 +2484,83 @@ export class SessionStore {
         }
     }
 
+    async listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.listSubLanesAfterAsync(rawId, afterUpdatedAt);
+        } catch {
+            return [];
+        }
+    }
+
+    async tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.tailMessageIdentitiesAsync(sessionId, limit);
+        } catch {
+            return [];
+        }
+    }
+
+    async sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.sessionUpdatedAtAsync(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
+    /** #8206: read-only full Session load for orphaned legacy-lane adoption.
+     *  Never schedules a save, never mutates the legacy lane's files/rows,
+     *  and never triggers cold-load heartbeat bookkeeping on the source id. */
+    async loadReadOnlyAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
+        if (!this.enabled) return null;
+        if (this.shadow?.readsUnified) {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            const view = this.shadow.isAsyncBackend
+                ? await this.shadow.viewForAsync(id)
+                : this.loadUnified(id);
+            if (view) {
+                const session = buildSession(viewToRecord(view));
+                if (!session.contentStore) {
+                    const ccr = this.contentStoreById(id, session.meta);
+                    if (ccr) session.contentStore = ccr;
+                }
+                return session;
+            }
+        }
+        const prevSource = this.sourceFiles.get(id);
+        const envelope = this.loadEnvelope(id, meta);
+        if (prevSource === undefined) this.sourceFiles.delete(id);
+        else this.sourceFiles.set(id, prevSource);
+        if (!envelope) return null;
+        const session = buildSession(envelope.payload);
+        if (!session.contentStore) {
+            const ccr = this.contentStoreById(id, session.meta);
+            if (ccr) session.contentStore = ccr;
+        }
+        return session;
+    }
+
+    /** #8206: reset per-id persistence caches before saving an adopted legacy
+     *  lane under its raw key so the next save performs a clean full ingest. */
+    prepareForLegacyLaneAdoption(rawId: string): void {
+        this.ownCommit.delete(rawId);
+        this.durabilityArms.delete(rawId);
+        this.durableRevision.delete(rawId);
+        if (this.shadow && !this.shadow.stats.disabled) {
+            try {
+                this.shadow.clearIngestWatermark(rawId);
+            } catch {
+                // best-effort: full ingest fallback still handles watermark misses
+            }
+        }
+    }
+
     /** #5312: reversible single-block archive / restore (see UnifiedStore). */
     unifiedArchiveBlock(sessionId: string, blockId: string, archiveDir?: string): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -4616,6 +4693,7 @@ function buildSession(parsed: PersistedSession): Session {
         // freshness, and eviction ordering). Consumers that need "has this
         // session been used since boot" read the restored flag.
         lastSeen: parsed.savedAt ?? Date.now(),
+        persistedSavedAt: parsed.savedAt,
         restored: true,
         // #1343: arm the reload reconcile for the first request of THIS
         // process — getSession() clears `restored` before prepare runs, so
