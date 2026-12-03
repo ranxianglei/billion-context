@@ -11,7 +11,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { contextFromRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
@@ -998,7 +998,12 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        if (!p || (p.messages !== null && !Array.isArray(p.messages))) {
+        // An envelope conversation (x_bili_env) has NO vendor `messages` —
+        // the conversation rides the envelope itself, and prepare-openai
+        // splices it back into the wire before the kernel runs. Relaying it
+        // verbatim here would skip the whole envelope/egress pipeline.
+        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        if (!envelopeConversation && (!p || (p.messages !== null && !Array.isArray(p.messages)))) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -3143,9 +3148,19 @@ async function handleRequest(
             // reply. Fall back to the model's declared max output — per-route
             // config first (operator-declared, outranks auto-fetched data, same
             // order as the window resolution #344), then the models.dev registry
-            // ceiling (cache-only + bundled-snapshot floor, never fetches — the
-            // source preflight's summary cap uses, #853) — through the SAME capped
-            // reservation below. Unknown model → 0 → today's behavior.
+            // ceiling — through the SAME capped reservation below. Unknown model
+            // → 0 → today's behavior.
+            // The registry tier reads the BUILD-TIME FLOOR, not the mutable
+            // runtime cache (#8093): loadRegistry() upgrades that cache
+            // asynchronously after the live models.dev fetch lands, and its
+            // cross-provider max output ceiling can exceed a locally configured
+            // smaller window — which trips reserveOutputHeadroom's degenerate
+            // cliff (no reservation at all) and flips the kernel's nudge
+            // denominator with fetch timing (60000 ↔ 45000 in #8093's e2e).
+            // The bundled snapshot is identical on every machine in every fetch
+            // state, so the reservation is deterministic; operators who need a
+            // fresher value have the configured / launcher / runtime-info tiers
+            // above this one.
             if (!(maxOutput > 0)) {
                 // Runtime-info protocol (#955): the plugin reported the client's
                 // CONFIGURED max output (or the model's declared default, e.g.
@@ -3194,7 +3209,7 @@ async function handleRequest(
                     let host: string | undefined;
                     try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }
                     const cfgOut = resolveConfiguredOutputLimit(opts.routes, providerDestUrl, fbModel);
-                    const regOut = peekRegistryOutputLimit(fbModel, host);
+                    const regOut = bundledSnapshotOutputLimit(fbModel, host);
                     const budget = cfgOut !== undefined ? cfgOut : regOut;
                     if (typeof budget === "number" && budget > 0) {
                         maxOutput = budget;
@@ -3513,7 +3528,7 @@ async function handleRequest(
                                         const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
                                         const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
                                         const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
-                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session));
+                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), false);
                                     }
                                 }
                             }

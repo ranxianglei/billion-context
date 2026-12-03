@@ -316,6 +316,43 @@ function stubCompressReceipt(
   return `[Compressed ${rangeStr} → ${blockIds.length} block(s) · ${blockStr}]`;
 }
 
+// #8122: true when the tool-call at index i is the SIGNATURE ANCHOR of its
+// parallel-call group — the FIRST consecutive tool-call, carrying a thought
+// signature, with at least one sibling tool-call following it.
+//
+// Gemini (and the signed-thinking family generally) verifies the turn's
+// thought signature on the FIRST functionCall part of a model turn. Hiding
+// that anchor while an unsigned sibling survives orphans the signature: the
+// surviving group now starts at an unsigned call and the next native-Gemini
+// request 400s ("Function call is missing a thought_signature"). The hide pass
+// must therefore keep the anchor visible. The signature sidecar rides the core
+// verbatim (the BiliMessage contract — the kernel's `{ ...message }` copies
+// carry it through) and is read STRUCTURALLY here, the same way protected.ts
+// reads the media sidecars, so the kernel stays free of a src/wire/ import.
+function isSignatureAnchorAt(
+  messages: CoreMessage[],
+  i: number,
+): boolean {
+  // Not the first of its consecutive tool-call group: an earlier call already
+  // fronts the group, so hiding this one cannot orphan the leading signature.
+  if (i > 0 && messages[i - 1]!.contentType === "tool-call") return false;
+  const m = messages[i]! as CoreMessage & {
+    googleThoughtSignature?: string;
+    thinkingSignature?: string;
+  };
+  const signed =
+    (typeof m.googleThoughtSignature === "string" &&
+      m.googleThoughtSignature.length > 0) ||
+    (typeof m.thinkingSignature === "string" &&
+      m.thinkingSignature.length > 0);
+  if (!signed) return false;
+  // A sibling tool-call follows: with none, the group is empty after the hide
+  // and there is nothing to orphan (a standalone compress exchange still hides).
+  return (
+    i + 1 < messages.length && messages[i + 1]!.contentType === "tool-call"
+  );
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
@@ -424,6 +461,20 @@ export function hideConsumedCompressCalls(
     }
     if (hide) hiddenCallIds.add(callId);
     else keepCallIds.add(callId);
+  }
+
+  // #8122: a hidden compress call that fronts its parallel group AND carries
+  // the turn's thought signature is the signature anchor — hiding it orphans
+  // the signature and 400s the next native-Gemini request. Move such anchors
+  // back to the kept set so the signed call (and its result) stay visible and
+  // the signature replays on its original part.
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.contentType !== "tool-call" || !message.toolCallId) continue;
+    if (!hiddenCallIds.has(message.toolCallId)) continue;
+    if (!isSignatureAnchorAt(messages, i)) continue;
+    hiddenCallIds.delete(message.toolCallId);
+    keepCallIds.add(message.toolCallId);
   }
 
   const fateByCallId = new Map<string, Fate>();
