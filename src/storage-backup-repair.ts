@@ -391,7 +391,7 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
         const verified = countSessions(pending);
         if (verified !== sessionCount) {
             discard();
-            return fail(`refused: the WAL snapshot of ${from} holds ${verified ?? "an unreadable sessions table"} session(s) but the source's logical view has ${sessionCount} — restoring it would lose rows; the corrupt index.db is untouched and nothing was quarantined; try a different backup`);
+            return fail(`refused: the WAL snapshot of ${from} holds ${verified ?? "an unreadable sessions table"} session(s) but the source's logical view has ${sessionCount} — the snapshot does not match the source's logical view, so the swap is refused (a mismatched snapshot risks losing rows); the corrupt index.db is untouched and nothing was quarantined; try a different backup`);
         }
     }
 
