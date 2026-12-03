@@ -7,7 +7,7 @@
 //      of failing fast;
 //  (b) the 1009 oversize diagnostic measured sentBytes only for string bodies — a
 //      verbatim-passthrough (Buffer) body reported "0.0 MiB" plus the false
-//      "no sheddable images" reason although no shedding was ever attempted.
+//      "no sheddable images" reason although the proxy never rewrites the frame for you.
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
@@ -19,7 +19,6 @@ import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { formatMiB } from "../src/egress-shed.ts";
 import { buildProxyFailureResponse } from "../src/upstream-fail.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -33,6 +32,7 @@ process.env.XDG_DATA_HOME = testHome;
 process.env.XDG_CACHE_HOME = testHome;
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+const formatMiB = (bytes: number): string => (bytes / 1024 / 1024).toFixed(1);
 
 interface F4601 {
     sid: string;
@@ -128,8 +128,8 @@ test("#4601 WS failure frame: a pipeline 1009 answers an object-form error frame
         const message = String((error.error as Item).message);
         assert.match(message, /WS upstream rejected/);
         assert.match(message, /close 1009/);
-        // Anchor on "rejected the": the trailing budget clause legitimately contains
-        // "10.0 MiB" (the default wsOutboundBytes), so a bare /0\.0 MiB/ would false-positive.
+        // Anchor on "rejected the": the diagnostic's size clause names the real
+        // frame, so a bare /0\.0 MiB/ would false-positive on a multi-megabyte frame.
         assert.doesNotMatch(message, /rejected the 0\.0 MiB/, "a megabyte-scale frame must not report 0.0 MiB");
         assert.equal(typeof error.status, "number");
         assert.ok((error.status as number) >= 400, `status must be a 4xx/5xx verdict, got ${JSON.stringify(error.status)}`);
@@ -149,10 +149,11 @@ test("#4601 WS 1009 diagnostic: a verbatim-passthrough body reports its real siz
         assert.ok(sentBytes > 0, "the mock upstream must have seen the fat frame");
         assert.ok(message.includes(`${formatMiB(sentBytes)} MiB`), `diagnostic must name the real frame size (${formatMiB(sentBytes)} MiB), got: ${message.slice(0, 300)}`);
         assert.doesNotMatch(message, /rejected the 0\.0 MiB/, "the pre-fix defect: a Buffer body reported 0.0 MiB");
-        // Honest reason: shedding needs a JSON wire body and was never attempted on a
-        // verbatim passthrough — claiming "no sheddable images" lies about work not done.
+        // Honest scope: the diagnostic names the verbatim passthrough and says the
+        // proxy does not rewrite the payload — the old false "no sheddable images"
+        // reason cannot come back with the shed gone.
         assert.match(message, /not a JSON wire body/);
-        assert.doesNotMatch(message, /no sheddable images/);
+        assert.doesNotMatch(message, /sheddable/);
     } finally { await f.close(); }
 });
 

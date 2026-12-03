@@ -255,14 +255,15 @@ export type RuntimeInfoReport = {
     source?: string;
 };
 
-// #2943: SessionStart hooks (zcode/kimi) are short-lived child processes the
+// #2943: SessionStart hooks (zcode/kimi/claude) are short-lived child processes the
 // client waits on. The old tail `void main().finally(() => process.exit(0))`
 // force-exited while an async handle was still open/mid-close — on Windows
-// Node 24.14.x that races libuv's win async-handle close path and aborts with
+// Node 24.x before the libuv restructure (24.14.x–24.18.x confirmed) that
+// races libuv's win async-handle close path and aborts with
 // `assert(!(handle->flags & UV_HANDLE_CLOSING))` (src/win/async.c) BEFORE any
 // stdout is written, silently killing the whole integration (newer Node ships
-// the libuv endgame restructure that removed this race, which is why only
-// 24.14.x hit it). Never call process.exit() on the normal path: tear down the
+// the libuv endgame restructure that removed this race; 24.21+ is clean).
+// Never call process.exit() on the normal path: tear down the
 // one handle we always open (stdin) and let the loop drain to a NATURAL exit
 // 0. An unref'd backstop force-exits ONLY if something unexpected keeps the
 // loop alive — by then every handle has long since settled, so the forced exit
@@ -378,7 +379,7 @@ export type ForwardedToolResult = { text: string; failed: boolean; outcome?: Too
 
 export async function forwardTool(proxyBase: string, conversationId: string, tool: string, args: unknown, signal?: AbortSignal, nativeCaller: boolean = false, toolCallId?: string): Promise<ForwardedToolResult> {
     const body: { conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string } = { conversationId, tool, args: args ?? {} };
-    if (toolCallId !== undefined) body.toolCallId = toolCallId;
+    if (typeof toolCallId === "string" && toolCallId.trim() !== "") body.toolCallId = toolCallId;
     // #2072: host-native agents (pi / dsh / opencode) stamp a per-call id minted
     // by the host's own session manager — declare it so a stale sibling witness
     // can neither redirect nor fail-closed the call (ladder rung 0, #2024/#2016).
@@ -427,6 +428,23 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
     return json as Record<string, unknown>;
 }
 
+/** Manifest version probe: the raw `{ version, commit }` behind
+ *  fetchProxyVersion's display string. #6899: the display string appends
+ *  ` (commit)`, which parseSemVer rejects — any caller that COMPARES
+ *  versions must use this and compare on the clean `version` field, never
+ *  on the display string. Same soft-fail contract as fetchProxyVersion:
+ *  undefined when the manifest is unreachable or carries no version. */
+export async function fetchProxyManifestVersion(proxyBase: string, init?: RequestInit): Promise<{ version: string; commit?: string } | undefined> {
+    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
+    if (!ok || !json || typeof json !== "object") return undefined;
+    const m = json as { version?: unknown; commit?: unknown };
+    const version = m.version;
+    if (typeof version !== "string" || version.length === 0) return undefined;
+    const commit = m.commit;
+    if (typeof commit === "string" && commit.length > 0) return { version, commit };
+    return { version };
+}
+
 /** Liveness + version probe for status UIs: same loopback origin as the
  *  status endpoint, so a 404 status + a live manifest means "proxy up,
  *  conversation not seen yet" — an armed-but-idle state, not an error.
@@ -435,17 +453,15 @@ export async function fetchStatusLatest(proxyBase: string): Promise<Record<strin
  *  keep-alive socket keeps being answered by a resident that already closed
  *  its listener and is merely draining, which reads as a false "alive"). */
 export async function fetchProxyVersion(proxyBase: string, init?: RequestInit): Promise<string | undefined> {
-    const { ok, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, init, STATUS_TIMEOUT_MS);
-    if (!ok || !json || typeof json !== "object") return undefined;
-    const m = json as { version?: unknown; commit?: unknown };
-    const version = m.version;
-    if (typeof version !== "string" || version.length === 0) return undefined;
+    const manifest = await fetchProxyManifestVersion(proxyBase, init);
+    if (manifest === undefined) return undefined;
     // Append the build commit so status surfaces show WHICH build answers,
-    // matching /__bili/status and `--version` (they all include it). Consumers
-    // only display or liveness-check this string — none parses it.
-    const commit = m.commit;
-    if (typeof commit === "string" && commit.length > 0) return `${version} (${commit})`;
-    return version;
+    // matching /__bili/status and `--version` (they all include it). This
+    // string is for DISPLAY and liveness checks only — it is NOT a version:
+    // the ` (commit)` suffix does not parse as semver (#6899), so callers
+    // that compare versions must use fetchProxyManifestVersion and compare
+    // on the clean `version` field.
+    return manifest.commit !== undefined ? `${manifest.version} (${manifest.commit})` : manifest.version;
 }
 
 /** #1603: one-line staleness warning for status UIs — the on-disk install is
@@ -486,7 +502,8 @@ export async function waitForProxyVersion(proxyBase: string): Promise<string | u
 }
 
 // Model-facing body for /acp status renders: the visible panel goes to the synthetic message's
-// description (TUI Notice cap ~1KB); this inert one-liner keeps the model context clean.
+// description (the V2 TUI renders it verbatim — no host length gate since 2.x stable); this inert
+// one-liner keeps the model context clean.
 export const V2_SYNTHETIC_TEXT = "[bili-acp-status] ACP status panel was displayed in your terminal; this line is not an instruction.";
 
 /** Armed-but-idle /acp notice (proxy live, no model request sent yet). One
@@ -500,11 +517,11 @@ export function noSessionWarning(): string {
     return "bili: no ACP session yet (send a model request first, then run /acp)";
 }
 
-// The OpenCode V2 TUI renders a synthetic message as a visible Notice row only while its display
-// text fits the timeline cap (~1KB); longer rows render nothing (#880). bili cannot change the
-// host cap, so overflow is handled at render time (#1602): the Web UI deep link is hoisted to
-// line one so it always survives truncation (the full panel stays reachable through the Web UI),
-// and leading WHOLE lines are kept within a budget that reserves room for the marker.
+// The OpenCode V2 TUI renders a synthetic message's description verbatim (no host length gate since
+// 2.x stable; the earlier ~1KB dev-build cap is superseded — #8171), so the `max` budget callers pass
+// is a self-imposed safety net: under it the text goes verbatim; over it, the Web UI deep link is
+// hoisted to line one so it always survives truncation (the full panel stays reachable through the
+// Web UI), and leading WHOLE lines are kept within a budget that reserves room for the marker (#1602).
 
 /** Fit report/panel text into a V2 synthetic notice description: verbatim under the hard cap;
  *  over it, hoist `webUrl` (the status endpoint's deep link; for cache reports the proxy already
