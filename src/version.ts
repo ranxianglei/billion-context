@@ -25,6 +25,30 @@ function readPkgField(field: string, fallback: string): string {
 export const VERSION = readPkgField("version", "dev");
 export const PACKAGE_NAME = readPkgField("name", "billion-context");
 
+// #8131 / KDD #26: the package root as seen from an arbitrary importing
+// module. Walks UP from that file until package.json appears (bounded)
+// instead of assuming a fixed depth. Why not ".." like before: shared code
+// now bundles into dist/chunks/*.js — one level deeper than the flat
+// single-file entries every fixed-depth `dirname(here)/..` formula was
+// written for (dist/agent/*.js needed the same treatment historically — see
+// readPkgField's ".."/"../.." pair). Dev checkouts land at the repo root,
+// which also carries package.json, so tsx runs resolve identically.
+export function packageRootFrom(fromUrl: string): string {
+    let dir = path.dirname(fileURLToPath(fromUrl));
+    for (let hops = 0; hops < 4; hops++) {
+        try {
+            readFileSync(path.join(dir, "package.json"));
+            return dir;
+        } catch {
+            dir = path.dirname(dir);
+        }
+    }
+    // Unreachable for real layouts (dist/* ≤ 2 hops, src/ 1 hop); keep the
+    // old answer as the last resort so callers still get a deterministic
+    // path instead of throwing.
+    return path.resolve(path.dirname(fileURLToPath(fromUrl)), "..");
+}
+
 // Which git commit this running code was built from. Display-only (never used
 // for update decisions — the updater compares package.json semver).
 // Resolution order:
