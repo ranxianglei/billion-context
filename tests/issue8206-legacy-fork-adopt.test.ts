@@ -346,6 +346,57 @@ test("rejects forked sub-agent lane that shares main prefix but diverges at tail
     assert.equal(laneContinuesBetterThanRaw(forkedSubScore, rawScore), false);
 });
 
+test("does not adopt when raw tail is empty and sub-agent lane matches only 1 of 2 tail messages (warns instead)", async () => {
+    const dir = makeScratchDir("empty-raw-1of2");
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    try {
+        const rawId = "sess-empty-raw-1of2";
+        const subLaneId = `${rawId}|sub:9999888877776666:5555444433332222`;
+        const sharedBoilerplate = anthropicToCore({
+            model: "claude-sonnet-4-5",
+            max_tokens: 1024,
+            messages: [
+                { role: "user", content: "continue" },
+                { role: "assistant", content: "sub-agent specific answer never seen in main" },
+            ],
+        }).msgs;
+        const incomingMain = anthropicToCore({
+            model: "claude-sonnet-4-5",
+            max_tokens: 1024,
+            messages: [
+                { role: "user", content: "main question one" },
+                { role: "assistant", content: "main answer one" },
+                { role: "user", content: "continue" },
+            ],
+        }).msgs;
+
+        const subSavedAt = await seedSession(
+            store,
+            makePersistedSession({ id: subLaneId, messages: sharedBoilerplate, blockCount: 2, updatedAt: Date.now() - 10_000 }),
+        );
+
+        const freshRaw = createSession(rawId, { protocol: "anthropic", label: rawId });
+        const logs: { level: string; msg: string }[] = [];
+        const outcome = await maybeAdoptLegacyForkLaneForSession({
+            session: freshRaw,
+            incoming: incomingMain,
+            store,
+            log: (level, msg) => logs.push({ level, msg }),
+        });
+
+        assert.equal(outcome.status, "warned");
+        assert.equal(freshRaw.state.blocks.length, 0, "must not adopt 1-of-2 boilerplate match when raw tail is empty");
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0]!.level, "warn");
+        assert.ok(logs[0]!.msg.includes(subLaneId));
+        assert.ok(logs[0]!.msg.includes("2 block(s)"));
+        assert.ok(logs[0]!.msg.includes(new Date(subSavedAt).toISOString()));
+    } finally {
+        store.closeQuietly();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("adopts continued main legacy lane even when a newer sibling sub-agent lane fails the gate", async () => {
     const dir = makeScratchDir("multi-lane");
     const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });

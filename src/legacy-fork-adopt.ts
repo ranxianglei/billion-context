@@ -89,10 +89,9 @@ export function scoreTailCoverage(tail: readonly TailIdentityRow[], incoming: In
 }
 
 export function laneContinuesBetterThanRaw(lane: TailCoverageScore, raw: TailCoverageScore): boolean {
-    if (lane.tailLen === 0 || lane.tailMatched === 0) return false;
+    if (lane.tailLen === 0 || lane.tailMatched < 2) return false;
     if (lane.tailCoverage < MIN_TAIL_COVERAGE) return false;
     if (raw.tailMatched === 0) return true;
-    if (lane.tailMatched < 2) return false;
     if (lane.maxIncomingIndex > raw.maxIncomingIndex) return true;
     if (lane.tailCoverage > raw.tailCoverage && lane.tailMatched >= raw.tailMatched) return true;
     if (lane.tailCoverage >= raw.tailCoverage && lane.tailMatched > raw.tailMatched) return true;
