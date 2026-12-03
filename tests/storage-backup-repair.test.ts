@@ -532,12 +532,12 @@ test("repair (no --from): a corrupt overflow cell loses only its own row; the re
         // honestly lost (not a skipped table, not a silent null).
         const { db } = openSqliteDatabase(dbPath);
         const pagesBefore = (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count;
+        const ps = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
         const payload = "x".repeat(100 * 1024);
         db.prepare("INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?)").run("lane:2", "big", JSON.stringify({ payload }), Date.now());
         const pagesAfter = (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count;
         db.close();
         assert.ok(pagesAfter > pagesBefore, `the wide kv row must overflow to new pages (before=${pagesBefore}, after=${pagesAfter})`);
-        const ps = (openSqliteDatabase(dbPath).db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
         const buf = readFileSync(dbPath);
         for (let p = pagesBefore + 1; p <= pagesAfter; p++) {
             const off = (p - 1) * ps;
