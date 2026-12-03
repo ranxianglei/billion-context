@@ -40,9 +40,27 @@ test("the gate carries the four user-approved scenarios", () => {
     "do not fold the discussion",
     "exclude it from the range instead of compressing it",
     "not a closing ritual",
-    "Never compress tiny content",
   ]) {
     assert.ok(WHEN_NOT_TO_COMPRESS.includes(needle), `missing: ${needle}`);
+  }
+});
+
+test("the gate prices each fold against the prefix-cache re-pay (#8218)", () => {
+  for (const needle of [
+    "invalidates the upstream prefix cache from the fold point",
+    "re-pays the whole history after that point",
+    "a small fold that saves less than a routine nudge would demand is usually not worth it",
+    "Context size is a number, not dirt",
+    "Do not cherry-pick a nudge",
+    "fold it whole in a single call",
+  ]) {
+    assert.ok(WHEN_NOT_TO_COMPRESS.includes(needle), `missing: ${needle}`);
+  }
+  // The gate stays number-free on the configurable cadence: it must not
+  // hardcode the T1/growth thresholds (users set compress.nudgeGrowthTokens).
+  for (const banned of ["50000", "50k", "22500", "22.5k"]) {
+    assert.ok(!WHEN_NOT_TO_COMPRESS.includes(banned),
+      `gate must not hardcode configurable threshold: ${banned}`);
   }
 });
 

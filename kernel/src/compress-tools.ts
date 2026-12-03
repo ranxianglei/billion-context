@@ -214,9 +214,11 @@ Addressable messages in the conversation are annotated with a <acp tokens="2.1K"
  *  howToCompress in every protocol assembly. Distinct from philosophy's
  *  one-line "be frugal" principle: the actionable gate for WHEN to refuse
  *  or scale back a fold (mid-task work, live user discussion, closing-ritual
- *  folds, tiny ranges). The nudge mechanics it references match nudge-text.ts
- *  (efficiency vs emergency voices) and viable.ts (VIABLE_RANGE_MIN_TOKENS
- *  = 200). */
+ *  folds, cache re-pay economics, cherry-picked slivers). The nudge mechanics
+ *  it references match nudge-text.ts (efficiency vs emergency voices) and
+ *  viable.ts (VIABLE_RANGE_MIN_TOKENS = 200). #8218 prices each fold against
+ *  the prefix-cache re-pay so the model stops doing small voluntary folds
+ *  that cost more than they save. */
 export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
 
 All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
@@ -225,7 +227,9 @@ All compression serves the primary task — never the other way around: a fold c
 - A nudge mid-task is judged by its voice, not obeyed blindly. An emergency nudge (context limit reached) means compress now — but still in task order: consumed tool outputs first, never what the current step is reading. A routine nudge is advisory: if the task is still running, either do nothing or partially compress — fold only the consumed part of a range and leave the live part; unconsumed ranges reappear in later nudges.
 - While discussing with the user, do not fold the discussion. A proposal, design debate, or requirement exchange is live content, not content already consumed. If a message in the range must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
 - Compress is not a closing ritual. Finishing a sub-task, answering the user, or ending a turn is not a reason to compress "to tidy up". Compress because the content was consumed by what comes next — otherwise the next step re-reads through the summary instead of the original.
-- Never compress tiny content. A range that would save only a few hundred tokens does not earn a compress call — the summary and the call cost more attention than it saves (the machinery already ignores ranges under 200 tokens; don't volunteer to fold what the nudges won't recommend).`;
+- Every compress call invalidates the upstream prefix cache from the fold point, and every later round re-pays the whole history after that point. Tokens already in the cache are nearly free — folding them is the step that costs. A voluntary fold must therefore save clearly more than that re-pay: a small fold that saves less than a routine nudge would demand is usually not worth it. The machinery already ignores ranges under 200 tokens — don't volunteer to fold what the nudges won't recommend.
+- Context size is a number, not dirt. A consumed range you leave unfolded costs nothing — it stays in the prefix cache — while folding it is what spends. Do not treat "keeping the context tidy" as a goal in itself; a tidy context that costs more to maintain is not a better one.
+- Do not cherry-pick a nudge. A nudge names a consumed range that has accumulated enough to be worth one fold — fold it whole in a single call. Folding only a sliver pays the full cache re-pay for almost nothing and chops the rest into smaller blocks that are harder to bring across the trigger next time. This complements the routine-nudge rule above: leave the LIVE part of a range untouched, but do not pick off just a small piece of the CONSUMED part either.`;
 
 const FUNCTION_PROMPT_SECTIONS: ReadonlyArray<
   readonly [keyof CompressPromptSections, string]
