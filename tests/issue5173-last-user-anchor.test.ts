@@ -73,7 +73,7 @@ describe("#5173 new dsh injection classifiers", () => {
 });
 
 describe("#5173 registry wiring", () => {
-    test("all twelve dsh families resolve in BOTH the slot-exclusion and drift-accounting registries", () => {
+    test("all thirteen dsh families resolve in BOTH the slot-exclusion and drift-accounting registries", () => {
         const samples: Array<[string, string]> = [
             ["\x3csystem-reminder\x3e \x3cavailable_skills\x3e updated catalog \x3c/available_skills\x3e", "durable/skill-catalog"],
             ["\x3csystem-reminder\x3e\nInstructions from: /home/x/.dsh/AGENTS.md\n\x3c/system-reminder\x3e", "durable/agents-md"],
@@ -83,6 +83,7 @@ describe("#5173 registry wiring", () => {
             ["\x3cpath\x3ex.png\x3c/path\x3e \x3ctype\x3eimage\x3c/type\x3e \x3ccontent\x3epng bytes\x3c/content\x3e", "oneshot/ptc-image"],
             ['background job bash-abcd (bash: "true") finished [status: completed, exit code: 0]. Read its output with job_output.', "oneshot/tool-job-notice"],
             ["[MNEMON] recall note", "oneshot/mnemon"],
+            ["\x3crelevant-memories\x3e recalled: user prefers terse diffs \x3c/relevant-memories\x3e", "oneshot/memory-recall"],
             ["Background subagent session-x finished and will do no further work unless you send it more.", "oneshot/subagent-settled"],
             ["Agent session-y sent a message: over there", "oneshot/agent-relay"],
             ["[image omitted to fit request image limits; \"x.png\" (sha256:2e896b95dec003df). Normalized copy (read-only; may be resized or re-encoded): \"normalized/x.png\" (1600x900px, image/png).] user words after the placeholder", "oneshot/image-offload-placeholder"],
