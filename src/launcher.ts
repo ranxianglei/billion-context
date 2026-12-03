@@ -58,7 +58,7 @@ import {
     type ProxyInstanceFile,
     type ProxyStartingMarker,
 } from "./instance.js";
-import { sessionsDir, stateDir } from "./paths.js";
+import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
 import { tcpConnectable } from "./liveness.js";
 import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings } from "./plugin-install.js";
@@ -480,12 +480,12 @@ export interface DiscoveredRoutes {
 
 export function resolveCaCertPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "root-ca.pem");
+    return path.join(base, dataDirName(), "ca", "root-ca.pem");
 }
 
 export function resolveCombinedCaPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "combined-ca.pem");
+    return path.join(base, dataDirName(), "ca", "combined-ca.pem");
 }
 
 export function extractDomains(upstreams: string[]): string[] {

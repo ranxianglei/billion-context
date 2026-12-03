@@ -19,6 +19,7 @@ operators with a real model endpoint and takes ~4-5h per round.
 | P | host lanes | real host CLIs (dsh/dsh-google/pi/opencode/codex/claude — four client-side wires: openai-chat, google, responses, anthropic) through bili **plugin mode**: traffic hits the upstream, compress tools are live on the wire, nudge lands on-wire, fold fires + markers recalled (details below) | `plugin-lanes.mjs` |
 | W | wire switch | the egress plane's single-model single-wire assumption is the one the gate never covered (#7439; symptom issues #6781/#7102/#6957/#4920 are all sessions that switched). Lane W drives the candidate plugin-mode like a switching host (wire-aligned `biliMsgIds`, per-request window) against the REAL model and changes the wire MID-SESSION on the same conversation: t1 big-window corpus with 12 markers (must echo) → t2 small-window fold pressure (no 500/422) → t3 switch to `/v1/messages` — markers must be recalled THROUGH the switch (cross-lane rendering + flow replay on real bytes) → t4 switch to `/v1/responses` (switch #2, same contract). Hard assertions: 200 only, the recorder saw the target wire's POST (wire truth, not bili's log), `[lane-switch]` line with the right from→to pair, no pin-rejection/unreadable line. A missing upstream door degrades that one switch to env-blocked (same rule as the dsh wire variants) | `wire-lanes.mjs` |
 | R | restart | a long session is first forced over its context wall (default 16384-token small window ⇒ fold with headroom; smaller walls are structurally infeasible — the folded steady state sits around ~20k tokens and preflight refuses turns it cannot bring under) while a real model answers; **claude** (opt-in via `agentsR`) adds the anthropic wire to the matrix — a prefix-topology lane where the harness-managed proxy child is killed and re-established on the same port, and the session must resume; then it is killed repeatedly and must keep working: **dsh** — the self-spawned proxy child is killed via kill -15 / kill -9 / clean shutdown, each respawn resumes the same session from disk, outbound stays well below raw-history size *and* above a bare-greeting floor (compact AND non-empty), exactly one live proxy holds the session (no split-brain); **pi** — the engine runs inline inside the pi CLI, so the kill matrix hits the pi host process itself mid-turn. A marker word from the recent zone is re-asked after every kill (evidence line — verbatim-through-fold quality is Lane A's assertion), and upstream `cached_tokens` must recover ≥50% of prior prompt tokens when reported | `restart-lanes.mjs` |
+| C | compressed cache | the **daemon proxy** (`bili start --host` — the production topology P/R/W do not run, they are plugin/inline engines) serves an append-heavy **pi** session (openai-chat wire): big-window corpus read (many read tool calls — the exact shape that desyncs the #7366 ledger guard) → small-window flip (16384) where the fold MUST fire → N steady-state TOOL-CALL turns with NO kills (the session just keeps living). Hard gate: post-fold AGGREGATE upstream cache hit = Σ`cached_tokens`/Σ`prompt_tokens` over the fold turn + steady turns must stay ≥50% (`cc.cacheRatio`); a mid-session collapse to ~0% (the #7366 signature: hit% 0/22/60/0) fails the lane. Upstreams that report no usage details demote the ratio to evidence-only (Lane R rule); per-turn hit% for the whole session is recorded as evidence (healthy shape = monotone climb) | `cache-lanes.mjs` |
 
 ## The secret/endpoint contract
 
@@ -261,3 +262,37 @@ container gate and the remote CI lane (`ci-gate-plugins.yml`,
 workflow_dispatch-only, no push/PR triggers) run the SAME script from the
 candidate checkout. The only thing that stays out of the repo is the local
 config file carrying machine-specific endpoints and keys (contract above).
+
+## Regression matrix (full coverage, #8046)
+
+The lanes above cover ~3% of the regression surface. The full matrix is data
+in [`gate-reports/matrix/`](../../gate-reports/matrix/): a cell is the 5-tuple
+`(host, inbound wire, egress wire, scenario, config)` — 928 raw cells, 824
+valid (S1×C-A and S6×C-A are N/A: fork and wire-switch are egress-plane
+features). Proposal + counts: discussion #8043.
+
+Tooling in [`ledger/`](ledger/):
+
+- `matrix.mjs` — expand cells / print per-cell assertion bits / render
+  `gate-reports/coverage.md` from the coverage bitmap
+- `ledger.mjs` — one unified per-run ledger from upstream-recorder JSONL +
+  `bili.log` + scenario events (time-ordered calls + kernel events)
+- `assert.mjs` — D/A/B/G/H layer verdicts vs `gate-reports/baseline.json`
+  (D function, A compression scenarios, B cache-hit ledger, G latency,
+  H storage)
+- `report.mjs` — `summary.md` + `cov.json` bitmap + coverage re-render;
+  `--commit-report <tag>` archives a run into `gate-reports/runs/`
+- `cell-runner.mjs` — per-cell driver (S0 baseline is built; one real
+  hermetic dsh session against a real model, recorder between bili and the
+  model), then spawns ledger→assert→report
+- `selftest.mjs` — OFFLINE self-check (no model): matrix count lock, a green
+  run, and two red paths (a recall miss and the missing rewind feature MUST
+  both fail) — run it before trusting any gate result
+
+Usage:
+
+```sh
+node scripts/gate/ledger/selftest.mjs
+node scripts/gate/ledger/cell-runner.mjs --cell dsh-IC-IC-S0-CA \
+    --commit-report baseline   # GATE_SGLANG_URL / GATE_SGLANG_MODEL select the model
+```
