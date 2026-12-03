@@ -73,6 +73,12 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // discussions/7978: the two envelope wire types are the PUBLIC SDK
+    // contract (docs/envelope-client-spec.md §2): integrators type their
+    // branch extraction against EnvEntry/EnvPayload without importing the
+    // class; consumers reference them structurally (envelope-client.test.ts,
+    // the spec, the discussion), no nominal import in src/.
+    ["src/agent/envelope-client.ts", new Set(["EnvEntry", "EnvPayload"])],
     // #7806: PinSource is the machine-level pin's git provenance shape;
     // consumers read it off PinRecord.source structurally (update-actions.ts
     // status payload, web badge) — no nominal import needed.
