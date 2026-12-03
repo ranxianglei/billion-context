@@ -368,6 +368,56 @@ function isSanctionedCompressTwin(a: CoreMessage, b: CoreMessage): boolean {
   return true;
 }
 
+// #8153: the kernel retires an AGED successful LINE-FORM fold to a recall
+// pointer (kernel/src/hide-consumed.ts staleCallStub/staleResultStub): the
+// call's full line-form args (range header + verbatim summary) become a stub
+// naming the block ledger, where the summary stays restorable (decompress).
+// The stub template is kernel-emitted from no inbound-derived bytes, so
+// matching it exactly (plus: a is a genuine line-form fold call) is a
+// structural proof that the byte difference is the sanctioned retirement —
+// the line-form sibling of isSanctionedCompressTwin above (#4401).
+const LINE_FORM_STUB_RE = /^\[stale compress — summary archived(?: in block\(s\) b\d+(?:, b\d+)* ?)?(?:; restore with decompress\(\{ blockId: "b\d+" \}\))?\]$/;
+
+function parsedArgs(text: string | undefined): { prefix: string; obj: Record<string, unknown> } | null {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  return { prefix: raw.slice(0, start), obj: parsed as Record<string, unknown> };
+}
+
+// Directional: a = inbound original, b = outbound. Returns true iff b is
+// EXACTLY a kernel line-form stub of a genuine line-form fold call (same raw
+// prefix, same non-content fields, m-ref range header on a). A forged or
+// merely similar rewrite fails one of those gates and stays flagged.
+function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
+  const pa = parsedArgs(a.text);
+  const pb = parsedArgs(b.text);
+  if (!pa || !pb) return false;
+  if (pa.prefix !== pb.prefix) return false;
+  const { content: ca, ...restA } = pa.obj;
+  const { content: cb, ...restB } = pb.obj;
+  if (!deepJsonEqual(restA, restB)) return false;
+  if (typeof cb !== "string" || !LINE_FORM_STUB_RE.test(cb)) return false;
+  if (typeof ca !== "string" || ca.trim().length === 0) return false;
+  try {
+    if (Array.isArray(JSON.parse(ca))) return false; // stringified array = #230 shape, not line form
+  } catch {
+    // not JSON at all — line-form candidate; the header check below decides.
+  }
+  // The header line quotes message refs ("m00150–m0220 topic", or a single
+  // "m00150 topic" for a one-message fold). B-ref headers are distill calls,
+  // which the kernel never stubs — excluded on purpose.
+  const header = ca.split("\n")[0] ?? "";
+  return /(^|\s)m\d{1,7}(?:[\s–—-]+m\d{1,7})?(\s|$)/.test(header);
+}
+
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
@@ -376,7 +426,10 @@ function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
-  if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName) && isSanctionedCompressTwin(a, b)) return true; // #4401/#5866
+  if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
+    if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
+    if (isSanctionedLineFormStubTwin(a, b)) return true; // #8153 line-form retirement
+  }
   return normText(a) === normText(b);
 }
 

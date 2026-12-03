@@ -6,7 +6,12 @@
 //      without throwing — an undeclared runtime dependency fails here at
 //      import time, exactly where it would fail in a real consumer's process
 //      (the static gate scripts/check-dist-external.mjs pins the allowlist;
-//      this smoke proves the installed artifact actually RUNS end to end).
+//      this smoke proves the installed artifact actually RUNS end to end);
+//   3. the standalone inline-engine bundle (dist/inline-engine.js) resolves
+//      from dist/agent/ via the exact opaque relative specifier the built
+//      entries use (src/agent/inline-engine-ref.ts), and the registry
+//      snapshot file ships in the tarball (src/registry.ts reads it at
+//      runtime instead of JSON-importing it).
 // Run after `npm run build` in CI (static-gates). Deliberately NOT part of
 // the local build chain or the prepare gate: it needs registry access for
 // the package's declared deps and must never slow a consumer install.
@@ -80,7 +85,19 @@ try {
         if (r.status !== 0) fail(`import failed for ${name}: ${(r.stderr ?? "").slice(0, 400)}`);
         imported.push(name);
     }
-    console.log(`dist-thin-install: OK — cli ${installedVersion}; imported ${imported.length} agent bundle(s) [${imported.join(", ")}]; parse-checked browser bundle(s) [${parsed.join(", ")}]`);
+    // 4. Lazy inline-engine wiring: the standalone bundle must exist in the
+    // tarball and resolve from dist/agent/ via the same opaque relative
+    // specifier the built entries use — a regression in the copy step or the
+    // package files list fails here, before any consumer's first inline
+    // request does.
+    if (!existsSync(path.join(pkgDir, "dist", "registry-snapshot.json"))) fail("dist/registry-snapshot.json missing from tarball (write-build-info copy step)");
+    const probeFile = path.join(agentDir, "__bili-thin-probe.mjs");
+    writeFileSync(probeFile, 'const m = await import(["..", "inline-engine.js"].join("/"));\nif (typeof m.getInlineEngine !== "function") throw new Error("engine module surface changed");\n');
+    const rEngine = spawnSync(process.execPath, [probeFile], { encoding: "utf8" });
+    rmSync(probeFile, { force: true });
+    if (rEngine.status !== 0) fail(`lazy inline-engine import from dist/agent failed: ${(rEngine.stderr ?? "").slice(0, 400)}`);
+
+    console.log(`dist-thin-install: OK — cli ${installedVersion}; imported ${imported.length} agent bundle(s) [${imported.join(", ")}]; parse-checked browser bundle(s) [${parsed.join(", ")}]; engine+snapshot present`);
 } finally {
     rmSync(scratch, { recursive: true, force: true });
 }
