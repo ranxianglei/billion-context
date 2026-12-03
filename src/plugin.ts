@@ -1794,11 +1794,21 @@ function livePersonaDescendant(parent: Session, maxCited?: number): Session | un
  *  following it is the same class of decision as #2601. #3397: among several
  *  live children, the args' cited refs pick the child whose minted ref space
  *  can hold them (frontier ≥ max cited); with no fit or no citation the pick
- *  falls back to recency (listSessions order = lastSeen desc). */
+ *  falls back to recency (listSessions order = lastSeen desc).
+ *  SUFFIX-LANE CHILDREN ARE EXCLUDED (#8190 CI): a child whose id is
+ *  `parent|…` (a `|aux:` memory worker, a `|sub:` persona lane) is a PARALLEL
+ *  auxiliary conversation of the same root — the parent stays the
+ *  authoritative main session for its own management calls (the zcode memory
+ *  isolation invariant: "main management must not follow the worker"). Only a
+ *  DIFFERENT-ROOT child (the #1486 resume-inheritance shape: a fresh
+ *  client-provided key that inherited the parent's refs) is the continuation
+ *  the host's raw-id traffic has moved to. `|sub:` persona forks are already
+ *  handled by livePersonaDescendant with their own discriminator. */
 function liveDerivedChild(parent: Session, maxCited?: number): Session | undefined {
     if (parent.id.includes("|sub:")) return undefined;
     const now = Date.now();
     const cands = listSessions().filter((s) =>
+        !s.id.startsWith(parent.id + "|") &&
         (s.metadata?.derivedFromSessionId === parent.id || s.metadata?.derivedFrom === parent.id) &&
         (s.stats?.requests ?? 0) > 0 &&
         now - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS &&
@@ -1843,10 +1853,15 @@ function personaLineageWitness(witnessIds: Set<string>, resolvedId: string): Ses
  *  a lineage witness is not a spoof, same class of decision as #2601. A
  *  FOREIGN witness (no verified link) keeps the #2024 rules unchanged.
  *  Freshness + ref-holding are required for the same reason as #2948: a
- *  ref-less or stale child is not a routing target. */
+ *  ref-less or stale child is not a routing target. SUFFIX-LANE witnesses
+ *  (`resolvedId|…`, a `|aux:` worker / `|sub:` lane) are parallel
+ *  conversations of the same root, not continuations — excluded for the same
+ *  reason as liveDerivedChild (#8190 CI: main management must not follow the
+ *  worker). `|sub:` witnesses are already handled by personaLineageWitness. */
 function derivedChildWitness(witnessIds: Set<string>, resolvedId: string): Session | undefined {
     for (const w of witnessIds) {
         if (w === resolvedId) continue;
+        if (w.startsWith(resolvedId + "|")) continue;
         const s = peekSession(w);
         if (!s) continue;
         if (s.metadata?.derivedFromSessionId !== resolvedId && s.metadata?.derivedFrom !== resolvedId) continue;
