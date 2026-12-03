@@ -21,6 +21,7 @@ import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { elementOfCore } from "../src/msgid-pin.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 
@@ -329,10 +330,34 @@ test("pinned watermark-HIT turns with tool_calls ledger the DECLARED tail ids (#
                 `turn 2 must be a fastpath HIT (log: ${logs.filter((l) => l.includes("fastpath")).slice(0, 4).join(" | ")})`,
             );
             await settle();
+            // (b): a PINNED hit turn must present the FULL stamped view as
+            // raw so the pin ledger densifies by the window's worth. With
+            // the #7064 pruned-envelope presentation instead, the ledger
+            // only lands ~2-3 rows/turn while a tool_calling host appends
+            // ~5 wire elements/turn — the ledger can never catch up,
+            // n = T-C outruns the client's tail list L, every turn degrades
+            // to the full signal, and the anchor/unpinned ping-pong re-mints
+            // the id namespace (h_ <-> host) → ref/ts churn → mid-history
+            // acp tag rewrite → prompt-cache fork. (Assert on the LEDGER,
+            // not on session.lastMessagesFolded: the in-request flush's
+            // #3050 foldResidentTail legitimately re-folds the resident
+            // copy to the bounded view after the save captured the raw
+            // tail — the flag reads true post-flush by design.)
             const r2 = idRows();
-            assert.ok(r2.length >= 6, `all rows present after the window save (got ${r2.length})`);
             const lastRow = r2[r2.length - 1];
             assert.equal(lastRow.msg_id, hostId(5), `the HIT-turn new row must carry the DECLARED id even with split elements in history (got ${lastRow.msg_id})`);
+            assert.equal(
+                r2.length,
+                7,
+                `pin ledger densified to the FULL view — 6 wire elements expand to 7 cores with the split (ledger has ${r2.length} rows: ${r2.map((r) => r.msg_id).join(", ")})`,
+            );
+            for (const row of r2) {
+                const { element } = elementOfCore(row.msg_id);
+                assert.ok(
+                    element.startsWith("host-id-"),
+                    `every ledger row's wire element carries a DECLARED id (no content-hash mints) — got ${row.msg_id} (element ${element})`,
+                );
+            }
         } finally {
             srv.closeAllConnections?.();
             await close(srv);
