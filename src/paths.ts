@@ -91,16 +91,8 @@ export function configFile(): string {
  *  BUILD property, not a per-process switch: one artifact, one root. */
 const CHANNEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 let cachedChannel: string | undefined;
-let testChannel: string | undefined;
-
-/** Test seam only — production code must never call this. */
-export function _setDataChannelForTest(channel: string | undefined): void {
-    testChannel = channel;
-    cachedChannel = undefined;
-}
 
 export function dataChannel(): string {
-    if (testChannel !== undefined) return testChannel;
     if (cachedChannel !== undefined) return cachedChannel;
     let ch = "dev";
     // Only dist artifacts carry the stamp — src/ runs (tsx) are "dev".
