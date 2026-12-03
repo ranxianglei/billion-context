@@ -607,6 +607,8 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Status:** ACTIVE
 - **Description:** Selection mode for the proxy's own outbound connections (see the [`proxy`](#proxy) resolution order for the full ladder): `"manual"` uses the Web UI manual proxy (`upstreamProxy`), falling back to the top-level `proxy` when it is empty; `"auto"` and `"direct"` use the top-level `proxy`; an EXPLICITLY set `"direct"` additionally opts the auxiliary egress (MITM blind tunnels) out of proxy fallbacks. `BILI_UPSTREAM_PROXY` always wins as an explicit proxy regardless of mode. Overridden by `BILI_UPSTREAM_PROXY_MODE`.
 
+  **Windows + Clash (fake-ip) users:** with Clash in fake-ip mode, DNS answers for upstream hosts (e.g. `api.deepseek.com`) come back as `198.18.0.0/15` addresses that are reachable *only through* the Clash mixed port. With `upstreamProxyMode` unset, bili goes **direct** by design (#346/#357) — every request then connect-times out against an address that has no route outside the proxy, and after three strikes the host's circuit opens and stays open (its half-open probe reuses the same broken direct lane). Set `"upstreamProxyMode": "auto"` (or `BILI_UPSTREAM_PROXY_MODE=auto`) so bili follows your detected proxy; the pre-circuit failure hint names the skipped proxy explicitly (#2809/#8173).
+
 ### `imageBilling`
 
 - **Type:** `"auto" | "pixels" | "bytes"`

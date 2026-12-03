@@ -603,6 +603,8 @@
 - **Status:** ACTIVE
 - **Description:** プロキシ自身のアウトバウンド接続の選択モード（完全なラダーについては [`proxy`](#proxy) の解決順序を参照）: `"manual"` は Web UI の手動プロキシ（`upstreamProxy`）を使用し、空の場合はトップレベルの `proxy` にフォールバックします；`"auto"` と `"direct"` はトップレベルの `proxy` を使用します；明示的に設定された `"direct"` は、補助エグレス（MITM ブラインドトンネル）のプロキシフォールバックからもオプトアウトします。モードに関係なく、`BILI_UPSTREAM_PROXY` は常に明示的なプロキシとして優先されます。`BILI_UPSTREAM_PROXY_MODE` によってオーバーライドされます。
 
+  **Windows + Clash（fake-ip）ユーザー：** Clash が fake-ip モードで動作している場合、アップストリームホスト（例: `api.deepseek.com`）の DNS 応答は `198.18.0.0/15` のアドレスになり、これらは Clash のミックスドポート**経由でしか**到達できません。`upstreamProxyMode` が未設定のとき、bili は設計どおり**直結**します（#346/#357）— 各リクエストがプロキシ外にルートのないアドレスに対して接続タイムアウトし、3 回の連続失敗でホストのサーキットがオープンしたままになります（ハーフオープンプローブは同じ壊れた直結レーンを再利用します）。`"upstreamProxyMode": "auto"`（または `BILI_UPSTREAM_PROXY_MODE=auto`）を設定して、bili が検出されたプロキシに従うようにしてください；サーキット前の失敗ヒントはスキップされたプロキシを明示的に名指しします（#2809/#8173）。
+
 ### `imageBilling`
 
 - **Type:** `"auto" | "pixels" | "bytes"`
