@@ -188,7 +188,7 @@ function normalizedSpecKey(ranges: ParsedRange[]): string {
         .sort()
         .join(",");
 }
-function recordCompressFailure(session: Session, key: string, repeatAdvice?: string): string {
+function recordCompressFailure(session: Session, key: string, repeatAdvice?: string, deterministic = true): string {
     if (!key) return "";
     const prev = session.metadata[FAIL_STREAK_KEY];
     const keys = Array.isArray(prev) ? prev.filter((k): k is string => typeof k === "string") : [];
@@ -199,6 +199,7 @@ function recordCompressFailure(session: Session, key: string, repeatAdvice?: str
     markDirty(session);
     if (occurrences < 2) return "";
     const advice = repeatAdvice ?? "Call acp_status and follow its current eligibility advice; continue the task if no eligible ranges remain.";
+    if (!deterministic) return ` [Repeat-failure guard: this spec has failed ${occurrences} time(s) in this session because external summarization failed. Changing ranges alone does not repair the summary service. ${advice}]`;
     return ` [Repeat-failure guard: you have now requested this exact spec ${occurrences} time(s) in this session and it keeps failing with the same error. Repeating it deterministically fails the same way until the visible context changes — do NOT re-issue it. ${advice}]`;
 }
 function clearCompressFailures(session: Session): void {
@@ -260,7 +261,7 @@ function withinRebaseGrace(session: Session): boolean {
     return typeof at === "number" && Date.now() - at <= REBASE_STALE_GRACE_MS;
 }
 
-type CompressLoopStreak = { n: number; lastAt: number; cause?: string };
+type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
 
 function readCompressLoopStreak(session: Session): CompressLoopStreak | undefined {
     const v = session.metadata[COMPRESS_LOOP_KEY];
@@ -271,6 +272,7 @@ function readCompressLoopStreak(session: Session): CompressLoopStreak | undefine
         n: Math.max(0, Math.floor(o["n"] as number)),
         lastAt: o["lastAt"] as number,
         ...(typeof o["cause"] === "string" && (o["cause"] as string).length > 0 ? { cause: o["cause"] as string } : {}),
+        ...(o["rescued"] === true ? { rescued: true } : {}),
     };
 }
 
@@ -316,7 +318,86 @@ function substrateDestructionPauseParagraph(n: number): string {
 // recovery step — acp_status once, then ONE live range — still goes through
 // and can clear the breaker.
 function armedRefusalReceipt(n: number, decayMinutes: number): string {
-    return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures) — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown (a JSON-encoded array of {startId, endId, summary} objects as that string also works), using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
+    return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures) — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown, using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
+}
+
+// #8193: short refusal for GATE-REJECTED receipts (the ranges parsed, the
+// kernel gate refused them) once the breaker has climbed past its arm moment
+// (n > threshold). The incident (ses_dd2df…, 2026-12-03): 146 consecutive
+// "too small" failures over a protected frontier, each receipt re-broadcast
+// ~300–500 tokens of diagnostics while the model slid the same range +4 refs
+// per round — the full-receipt path #4812 already collapsed for parse
+// failures, but the gate path was never covered. Same invariants: the
+// arm-moment receipt (n == threshold) keeps its verbatim paragraph, and
+// substrate-destruction failures are NEVER collapsed (#2432: the acp_status
+// recovery step must stay visible). Like armedRefusalReceipt it is
+// self-contained and carries no refs (no echo channel, #2146).
+function armedGateRefusalReceipt(n: number, decayMinutes: number): string {
+    return `[Compression refused: the compress circuit breaker is still armed (${n} consecutive failures) and this range folded nothing — while it stays armed, ranges like it keep failing identically and their diagnostics are withheld. Do not re-issue any previously refused range. If an emergency nudge has named a larger compressible range, fold that one instead: one substantial fold clears the breaker (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call disarm it. Otherwise continue your task without compressing.]`;
+}
+
+// #8193: the armed breaker's `!breakerArmed` nudge conjunct welded shut the ONE
+// channel that names foldable mass (the cross-tier emergency nudge) — the
+// incident sat at 70→100% usage with "EMERGENCY T1: max effective pending
+// 88,235" suppressed 132 times while 146 failing compress calls bled the
+// context to overflow. Each armed streak therefore carries a one-shot rescue
+// permission: ONE emergency nudge may punch through the armed gate, and the
+// permission is consumed when the nudge text reaches the wire (no re-issuance
+// while the streak lives). The permission lives on the streak object itself,
+// so it dies with the streak (substantial success / 10 min quiet / cause
+// flip) and restarts with a fresh arm.
+const BREAKER_RESCUE_SUFFIX = ` [BREAKER RESCUE: the compress circuit breaker is still armed from earlier failures. This nudge overrides its STOP order for ONE call: compress one of the ranges it names. One substantial fold clears the breaker (a trivial one that saves almost nothing does not count); if that call fails, stop compressing and continue your task.]`;
+
+/** #8193: the one-shot rescue permission — armed AND not yet rescued this
+ *  streak. */
+export function breakerRescueAvailable(session: Session): boolean {
+    return compressBreakerDetail(session) !== undefined && readCompressLoopStreak(session)?.rescued !== true;
+}
+
+/** #8193: consume the one-shot rescue permission on the live armed streak.
+ *  No-op when the breaker is not armed (or already consumed). */
+export function markBreakerRescued(session: Session): void {
+    const s = readCompressLoopStreak(session);
+    if (!s || s.n < COMPRESS_LOOP_THRESHOLD || s.rescued) return;
+    writeCompressLoopStreak(session, { ...s, rescued: true });
+}
+
+/** #8205: whether the armed breaker grants the one-shot rescue THIS turn.
+ *  The grant follows `modelWantsIt` — a kernel-driven decision
+ *  (`shouldInject`, e.g. the 70–75% escalation-band T2 distill pick or an
+ *  OVER-LIMIT/EMERGENCY max-pending pick) OR a host emergency arm — not only
+ *  the host emergency arm. #8193 wired it to the host arm alone, and
+ *  `emergencyNudge()` refuses to arm over a kernel decision by construction
+ *  (it is the early-advertising path for kernel silence), so a kernel-named
+ *  rescue was still sealed behind an armed breaker: incident 2026-12-03
+ *  armed at usage 68%, the kernel named the 42,042-token T2 pool from 70%
+ *  on, 135 suppressions, zero injections, session died on overflow. The
+ *  kernel re-decides every request against actual pending (cadence +
+ *  minimum-benefit gates intact), so admitting its pick as the one-shot
+ *  rescue is safe; the one-shot consumption (markBreakerRescued) and the
+ *  short refusal receipts are unchanged (#8193). */
+export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
+    // #2432: a substrate-destruction-armed breaker recovers through the
+    // acp_status + live-range steps carried by its (never-collapsed, see
+    // above) failure receipt — a kernel-named compress prompt would invite
+    // exactly the failing call #2432 sealed (the DSH 0.1.188 shape: host
+    // native compaction destroys the fold substrate, the same range stays
+    // un-anchorable). No rescue in that cause class.
+    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
+    return modelWantsIt && breakerRescueAvailable(session);
+}
+
+/** #8193/#8205: append the rescue framing to a nudge the breakerRescue
+ *  permission let through (a kernel-named or host-armed emergency nudge
+ *  injected while the breaker is armed) and consume the permission. No-op —
+ *  text untouched — when disarmed OR when the one-shot permission is already
+ *  spent: the one-shot guarantee holds at the wire itself, not only via the
+ *  lane-level nudgeOn admission (a same-request double-injection must not
+ *  double-spend the framing). */
+export function withBreakerRescueSuffix(session: Session, wireText: string): string {
+    if (!breakerRescueAvailable(session)) return wireText;
+    markBreakerRescued(session);
+    return `${wireText}${BREAKER_RESCUE_SUFFIX}`;
 }
 
 // #5986 review fix: the observed failure mode after a compress rejection is the
@@ -367,9 +448,13 @@ export function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs
     }
     let streak = readCompressLoopStreak(ctx.session);
     if (streak && now - streak.lastAt > COMPRESS_LOOP_DECAY_MS) streak = undefined;
+    if (streak && (streak.cause === "external-summary") !== (forcedCause === "external-summary")) streak = undefined;
     const n = (streak?.n ?? 0) + 1;
     const cause = freshCause !== "" ? freshCause : streak?.cause;
-    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}) });
+    // #8193: the one-shot rescue permission is per armed STREAK — a reset
+    // (decay / cause flip) rebuilt `streak` to undefined above, so the flag
+    // only carries on the same streak that issued it.
+    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}), ...(streak?.rescued ? { rescued: true } : {}) });
     if (n < COMPRESS_LOOP_THRESHOLD) return "";
     const label = specLabel || "unparseable call";
     if (n === COMPRESS_LOOP_THRESHOLD) {
@@ -377,6 +462,7 @@ export function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs
     } else {
         ctx.log(`[warn: compress-loop] failure ${n} in armed streak (last spec: ${label})`);
     }
+    if (freshCause === "external-summary") return externalSummaryPauseParagraph(n);
     if (freshCause.startsWith("substrate-destruction")) {
         return substrateDestructionPauseParagraph(n);
     }
@@ -405,6 +491,38 @@ export function compressBreakerDetail(session: Session): { n: number; threshold:
     if (!s || s.n < COMPRESS_LOOP_THRESHOLD) return undefined;
     if (Date.now() - s.lastAt > COMPRESS_LOOP_DECAY_MS) return undefined;
     return { n: s.n, threshold: COMPRESS_LOOP_THRESHOLD, decayMinutes: Math.round(COMPRESS_LOOP_DECAY_MS / 60000), ...(s.cause !== undefined ? { cause: s.cause } : {}) };
+}
+
+function externalSummaryPauseParagraph(n: number): string {
+    return ` [COMPRESS CIRCUIT BREAKER: ${n} consecutive compress failures in this session. External summary requests are paused; changing ranges does not repair a failed summary service. Continue the task without compressing. Requests may resume after the external summary configuration or resolved credentials change, or after 10 minutes of cooldown. One successful fold clears the failure streak.]`;
+}
+
+export function externalSummaryBreakerRefusal(ctx: RewriteCtx, planFingerprint: string, ranges: readonly { summaryMaxChars?: number }[] = []): string {
+    const caps = [...new Set(ranges.map((range) => Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength)))].sort((a, b) => a - b);
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+        planFingerprint, ctx.config.compress.minSummaryLength, ctx.config.compress.maxSummaryLength, caps,
+    ])).digest("hex");
+    const key = "externalSummaryConfigHash";
+    const previous = ctx.session.metadata[key];
+    const streak = readCompressLoopStreak(ctx.session);
+    if (streak?.cause === "external-summary" && ((typeof previous === "string" && previous !== fingerprint) || Date.now() - streak.lastAt > COMPRESS_LOOP_DECAY_MS)) {
+        // #7300 reworked clearCompressLoopStreak into a success gate with a
+        // substantial-fold guard; a config repair is not a compression success,
+        // so erase the streak directly (original #6905 repair semantics).
+        clearCompressFailures(ctx.session);
+        writeCompressLoopStreak(ctx.session, undefined);
+    }
+    if (previous !== fingerprint) {
+        ctx.session.metadata[key] = fingerprint;
+        markDirty(ctx.session);
+    }
+    const detail = compressBreakerDetail(ctx.session);
+    return detail?.cause === "external-summary" ? externalSummaryPauseParagraph(detail.n) : "";
+}
+
+export function recordExternalSummaryFailure(ctx: RewriteCtx, ranges: ParsedRange[], advice: string): string {
+    const key = normalizedSpecKey(ranges);
+    return recordCompressFailure(ctx.session, key, advice, false) + noteCompressLoopFailure(ctx, key, undefined, "external-summary");
 }
 
 export function compressBreakerArmed(session: Session): boolean {
@@ -612,7 +730,15 @@ function currentRefsSnapshot(ctx: RewriteCtx): string {
     }
     if (!loId || !hiId) return "";
     const activeBlocks = ctx.session.state.blocks.filter((b) => b.active).length;
-    return ` [Context snapshot at the moment of THIS receipt — point-in-time only: refs are minted continuously, so every earlier copy of this line in the transcript is stale, and the newest copy is the current frontier. ${ctx.messages.length} visible message(s), refs ${loId}–${hiId}, ${activeBlocks} active block(s). Refs restart at m00001 after a session-generation change — request only refs inside the newest such snapshot, or call acp_status for exact compressible ranges.]`;
+    // 2026-11-24 (session 01a2076a, qwen3.8-27b): the previous wording put the
+    // visible count BEFORE the span ("134 visible message(s), refs m00001–
+    // m01643") and a weak model read it as "134 messages BEYOND m01643" — it
+    // then aimed compress calls at m01643+134=m01777 and other phantom
+    // endpoints (six over-shoots in one session, each clamped). The count is a
+    // SUBSET of the span: state the span + "nothing above hiId exists" FIRST,
+    // then the visible count as an explicit subset — the two numbers must
+    // never read as adjacent ranges.
+    return ` [Context snapshot at the moment of THIS receipt — point-in-time only: refs are minted continuously, so every earlier copy of this line in the transcript is stale, and the newest copy is the current frontier. Refs minted so far: ${loId}–${hiId}; the newest message is ${hiId} — refs are minted in order and never pre-allocated, so NOTHING numbered above ${hiId} exists. Currently visible: ${ctx.messages.length} message(s)${activeBlocks > 0 ? ` and ${activeBlocks} active block(s) (their folded refs sit inside the same range)` : ""} — every visible ref is a SUBSET of ${loId}–${hiId}, not a tail beyond it. Refs restart at m00001 after a session-generation change — request only refs inside the newest such snapshot, or call acp_status for exact compressible ranges.]`;
 }
 
 // #1294 P1: one-line integrity fingerprint per created/updated block — exact
@@ -1333,7 +1459,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             if (lostArmed !== undefined && lostArmed.n > COMPRESS_LOOP_THRESHOLD) {
                 return compressResult(armedRefusalReceipt(lostArmed.n, lostArmed.decayMinutes), "refused", 0, `parse:${diagnostics.kind}:lost-in-transit`);
             }
-            return compressResult(`[Compression FAILED: ARGUMENTS LOST IN TRANSIT — the upstream ${cutStream.protocol} stream carrying this call was cut before its terminal event (${cutStream.cause}), so the compress arguments never arrived. The call reached the proxy EMPTY through no fault of yours; nothing was compressed and this is NOT an empty-intent call. RE-ISSUE the compress call with the content you intended: ONE 'content' STRING holding every range, each block starting with its header line 'mNNNNN–mNNNNN optional topic' followed by that block's summary markdown (a JSON-encoded array of {startId, endId, summary} objects is also accepted INSIDE that same string).${lostLoopGuard}]`, "refused", 0, `parse:${diagnostics.kind}:lost-in-transit`);
+            return compressResult(`[Compression FAILED: ARGUMENTS LOST IN TRANSIT — the upstream ${cutStream.protocol} stream carrying this call was cut before its terminal event (${cutStream.cause}), so the compress arguments never arrived. The call reached the proxy EMPTY through no fault of yours; nothing was compressed and this is NOT an empty-intent call. RE-ISSUE the compress call with the content you intended: ONE 'content' STRING holding every range, each block starting with its header line 'mNNNNN–mNNNNN optional topic' followed by that block's summary markdown.${lostLoopGuard}]`, "refused", 0, `parse:${diagnostics.kind}:lost-in-transit`);
         }
         const parseKey = `parse:${diagnostics.kind}:${diagnostics.invalidItems}:${rawReasons.slice(0, 3).join("|")}`;
         const guard = recordCompressFailure(
@@ -1372,7 +1498,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             return compressResult(`[Compression FAILED again — this exact call has now failed ${occurrences} time(s) the same way (kind=${diagnostics.kind}); nothing was compressed. The full format guide and eligible ranges are in the FIRST failed receipt above — do not re-send this call verbatim.${loopGuard}]`, "refused", 0, `parse:${diagnostics.kind}`);
         }
         if (isEmptyCall) {
-            return compressResult(`[Compression FAILED: the call carried no content at all (kind=${diagnostics.kind}) — an empty compress() compresses nothing and can never succeed. Do NOT re-issue an empty call; if you meant to compress, put content as ONE non-empty string in that SAME single call — each block headed by a 'mNNNNN–mNNNNN optional topic' line followed by its summary markdown (a JSON-encoded array of {startId, endId, summary} objects is also accepted INSIDE that same string).${guard}${loopGuard}${RETURN_TO_TASK_SUFFIX}]`, "refused", 0, `parse:${diagnostics.kind}`);
+            return compressResult(`[Compression FAILED: the call carried no content at all (kind=${diagnostics.kind}) — an empty compress() compresses nothing and can never succeed. Do NOT re-issue an empty call; if you meant to compress, put content as ONE non-empty string in that SAME single call — each block headed by a 'mNNNNN–mNNNNN optional topic' line followed by its summary markdown.${guard}${loopGuard}${RETURN_TO_TASK_SUFFIX}]`, "refused", 0, `parse:${diagnostics.kind}`);
         }
         if (argCorruption) {
             const truncNote = diagnostics.kind === "truncated" ? " (looks truncated)" : "";
@@ -1381,14 +1507,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const recovery = loopGuard === "" ? compressionRecovery(ctx) : { hint: "", canRetry: false };
         const retry = recovery.canRetry ? " Re-issue the compress call using those eligible refs." : "";
         // #4252 hole-closure receipt: the shape that most often lands here is a
-        // range OBJECT encoded INSIDE the content string (the parameter's own
-        // description invites a JSON string; after #4252 removed the legal
-        // array, models encode the old object as a string). Point the retry at
-        // the exact repair instead of a generic re-parse.
+        // range OBJECT encoded INSIDE the content string (muscle memory from
+        // the pre-2026-11-23 parameter descriptions, which advertised a JSON
+        // string; the JSON-array invitation was removed on 2026-11-23 after a
+        // weak model digested the dual formats and stopped emitting compress,
+        // session 01a2040e). Point the retry at line form only — never
+        // advertise the JSON fallback back.
         const notArrayHint = diagnostics.kind === "content-not-array"
-            ? " If your 'content' string encoded a single JSON object, wrap it in square brackets so it encodes an ARRAY of entries (\"[...]\"), or use the line-form headers below."
+            ? " Your 'content' was not plain line-form text: do not JSON-encode anything — each range starts with a header line 'mNNNNN–mNNNNN optional topic' and its summary markdown on the following lines."
             : "";
-        return compressResult(`[Compression FAILED: no valid ranges parsed (kind=${diagnostics.kind}, dropped=${diagnostics.invalidItems}).${why}${notArrayHint} compress takes ONE 'content' STRING holding every range: each block starts with its header line 'mNNNNN–mNNNNN optional topic' followed by that block's summary markdown; a JSON-encoded array of {startId, endId, summary} objects is also accepted INSIDE that same string. startId/endId are mNNNNN message refs from the conversation (call acp_status to see current refs).${recovery.hint}${retry}${guard}${loopGuard}${RETURN_TO_TASK_SUFFIX}]`, "refused", 0, `parse:${diagnostics.kind}`);
+        return compressResult(`[Compression FAILED: no valid ranges parsed (kind=${diagnostics.kind}, dropped=${diagnostics.invalidItems}).${why}${notArrayHint} compress takes ONE 'content' STRING holding every range: each block starts with its header line 'mNNNNN–mNNNNN optional topic' followed by that block's summary markdown. startId/endId are mNNNNN message refs from the conversation (call acp_status to see current refs).${recovery.hint}${retry}${guard}${loopGuard}${RETURN_TO_TASK_SUFFIX}]`, "refused", 0, `parse:${diagnostics.kind}`);
     }
     // #847: detect reversed refs as SUBMITTED, before #1001 normalization
     // rewrites them (order matters — normalizeRangeOrder mutates in place).
@@ -1723,6 +1851,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // above keeps the full kernel text for operators.
             const receiptErrs = loopGuard === "" ? errs : scrubKernelRetryGuidance(errs);
             const cause = compressFailureCause(errs, ctx.session);
+            // #8193: past the arm moment, a gate-rejected range re-broadcasts
+            // its full diagnostics on every sliding retry — the incident's
+            // bleed path (146 × ~300–500 tok → overflow death). Collapse to
+            // the short refusal; the ctx.log line above keeps the full kernel
+            // text for operators. Substrate-destruction stays on the full
+            // receipt (#2432: its acp_status recovery step must remain
+            // visible), and the arm moment (n == threshold) keeps its
+            // verbatim paragraph (#4812 invariant) — the `n > threshold`
+            // condition is what excludes it. The check reads the PERSISTED
+            // (merged) cause, not the fresh one: a stale-ref "too small"
+            // failure under a substrate-destroyed streak must still hand the
+            // model its recovery step (#2432), even when THIS round's kernel
+            // error names no cause.
+            const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
+            if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD && !armedDetail.cause?.startsWith("substrate-destruction")) {
+                ctx.log(`[acp-proxy: gate-rejected receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, ${gateReason})`);
+                return compressResult(armedGateRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, gateReason);
+            }
             let receipt = `[Compression FAILED: ${receiptErrs}${cause ? ` [cause: ${cause}]` : ""}${revNote}${hints}${dropped ? " " + dropped : ""}${applyErrorNote(r)}]`;
             // #2146: when every requested ref is provably stale-generation, the
             // kernel's per-range error text hands those exact phantom numbers

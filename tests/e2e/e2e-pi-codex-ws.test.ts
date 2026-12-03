@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 import { WebSocketServer } from "ws";
+import { dataDirName } from "../../src/paths.js";
 
 process.env.NODE_ENV = "test";
 
@@ -257,6 +258,10 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     for (const key of Object.keys(env)) {
         if (key.startsWith("BILI") || key.startsWith("BILLION_CONTEXT") || key.startsWith("ACP_")) delete env[key];
     }
+    // #6480 flipped the absent-default to pure-sqlite (JSON envelope writer
+    // off) — this suite asserts the legacy JSON persistence surface, so pin
+    // the dual-write writer explicitly.
+    env.BILI_STORAGE_JSON_WRITER = "on";
     // NODE_TEST_CONTEXT stands down pi-native inside node:test; the spawned pi
     // is a real client, not a test context (same rationale as e2e-native-pi).
     for (const key of ["NODE_EXTRA_CA_CERTS", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "NODE_OPTIONS", "NODE_TEST_CONTEXT"]) delete env[key];
@@ -410,7 +415,7 @@ function biliLog(ctx: Ctx): string {
 type SessionFile = { payload?: { metadata?: { pluginAgent?: string }; stats?: { requests?: number }; state?: { blocks?: unknown[] } } };
 
 function sessionFiles(ctx: Ctx): SessionFile[] {
-    const dir = path.join(ctx.xdg.data, "billion-context", "sessions");
+    const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
     const out: SessionFile[] = [];
     try {
         for (const prov of fs.readdirSync(dir)) {
