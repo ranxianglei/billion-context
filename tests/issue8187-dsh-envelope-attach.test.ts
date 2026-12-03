@@ -15,12 +15,16 @@ import assert from "node:assert";
 import { test } from "node:test";
 import { _attachDshEnvelopeForTest as attach } from "../src/agent/dsh-native.js";
 import { envelopeClient } from "../src/agent/envelope-shared.js";
+import type { EnvPayload } from "../src/agent/envelope-client.js";
 
 // dsh host messages = pi-ai Message shape (id added by the host).
 const sys = (content: string) => ({ id: "s0", role: "system", content, timestamp: 1 });
 const user = (id: string, content: string | unknown[]) => ({ id, role: "user", content, timestamp: 1 });
 const text = (t: string) => ({ type: "text", text: t });
-const oai = (messages: unknown[]) => ({ model: "fake-model", messages });
+const oai = (messages: unknown[]): Record<string, unknown> => ({ model: "fake-model", messages });
+// attach() returns Record<string, unknown> | undefined — the x_bili_env field
+// is typed unknown; cast once per assertion site to the payload shape.
+const envOf = (b: Record<string, unknown>): EnvPayload => b["x_bili_env"] as EnvPayload;
 
 test("openai: leading system + conversation → minimal body (x_bili_env + x_bili_system, NO messages/biliMsgIds)", () => {
     const wire = oai([
@@ -50,8 +54,8 @@ test("openai: no leading system → minimal body without x_bili_system", () => {
     const body = attach(wire, "sid-attach-2", ["u1", "u2"]);
     assert.notStrictEqual(body, undefined);
     assert.ok(!("x_bili_system" in body!));
-    assert.strictEqual(body!.x_bili_env.cmd, "create");
-    assert.strictEqual(body!.x_bili_env.entries.length, 2);
+    assert.strictEqual(envOf(body!).cmd, "create");
+    assert.strictEqual(envOf(body!).entries.length, 2);
     assert.ok(!("messages" in body!));
 });
 
@@ -98,7 +102,7 @@ test("append after a 200 + x-bili-ack (shared instance state, anchor mid-branch)
     ]);
     const body1 = attach(wire1, sid, ["u1", "a1", "u2"]);
     assert.notStrictEqual(body1, undefined);
-    assert.strictEqual(body1!.x_bili_env.cmd, "create");
+    assert.strictEqual(envOf(body1!).cmd, "create");
     // The server acks the tail: 200 + x-bili-ack "<seq>,<count>". The anchor
     // is the last entry the client sent (u2).
     envelopeClient.noteResponse(sid, 200, { "x-bili-ack": "1,3" });
@@ -113,9 +117,9 @@ test("append after a 200 + x-bili-ack (shared instance state, anchor mid-branch)
     ]);
     const body2 = attach(wire2, sid, ["u1", "a1", "u2", "a2"]);
     assert.notStrictEqual(body2, undefined);
-    assert.strictEqual(body2!.x_bili_env.cmd, "append");
-    assert.strictEqual(body2!.x_bili_env.anchorId, "u2");
-    assert.deepStrictEqual(body2!.x_bili_env.entries, [{ id: "a2", msg: { role: "assistant", content: "yo" } }]);
+    assert.strictEqual(envOf(body2!).cmd, "append");
+    assert.strictEqual(envOf(body2!).anchorId, "u2");
+    assert.deepStrictEqual(envOf(body2!).entries, [{ id: "a2", msg: { role: "assistant", content: "yo" } }]);
 });
 
 test("400 + envelope_malformed → sid permanently disabled (subsequent attach → undefined)", () => {
