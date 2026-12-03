@@ -56,7 +56,7 @@ import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { envelopeLaneGuard } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField, ENV_ACK_HEADER } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -84,13 +84,18 @@ export async function prepareAnthropic(
     // #4491: bili-namespaced msgid channel. Stripped UNCONDITIONALLY — the real
     // upstream must never see a field it doesn't know (same discipline as
     // prompt_cache_key below); pinning happens after core conversion, gated.
-    const incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    let incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingMsgSeqs = (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
-    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
-    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
+    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
+    // UNCONDITIONALLY (upstream must never see them — the auto-mode/threads
+    // passthroughs below forward the body verbatim) + the same gate-off
+    // drift 400 as every other lane. This lane ACCEPTS the envelope (its
+    // entries are Anthropic wire messages) — the v1 "OpenAI lane only"
+    // guard is gone (2026-12-04 owner ruling: all four protocols ride the
+    // single id protocol).
+    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
@@ -242,11 +247,63 @@ export async function prepareAnthropic(
     // #7064 §8 phase 2: pin-mode signal (set in the pin block below).
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
+        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
+        // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
+        // envelope session's body carries ONLY x_bili_env + model + scalars
+        // (+ x_bili_system) — NO vendor `messages`. Entries are ANTHROPIC
+        // wire messages (content strings or content-block arrays — tool_use
+        // rides inside content). The conversation is spliced at the WIRE
+        // level and flows through the normal anthropicToCore below:
+        // create = the entries themselves; append = the ledger's OWN rows
+        // up to and including the anchor (rebuilt byte-exact — coreToAnthropic
+        // renders each core's rawAnthropicMessage back, client bytes intact)
+        // + the new tail. x_bili_system becomes parsed.system so EVERY
+        // downstream reader (projectThinkingMass / extractSystem / the
+        // returned anthropicSystem) sees it. Legacy bodies (messages
+        // present) flow through untouched.
+        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "anthropic", sessionId) : undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        let envSpliced: { prefixEls: number } | undefined;
+        // Append-only override for the RECORD form (see the openai lane):
+        // ledger prefix cores (element structure + client ids intact) + the
+        // tail cores canonicalized alone — never the re-canonicalized
+        // spliced wire (it would collapse the prefix's separate elements
+        // and re-mint their client ids on every append).
+        let envRecordMsgs: BiliMessage[] | undefined;
+        if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
+            parsed.system = envSysText ?? parsed.system;
+            const entries = env.entries.map((e) => e.msg as unknown as AnthropicWireMessage);
+            if (env.cmd === "create") {
+                parsed.messages = entries;
+            } else {
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                envSpliced = { prefixEls };
+                const pg = wirePinGroups(prefix);
+                if (pg !== null) {
+                    const tailConv = anthropicToCore({ ...parsed, messages: entries });
+                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
+                }
+                parsed.messages = [...coreToAnthropic(prefix), ...entries];
+            }
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
         const converted = anthropicToCore(parsed);
-        let msgs = converted.msgs;
+        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;
+        // Envelope checks + pin handoff (same contract as the openai lane):
+        // create → full list (the pin block's dual-mode full form); append
+        // → [anchor, ...tail] — a SHORT list that routes to this lane's
+        // tryIncrementalPin (anchor + width, the width = the tail elements).
+        if (env !== undefined) {
+            checkAppendAnchor(env, sessionId);
+            checkAppendReplay(env, sessionId);
+            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
+            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+        }
         // #4491: pin identity to client-supplied ids (plugin lanes only — pure
         // proxy traffic has no msgid channel and stays on snapshot render D).
         // Everything downstream keys off these ids: kernel ref assignment,
@@ -840,7 +897,14 @@ export async function prepareAnthropic(
     probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: msgidModeHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
+    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    let ackHeaders = msgidModeHeaders;
+    if (envRaw !== undefined) {
+        const ack = buildAck(sessionId);
+        if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
+    }
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";
