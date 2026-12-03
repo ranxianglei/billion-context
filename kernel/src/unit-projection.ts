@@ -9,7 +9,7 @@ import {
   resolveBoundaries,
   blockVisibleInRange,
 } from "./boundaries.js";
-import { isSummaryMessageId } from "./prune.js";
+import { baseIdOf, isSummaryMessageId } from "./prune.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
@@ -369,10 +369,32 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // alike) stays visible and causality holds. A protected message at the
     // range TAIL (the advisory recent-zone brush this carve was built for)
     // has nothing after it inside the range — truncation is a no-op there.
+    // #8159: protection is ELEMENT-granular, not row-granular. Coverage is
+    // judged per base id (prune.ts baseIdOf/isCovered), so folding ANY sibling
+    // of a protected row (another #pN part of the same message) would re-cover
+    // the protected row's base and prune the WHOLE element from the rendered
+    // view — the #8152 incident: a protected head of a 7-row element vanished
+    // while its tool-call parts folded, and the receipt still promised
+    // "stays visible". Rule: a protected row keeps its whole element visible —
+    // an element folds whole or not at all.
+    const protectedBases = new Set(hitProtectedRaw.map(baseIdOf));
     const firstProtectedIdx = filteredIds.findIndex((id) => protectedSet.has(id));
     let truncatedAfter = 0;
+    // #8159: non-protected rows kept visible because their element is protected.
+    let elementSaved = 0;
     if (firstProtectedIdx >= 0) {
-      const truncatable = filteredIds.length - firstProtectedIdx - hitProtectedRaw.length;
+      // #8159: back the cut up to the protected element's start so the fold
+      // never splits an element — the head and earlier parts before the first
+      // protected row would otherwise fold while the protected row stays,
+      // re-covering its base (see above).
+      let cutIdx = firstProtectedIdx;
+      while (
+        cutIdx > 0 &&
+        protectedBases.has(baseIdOf(filteredIds[cutIdx - 1]!))
+      ) {
+        cutIdx--;
+      }
+      const truncatable = filteredIds.length - cutIdx - hitProtectedRaw.length;
       // Truncate only when the truncated prefix still has work to do AND the
       // cut does not strand a tool call/result pair across it (kept call,
       // dropped result or vice versa — the #684 gate would either fatal at
@@ -387,8 +409,8 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       // Set so membership stays O(1) — the previous .includes() inside .some()
       // made this branch quadratic in unit width.
       const pairByCallId = shared?.pairByCallId ?? buildPairMap(input.messages);
-      const keptIds = filteredIds.slice(0, firstProtectedIdx);
-      const droppedIds = filteredIds.slice(firstProtectedIdx);
+      const keptIds = filteredIds.slice(0, cutIdx);
+      const droppedIds = filteredIds.slice(cutIdx);
       const droppedSet = new Set(droppedIds);
       const strandsPair = keptIds.some((id) => {
         const m = msgById(id);
@@ -401,16 +423,24 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           )
         );
       });
-      if (truncatable > 0 && firstProtectedIdx > 0 && !strandsPair) {
+      if (truncatable > 0 && cutIdx > 0 && !strandsPair) {
         truncatedAfter = truncatable;
+        elementSaved += firstProtectedIdx - cutIdx;
         filteredIds = keptIds;
         for (const id of droppedIds) effectiveMessageIds.delete(id);
       }
     }
-    filteredIds = filteredIds.filter((id) => !protectedSet.has(id));
-    // Remove protected messages from effective coverage too, so they are NOT
-    // hidden by the new block (they must stay fully visible).
-    for (const id of hitProtectedRaw) effectiveMessageIds.delete(id);
+    filteredIds = filteredIds.filter(
+      (id) => !protectedSet.has(id) && !protectedBases.has(baseIdOf(id)),
+    );
+    // Remove protected messages — and #8159 their element-mates — from
+    // effective coverage too, so none of the element is hidden by the new
+    // block (all of it must stay fully visible).
+    for (const id of [...effectiveMessageIds]) {
+      if (!protectedBases.has(baseIdOf(id))) continue;
+      if (!protectedSet.has(id)) elementSaved++;
+      effectiveMessageIds.delete(id);
+    }
 
     const hitRefs = hitProtectedRaw
       .map((id) => input.state.messageRefs.byRaw[id])
@@ -458,6 +488,9 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       `Excluded ${hitProtectedRaw.length} protected message(s) ${hitRefs.join(
         ", ",
       )} from compression range (recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call.` +
+        (elementSaved > 0
+          ? ` Their element's other ${elementSaved} row(s) (head/parts) stay visible with them — an element folds whole or not at all (#8159).`
+          : "") +
         anchorNote +
         (truncatedAfter > 0
           ? ` Range truncated at that boundary — ${truncatedAfter} later message(s) (including replies to the protected message) stay visible too, so no summary can land above the question it answers (#3953).`
