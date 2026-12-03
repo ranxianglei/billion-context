@@ -254,7 +254,7 @@ function compact(parts: string[]): string[] {
  *  onto query-only surfaces (acp_status). So the reminder is now ONE static
  *  line — never expanded, never range-aware, identical for every nudge. */
 export const ONE_CALL_HINT =
-  "ONE call, ONE string — fold every range you keep into a single compress call: one JSON-escaped string holding one block per range ('m00150–m00220 topic' header line, then the summary). Ranges you still need can wait — they reappear in later nudges; never split the batch across separate calls.";
+  "ONE call, ONE string — fold every range you keep into a single compress call: one plain string holding one block per range ('m00150–m00220 topic' header line, then the summary). Ranges you still need can wait — they reappear in later nudges; never split the batch across separate calls.";
 
 /**
  * Extra guidance appended to the nudge when the lane speaks the Anthropic
@@ -283,8 +283,13 @@ export function renderNudgeText(
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
+  // #8153: an escalation-band injection reuses the existing T2 emergency
+  // wording verbatim — the context percentage must never be disclosed to the
+  // model, so there is no custom "Context at N%" line for the band.
   const isEmergency =
-    !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
+    !!decision.breakdown?.emergencyOverride ||
+    !!decision.breakdown?.overLimit ||
+    !!decision.breakdown?.escalationBand;
 
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;

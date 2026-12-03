@@ -15,7 +15,7 @@ import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { coreToAnthropic } from "acp-kernel/wire";
 import {
     parseCompressInput,
@@ -40,7 +40,6 @@ import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKin
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { shedEgressIfOverBudget } from "../egress-shed.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
@@ -52,6 +51,13 @@ import { endsWithAnnouncement, endsWithDraftClose, lastUserSummaryInstruction, r
 import { safePrefix, safeSuffix, scrubLoneSurrogateEscapesOnJson } from "../text-safe.js";
 
 export const MAX_LOOP_ROUNDS = 10;
+
+/** Keep the shared view's identity without expanding long histories into function arguments. */
+function replaceMessages(target: CoreMessage[], source: readonly CoreMessage[]): void {
+    if (target === source) return;
+    target.length = 0;
+    for (const message of source) target.push(message);
+}
 
 /** #5220: canonical signature of a failed proxy call — sorted-key JSON so
  *  argument-order noise doesn't defeat the repeat-detection set. Unparseable
@@ -310,7 +316,7 @@ export interface RequestOptions {
     /** #6003 phase 2: user egress-transform pipeline hook for the compress-loop
      *  lane's own re-requests / round-2+ rebuilds. Pre-bound by the host with the
      *  session context (stage "loop"); returns the (possibly rewritten) outbound
-     *  body. Runs AFTER the budget shed and BEFORE resign so the signature covers
+     *  body. Runs BEFORE resign so the signature covers
      *  the shipped bytes. undefined when unconfigured — exact no-op. */
     egress?: (body: string | Buffer) => Promise<string | Buffer>;
 }
@@ -322,7 +328,7 @@ export interface RequestOptions {
 // arrive instead of being re-laid out as [reasoning…, text, tool…].
 type RoundPart =
     | { kind: "reasoning"; text: string; signature: string }
-    | { kind: "text"; text: string }
+    | { kind: "text"; text: string; rawGooglePart?: GooglePart }
     | { kind: "redacted"; data: string }
     // #3158: a Gemini part whose only payload is a thoughtSignature (no text,
     // no functionCall). Recorded in stream order so a proxy-tool rebuild puts
@@ -333,7 +339,7 @@ export type ParsedStreamEvent =
     // rawHandled: the adapter carries this delta in another event's complete
     // frame (or buffers that frame until tool settlement). Keep accounting it,
     // but do not synthesize a second client frame in continuation rounds.
-    | { kind: "text"; delta: string; raw?: Buffer; rawHandled?: boolean }
+    | { kind: "text"; delta: string; raw?: Buffer; rawHandled?: boolean; rawGooglePart?: GooglePart }
     // round2-hold: withheld marks a reasoning PAYLOAD the adapter kept off the
     // client wire (bili-owned round ≥ 2 on a signing upstream — see
     // ParseStreamOpts.upstreamSignsThinking). It still feeds the loop's
@@ -357,7 +363,7 @@ export type ParsedStreamEvent =
     // in message_start, which the anthropic adapter forwards usage-neutral
     // (#1315), so only the synthetic terminal can deliver it to hosts that
     // derive their prompt-cache TTL from the breakdown.
-    | { kind: "usage"; inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown> }
+    | { kind: "usage"; inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number }
     // #1766: keys on the upstream terminal frame that bili does not model
     // (e.g. Anthropic's safeguard_results) — the loop replaces that frame with
     // a synthetic completion, so anything not carried here vanishes from the
@@ -378,7 +384,7 @@ export type ParsedStreamEvent =
 
 export interface EmitCompletionOpts {
     finishReason?: string;
-    usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown> };
+    usage?: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number };
     terminalExtra?: Record<string, unknown>;
 }
 
@@ -508,7 +514,7 @@ export function executeProxyTool(
 
 function recordUsage(
     ctx: LoopCtx,
-    usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean },
+    usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; contextTokens?: number },
     round: number,
 ): void {
     const prompt = usage.inputTokens;
@@ -532,10 +538,10 @@ function recordUsage(
     const foldNew = ctx.session.stats.pendingFoldUsage === true;
     if (foldNew) ctx.session.stats.pendingFoldUsage = false;
     ctx.log(
-        `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
+        `[acp-usage] round ${round} input=${total} ${reportedCached !== null ? `cached=${reportedCached} (cache hit ${hitPct}%)` : "(no cache report)"}${usage.contextTokens !== undefined ? ` context=${usage.contextTokens}` : ""}${foldNew ? " fold=new" : ""}${total <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`,
     );
     if (total > 0 || reportedCached !== null) {
-        settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined });
+        settleUsageReport(ctx.session, { total, reportedCached, output: out, protocol: ctx.protocol, upstream: ctx.upstreamOrigin, creation: typeof usage.creationTokens === "number" ? usage.creationTokens : undefined, context: usage.contextTokens });
     }
 }
 
@@ -595,33 +601,11 @@ export async function* runCompressLoop(
         // consumer below accepts string|Buffer except noteForwardedBody (coerced).
         let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
         let wireShedRewrote = false;
-        // #3701/#3909: internal re-requests ride the same transport as the outer turn
-        // (AsyncLocalStorage) — WS or plain HTTP relay — so an oversized rebuild dies the
-        // same way; run the same lane-keyed soft byte budget here, before resign/forensics,
-        // so both see the bytes actually transmitted.
-        if (ctx.protocol) {
-            const shedBody = (await shedEgressIfOverBudget(wireBodyStr, ctx.protocol, {
-                sessionId: ctx.session.id,
-                session: ctx.session,
-                // Single sink: ctx.log routes into the same tee logger
-                // (server.ts logMsg → loggerLog), so calling both would
-                // write each line twice (#3701 review Finding 2).
-                log: (level, msg) => loggerLog(level, `[acp-loop] ${msg}`),
-                phase: "loop",
-            })).body;
-            // The budget rewrites only an over-limit body; an unchanged body
-            // is already scrubbed and the scrub is idempotent, so re-scrub
-            // (another full-text scan) only when the bytes actually changed.
-            if (shedBody !== wireBodyStr) {
-                wireShedRewrote = true;
-                wireBodyStr = scrubLoneSurrogateEscapesOnJson(shedBody);
-            }
-        }
         // #6003 phase 2: user egress-transform pipeline on the loop lane's own
-        // re-request bodies — after the budget shed, before resign, so the
+        // re-request bodies — before resign, so the
         // signature covers the shipped bytes. A rewrite makes the body opaque to
         // provenance / image-fact parsing, so mark it (raw-count fallback + skip
-        // the separator-index exemption), exactly as a budget shed does.
+        // the separator-index exemption).
         if (requestOptions.egress) {
             const beforeEgress = wireBodyStr;
             wireBodyStr = await requestOptions.egress(wireBodyStr);
@@ -645,7 +629,7 @@ export async function* runCompressLoop(
         // provenance judge below already skips when the body was rewritten.
         noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
         // #564/#2627: provenance is resolved against the array that belongs to
-        // `wireBodyStr`. Shedding rewrites the body wholesale, so the pre-shed
+        // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which
         // would exempt the wrong element), hand over NO array and let the judge
         // skip the separator exemption for that round. The markers proven for the
@@ -659,10 +643,9 @@ export async function* runCompressLoop(
         // wire overhead) so observed image mass = billed total - textSide.
         if (ctx.imageLearn && ctx.protocol) {
             // Count from the exact object serialized into wireBodyStr instead
-            // of re-probing and re-parsing the string form — unless a budget
-            // shed rewrote the bytes since that serialization, in which case
-            // the pre-shed object overcounts the images actually sent (rare
-            // path: sheds fire only above the lane byte budget).
+            // of re-probing and re-parsing the string form — unless the bytes
+            // were rewritten after that serialization (user egress-transform), in
+            // which case the pre-rewrite object no longer describes what was sent.
             const nImages = wireShedRewrote
                 ? countImagesInRawBody(ctx.protocol, wireBodyStr)
                 : countImagesInParsedBody(ctx.protocol, wireObj);
@@ -877,7 +860,7 @@ export async function* runCompressLoop(
             const roundParts: RoundPart[] = [];
             let reasoningSealed = true;
             const calls: ToolCallEmit[] = [];
-            let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown> } = {};
+            let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number } = {};
             let finishReason: string | undefined;
             let streamError: string | undefined;
             let sawDone = false;
@@ -963,8 +946,8 @@ export async function* runCompressLoop(
                     if (ev.kind === "text") {
                         assistantText += ev.delta;
                         let tp = roundParts[roundParts.length - 1];
-                        if (!tp || tp.kind !== "text") {
-                            tp = { kind: "text", text: "" };
+                        if (!tp || tp.kind !== "text" || tp.rawGooglePart !== undefined || ev.rawGooglePart !== undefined) {
+                            tp = { kind: "text", text: "", ...(ev.rawGooglePart ? { rawGooglePart: ev.rawGooglePart } : {}) };
                             roundParts.push(tp);
                         }
                         tp.text += ev.delta;
@@ -1026,6 +1009,7 @@ export async function* runCompressLoop(
                             creationTokens: ev.creationTokens,
                             declaredInclusive: ev.declaredInclusive,
                             cacheCreation: ev.cacheCreation,
+                            contextTokens: ev.contextTokens,
                         };
                     } else if (ev.kind === "done") {
                         sawDone = true;
@@ -1516,6 +1500,11 @@ export async function* runCompressLoop(
                             contentType: "reasoning",
                             text: part.text,
                             reasoningContent: part.text,
+                            // #5495: an anthropic-lane reasoning part came from a
+                            // wire thinking block — mark it so coreToAnthropic
+                            // re-emits it as a thinking block even when the
+                            // upstream never signed (unsigned relay).
+                            ...(ctx.protocol === "anthropic" ? { anthropicThinking: true } : {}),
                             ...(part.signature.length > 0
                                 ? ctx.protocol === "google"
                                     ? { googleThoughtSignature: part.signature }
@@ -1531,6 +1520,10 @@ export async function* runCompressLoop(
                             role: "assistant",
                             contentType: "text",
                             text: part.text,
+                            ...(part.rawGooglePart ? {
+                                googleThoughtSignature: part.rawGooglePart.thoughtSignature,
+                                rawGoogleParts: [part.rawGooglePart],
+                            } : {}),
                         });
                     } else if (part.kind === "standalone_signature") {
                         // #3158: put the standalone thoughtSignature back at its
@@ -1645,8 +1638,7 @@ export async function* runCompressLoop(
                     const hidden = hideConsumedCompressCalls(ctx.session.state, coreMessages, ctx.config.isCompressTool);
                     if (hidden.hidden > 0) {
                         ctx.log(`[acp-loop] round ${round} hideConsumed hid ${hidden.hidden} compress record(s)`);
-                        coreMessages.length = 0;
-                        coreMessages.push(...hidden.messages);
+                        replaceMessages(coreMessages, hidden.messages);
                     }
                 }
                 // #422: a successful compress changed the session state — refresh
@@ -1665,8 +1657,7 @@ export async function* runCompressLoop(
                     try {
                         const refreshed = await ctx.refreshFolded(coreMessages);
                         if (refreshed.length > 0) {
-                            coreMessages.length = 0;
-                            coreMessages.push(...refreshed);
+                            replaceMessages(coreMessages, refreshed);
                             // The fold has now materialized in a request the
                             // model actually sees — the next usage report is
                             // post-fold reality; keeping the credit would net
@@ -1852,8 +1843,7 @@ export async function* runCompressLoop(
                     }
                     degradedRetried = true;
                     const stripped = stripLoopThinking(coreMessages);
-                    coreMessages.length = 0;
-                    coreMessages.push(...stripped);
+                    replaceMessages(coreMessages, stripped);
                     ctx.log(`[acp-loop] round ${round}: re-request rejected (${e.status}: ${e.body.slice(0, 200)}); retrying without replayed thinking blocks`);
                     loggerLog("warn", `[acp-loop] re-request rejected (${e.status}); retrying without thinking replay: ${e.body.slice(0, 200)}`);
                     newBody = await buildLoopRequestBody();

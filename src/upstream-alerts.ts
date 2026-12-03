@@ -12,7 +12,7 @@
  *  /__bili/overview poll; nothing else consumes this table. */
 
 import { log as loggerLog } from "./logger.js";
-import { classifyUpstreamFailure, hintWithSkippedProxy, redactedSkippedProxy, type SkippedProxyInfo, type UpstreamFailureKind } from "./upstream-fail.js";
+import { classifyUpstreamFailure, hintWithSkippedProxy, redactedSkippedProxy, skippedProxySuffix, type SkippedProxyInfo, type UpstreamFailureKind } from "./upstream-fail.js";
 import { maskHostPortForLog } from "./log-mask.js";
 
 export interface UpstreamAlert {
@@ -121,6 +121,8 @@ export function recordUpstreamAlert(url: string, error: unknown, viaProxy: boole
         existing.count += 1;
         existing.hint = hint;
         if (code !== undefined) existing.code = code;
+        delete existing.skippedProxy;
+        delete existing.skippedSource;
         Object.assign(existing, skippedFields);
         return;
     }
@@ -189,6 +191,14 @@ interface UpstreamCircuit {
     openedAt: number | null;
     nextProbeAt: number | null;
     lastFailure: UpstreamCircuitFailure | null;
+    /** #8173: redacted proxy that was skipped on the failures behind this
+     *  circuit (upstreamProxyMode unset → default direct) — so the actionable
+     *  "which proxy could have reached it" hint survives the circuit-open window,
+     *  where the per-failure hint no longer reaches clients. Redacted form, same
+     *  as UpstreamAlert.skippedProxy. Cleared when a failure goes via a proxy —
+     *  then the lane is no longer default-direct and the hint would lie. */
+    skippedProxy?: string;
+    skippedSource?: string;
 }
 
 const CIRCUIT_OPEN_AFTER = 3;
@@ -219,7 +229,10 @@ function blockReasonText(c: UpstreamCircuit, now: number): string {
     // detail (both non-public → <private-host>), so one free-text message never
     // mixes a raw "127.0.0.1:7864" next to a masked <private-host>. The actionable
     // endpoint still reaches clients via the structured upstreamFailure.host field.
-    return `${maskHostPortForLog(c.host)}: ${c.consecutiveFailures} consecutive pre-response failures since ${new Date(c.openedAt ?? now).toISOString()}${lf}; next probe ${new Date(c.nextProbeAt ?? now).toISOString()} (~${waitS}s) — endpoint unreachable, stop resending full context`;
+    // #8173: append the skipped-proxy suffix when one is recorded — the
+    // fail-fast reason is the ONLY text that reaches the client while the
+    // circuit is open, so the actionable hint must ride along with it.
+    return `${maskHostPortForLog(c.host)}: ${c.consecutiveFailures} consecutive pre-response failures since ${new Date(c.openedAt ?? now).toISOString()}${lf}; next probe ${new Date(c.nextProbeAt ?? now).toISOString()} (~${waitS}s) — endpoint unreachable, stop resending full context${skippedProxySuffix(c.skippedProxy !== undefined ? { proxy: c.skippedProxy, source: c.skippedSource ?? "auto" } : undefined)}`;
 }
 
 /** Consult before sending to `url`. Returns undefined when the request may
@@ -244,6 +257,17 @@ export function upstreamCircuitLastFailureKind(url: string): string | undefined 
     const entry = circuits.get(hostOf(url));
     if (!entry || entry.state.openedAt === null) return undefined;
     return entry.state.lastFailure?.kind;
+}
+
+/** #8173: the redacted skipped proxy recorded while a host's circuit is open
+ *  (undefined when closed or none recorded) — feeds the fail-fast egress hint so
+ *  the actionable "which proxy was skipped" survives the circuit-open window,
+ *  where the per-failure hint no longer reaches clients. */
+export function upstreamCircuitSkippedProxy(url: string): SkippedProxyInfo | undefined {
+    const entry = circuits.get(hostOf(url));
+    if (!entry || entry.state.openedAt === null) return undefined;
+    const c = entry.state;
+    return c.skippedProxy !== undefined ? { proxy: c.skippedProxy, source: c.skippedSource ?? "auto" } : undefined;
 }
 
 // #4254: while a circuit stays OPEN, every blocked request would otherwise re-log
@@ -295,8 +319,11 @@ function truncateAtBoundary(s: string | undefined, max: number): string {
  *  circuit is OPEN this call is the half-open probe finishing without a
  *  response: the single-flight slot is released for ANY kind — an uncounted
  *  result (timeout/abort/unknown) proves neither liveness nor death, but
- *  holding the slot would pin the circuit open until process restart. */
-export function recordUpstreamCircuitFailure(url: string, error: unknown, viaProxy: boolean, detail?: string): void {
+ *  holding the slot would pin the circuit open until process restart.
+ *  `skipped` (#8173) is the auto-detected proxy that a default-direct failure
+ *  skipped; it is stored REDACTED on the circuit so the fail-fast surfaces can
+ *  name it while open, and is dropped whenever a failure goes via a proxy. */
+export function recordUpstreamCircuitFailure(url: string, error: unknown, viaProxy: boolean, detail?: string, skipped?: SkippedProxyInfo): void {
     const kind = classifyUpstreamFailure(error, { viaProxy });
     const host = hostOf(url);
     const now = Date.now();
@@ -320,6 +347,18 @@ export function recordUpstreamCircuitFailure(url: string, error: unknown, viaPro
         circuits.set(host, entry);
     }
     const c = entry.state;
+    // #8173: keep the recorded skipped proxy in step with the lane — a
+    // via-proxy failure means the mode moved off default-direct (the hint
+    // would lie); a direct failure with a detected proxy refreshes it. A
+    // direct failure with NO detected proxy keeps the last recorded one: the
+    // machine's proxy is still the actionable lead.
+    if (viaProxy) {
+        delete c.skippedProxy;
+        delete c.skippedSource;
+    } else if (skipped) {
+        c.skippedProxy = redactedSkippedProxy(skipped);
+        c.skippedSource = skipped.source;
+    }
     const shortDetail = truncateAtBoundary(detail, 240);
     if (c.openedAt !== null) {
         // Open: the half-open probe just finished without a response — release
@@ -437,7 +476,17 @@ export function getUpstreamHealthReport(now: number = Date.now()): UpstreamHealt
         const latest = hostAlerts.length > 0 ? hostAlerts.reduce((m, a) => (a.lastSeen > m.lastSeen ? a : m)) : undefined;
         const kind = circuit?.lastFailure?.kind ?? latest?.kind ?? "unknown";
         const code = circuit?.lastFailure?.code ?? latest?.code;
-        const hint = latest?.hint ?? circuit?.lastFailure?.detail;
+        // #8173: while the circuit is open the per-failure hint no longer
+        // reaches clients — if the circuit recorded a skipped proxy, make sure
+        // the actionable suffix survives in the report hint. The alert hint may
+        // already carry it (recorded via hintWithSkippedProxy) — never
+        // double-append.
+        let hint = latest?.hint ?? circuit?.lastFailure?.detail;
+        if (circuit?.skippedProxy !== undefined) {
+            const suffix = skippedProxySuffix({ proxy: circuit.skippedProxy, source: circuit.skippedSource ?? "auto" });
+            if (!hint) hint = suffix.slice(2);
+            else if (!hint.endsWith(suffix)) hint += suffix;
+        }
         const count = circuit ? circuit.consecutiveFailures : hostAlerts.reduce((s, a) => s + a.count, 0);
         const beginTimes = [...hostAlerts.map((a) => a.firstSeen), ...(circuit ? [circuit.openedAt ?? now] : [])];
         const endTimes = [...hostAlerts.map((a) => a.lastSeen), ...(circuit ? [circuit.lastFailure?.at ?? now] : [])];
