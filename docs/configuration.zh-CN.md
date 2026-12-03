@@ -16,6 +16,8 @@
 | **CLI 参数** | `--config <NAME\|FILE>`（短名：`-c`） | 与 `BILI_CONFIG_FILE` 等价，文件路径优先级最高 |
 | **会话数据** | `~/.local/share/billion-context/sessions/` | 持久化的压缩状态，会随时间增长 |
 
+> **数据目录通道：** 上表中的目录名是*正式发布*（main 通道）的根目录。被打上非 main 通道戳的构建 —— 例如本地 `tsx` 运行和未打戳的本地构建（解析为 `dev`）—— 改用 `billion-context-<channel>/`。通道是一个**构建时**属性，由 `npm run build` 写入 `dist/` 旁的 `build-info.json`：五个发布 workflow 打 `main` 戳；构建时设置 `BILI_DATA_CHANNEL=<名字>` 可为某个构建指定独立根目录（`billion-context-<名字>/`），缺失或非法的值一律回落到 `dev` —— 损坏的戳绝不会落到生产根目录（见 `src/paths.ts`）。这让 dev/测试树与正式发布实例共享的生产数据库隔离开（#8167）。显式的 `BILI_SESSIONS_DIR` 或 `sessions.dir` 配置仍然优先于两者。
+
 首次运行时，`billion-context` 会在配置路径下生成一个空模板（`{ "providers": {} }`），方便你直接编辑。它**不会**覆盖已存在的文件。
 
 不带目录分隔符、且当前目录也没有同名文件的**纯名字**（如 `dsh-test`）不是路径而是**命名配置**：解析为 `<configDir>/<名字>.json` —— 例如 `bili start -c dsh-test` 使用 `~/.config/billion-context/dsh-test.json`。按模型/用途各放一个文件，用 `-c` 切换，不用动 `BILI_CONFIG_FILE` 环境变量。名字写错会拒绝启动并列出可用的名字（显式**路径**写错则保持历史行为：按空配置启动）。

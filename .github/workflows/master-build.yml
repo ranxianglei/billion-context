@@ -53,7 +53,8 @@ jobs:
 
             - name: Build
               if: steps.check.outputs.is_release == 'false'
-              run: npm run build
+              # Published build: main data channel, so the stamp keeps the production data root (#8167).
+              run: BILI_DATA_CHANNEL=main npm run build
 
             - name: Publish to npm with rolling master tag
               if: steps.check.outputs.is_release == 'false'
