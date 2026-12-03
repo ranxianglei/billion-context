@@ -411,6 +411,10 @@ test("OMP recovery ownership marker is stripped before provider egress", () => {
     assert.equal(out["x-bili-host-recovery-owner"], undefined);
 });
 
+test("message provenance is registered for upstream stripping", () => {
+    assert.ok(UPSTREAM_HOP_HEADERS.has("x-bili-msg-provenance"));
+});
+
 test("buildForwardHeaders drops expect so undici fetch does not throw UND_ERR_NOT_SUPPORTED (#5369)", async () => {
     const server = http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}"); });
     await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
