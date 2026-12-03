@@ -33,6 +33,7 @@
  * — flags are just convenient overrides).
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
+import path from "node:path";
 import { startServer, restartForceCloseOf } from "./server.js";
 import { serveStartupFailurePage } from "./startup-failure-page.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
@@ -54,7 +55,8 @@ import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
 import { runMcpStdio } from "./mcp.js";
-import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type PluginAgent } from "./plugin-install.js";
+import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
+import { applyProfileHome, materializeGitCopy, materializeVersionCopy, opencodeSlotDir, parseLaneSpec } from "./plugin-spec.js";
 import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
@@ -161,6 +163,12 @@ Usage:
                                     claude/codex/opencode/dsh/kimi; original backed up once)
                                     --with-mcp (opencode only) also adds the mcp.bili
                                     MCP face; default is the native plugin tools only
+                                    [spec] (opencode/pi/dsh only) pins WHICH version
+                                    the lane loads: 0.1.218 (npm) or a git ref like
+                                    \`bili install\` (branch/tag, PR number, pr/N,
+                                    40-hex sha, #branch); --force rebuilds/re-copies
+                                    even when up to date; --home <dir> targets another
+                                    local host profile (e.g. the opencode2 wrapper dir)
   bili plugin remove <agent>       remove it again
   bili plugin update [agent]      update each lane's bili presence through its
                                     own owner (#991): reference lanes follow the
@@ -265,6 +273,12 @@ type Parsed = {
     pluginAction?: "install" | "remove" | "update" | "list";
     pluginAgent?: PluginAgent;
     pluginWithMcp?: boolean;
+    /** Spec for `bili plugin install <agent> [spec]` (raw user string). */
+    pluginSpec?: string;
+    /** --force consumed by `bili plugin install`: force rebuild/re-copy. */
+    pluginForce?: boolean;
+    /** --home <dir>: target an alternate host profile dir (opencode2 wrapper layout). */
+    pluginHome?: string;
     packAction?: "install" | "remove" | "list";
     packSpec?: string;
     packProject?: boolean;
@@ -305,6 +319,9 @@ export function parseArgs(argv: string[]): Parsed {
     let pluginAction: Parsed["pluginAction"];
     let pluginAgent: Parsed["pluginAgent"];
     let pluginWithMcp = false;
+    let pluginSpec: string | undefined;
+    let pluginForce = false;
+    let pluginHome: string | undefined;
     let packAction: Parsed["packAction"];
     let packSpec: string | undefined;
     let packProject = false;
@@ -425,6 +442,15 @@ export function parseArgs(argv: string[]): Parsed {
             case "--with-mcp":
                 pluginWithMcp = true;
                 break;
+            case "--home": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                pluginHome = val;
+                break;
+            }
             case "--project":
                 packProject = true;
                 break;
@@ -621,6 +647,24 @@ export function parseArgs(argv: string[]): Parsed {
                 }
                 pluginAgent = agent;
             }
+            const specArg = positional[3];
+            if (specArg !== undefined) {
+                if (pluginAction !== "install") {
+                    console.error(`bili plugin ${pluginAction}: takes no spec (only "install" does: bili plugin install <agent> [spec])`);
+                    process.exit(2);
+                }
+                try {
+                    parseLaneSpec(specArg);
+                } catch (error) {
+                    console.error(`bili plugin install: ${error instanceof Error ? error.message : String(error)}`);
+                    process.exit(2);
+                }
+                pluginSpec = specArg;
+            }
+            if (pluginHome !== undefined && pluginAction !== "install") {
+                console.error("bili plugin --home: only valid with 'install' (bili plugin install <agent> [spec] --home <dir>)");
+                process.exit(2);
+            }
             if (pluginAction !== "list" && pluginAction !== "update" && pluginAgent === undefined) {
                 console.error(`bili plugin ${pluginAction}: agent is required (try one of: ${PLUGIN_AGENTS.join(", ")})`);
                 process.exit(2);
@@ -723,11 +767,13 @@ export function parseArgs(argv: string[]): Parsed {
         }
     }
 
-    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
+    if (command === "plugin" && commandForce) pluginForce = true;
+
+    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
 }
 
 export async function main(): Promise<void> {
-    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -831,7 +877,27 @@ export async function main(): Promise<void> {
         }
         if (pluginAction === "install") {
             try {
-                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp }));
+                if (pluginHome !== undefined) applyProfileHome(pluginHome, process.env);
+                let spec: LaneInstallSpec | undefined;
+                if (pluginSpec !== undefined) {
+                    const parsed = parseLaneSpec(pluginSpec);
+                    const log = (line: string) => console.log(line);
+                    if (parsed.kind === "git") {
+                        const m = await materializeGitCopy(pluginAgent!, parsed, { force: pluginForce, log });
+                        spec = { kind: "git", root: m.root, ref: parsed.ref, label: parsed.label };
+                    } else if (parsed.kind === "version") {
+                        // opencode: pre-seed the host cache slot so the pinned
+                        // entry loads with no network hop. pi/dsh fetch the
+                        // pinned npm spec themselves through their own channel.
+                        if (pluginAgent === "opencode") {
+                            const slot = opencodeSlotDir(parsed.value);
+                            const m = await materializeVersionCopy("opencode", parsed.value, path.join(slot, "node_modules", "billion-context"), { force: pluginForce, log });
+                            log(`opencode: host cache slot ${slot} prepared (v${m.version}) — OpenCode loads it without a network hop`);
+                        }
+                        spec = { kind: "version", value: parsed.value };
+                    }
+                }
+                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp, spec }));
             } catch (error) {
                 console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
                 process.exit(1);
