@@ -32,7 +32,6 @@
 //      [--thinking am=SIG…,ga=SIG…]  → prints "LISTENING <url>"
 //
 import http from "node:http";
-import net from "node:net";
 import { readFileSync } from "node:fs";
 
 const LANE_RE = {
@@ -273,7 +272,7 @@ function rule_match_desc(fault) {
 }
 
 /** crude token estimate: ~4 chars/token over the serialized body */
-export function estimateTokens(body) {
+function estimateTokens(body) {
   return Math.max(8, Math.round(JSON.stringify(body).length / 4));
 }
 
@@ -304,14 +303,4 @@ if (isMain) {
     process.on("SIGTERM", () => { s.close().then(() => process.exit(0)); });
     process.on("SIGINT", () => { s.close().then(() => process.exit(0)); });
   }).catch((e) => { console.error(e); process.exit(1); });
-}
-export function stubFreePort() {
-  return new Promise((res, rej) => {
-    const s = net.createServer();
-    s.listen(0, "127.0.0.1", () => {
-      const p = s.address().port;
-      s.close(() => res(p));
-    });
-    s.on("error", rej);
-  });
 }
