@@ -25,7 +25,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -161,6 +161,50 @@ test("backup: verified snapshot + retention keeps the newest N", { skip: SKIP_NO
         assert.equal(missing.code, 1);
         assert.match(missing.text, /nothing to back up/);
         rmSync(noDb, { recursive: true, force: true });
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("backup: a failed snapshot cannot displace an earlier verified backup", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const source = join(dir, "index.db");
+        const seed = openSqliteDatabase(source).db;
+        try {
+            seed.exec("CREATE TABLE sessions (session_id TEXT); INSERT INTO sessions VALUES ('s0-seed')");
+            seed.exec("CREATE TABLE payload (bytes BLOB); INSERT INTO payload VALUES (zeroblob(48000))");
+        } finally {
+            seed.close();
+        }
+        const backup = () => runStorageBackupCommand({ dir, keep: 2, json: true });
+        const first = await backup();
+        assert.equal(first.code, 0, first.text);
+        const oldest: string = JSON.parse(first.text).backup;
+        utimesSync(oldest, 1, 1); // oldest regardless of filesystem timestamp resolution
+        truncateSync(source, Math.floor(statSync(source).size / 2));
+        const failed = await backup();
+        assert.equal(failed.code, 1, failed.text);
+        const backups = join(dir, "backups");
+        assert.deepEqual(readdirSync(backups).map((f) => join(backups, f)), [oldest]);
+
+        copyFileSync(oldest, source);
+        // Older releases could leave an empty file with a published name.
+        writeFileSync(join(backups, "index-20000101-000000.db"), "");
+        const next = await backup();
+        assert.equal(next.code, 0, next.text);
+        const newest: string = JSON.parse(next.text).backup;
+        assert.notEqual(newest, oldest);
+        for (const path of [oldest, newest]) {
+            assert.ok(existsSync(path), `missing verified snapshot: ${path}`);
+            const { db } = openSqliteDatabase(path);
+            try {
+                const row = db.prepare("SELECT session_id FROM sessions").get() as { session_id: string };
+                assert.equal(row.session_id, "s0-seed");
+            } finally {
+                db.close();
+            }
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
