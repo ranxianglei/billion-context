@@ -2464,10 +2464,6 @@ type FileConfig = {
         decodedBodyBytes?: number;
         /** Per-request rebuilt-outbound byte budget forwarded upstream (#3128; default 5 GiB). Env BILI_OUTBOUND_BODY_BYTES wins. */
         outboundBodyBytes?: number;
-        /** Soft egress byte budget for the WebSocket lane (#3701; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending. Env BILI_WS_OUTBOUND_BYTES wins. */
-        wsOutboundBytes?: number;
-        /** Soft egress byte budget for the plain/proxy/pi-native HTTP relay lane (#3909; default 10 MiB, 0 disables). Above it, older non-protected images are shed from the outbound copy before sending, because an image-dense session can carry tens of MiB of base64 that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space folding stays below its trigger. Applies only when no managed transport is installed (the spawned relay); the WS lane uses wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never shed here (#3701 Finding 1). Env BILI_HTTP_OUTBOUND_BYTES wins. */
-        httpOutboundBytes?: number;
         /** Extra root-CA PEM bundle trusted by bili's OWN outbound upstream fetch (#3776): for security
          *  software doing HTTPS/encrypted-connection scanning (Kaspersky, enterprise DLP) or a corporate
          *  MITM proxy whose re-signed upstream cert Node's default trust rejects with
@@ -2779,6 +2775,7 @@ export function loadConfigFile(): FileConfig {
             warnInertStripImages(obj);
             warnInertRemovedCompressKeys(obj);
             warnInertRemovedCrushKey(obj);
+            warnInertRemovedNetworkKeys(obj);
             value = obj as FileConfig;
         } else {
             value = {};
@@ -2924,6 +2921,26 @@ function warnInertStripImages(obj: Record<string, unknown>): void {
     loggerLog("warn", `[acp-config] compress.${hit.join("/compress.")} is INERT — compress.stripImages was removed: media now folds by default (#2640) and decompress({ imageRef }) recovers folded pixels; nothing is stripped from the wire anymore. Remove the key(s) from the config.`);
 }
 let seenInertStripImagesSignature = "";
+
+// #7693: the auto image-shed was REMOVED wholesale (owner ruling 2026-11-29 —
+// the shed machine was not good enough and ships deleted, to be redesigned). The
+// pre-send byte budgets network.wsOutboundBytes / network.httpOutboundBytes (+
+// BILI_WS_OUTBOUND_BYTES / BILI_HTTP_OUTBOUND_BYTES) existed ONLY to gate the shed,
+// so they parse nowhere now. Old configs that still set them get this one-time
+// inert notice instead of a silent no-op: an over-large frame now goes upstream
+// as-is and the proxy answers the upstream's own verdict (e.g. WS close 1009)
+// with a real-size diagnostic.
+const INERT_REMOVED_NETWORK_KEYS = ["wsOutboundBytes", "httpOutboundBytes"] as const;
+let seenInertRemovedNetworkKeysSignature = "";
+function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
+    const network = obj.network;
+    if (!network || typeof network !== "object" || Array.isArray(network)) return;
+    const hit = INERT_REMOVED_NETWORK_KEYS.filter((k) => (network as Record<string, unknown>)[k] !== undefined);
+    const sig = hit.join(",");
+    if (sig === "" || sig === seenInertRemovedNetworkKeysSignature) return;
+    seenInertRemovedNetworkKeysSignature = sig;
+    loggerLog("warn", `[acp-config] network.${hit.join("/network.")} is INERT — the auto image-shed was removed (#7693): oversized frames are no longer rewritten or re-sent, they go upstream as-is and the proxy reports the upstream's size verdict (e.g. WS close 1009) with a real-size diagnostic. Remove the key(s) from the config.`);
+}
 
 // #3344: compress.imageCompression was REMOVED wholesale (#3266, image
 // pre-compression + the image_full restore channel). Old configs that still set

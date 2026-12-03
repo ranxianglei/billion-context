@@ -69,7 +69,7 @@ interface BetterSqlite3Database {
     close(): void;
 }
 
-export type BetterSqlite3Ctor = new (path: string) => BetterSqlite3Database;
+export type BetterSqlite3Ctor = new (path: string, options?: { readonly?: boolean }) => BetterSqlite3Database;
 
 /** Errors from this module carry this marker so tests can pin the engine in use. */
 class SqliteDriverError extends Error {
@@ -149,18 +149,25 @@ export function setDatabaseSyncFactoryForTests(factory: ((path: string) => NodeS
     databaseSyncFactoryForTests = factory;
 }
 
-function openNodeSqlite(path: string): SqliteDatabase {
+function openNodeSqlite(path: string, readOnly = false): SqliteDatabase {
     // node:sqlite is synchronous like better-sqlite3, but has no
     // .transaction() helper — emulate with BEGIN/COMMIT + savepoints for
     // nesting, which is the only behavioral difference the store relies on.
+    // #8167: readOnly helper connections (UnifiedStore.readSnapshotAsync)
+    // must open read-only — SQLite's close-time WAL deletion is gated on
+    // taking the main file's EXCLUSIVE lock, and a read-only open can never
+    // reach that path, so a read-only close cannot unlink -wal/-shm out
+    // from under a live peer. The factory seam (emulated test handles)
+    // ignores readOnly by design: it stands in for the whole engine and
+    // store-level tests never exercise the kernel's close-time deletion.
     const db = databaseSyncFactoryForTests
         ? databaseSyncFactoryForTests(path)
         : (() => {
               // eslint-disable-next-line @typescript-eslint/no-require-imports
               const { DatabaseSync } = require("node:sqlite") as {
-                  DatabaseSync: new (path: string) => NodeSqliteDatabase;
+                  DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => NodeSqliteDatabase;
               };
-              return new DatabaseSync(path);
+              return readOnly ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);
           })();
     let depth = 0;
     const begin = (readOnly: boolean) => db.exec(depth === 0 ? (readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE") : `SAVEPOINT sp${depth}`);
@@ -248,7 +255,7 @@ export interface BunSqliteDatabase {
     close(): void;
 }
 
-type BunSqliteCtor = new (path: string) => BunSqliteDatabase;
+type BunSqliteCtor = new (path: string, options?: { readonly?: boolean }) => BunSqliteDatabase;
 
 let bunDatabaseFactoryForTests: ((path: string) => BunSqliteDatabase) | null = null;
 
@@ -325,16 +332,20 @@ function adaptBunSqliteStatement(stmt: BunSqliteStatement, forms: BunNamedParamF
     };
 }
 
-function openBunSqlite(path: string): SqliteDatabase {
+function openBunSqlite(path: string, readOnly = false): SqliteDatabase {
     // bun:sqlite is synchronous like better-sqlite3, and already carries a
     // .transaction() helper — only the parameter spelling, the BLOB type and
     // the missing `.open` flag differ from what the store expects.
+    // #8167: readOnly passthrough — see openNodeSqlite for why the
+    // read-only helper connection must never be able to reach the
+    // close-time WAL deletion path (bun:sqlite shares the kernel's
+    // last-connection checkpoint+unlink behavior).
     const db = bunDatabaseFactoryForTests
         ? bunDatabaseFactoryForTests(path)
         : (() => {
               // eslint-disable-next-line @typescript-eslint/no-require-imports
               const { Database } = require(BUN_SQLITE_SPEC) as { Database: BunSqliteCtor };
-              return new Database(path);
+              return readOnly ? new Database(path, { readonly: true }) : new Database(path);
           })();
     let closed = false;
     const mode = <T>(fn: () => T, variant: "immediate" | "deferred"): T => {
@@ -470,14 +481,21 @@ function loadHostBetterSqlite3(): BetterSqlite3Ctor {
     return require("better-sqlite3") as unknown as BetterSqlite3Ctor;
 }
 
-export function openSqliteDatabase(path: string, engine?: SqliteEngineName): OpenedDatabase {
+/** #8167: `readOnly` opens the handle read-only (SQLite option spelling
+ *  differs per engine: node:sqlite `{ readOnly }`, bun/better-sqlite3
+ *  `{ readonly }` — mapped here). Only the store's readSnapshotAsync
+ *  helper uses it: a read-only connection can never run the kernel's
+ *  close-time last-connection checkpoint+unlink of -wal/-shm, which is
+ *  how a closing peer deleted a live peer's journal in the incident. */
+export function openSqliteDatabase(path: string, engine?: SqliteEngineName, options?: { readOnly?: boolean }): OpenedDatabase {
     if (enginesUnavailableForTests) {
         throw new SqliteDriverError("no SQLite engine available", "node:sqlite");
     }
+    const readOnly = options?.readOnly === true;
     const resolved = engine ? { name: engine, source: (engine === "node:sqlite" || engine === "bun:sqlite" ? "builtin" : "host") as SqliteEngineSource } : detectEngine();
     if (resolved.name === "bun:sqlite") {
         try {
-            return { db: openBunSqlite(path), engine: resolved.name, source: resolved.source };
+            return { db: openBunSqlite(path, readOnly), engine: resolved.name, source: resolved.source };
         } catch (err) {
             throw new SqliteDriverError(String(err), resolved.name);
         }
@@ -485,13 +503,13 @@ export function openSqliteDatabase(path: string, engine?: SqliteEngineName): Ope
     if (resolved.name === "better-sqlite3") {
         try {
             const ctor = resolved.source === "self-downloaded" ? selfDownloadedLoader!() : loadHostBetterSqlite3();
-            return { db: wrapBetterSqlite3(new ctor(path)), engine: resolved.name, source: resolved.source };
+            return { db: wrapBetterSqlite3(new ctor(path, readOnly ? { readonly: true } : undefined)), engine: resolved.name, source: resolved.source };
         } catch (err) {
             throw new SqliteDriverError(String(err), resolved.name);
         }
     }
     try {
-        return { db: openNodeSqlite(path), engine: "node:sqlite", source: "builtin" };
+        return { db: openNodeSqlite(path, readOnly), engine: "node:sqlite", source: "builtin" };
     } catch (err) {
         throw new SqliteDriverError(String(err), "node:sqlite");
     }
