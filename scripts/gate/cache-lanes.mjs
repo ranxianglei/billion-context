@@ -124,13 +124,18 @@ const S = (i) => `S${String(i + 1).padStart(2, "0")}`;
 const MARK_RE = (i) => new RegExp(`TITLE:\\s*GATE-MARK-${S(i)}-${CODEWORDS[i]}\\b`);
 
 function cleanEnv(extra = {}) {
-  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb", ...extra };
+  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb" };
   for (const [k, v] of Object.entries(process.env)) {
     if (/^(BILI|BILLION_CONTEXT|ACP_|OPENCODE|OPENAI|ANTHROPIC|NODE_TEST_CONTEXT|DSH_|PI_|CODEX|CLAUDE)/.test(k)) continue;
     if (/(?:API_KEY|TOKEN|SECRET|PASSWORD)$/i.test(k)) continue;
     if (/^(http_proxy|https_proxy|all_proxy|no_proxy)$/i.test(k)) continue;
     env[k] = v;
   }
+  // extra LAST so the lane's explicit HOME/XDG_* roots win — a process.env
+  // loop here would otherwise clobber them (host runs under an opencode
+  // sandbox that sets XDG_* to its own state dir; the proxy would then open
+  // the foreign — possibly corrupt — shared index.db).
+  for (const [k, v] of Object.entries(extra)) env[k] = v;
   env.NO_PROXY = "127.0.0.1,localhost";
   env.no_proxy = "127.0.0.1,localhost";
   return env;
