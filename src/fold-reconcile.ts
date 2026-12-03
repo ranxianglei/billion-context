@@ -2619,13 +2619,16 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             //     invalidated, the originals ride unfolded and bill as live
             //     context) → warn, once per episode.
             //   DELETION (absentEverywhere > 0, no word evidence anywhere —
-            //     the client dropped the span or natively applied a fold, the
-            //     content is simply off the wire; benign, snapshot retained)
-            //     → info, once per episode. The opencode native-fold lane
+            //     the client dropped the span or natively applied a fold, OR a
+            //     genuine loss the matcher failed safe; the census names
+            //     "word evidence present vs. absent", NOT "benign vs. genuine
+            //     loss", so this stays at warn, never demoted to info — a
+            //     mis-gated pair is absentEverywhere too, #3617 negative)
+            //     → warn, once per episode. The opencode native-fold lane
             //     (#1685) deletes the folded originals from its resend by
             //     design, so the same missing ids recur every pass forever —
-            //     the per-pass repetition was pure noise with no way to tell
-            //     the two severities apart.
+            //     the per-pass repetition was pure noise; the throttle (one
+            //     line per episode) addresses it without demoting severity.
             // One line per verdict per episode; the two latches are independent
             // so a case FLIP within an episode (deletion → mutation) still gets
             // its own line. Both clear on recovery (resetFoldDriftState), so a
@@ -2644,8 +2647,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             } else if (plan.absentEverywhere.length > 0) {
                 if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
                     session.metadata[METADATA_DRIFT_DELETION_NOTED] = true;
-                    opts.log("info",
-                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — client-side deletion/truncation: no word evidence on the wire for any of them (content no longer on the wire, benign — host dropped the span or natively applied a fold); fold snapshot retained, nothing re-entered (#1921)${driftTok}`);
+                    opts.log("warn",
+                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — client-side deletion/truncation: no word evidence on the wire for any of them (content no longer on the wire — host dropped the span or natively applied a fold, or a genuine loss the matcher failed safe); fold snapshot retained, nothing re-entered (#1921)${driftTok}`);
                 }
             } else if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
                 // No census evidence either way (textless/image-only residual) —
