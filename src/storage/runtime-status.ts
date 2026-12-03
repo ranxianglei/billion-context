@@ -403,9 +403,10 @@ interface StorageStatusWire {
      *  per-failure log line is deduped, so this is what makes a long
      *  persistence death visible on the panel without re-reading the log. */
     ingestFailures: number;
-    /** #8210: the latest ingest-failure detail (phase + session + cause).
-     *  Already carried by the runtime status; now on the wire so the panel
-     *  can show WHY persistence is failing, not just that it is. */
+    /** #8210: the latest sidecar error (an ingest-failure detail OR a digest
+     *  drift message — stats.lastError is written by both paths). Already
+     *  carried by the runtime status; now on the wire so the panel can show
+     *  WHY the sidecar is failing, not just that it is. */
     sidecarLastError: string | null;
 }
 
