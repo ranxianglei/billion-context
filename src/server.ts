@@ -3296,6 +3296,13 @@ type ForwardTarget = {
      *  while default-direct mode ran this request directly. Rendered into
      *  failure surfaces (log/502/alert/loop re-request), never used for egress. */
     skippedProxy?: SkippedProxyInfo;
+    /** #8230: diagnostic-only — the config tier that won the proxy decision
+     *  (provider/global/env-var/windows-system/direct). Rendered into failure
+     *  surfaces (log/502/alert), never used for egress. */
+    proxySource?: string;
+    /** #8230: diagnostic-only — the provider route key when proxySource is
+     *  "provider"/"provider-direct" — the exact config entry that picked the proxy. */
+    proxyRouteKey?: string;
 };
 
 // Log each unique (host, proxy, source) upstream-proxy decision once so the
@@ -3402,7 +3409,7 @@ export function buildForwardTarget(
     }
     const decision = resolveProxyDecision(opts.routes, opts.proxy, route?.rewrittenUrl ?? upstreamUrl, opts.proxyFallback);
     logUpstreamProxyDecision(opts, upstreamUrl, decision);
-    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
+    return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy, proxySource: decision.source, proxyRouteKey: decision.routeKey };
 }
 
 // #2228: model-decided nudge timing — the side-channel decision call. It
