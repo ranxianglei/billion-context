@@ -283,8 +283,13 @@ export function renderNudgeText(
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
+  // #8153: an escalation-band injection reuses the existing T2 emergency
+  // wording verbatim — the context percentage must never be disclosed to the
+  // model, so there is no custom "Context at N%" line for the band.
   const isEmergency =
-    !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
+    !!decision.breakdown?.emergencyOverride ||
+    !!decision.breakdown?.overLimit ||
+    !!decision.breakdown?.escalationBand;
 
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
