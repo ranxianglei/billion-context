@@ -334,11 +334,40 @@ export function markBreakerRescued(session: Session): void {
     writeCompressLoopStreak(session, { ...s, rescued: true });
 }
 
-/** #8193: append the rescue framing to a nudge the breakerRescue permission
- *  let through (emergency nudge injected while the breaker is armed) and
- *  consume the permission. No-op — text untouched — when disarmed. */
+/** #8205: whether the armed breaker grants the one-shot rescue THIS turn.
+ *  The grant follows `modelWantsIt` — a kernel-driven decision
+ *  (`shouldInject`, e.g. the 70–75% escalation-band T2 distill pick or an
+ *  OVER-LIMIT/EMERGENCY max-pending pick) OR a host emergency arm — not only
+ *  the host emergency arm. #8193 wired it to the host arm alone, and
+ *  `emergencyNudge()` refuses to arm over a kernel decision by construction
+ *  (it is the early-advertising path for kernel silence), so a kernel-named
+ *  rescue was still sealed behind an armed breaker: incident 2026-12-03
+ *  armed at usage 68%, the kernel named the 42,042-token T2 pool from 70%
+ *  on, 135 suppressions, zero injections, session died on overflow. The
+ *  kernel re-decides every request against actual pending (cadence +
+ *  minimum-benefit gates intact), so admitting its pick as the one-shot
+ *  rescue is safe; the one-shot consumption (markBreakerRescued) and the
+ *  short refusal receipts are unchanged (#8193). */
+export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
+    // #2432: a substrate-destruction-armed breaker recovers through the
+    // acp_status + live-range steps carried by its (never-collapsed, see
+    // above) failure receipt — a kernel-named compress prompt would invite
+    // exactly the failing call #2432 sealed (the DSH 0.1.188 shape: host
+    // native compaction destroys the fold substrate, the same range stays
+    // un-anchorable). No rescue in that cause class.
+    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
+    return modelWantsIt && breakerRescueAvailable(session);
+}
+
+/** #8193/#8205: append the rescue framing to a nudge the breakerRescue
+ *  permission let through (a kernel-named or host-armed emergency nudge
+ *  injected while the breaker is armed) and consume the permission. No-op —
+ *  text untouched — when disarmed OR when the one-shot permission is already
+ *  spent: the one-shot guarantee holds at the wire itself, not only via the
+ *  lane-level nudgeOn admission (a same-request double-injection must not
+ *  double-spend the framing). */
 export function withBreakerRescueSuffix(session: Session, wireText: string): string {
-    if (!compressBreakerArmed(session)) return wireText;
+    if (!breakerRescueAvailable(session)) return wireText;
     markBreakerRescued(session);
     return `${wireText}${BREAKER_RESCUE_SUFFIX}`;
 }
