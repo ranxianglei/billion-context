@@ -586,7 +586,7 @@ const sum = renderSummary(g);
 ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summary.md renders cell + overall");
 const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
 const covMd = renderCoverage(m, cov);
-ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("218"), "coverage.md renders table + legend + 232 valid total");
+ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("218"), "coverage.md renders table + legend + 218 valid total");
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(failures ? `\nselftest: ${failures} FAILURE(S)` : "\nselftest: all green");
