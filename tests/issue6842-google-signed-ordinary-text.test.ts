@@ -251,7 +251,7 @@ test("#6842 f: the issue's repro — two adjacent signed text parts keep both si
     assert.ok(out.includes("loop answer f"), "round-2 answer reached the client");
 });
 
-test("#6842 g: multi-chunk signed part — text deltas merge, the signature (last chunk) lands on the merged part", async () => {
+test("#6842 g: unsigned text followed by signed text stay SEPARATE on the re-request (Gemini docs: never merge a signed part with an unsigned one)", async () => {
     const round1 = [
         sse(candidateFrame([{ text: "hello " }])),
         sse(candidateFrame([{ text: "world", thoughtSignature: "sig-g" }])),
@@ -268,8 +268,11 @@ test("#6842 g: multi-chunk signed part — text deltas merge, the signature (las
     const textParts = model.parts.filter((p) => typeof p.text === "string");
     assert.deepEqual(
         textParts.map((p) => ({ text: p.text, sig: p.thoughtSignature })),
-        [{ text: "hello world", sig: "sig-g" }],
-        "the two deltas of one part merge under its signature",
+        [
+            { text: "hello ", sig: undefined },
+            { text: "world", sig: "sig-g" },
+        ],
+        "the unsigned part and the signed part stay separate — merging them would break the signature's positional context",
     );
 });
 
