@@ -391,6 +391,81 @@ function p1Eval(calls, scenario, cell) {
     detail: `egress wire diverged from the declared session wire — expected ${expected.join("→")} but observed ${observed.join("→")} (protocol-conversion gate)` };
 }
 
+// ------------------------------------- P2: egress storage is wire-agnostic
+// 协议转换门禁 — "eg 模式数据库必须无协议" (owner decision 2026-12-02): the
+// egress-plane tables (egress_flow / egress_state) must store the CORE shape,
+// never a wire-protocol body. Source of truth: egress-record.ts:561,613 —
+// `bytes` is "the FINAL core JSON of the message" (JSON.stringify of the core
+// msg, ledgerSeq stamp stripped); egress-state.ts:559 — flow `payload` is core
+// metadata {after,tokens,type,role,ts,sysIn}. Core messages carry `role` and
+// NEVER the wire-protocol top-level keys below.
+// Denylist (unambiguous wire-only top-level keys; core never has these):
+const P2_WIRE_KEYS = new Set([
+  // OpenAI chat/completions + responses
+  "choices", "completions",
+  // Anthropic messages
+  "stop_reason", "stop_sequence",
+  // Google generative
+  "contents", "candidates", "usageMetadata", "promptTokenCount", "modelVersion", "safetyRatings",
+]);
+function p2HasWireKey(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  for (const k of Object.keys(o)) if (P2_WIRE_KEYS.has(k)) return k;
+  return null;
+}
+/**
+ * P2 — protocol-conversion gate: the egress-mode database stores CORE, not a
+ * wire protocol. Scans egress_flow.payload/bytes + egress_state.bytes for any
+ * stored object carrying a wire-protocol top-level key (a leak of the outbound
+ * wire shape into storage). C-A (legacy) cells are skip by design — the egress
+ * plane is not their storage. Empty/lazy egress tables → collect (nothing to
+ * inspect is not a leak).
+ */
+function p2Eval(roots, cell) {
+  const { c } = h6CellInfo(cell);
+  if (c === "CA") return { status: "skip", detail: "C-A cell — legacy storage plane, egress tables out of scope" };
+  const dbPath = h6FindDb(roots);
+  if (!dbPath) return { status: "collect", detail: "no index.db under storage roots — egress plane unreadable" };
+  const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
+  if (trows == null) return { status: "collect", detail: "sqlite unreadable (no reader available)" };
+  const tables = new Set(trows.map((t) => t.name));
+  const value = { db: `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}` };
+  // (table, columns-to-scan) — payload = core metadata JSON, bytes = core msg JSON.
+  const scan = [];
+  if (tables.has("egress_flow")) scan.push(["egress_flow", ["payload", "bytes"]]);
+  if (tables.has("egress_state")) scan.push(["egress_state", ["bytes"]]);
+  if (!scan.length) return { status: "collect", value, detail: "no egress_flow/egress_state tables present" };
+  let inspected = 0, rowsTotal = 0;
+  const leaks = [];
+  for (const [t, cols] of scan) {
+    const sel = cols.map((x) => `"${x}"`).join(", ") + ", op_seq";
+    const rows = h6Query(dbPath, `SELECT ${sel} FROM ${t}`);
+    if (rows == null) { value[t] = "unreadable"; continue; }
+    rowsTotal += rows.length;
+    value[t] = rows.length;
+    for (const r of rows) {
+      for (const col of cols) {
+        const v = r[col];
+        if (typeof v !== "string" || !v.length) continue;
+        inspected++;
+        let o = null;
+        try { o = JSON.parse(v); } catch { continue; } // system rows = raw text, not JSON
+        const k = p2HasWireKey(o);
+        if (k) leaks.push({ table: t, col, op_seq: r.op_seq, key: k });
+      }
+    }
+  }
+  value.inspected = inspected;
+  value.rowsTotal = rowsTotal;
+  if (rowsTotal === 0) return { status: "collect", value, detail: "egress tables present but empty (lazy) — nothing to inspect" };
+  if (leaks.length) {
+    value.leaks = leaks.slice(0, 5);
+    return { status: "fail", value,
+      detail: `${leaks.length} egress storage row(s) carry a wire-protocol top-level key (storage must be wire-agnostic / 无协议) — e.g. ${leaks[0].table}.${leaks[0].col}@op_seq=${leaks[0].op_seq} has '${leaks[0].key}'` };
+  }
+  return { status: "pass", value, detail: `${inspected} stored egress value(s) across ${rowsTotal} row(s) — all core-shaped, no wire-protocol keys` };
+}
+
 /** Read-only SELECT against a sqlite file; rows as objects, null = unreadable. */
 function h6Query(dbPath, sql) {
   if (h6DbSync) {
@@ -970,6 +1045,9 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
   const b = baseline;
   let owned = null;
   try { owned = new Set(layersForCell(cell, loadMatrix())); } catch { owned = null; }
+  // P2 storage roots — same parse as evalH (comma-separated, existing only).
+  const p2Roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+    .filter((d) => fs.existsSync(d));
   const layers = {
     D: evalD(ledger, cell, scenario),
     A: evalA(ledger, b, cell),
@@ -977,8 +1055,12 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
     G: evalG(ledger, b, cell),
     H: evalH(ledger, b, cell, storageDir),
     // P — protocol-conversion gate (协议转换门禁): egress must render the wire
-    // the session declared. P1 is perCell (every cell with egress traffic).
-    P: { P1: p1Eval(calls(ledger), scenario, cell) },
+    // the session declared (P1), and the egress-mode DB must stay wire-agnostic
+    // (P2). Both perCell.
+    P: {
+      P1: p1Eval(calls(ledger), scenario, cell),
+      P2: p2Eval(p2Roots, cell),
+    },
   };
   const all = Object.entries(layers).flatMap(([ln, bits]) => Object.entries(bits))
     // Overall = aggregation over the bits this cell OWNS (layers.json

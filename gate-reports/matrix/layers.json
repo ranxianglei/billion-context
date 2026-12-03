@@ -89,10 +89,11 @@
     },
     "P": {
       "perCell": [
-        "P1"
+        "P1",
+        "P2"
       ],
       "perScenario": {},
-      "desc": "协议转换门禁 (protocol-conversion gate): egress must render the wire the session declared. P1 = egress-wire fidelity across every cell (door wire at start, then each mid-session wire-switch)."
+      "desc": "协议转换门禁 (protocol-conversion gate): egress must render the wire the session declared (P1 = egress-wire fidelity across every cell), and the egress-mode database must stay wire-agnostic / 无协议 (P2 = egress_flow/egress_state store CORE shape, never a wire body)."
     }
   },
   "assertions": {
@@ -307,6 +308,11 @@
     "P1": {
       "desc": "P1 出站线形保真：recorder 逐调观测的出站 wire 必须跟随会话声明序列（起始 door 线 + 每次 wire-switch 的 to）。对角格退化为『每个出站调用都跑在声明线上』；S6 格是真正的跨线测试（door→ew→door）。发散=出站停止渲染会话声明的目标协议（协议转换门禁，owner 决策 2026-12-02）。",
       "source": "recorder",
+      "status": "enforced"
+    },
+    "P2": {
+      "desc": "P2 egress 存储无协议：egress 平面表 (egress_flow.payload/bytes, egress_state.bytes) 只存 CORE 形状（core msg JSON，带 role 无 wire 键），绝不落出站 wire 协议体。扫存储顶层键，命中 wire 专属键 (choices/contents/candidates/usageMetadata/stop_reason/modelVersion/…) = wire 形状泄漏进存储 → 红。C-A 格 skip（legacy 平面）；表懒创建/空 = collect。owner 决策 2026-12-02『eg 模式数据库必须无协议』。",
+      "source": "storage",
       "status": "enforced"
     }
   }
