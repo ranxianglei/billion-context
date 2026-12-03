@@ -36,6 +36,7 @@
 | dsh-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-IC-IC-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -63,6 +64,7 @@
 | dsh-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-IC-IC-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -83,6 +85,7 @@
 | dsh-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-IC-IC-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -104,6 +107,7 @@
 | dsh-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -125,6 +129,7 @@
 | dsh-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -146,6 +151,7 @@
 | dsh-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -167,6 +173,7 @@
 | dsh-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -189,6 +196,7 @@
 | dsh-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-IC-IC-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -211,6 +219,7 @@
 | dsh-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-IC-IC-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -235,6 +244,7 @@
 | dsh-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -259,6 +269,7 @@
 | dsh-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IC-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -280,6 +291,7 @@
 | dsh-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -301,6 +313,7 @@
 | dsh-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IC-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -322,6 +335,7 @@
 | dsh-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-IC-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -343,6 +357,7 @@
 | dsh-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IR-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -370,6 +385,7 @@
 | dsh-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-IR-IR-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -397,6 +413,7 @@
 | dsh-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-IR-IR-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-IR-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-IR-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -417,6 +434,7 @@
 | dsh-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-IR-IR-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -438,6 +456,7 @@
 | dsh-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-IR-IR-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -459,6 +478,7 @@
 | dsh-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-IR-IR-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -480,6 +500,7 @@
 | dsh-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
 | dsh-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
+| dsh-IR-IR-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -501,6 +522,7 @@
 | dsh-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IR-IR-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -523,6 +545,7 @@
 | dsh-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-IR-IR-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -545,6 +568,7 @@
 | dsh-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-IR-IR-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -569,6 +593,7 @@
 | dsh-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IR-IR-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -593,6 +618,7 @@
 | dsh-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IR-IR-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -614,6 +640,7 @@
 | dsh-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-IR-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -635,6 +662,7 @@
 | dsh-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-IR-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -656,6 +684,7 @@
 | dsh-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -677,6 +706,7 @@
 | dsh-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -704,6 +734,7 @@
 | dsh-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-AM-AM-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -731,6 +762,7 @@
 | dsh-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | dsh-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| dsh-AM-AM-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-AM-AM-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-AM-AM-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -751,6 +783,7 @@
 | dsh-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-AM-AM-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -772,6 +805,7 @@
 | dsh-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-AM-AM-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -793,6 +827,7 @@
 | dsh-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-AM-AM-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -814,6 +849,7 @@
 | dsh-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-AM-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -835,6 +871,7 @@
 | dsh-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-AM-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -857,6 +894,7 @@
 | dsh-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-AM-AM-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -879,6 +917,7 @@
 | dsh-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | dsh-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| dsh-AM-AM-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -903,6 +942,7 @@
 | dsh-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-AM-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -927,6 +967,7 @@
 | dsh-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-AM-AM-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -948,6 +989,7 @@
 | dsh-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-AM-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -969,6 +1011,7 @@
 | dsh-GA-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -990,6 +1033,7 @@
 | dsh-GA-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1011,6 +1055,7 @@
 | dsh-GA-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1038,6 +1083,7 @@
 | dsh-GA-GA-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
 | dsh-GA-GA-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | dsh-GA-GA-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-GA-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1065,6 +1111,7 @@
 | dsh-GA-GA-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
 | dsh-GA-GA-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | dsh-GA-GA-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| dsh-GA-GA-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1085,6 +1132,7 @@
 | dsh-GA-GA-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-GA-GA-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-GA-GA-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-GA-GA-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1106,6 +1154,7 @@
 | dsh-GA-GA-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-GA-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-GA-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-GA-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1127,6 +1176,7 @@
 | dsh-GA-GA-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-GA-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-GA-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-GA-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1148,6 +1198,7 @@
 | dsh-GA-GA-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-GA-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-GA-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-GA-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1169,6 +1220,7 @@
 | dsh-GA-GA-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⛔ |
 | dsh-GA-GA-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-GA-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
+| dsh-GA-GA-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1191,6 +1243,7 @@
 | dsh-GA-GA-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-GA-GA-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-GA-GA-S4-CA | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-GA-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1213,6 +1266,7 @@
 | dsh-GA-GA-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⛔ |
 | dsh-GA-GA-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
 | dsh-GA-GA-S4-CB | H5 (重启后存储状态一致（resume from di) | ⛔ |
+| dsh-GA-GA-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1237,6 +1291,7 @@
 | dsh-GA-GA-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-GA-GA-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-GA-GA-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-GA-GA-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-GA-GA-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-GA-GA-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-GA-GA-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1261,6 +1316,7 @@
 | dsh-GA-GA-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-GA-GA-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-GA-GA-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-GA-GA-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1288,6 +1344,7 @@
 | dsh-PRX-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | dsh-PRX-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| dsh-PRX-IC-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1315,6 +1372,7 @@
 | dsh-PRX-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | dsh-PRX-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| dsh-PRX-IC-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1335,6 +1393,7 @@
 | dsh-PRX-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IC-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1356,6 +1415,7 @@
 | dsh-PRX-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IC-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1377,6 +1437,7 @@
 | dsh-PRX-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IC-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1398,6 +1459,7 @@
 | dsh-PRX-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IC-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1419,6 +1481,7 @@
 | dsh-PRX-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IC-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1441,6 +1504,7 @@
 | dsh-PRX-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| dsh-PRX-IC-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1463,6 +1527,7 @@
 | dsh-PRX-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | dsh-PRX-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| dsh-PRX-IC-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-PRX-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-PRX-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1487,6 +1552,7 @@
 | dsh-PRX-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-PRX-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | dsh-PRX-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-PRX-IC-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | dsh-PRX-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | dsh-PRX-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1511,6 +1577,7 @@
 | dsh-PRX-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | dsh-PRX-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | 🔵 |
 | dsh-PRX-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| dsh-PRX-IC-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1532,6 +1599,7 @@
 | dsh-PRX-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | dsh-PRX-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | dsh-PRX-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1553,6 +1621,7 @@
 | dsh-PRX-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | dsh-PRX-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | dsh-PRX-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | dsh-PRX-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -1574,6 +1643,7 @@
 | dsh-PRX-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | dsh-PRX-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | dsh-PRX-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| dsh-PRX-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ### pi（3 门 × 4 出站 × 7 场景 × 2 配置，有效 42 格）
 
@@ -1606,6 +1676,7 @@
 | pi-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | — |
+| pi-IC-IC-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1633,6 +1704,7 @@
 | pi-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| pi-IC-IC-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1653,6 +1725,7 @@
 | pi-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1674,6 +1747,7 @@
 | pi-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1695,6 +1769,7 @@
 | pi-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1716,6 +1791,7 @@
 | pi-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1737,28 +1813,30 @@
 | pi-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
-| pi-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-IC-IC-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | pi-IC-IC-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | pi-IC-IC-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-IC-IC-S4-CA | D8 (pck（prompt_cache_key）平面，) | 🔵 |
 | pi-IC-IC-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IC-IC-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
 | pi-IC-IC-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
-| pi-IC-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ❌ |
+| pi-IC-IC-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
 | pi-IC-IC-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
 | pi-IC-IC-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
-| pi-IC-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ❌ |
+| pi-IC-IC-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | ✅ |
 | pi-IC-IC-S4-CA | G1 (每调用耗时（p50/p95/max，对照 bas) | 🔵 |
 | pi-IC-IC-S4-CA | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
 | pi-IC-IC-S4-CA | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IC-IC-S4-CA | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
-| pi-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ✅ |
+| pi-IC-IC-S4-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
 | pi-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
 | pi-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IC-IC-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1781,6 +1859,7 @@
 | pi-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ✅ |
 | pi-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IC-IC-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1805,6 +1884,7 @@
 | pi-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1829,6 +1909,7 @@
 | pi-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IC-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1850,6 +1931,7 @@
 | pi-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1871,6 +1953,7 @@
 | pi-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1892,6 +1975,7 @@
 | pi-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IC-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1913,6 +1997,7 @@
 | pi-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1940,6 +2025,7 @@
 | pi-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | — |
+| pi-IR-IR-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IR-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IR-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -1967,6 +2053,7 @@
 | pi-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | — |
+| pi-IR-IR-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -1987,6 +2074,7 @@
 | pi-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2008,6 +2096,7 @@
 | pi-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2029,6 +2118,7 @@
 | pi-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2050,6 +2140,7 @@
 | pi-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2071,17 +2162,18 @@
 | pi-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
-| pi-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
-| pi-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IR-IR-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
+| pi-IR-IR-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IR-IR-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-IR-IR-S4-CA | D8 (pck（prompt_cache_key）平面，) | ✅ |
 | pi-IR-IR-S4-CA | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
 | pi-IR-IR-S4-CA | A11 (degenerate-terminal 重试(#) | 🔵 |
-| pi-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ✅ |
-| pi-IR-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ✅ |
+| pi-IR-IR-S4-CA | B1 (总体缓存命中率正常（稳态段 Σcached/Σp) | ❌ |
+| pi-IR-IR-S4-CA | B2 (每次缓存命中正常（稳态段逐调用 hit% ≥ 下) | ❌ |
 | pi-IR-IR-S4-CA | B3 (不出现压缩一次 miss 多次（每次 fold ) | ✅ |
 | pi-IR-IR-S4-CA | B8 (冷启动首调（新会话第一次调用 cached≈0；) | 🔵 |
 | pi-IR-IR-S4-CA | B4 (重启后缓存恢复（resume 后稳态 hit% ) | 🔵 |
@@ -2093,11 +2185,12 @@
 | pi-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
 | pi-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IR-IR-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ✅ |
 | pi-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
 | pi-IR-IR-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
-| pi-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-IR-IR-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-IR-IR-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-IR-IR-S4-CB | D8 (pck（prompt_cache_key）平面，) | ✅ |
 | pi-IR-IR-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
@@ -2111,10 +2204,11 @@
 | pi-IR-IR-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
 | pi-IR-IR-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-IR-IR-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
-| pi-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-IR-IR-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | 🔵 |
 | pi-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
-| pi-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | pi-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-IR-IR-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ✅ |
 | pi-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2139,6 +2233,7 @@
 | pi-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2163,6 +2258,7 @@
 | pi-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-IR-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2184,6 +2280,7 @@
 | pi-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2205,6 +2302,7 @@
 | pi-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-IR-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-IC-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-IC-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-IC-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2226,6 +2324,7 @@
 | pi-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2247,6 +2346,7 @@
 | pi-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -2274,6 +2374,7 @@
 | pi-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | pi-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| pi-AM-AM-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-AM-AM-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-AM-AM-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -2301,6 +2402,7 @@
 | pi-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | — |
 | pi-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| pi-AM-AM-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2321,6 +2423,7 @@
 | pi-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2342,6 +2445,7 @@
 | pi-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2363,6 +2467,7 @@
 | pi-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2384,6 +2489,7 @@
 | pi-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2405,10 +2511,11 @@
 | pi-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
-| pi-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | — |
+| pi-AM-AM-S4-CA | D5 (硬 nudge 注入（nudge INJECT ) | ✅ |
 | pi-AM-AM-S4-CA | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
 | pi-AM-AM-S4-CA | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-AM-AM-S4-CA | D8 (pck（prompt_cache_key）平面，) | 🔵 |
@@ -2427,11 +2534,12 @@
 | pi-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
 | pi-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
 | pi-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-AM-AM-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ✅ |
 | pi-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | pi-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | pi-AM-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
-| pi-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | — |
-| pi-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ✅ |
+| pi-AM-AM-S4-CB | D5 (硬 nudge 注入（nudge INJECT ) | ⚠️ |
+| pi-AM-AM-S4-CB | D6 (标记词回忆（fold 后的折叠上下文能召回早期 ) | ❌ |
 | pi-AM-AM-S4-CB | D7 (无 unknown-tool 循环（日志无 un) | ✅ |
 | pi-AM-AM-S4-CB | D8 (pck（prompt_cache_key）平面，) | 🔵 |
 | pi-AM-AM-S4-CB | D10 (输出预算字段按 wire 写出保真：主对话/旁路) | ✅ |
@@ -2445,10 +2553,11 @@
 | pi-AM-AM-S4-CB | G2 (会话增长下耗时曲线（按 prompt token) | 🔵 |
 | pi-AM-AM-S4-CB | H3 (超大字段扫描（存储无爆炸字段：单 JSON 字段) | ✅ |
 | pi-AM-AM-S4-CB | H4 (存储性能（存储文件读延迟 / 总字节随 fold) | 🔵 |
-| pi-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ❌ |
+| pi-AM-AM-S4-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | 🔵 |
 | pi-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | — |
-| pi-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ✅ |
+| pi-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | pi-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | 🔵 |
+| pi-AM-AM-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ✅ |
 | pi-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2473,6 +2582,7 @@
 | pi-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2497,6 +2607,7 @@
 | pi-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-AM-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | pi-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | pi-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | pi-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2518,6 +2629,7 @@
 | pi-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | pi-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | pi-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| pi-AM-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ### codex（2 门 × 4 出站 × 7 场景 × 2 配置，有效 28 格）
 
@@ -2544,6 +2656,7 @@
 | codex-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | codex-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | codex-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -2571,6 +2684,7 @@
 | codex-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | codex-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | codex-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| codex-IR-IR-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ✅ |
 | codex-IR-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ✅ |
 | codex-IR-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | 🔵 |
@@ -2598,6 +2712,7 @@
 | codex-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | 🔵 |
 | codex-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ✅ |
 | codex-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | 🔵 |
+| codex-IR-IR-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2618,6 +2733,7 @@
 | codex-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2639,6 +2755,7 @@
 | codex-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2660,6 +2777,7 @@
 | codex-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2681,6 +2799,7 @@
 | codex-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2702,6 +2821,7 @@
 | codex-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2724,6 +2844,7 @@
 | codex-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| codex-IR-IR-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2746,6 +2867,7 @@
 | codex-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| codex-IR-IR-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2770,6 +2892,7 @@
 | codex-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2794,6 +2917,7 @@
 | codex-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-IR-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2815,6 +2939,7 @@
 | codex-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2836,6 +2961,7 @@
 | codex-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IR-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | codex-IC-IC-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | codex-IC-IC-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -2863,6 +2989,7 @@
 | codex-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
 | codex-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | codex-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| codex-IC-IC-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⛔ |
 | codex-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⛔ |
 | codex-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⛔ |
@@ -2890,6 +3017,7 @@
 | codex-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⛔ |
 | codex-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⛔ |
 | codex-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⛔ |
+| codex-IC-IC-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2910,6 +3038,7 @@
 | codex-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2931,6 +3060,7 @@
 | codex-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2952,6 +3082,7 @@
 | codex-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2973,6 +3104,7 @@
 | codex-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -2994,6 +3126,7 @@
 | codex-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3016,6 +3149,7 @@
 | codex-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| codex-IC-IC-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3038,6 +3172,7 @@
 | codex-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | codex-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| codex-IC-IC-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3062,6 +3197,7 @@
 | codex-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3086,6 +3222,7 @@
 | codex-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IC-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3107,6 +3244,7 @@
 | codex-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3128,6 +3266,7 @@
 | codex-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | codex-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | codex-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | codex-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3149,6 +3288,7 @@
 | codex-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | codex-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | codex-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| codex-IC-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ### opencode（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -3181,6 +3321,7 @@
 | opencode-IC-IC-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode-IC-IC-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| opencode-IC-IC-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3208,6 +3349,7 @@
 | opencode-IC-IC-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode-IC-IC-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| opencode-IC-IC-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3228,6 +3370,7 @@
 | opencode-IC-IC-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3249,6 +3392,7 @@
 | opencode-IC-IC-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3270,6 +3414,7 @@
 | opencode-IC-IC-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3291,6 +3436,7 @@
 | opencode-IC-IC-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3312,6 +3458,7 @@
 | opencode-IC-IC-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3334,6 +3481,7 @@
 | opencode-IC-IC-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| opencode-IC-IC-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3356,6 +3504,7 @@
 | opencode-IC-IC-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode-IC-IC-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| opencode-IC-IC-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3380,6 +3529,7 @@
 | opencode-IC-IC-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IC-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IC-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IC-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3404,6 +3554,7 @@
 | opencode-IC-IC-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IC-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IC-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IC-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3425,6 +3576,7 @@
 | opencode-IC-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3446,6 +3598,7 @@
 | opencode-IC-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode-IC-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode-IC-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode-IC-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3467,6 +3620,7 @@
 | opencode-IC-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode-IC-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode-IC-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode-IC-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ### opencode2（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -3493,6 +3647,7 @@
 | opencode2-IR-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3520,6 +3675,7 @@
 | opencode2-IR-IR-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode2-IR-IR-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| opencode2-IR-IR-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3547,6 +3703,7 @@
 | opencode2-IR-IR-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | opencode2-IR-IR-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| opencode2-IR-IR-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3567,6 +3724,7 @@
 | opencode2-IR-IR-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3588,6 +3746,7 @@
 | opencode2-IR-IR-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3609,6 +3768,7 @@
 | opencode2-IR-IR-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3630,6 +3790,7 @@
 | opencode2-IR-IR-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3651,6 +3812,7 @@
 | opencode2-IR-IR-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3673,6 +3835,7 @@
 | opencode2-IR-IR-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| opencode2-IR-IR-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3695,6 +3858,7 @@
 | opencode2-IR-IR-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | opencode2-IR-IR-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| opencode2-IR-IR-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3719,6 +3883,7 @@
 | opencode2-IR-IR-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-IR-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-IR-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-IR-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3743,6 +3908,7 @@
 | opencode2-IR-IR-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-IR-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-IR-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-IR-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-AM-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-AM-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-AM-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3764,6 +3930,7 @@
 | opencode2-IR-AM-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-AM-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-AM-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-AM-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | opencode2-IR-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | opencode2-IR-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | opencode2-IR-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3785,6 +3952,7 @@
 | opencode2-IR-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | opencode2-IR-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | opencode2-IR-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| opencode2-IR-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ### claude（1 门 × 4 出站 × 7 场景 × 2 配置，有效 14 格）
 
@@ -3811,6 +3979,7 @@
 | claude-AM-IC-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-IC-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-IC-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-IC-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-IR-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-IR-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-IR-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3832,6 +4001,7 @@
 | claude-AM-IR-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-IR-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-IR-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-IR-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S0-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S0-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S0-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3859,6 +4029,7 @@
 | claude-AM-AM-S0-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S0-CA | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | claude-AM-AM-S0-CA | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| claude-AM-AM-S0-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S0-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S0-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S0-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3886,6 +4057,7 @@
 | claude-AM-AM-S0-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S0-CB | H1 (fold 块内容断言（特定情况检查存储内容：fo) | ⬜ |
 | claude-AM-AM-S0-CB | H2 (解压还原字节稳定（decompress 还原与折) | ⬜ |
+| claude-AM-AM-S0-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S1-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S1-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S1-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3906,6 +4078,7 @@
 | claude-AM-AM-S1-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S1-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S1-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S1-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S2-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S2-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S2-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3927,6 +4100,7 @@
 | claude-AM-AM-S2-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S2-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S2-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S2-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S2-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S2-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S2-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3948,6 +4122,7 @@
 | claude-AM-AM-S2-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S2-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S2-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S2-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S3-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S3-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S3-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3969,6 +4144,7 @@
 | claude-AM-AM-S3-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S3-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S3-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S3-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S3-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S3-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S3-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -3990,6 +4166,7 @@
 | claude-AM-AM-S3-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S3-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S3-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S3-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S4-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S4-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S4-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -4012,6 +4189,7 @@
 | claude-AM-AM-S4-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S4-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S4-CA | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| claude-AM-AM-S4-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S4-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S4-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S4-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -4034,6 +4212,7 @@
 | claude-AM-AM-S4-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S4-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
 | claude-AM-AM-S4-CB | H5 (重启后存储状态一致（resume from di) | ⬜ |
+| claude-AM-AM-S4-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S5-CA | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S5-CA | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S5-CA | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -4058,6 +4237,7 @@
 | claude-AM-AM-S5-CA | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S5-CA | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S5-CA | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S5-CA | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-AM-S5-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-AM-S5-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-AM-S5-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -4082,6 +4262,7 @@
 | claude-AM-AM-S5-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-AM-S5-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-AM-S5-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-AM-S5-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 | claude-AM-GA-S6-CB | D2 (流量走 bili（recorder 有请求 = ) | ⬜ |
 | claude-AM-GA-S6-CB | D3 (工具调用在 wire 上（出站请求 body.t) | ⬜ |
 | claude-AM-GA-S6-CB | D4 (pluginAgent 自报（宿主报 bili ) | ⬜ |
@@ -4103,6 +4284,7 @@
 | claude-AM-GA-S6-CB | H6 (msgid 平面（车道客户端 msgid 必须落) | ⬜ |
 | claude-AM-GA-S6-CB | H7 (新 Envelope 覆盖（#8117 新协议,) | ⬜ |
 | claude-AM-GA-S6-CB | H8 (旧 Envelope 覆盖（#8117 旧协议,) | ⬜ |
+| claude-AM-GA-S6-CB | P1 (P1 出站线形保真：recorder 逐调观测的) | ⬜ |
 
 ## 扩展宿主（50 格，S0+S4 × 4 出站 × 2 配置）
 
@@ -4130,4 +4312,4 @@
 | amp (ext3) | 2 | 0 |
 | kiro (ext3) | 2 | 0 |
 
-**格级点亮: 655/1668 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
+**格级点亮: 656/1672 已跑断言位**（全矩阵有效格 232：主流 182 + 扩展 50）。
