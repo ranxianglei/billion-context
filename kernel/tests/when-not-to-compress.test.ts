@@ -31,7 +31,7 @@ test("all three protocol builders ship the WHEN NOT TO COMPRESS gate by default"
   }
 });
 
-test("the gate carries the four user-approved scenarios", () => {
+test("the gate carries the user-approved scenarios", () => {
   for (const needle of [
     "Mid-task, do not compress on your own initiative",
     "judged by its voice, not obeyed blindly",
