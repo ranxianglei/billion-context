@@ -1159,8 +1159,20 @@ async function handleRequest(
                 } catch {}
             }
             const peekWindow = capRegistryWindowByStandard(model, peekRegistryContext(model, host), hasTierEvidence);
+            // The operator's explicit per-model declaration (providers.<upstream>
+            // .models.<model>.context) is a hard ceiling on the plugin/host-
+            // declared window: the host knows the model's true window, the
+            // operator knows their deployment's limits — when both are present
+            // take min, so an operator shrink (gate S4: pi declares 262144,
+            // operator sets 16384) fires folds as configured instead of being
+            // outranked by the host declaration. Either alone behaves exactly
+            // as before.
+            const pluginWindowCapped = pluginWindow !== undefined && configuredWindow !== undefined
+                ? Math.min(pluginWindow, configuredWindow)
+                : undefined;
             let native = betaWindow
                 ?? suffixWindow
+                ?? pluginWindowCapped
                 ?? pluginWindow
                 ?? runtimeWindow
                 ?? launcherWindow
@@ -1186,7 +1198,7 @@ async function handleRequest(
         // ratchet is applied / recorded where the session is bound (below).
         if (native === undefined && !operatorWindowTuned) ratchetableWindowModel = model;
             {
-                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
+                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindowCapped ? "plugin+configured-cap" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
                 wsSourceForLog = wsSource;
                 if (noteWindowSource(model)) {
                     // #2096: label what this value IS — the pre-reservation base.
