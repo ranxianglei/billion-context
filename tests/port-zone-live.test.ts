@@ -207,7 +207,12 @@ function launch(opts: { lane?: string; port?: number; strictPort?: boolean; scri
 // CJS and die on the bundle's import statements before ever reaching listen).
 let v2Seq = 0;
 function makeV2Script(): string {
-    const p = path.join(root, `bili-zone-live-v2-${process.pid}-${++v2Seq}.js`);
+    // #8131/KDD #26: the v2 copy must sit NEXT TO dist/index.js. Since the
+    // shared-chunk layout, index.js statically imports "./chunks/bili-*.js"
+    // resolved against ITS OWN directory — a copy at the repo root resolved
+    // to <root>/chunks/ (missing) and the new build died with
+    // ERR_MODULE_NOT_FOUND before it ever bound a port.
+    const p = path.join(root, "dist", `bili-zone-live-v2-${process.pid}-${++v2Seq}.js`);
     fs.writeFileSync(p, fs.readFileSync(distCli, "utf8") + "\n// v2 marker\n");
     return p;
 }
