@@ -57,7 +57,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField, ENV_ACK_HEADER } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -803,6 +803,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // BEFORE the generic 503; zero kernel side effects by construction
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
+        // Envelope fault (malformed / re-anchor): hard 400 with the
+        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // the generic forward (the envelope turn has no usable legacy
+        // fallback: its authority IS the envelope).
+        if (err instanceof EnvelopeRejectError) throw err;
         // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
         // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
         // forward below would send the CLIENT'S bytes, which the ruling
