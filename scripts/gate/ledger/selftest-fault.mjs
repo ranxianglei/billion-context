@@ -142,7 +142,7 @@ async function main() {
   if (!existsSync(distEntry)) throw new Error(`dist entry missing in tarball: ${distEntry}`);
 
   const legs = [];
-  const addLeg = (name, b) => legs.push({ name, b });
+  const addLeg = (name, leg) => legs.push({ name, ...leg });
 
   // ---- F1: upstream 500 → verbatim passthrough, no retry ----
   {
@@ -164,17 +164,30 @@ async function main() {
     const stub = await startStubUpstream({ thinkingOnly: { am: true } });
     const b = await startBili({ stubUrl: stub.url });
     addLeg("F2", { b, stub });
-    // pluginMode (x-bili-plugin) is REQUIRED: the degenerate auto-retry (#732/#821)
-    // is wired into the plugin pipe (pipePluginChatWithStrip + makeContinuationRefetch,
-    // relay.ts:2220/2314/2346), which only engages for plugin clients. A bare
-    // x-acp-session request byte-passes the raw relay and never re-fetches.
+    // pluginMode (x-bili-plugin) AND a streamed turn are BOTH required: the
+    // degenerate auto-retry (#732/#821) is wired into the STREAM plugin pipe
+    // (pipePluginChatWithStrip + makeContinuationRefetch, src/server/relay.ts:2340),
+    // which only engages for plugin clients whose body sets stream:true. A
+    // bare x-acp-session request byte-passes the raw relay and never
+    // re-fetches; a non-streamed plugin turn takes the JSON path, which has
+    // no degenerate wiring either.
     const r = await post(`http://127.0.0.1:${b.port}/bili/${stub.url}/v1/messages`, {
-      model: MODEL, max_tokens: 1000, messages: [{ role: "user", content: "hi" }],
+      model: MODEL, max_tokens: 1000, stream: true, messages: [{ role: "user", content: "hi" }],
     }, { "x-acp-session": "sess-f2", "anthropic-version": "2023-06-01", "x-bili-plugin": "gate-fault-probe", "x-bili-plugin-conversation": "conv-f2" });
     check("F2 host got a completed turn (200)", r.status === 200, `status=${r.status} body=${r.text.slice(0, 120)}`);
     check("F2 loop re-fetched once (2 upstream requests)", stub.state.reqs.am.length === 2, `am reqs=${stub.state.reqs.am.length}; host saw: ${r.text.slice(0, 240)}; log: ${biliLog(b.baseDir).split("\n").filter((l) => /degenerate|retry/i.test(l)).join(" | ").slice(0, 240)}`);
     const retry = stub.state.reqs.am[1]?.body;
-    const hasNudge = Array.isArray(retry?.messages) && retry.messages.some((m) => typeof m?.content === "string" && m.content.includes(NUDGE_MARKER));
+    // The nudge rides the egress as appended TEXT: a new user message (string
+    // content) or an extra text block on the trailing user message (AM block
+    // content, cache_control siblings) — both shapes are "the nudge is in the
+    // re-issued body", so the assertion is wire-shape-agnostic.
+    const msgHasNudge = (m) => {
+      if (!m) return false;
+      if (typeof m.content === "string") return m.content.includes(NUDGE_MARKER);
+      if (Array.isArray(m.content)) return m.content.some((b) => b && typeof b.text === "string" && b.text.includes(NUDGE_MARKER));
+      return false;
+    };
+    const hasNudge = Array.isArray(retry?.messages) && retry.messages.some(msgHasNudge);
     check("F2 retry egress carries the continuation nudge (A11 plane)", hasNudge, JSON.stringify(retry?.messages ?? retry ?? null).slice(0, 200));
     const log = biliLog(b.baseDir);
     check("F2 bili.log: degenerate terminal turn detected", /degenerate (terminal turn|turn auto-retry)/.test(log), log.split("\n").filter((l) => /degenerate/.test(l)).join(" | ").slice(0, 200));

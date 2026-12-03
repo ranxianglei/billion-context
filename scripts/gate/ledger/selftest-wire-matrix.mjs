@@ -102,7 +102,7 @@ function startStub() {
         if (body?.thinking) { /* W6 turn-2: record the replayed block */ }
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.end(amSse({ text: "stub-am-answer" }));
-      } else if (/:generateContent$/.test(u.pathname)) {
+      } else if (/:generateContent$/.test(u.pathname) || /:streamGenerateContent$/.test(u.pathname)) {
         stubState.reqs.ga.push({ path: u.pathname, body });
         // W7-style: pck is not a GA concept; nothing to do here.
         if (u.pathname.endsWith(":streamGenerateContent")) {
@@ -309,6 +309,21 @@ async function main() {
     const part = modelTurn?.parts?.find((p) => p.thought);
     check("W5 thought part reached upstream", !!part, JSON.stringify(modelTurn ?? null));
     check("W5 thoughtSignature byte-identical", part?.thoughtSignature === "SIG-GA-xyz", JSON.stringify(part ?? null));
+  }
+
+  // ---- W8: GA STREAMING — :streamGenerateContent must stream (SSE) end-to-end ----
+  {
+    const b = await startBiliBg({ api: "google" });
+    addLeg("W8", b);
+    const r = await post(`http://127.0.0.1:${b.port}/bili/${upPortUrl}/v1beta/models/${MODEL}:streamGenerateContent`, {
+      contents: [{ role: "user", parts: [{ text: "q1" }] }],
+    });
+    check("W8 host accepted", r.status === 200, `status=${r.status} ${r.text.slice(0, 120)}`);
+    check("W8 host got a text/event-stream", /text\/event-stream/i.test(r.headers?.get?.("content-type") ?? ""), `content-type=${r.headers?.get?.("content-type")}`);
+    check("W8 host stream carries data: chunks", /^data: /m.test(r.text), r.text.slice(0, 160));
+    check("W8 stream payload round-trips the model text", r.text.includes("stub-ga-sse"), r.text.slice(0, 160));
+    const egress = stubState.reqs.ga[stubState.reqs.ga.length - 1];
+    check("W8 egress kept the streaming flag (:streamGenerateContent)", /:streamGenerateContent$/.test(egress?.path ?? ""), egress?.path ?? "(no GA egress)");
   }
 
   // ---- W6: AM thinking + signature round-trip ----

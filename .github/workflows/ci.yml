@@ -488,6 +488,31 @@ jobs:
       - run: npm pack --silent
       - run: node scripts/gate/ledger/selftest-wire-matrix.mjs
 
+  # Fault-tolerance probe (fault 容错族): drives a REAL built bili against the
+  # stub upstream (scripts/gate/ledger/stubs/upstream.mjs) — no model, no 8299.
+  # Pins the upstream-failure recovery ladders that never surface on a healthy
+  # upstream: 500 verbatim passthrough (no retry), #732/#821 degenerate
+  # terminal turn auto-retry (continuation nudge rides the egress), first-byte
+  # latency injection, #4124 context-overflow pck exoneration (A/B skipped),
+  # #5998 AM signature-less thinking strip-retry-accept + learn + proactive
+  # drop. Exits non-zero on ANY real failure — no tracked gate-red in this
+  # probe; a red here is a regression, not a feature gap.
+  gate-fault-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-fault.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as
