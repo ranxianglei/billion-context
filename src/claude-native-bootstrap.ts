@@ -29,7 +29,7 @@
 
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "./launcher.js";
 import { resolveClaudeNativePort } from "./config.js";
@@ -40,10 +40,20 @@ import { claudeRoutingWarningFile } from "./paths.js";
 import { nativeBootstrapGate, proxyEnvOrigin } from "./agent/native-bootstrap.js";
 import { vertexEnabled } from "./vertex.js";
 
-/** dist/claude-native-bootstrap.js → sibling dist/index.js (the package
- *  bin). ensureProxyRunning's default (process.argv[1]) would re-invoke THIS
- *  hook script as the proxy — infinite self-spawn. */
+/** dist/claude-native-bootstrap.js → the package bin dist/index.js.
+ *  ensureProxyRunning's default (process.argv[1]) would re-invoke THIS hook
+ *  script as the proxy — infinite self-spawn. #8131/KDD #26: this function's
+ *  code can live in a shared dist/chunks/*.js, so the old fixed-depth
+ *  `dirname/…/index.js` (written for the single-file dist entry) resolved to
+ *  dist/chunks/index.js and the spawn died with MODULE_NOT_FOUND — walk up
+ *  from wherever this code actually sits until the real bin appears. */
 function proxyScriptPath(): string {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 3; hops++) {
+        const candidate = path.join(dir, "index.js");
+        if (existsSync(candidate)) return candidate;
+        dir = path.dirname(dir);
+    }
     return path.join(path.dirname(fileURLToPath(import.meta.url)), "index.js");
 }
 

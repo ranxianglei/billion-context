@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logHostEvent } from "../host-log.js";
+import { INLINE_HOSTNAME, INLINE_ORIGIN } from "../inline-origin.js";
 
 /** Ownership marker for bili's own chain links (#1410). Every function
  *  makeChain produces carries this symbol as an OWN property, so a write-back
@@ -23,15 +24,6 @@ function isOwnChain(v: unknown): boolean {
 function isPiWebAccessFetch(v: unknown): boolean {
     return typeof v === "function" && (Reflect.get(v, "__piWebAccessProxyFetch") === true || Reflect.get(v, "__piWebAccessSharedProxyFetch") === true);
 }
-
-/** #6829: pseudo-origin served in-process by the inline engine. Owned by
- *  src/inline-engine.ts (`INLINE_ORIGIN`); duplicated here because the chain
- *  module must stay free of the server graph (inline-engine pulls in
- *  server.js, which would cycle back through the agent lanes). If the origin
- *  ever changes, update both. */
-const INLINE_ORIGIN = "http://billion-context.inline";
-
-const INLINE_HOSTNAME = "billion-context.inline";
 
 /** Exact-origin classifier for the inline pseudo-origin. A prefix match
  *  would also match lookalikes (billion-context.inline.evil.com), an https

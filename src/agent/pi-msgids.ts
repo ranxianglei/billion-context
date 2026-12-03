@@ -2,322 +2,345 @@
 // stable message ids (SessionEntry.id — randomUUID first 8 hex, stable across
 // every host operation) for the OUTGOING wire messages of a provider request,
 // so the incremental lane can pin the client's own ids onto its server
-// canonical (`msgIds`, parallel to the lane body's `messages`).
+// canonical (`msgIds` / the #6525 envelope's per-entry ids).
 //
-// The wire messages are NOT the session messages: pi converts the branch
-// through buildContextEntries → convertToLlm → transformMessages →
-// convertMessages (drop empty texts, merge consecutive tool results into one
-// user message, sanitize lone surrogates, cross-model thinking rules). This
-// walker never re-implements that pipeline — it walks wire messages and branch
-// entries in lockstep and accepts an id only when the pair provably denotes
-// the same message:
-//   - each step compares an order-preserving content fingerprint (text,
-//     image bytes, thinking text, redacted payload, tool-call ids) — exact
-//     equality modulo pi's OWN cross-model transforms (see partsLowerThrough:
-//     thinking flattened to text, redacted thinking dropped, non-vision image
-//     downgrade, tool-call id normalization), never similarity, never
-//     position alone;
-//   - entries that provably produce no wire message (empty text) are skipped;
-//   - anything the walker cannot prove (agent-message roles with derived
-//     text, compaction/branch summaries, alien block types, any other
-//     mismatch) aborts the whole resolution — all-or-nothing: one
-//     unresolvable message and the turn ships WITHOUT msgIds, so the lane
-//     falls back to content-derived ids, exactly today's behavior.
+// #8098 REWRITE — the walkers are now POSITIONAL, not content-proof.
 //
-// Why tolerate the cross-model transforms at all: the host id is the stable
-// identity of the message — a model switch rewrites the WIRE bytes (thinking
-// flattening, image placeholders, tool-id normalization) but the entry id
-// stays the same. Treating those rewrites as mismatches dropped the id field
-// on the first turn after every switch, forcing content-derived ids back on
-// and re-minting identity for messages whose host id never changed — the
-// churn family (#4390 D4-1). The transforms accepted here are exactly the
-// ones pi-stable-ai's transformMessages performs (verified against its
-// dist); alignment is still proven by role, order and the non-tool parts'
-// byte equality, so a dropped/inserted message still fails the walk.
+// The old design compared an order-preserving content fingerprint per pair
+// (text bytes, image placeholders, thinking flattening, tool-call id
+// renumbering) and bailed all-or-nothing on anything it could not PROVE
+// equal. Every bail shipped the turn without ids → content-derived (h_) ids
+// on the server → and for an egress-on session that is exactly the identity
+// swap the ledger cannot undo: the whole history is re-recorded under new
+// hashes, the KV prefix breaks, and the session degrades until the next
+// turn re-pins. The bails the old design could not survive were precisely
+// the incidents: a truncated stream (the client never received the last
+// model response, so its journal tail stops matching), a client-side
+// rewrite of a message's bytes, model-switch wire transforms the fingerprint
+// list had not enumerated.
 //
-// Fingerprint mirroring (verified against pi 0.99.1 dist): text blocks drop
-// when whitespace-only on BOTH sides; thinking blocks ride verbatim on the
-// same model (empty text kept iff a signature exists) and lower onto text
-// parts cross-model (never a bail); tool_use/tool_result match by call id
-// (unique within a branch path — ids are minted once per call) with
-// cross-model renumbering tolerated positionally; lone surrogates are
-// stripped with pi's own regex; cache_control decorations are ignored (the
-// wire may add them; they never change identity).
+// Owner ruling (#8098): the client must NOT compare content at all — it
+// sends its msgids directly, aligned by POSITION against the wire the
+// converter provably produces (each branch entry → 1 element on the openai
+// chat wire; merged tool_result elements → K; responses function_call items
+// → the same entry as their message item). The server-side ledger gates
+// (the #8098 freeze + h_/U/D invariants in src/storage/egress-record.ts)
+// now make a residual misalignment LOUD (400 reanchor / 500) instead of
+// silent — a wrong stamp can no longer overwrite a live row.
+//
+// What still bails (returns undefined → the lane ships without ids for that
+// turn only, and the next turn converges): a non-array input, a slot the
+// walk cannot fill at all (a journal entry that produced no id — e.g. a
+// foreign host that left `id` empty), a wire element with no journal
+// source (a mid-body system/developer message, a local-shell item), or a
+// pool exhausted before the walk ended. Each is structural, not
+// content-based — no byte comparison anywhere.
 
-// #6525: the core-alignment proof below runs the KERNEL's own wire→core
-// projection (the same one the proxy runs before pinning), so a stamp that
-// passes it is guaranteed to be the exact array the server will validate.
+type CandidateCls = "user" | "asst" | "toolres";
 
-type FpPart = { t: "text" | "img" | "tooluse" | "toolres" | "think" | "redact" | "reason"; v: string };
-
-/** Mirror of pi's sanitizeSurrogates (utils/sanitize-unicode.js): strips
- *  unpaired surrogates so both sides of a comparison normalize identically. */
-function stripLoneSurrogates(text: string): string {
-    return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+/** One stampable journal entry. `id` null = the entry produced a wire
+ *  element but carries no usable host id → its slot stamps null → bail
+ *  (alignment is preserved so the failure is caught HERE, not by a silent
+ *  re-alignment of every later element). `calls`/`hasSig` are structural
+ *  facts about an assistant entry (toolCall block count; a thinking block
+ *  carrying a signature) — used ONLY to place the responses wire's
+ *  function_call / reasoning items onto the entry they came from, never
+ *  compared against bytes. */
+interface Candidate {
+    id: string | null;
+    cls: CandidateCls;
+    calls?: number;
+    hasSig?: boolean;
 }
 
-function textPart(text: unknown): FpPart | undefined {
-    if (typeof text !== "string") return undefined;
-    if (text.trim().length === 0) return undefined; // dropped by the conversion
-    return { t: "text", v: stripLoneSurrogates(text) };
+function isObj(v: unknown): v is Record<string, unknown> {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Fingerprint of a user-like content (string | text/image blocks) — the
- *  shape pi's user messages AND custom messages share on the wire. An empty
- *  result means the conversion provably drops the message. */
-function userLikeParts(content: unknown): FpPart[] | undefined {
-    if (content === null || content === undefined) return [];
-    if (typeof content === "string") {
-        const p = textPart(content);
-        return p === undefined ? [] : [p];
+function entryId(e: Record<string, unknown>): string | null {
+    return typeof e.id === "string" && e.id.length > 0 ? e.id : null;
+}
+
+/** #8098: project the branch into the ordered candidate list, mirroring
+ *  pi's buildContextEntries (compaction-aware):
+ *    - no compaction: every entry, in path order;
+ *    - a compaction at index k: [compaction, entries from its
+ *      firstKeptEntryId up to k, entries after k] — the summarized prefix
+ *      is replaced by the summary (the wire the client sends is exactly
+ *      this projection, so the candidates must be too).
+ *  Classification (verified against pi-stable dist + pi-stable-ai
+ *  openai-completions.js / openai-responses-shared.js /
+ *  anthropic-messages.js):
+ *    - message: user|custom → "user"; assistant → "asst"; toolResult →
+ *      "toolres" (needs a toolCallId); other roles → no wire element;
+ *    - custom_message → "user"; branch_summary (with a summary) → "user";
+ *    - compaction → "user" (the summary carrier);
+ *    - EVERY other entry type (bashExecution, thinking_level_change,
+ *      model_change, label, session_info, unknown…) produces no wire
+ *      message → skipped silently. The old walker bailed on these — the
+ *      incident that motivated #8098.
+ *  Empty-content mirrors of the converter's drop rules (openai-completions
+ *  skips a user element with no parts and an assistant element with neither
+ *  content nor tool calls): such entries push no candidate. */
+function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "keepAll" = "skip"): Candidate[] | undefined {
+    if (!Array.isArray(branch)) return undefined;
+    let compIdx = -1;
+    for (let i = branch.length - 1; i >= 0; i--) {
+        if (isObj(branch[i]) && branch[i].type === "compaction") { compIdx = i; break; }
     }
-    if (!Array.isArray(content)) return undefined;
-    const parts: FpPart[] = [];
-    for (const raw of content) {
-        if (raw === null || typeof raw !== "object") return undefined;
-        const block = raw as Record<string, unknown>;
-        if (block.type === "text") {
-            const p = textPart(block.text);
-            if (p !== undefined) parts.push(p);
-        } else if (block.type === "image") {
-            if (typeof block.data !== "string") return undefined;
-            parts.push({ t: "img", v: block.data });
-        } else {
-            return undefined;
+    let proj: unknown[];
+    if (compIdx < 0) {
+        proj = branch;
+    } else {
+        const comp = branch[compIdx] as Record<string, unknown>;
+        const firstKept = typeof comp.firstKeptEntryId === "string" ? comp.firstKeptEntryId : null;
+        let keptIdx = compIdx;
+        if (firstKept !== null) {
+            const k = branch.findIndex(
+                (e, i) => i < compIdx && isObj(e) && e.id === firstKept,
+            );
+            if (k >= 0) keptIdx = k;
         }
+        proj = [branch[compIdx], ...branch.slice(keptIdx, compIdx), ...branch.slice(compIdx + 1)];
     }
-    return parts;
-}
-
-/** Fingerprint of an assistant AgentMessage content (text / thinking /
- *  toolCall blocks). undefined = shape this walker refuses to reason about. */
-function assistantParts(content: unknown): FpPart[] | undefined {
-    if (content === null || content === undefined) return [];
-    if (!Array.isArray(content)) return undefined;
-    const parts: FpPart[] = [];
-    for (const raw of content) {
-        if (raw === null || typeof raw !== "object") return undefined;
-        const block = raw as Record<string, unknown>;
-        if (block.type === "text") {
-            const p = textPart(block.text);
-            if (p !== undefined) parts.push(p);
-        } else if (block.type === "thinking") {
-            if (block.redacted === true) {
-                if (typeof block.thinkingSignature !== "string") return undefined;
-                parts.push({ t: "redact", v: block.thinkingSignature });
-                continue;
-            }
-            if (typeof block.thinking !== "string") return undefined;
-            const hasSignature = typeof block.thinkingSignature === "string" && block.thinkingSignature.trim().length > 0;
-            // The conversion keeps an empty-text thinking block iff a
-            // signature exists — mirror that, else the block is dropped.
-            if (block.thinking.trim().length > 0 || hasSignature) parts.push({ t: "think", v: stripLoneSurrogates(block.thinking) });
-        } else if (block.type === "reasoning") {
-            // pi's openai-family storage form ({"type":"reasoning","text":…}).
-            if (typeof block.text !== "string") return undefined;
-            // The conversion keeps a reasoning block iff it is non-empty —
-            // mirror that, else the block is dropped.
-            if (block.text.trim().length > 0) parts.push({ t: "think", v: stripLoneSurrogates(block.text) });
-        } else if (block.type === "toolCall") {
-            if (typeof block.id !== "string" || block.id.length === 0) return undefined;
-            parts.push({ t: "tooluse", v: block.id });
-        } else {
-            return undefined;
-        }
-    }
-    return parts;
-}
-
-/** Fingerprint of one OUTGOING wire message (anthropic shape). undefined =
- *  unprovable (alien role/block); [] = cannot happen on the wire (the
- *  conversion drops empty messages) — treated as unprovable by the caller. */
-function wireFingerprint(msg: unknown): FpPart[] | undefined {
-    if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return undefined;
-    const role = (msg as Record<string, unknown>).role;
-    const content = (msg as Record<string, unknown>).content;
-    if (role !== "user" && role !== "assistant") return undefined;
-    if (typeof content === "string") {
-        if (role !== "assistant") {
-            const p = textPart(content);
-            return p === undefined ? [] : [p];
-        }
-        return undefined; // pi never sends assistant string content
-    }
-    if (!Array.isArray(content)) return undefined;
-    const parts: FpPart[] = [];
-    for (const raw of content) {
-        if (raw === null || typeof raw !== "object") return undefined;
-        const block = raw as Record<string, unknown>;
-        if (block.type === "text") {
-            const p = textPart(block.text);
-            if (p !== undefined) parts.push(p);
-        } else if (block.type === "thinking") {
-            if (typeof block.thinking !== "string") return undefined;
-            parts.push({ t: "think", v: stripLoneSurrogates(block.thinking) });
-        } else if (block.type === "redacted_thinking") {
-            if (typeof block.data !== "string") return undefined;
-            parts.push({ t: "redact", v: block.data });
-        } else if (block.type === "tool_use") {
-            if (typeof block.id !== "string" || block.id.length === 0) return undefined;
-            parts.push({ t: "tooluse", v: block.id });
-        } else if (block.type === "tool_result") {
-            if (typeof block.tool_use_id !== "string" || block.tool_use_id.length === 0) return undefined;
-            parts.push({ t: "toolres", v: block.tool_use_id });
-        } else if (block.type === "image") {
-            const source = block.source;
-            if (source === null || typeof source !== "object" || Array.isArray(source)) return undefined;
-            const data = (source as Record<string, unknown>).data;
-            if (typeof data !== "string") return undefined;
-            parts.push({ t: "img", v: data });
-        } else {
-            return undefined;
-        }
-    }
-    return parts;
-}
-
-/** Fingerprint of one branch entry's context contribution. undefined =
- *  unprovable (unsupported entry/message shape); [] = provably produces no
- *  wire message. */
-function entryFingerprint(entry: Record<string, unknown>): FpPart[] | undefined {
-    if (entry.type === "message") {
-        const raw = entry.message;
-        if (raw === null || typeof raw !== "object") return undefined;
-        const msg = raw as Record<string, unknown>;
-        if (msg.role === "user" || msg.role === "custom") return userLikeParts(msg.content);
-        if (msg.role === "assistant") return assistantParts(msg.content);
-        if (msg.role === "toolResult") {
-            if (typeof msg.toolCallId !== "string" || msg.toolCallId.length === 0) return undefined;
-            return [{ t: "toolres", v: msg.toolCallId }];
-        }
-        return undefined; // bashExecution / branchSummary / compactionSummary / …
-    }
-    if (entry.type === "custom_message") return userLikeParts(entry.content);
-    return undefined;
-}
-
-/** Session entry types that never contribute to the LLM context. */
-const CONTEXT_SILENT_ENTRY_TYPES = new Set(["thinking_level_change", "model_change", "label", "session_info", "custom"]);
-
-/** pi's non-vision image downgrade text (transform-messages.js), verbatim —
- *  entry image parts lower onto this placeholder when the target model has
- *  no image input. */
-const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
-
-/** Can `eParts` (branch-entry fingerprint) lower onto `wParts` (wire
- *  fingerprint) through pi's own transform set? Two-pointer walk: every wire
- *  part must be consumed by an entry part, exactly, or through one of the
- *  documented cross-model rewrites (thinking → text, redacted dropped,
- *  image → placeholder, consecutive images collapsing onto one placeholder,
- *  tool-call id renumbering). Anything else — different text bytes, different
- *  block order beyond the transforms, leftover parts — is a mismatch. */
-function partsLowerThrough(eParts: FpPart[], wParts: FpPart[]): boolean {
-    let wi = 0;
-    let placeholderOpen = false; // one wire placeholder may absorb N consecutive entry images
-    for (const ep of eParts) {
-        if (wi < wParts.length) {
-            const wp = wParts[wi];
-            if (ep.t === wp.t && ep.v === wp.v) {
-                wi++;
-                placeholderOpen = false;
-                continue;
-            }
-            // cross-model: thinking blocks flatten to plain text blocks
-            if (ep.t === "think" && wp.t === "text" && wp.v === ep.v) {
-                wi++;
-                placeholderOpen = false;
-                continue;
-            }
-            // cross-model: non-vision target downgrades images to a text placeholder
-            if (ep.t === "img" && wp.t === "text" && wp.v === NON_VISION_USER_IMAGE_PLACEHOLDER) {
-                if (!placeholderOpen) {
-                    wi++;
-                    placeholderOpen = true;
+    const out: Candidate[] = [];
+    for (const e of proj) {
+        if (!isObj(e)) continue; // no wire element
+        const id = entryId(e);
+        const type = e.type;
+        if (type === "message") {
+            const msg = e.message;
+            if (!isObj(msg)) continue;
+            if (msg.role === "user" || msg.role === "custom") {
+                const c = msg.content;
+                if (c == null) continue; // converter drops empty user messages
+                if (typeof c === "string" && c.length === 0) continue;
+                if (Array.isArray(c) && c.length === 0) continue;
+                out.push({ id, cls: "user" });
+            } else if (msg.role === "assistant") {
+                const c = msg.content;
+                if (c == null) continue; // no content, no tool calls → dropped
+                if (typeof c === "string" && c.length === 0) continue;
+                let calls = 0;
+                let hasSig = false;
+                if (Array.isArray(c)) {
+                    // #8098 (T1 field finding F-DEGEN): mirror each lane's
+                    // converter element-emission rule for assistant entries
+                    // with NO text and NO tool calls (a thinking block is
+                    // not "content" in any of the three converters):
+                    //   openai-completions.js: skipped UNCONDITIONALLY
+                    //     ("skip assistant messages that have no content
+                    //      and no tool calls" — content !== null is the
+                    //     test; a signature fills reasoning_content, not
+                    //     content) → "skip"
+                    //   anthropic-messages.js: a thinking block with
+                    //     non-empty thinking AND/OR a signature becomes a
+                    //     thinking/redacted/text block → wire element exists
+                    //     → "keepAll"
+                    //   openai-responses-shared.js: a thinkingSignature
+                    //     yields a reasoning item (the ONLY block type that
+                    //     can rescue an otherwise-empty entry) →
+                    //     "keepSigned"
+                    // A candidate for an entry the converter DROPS would sit
+                    // in the pool unclaimed and the walk's leftover check
+                    // would bail the WHOLE turn to no-ids → the kernel mints
+                    // h_ for the entire history (the exact #8098-2 re-base,
+                    // silent on the legacy lane).
+                    const has = c.some(
+                        (b) =>
+                            isObj(b) &&
+                            (b.type === "toolCall" ||
+                                (b.type === "text" && typeof b.text === "string" && b.text.length > 0)),
+                    );
+                    if (!has) {
+                        const hasSigBlock = c.some(
+                            (b) =>
+                                isObj(b) &&
+                                b.type === "thinking" &&
+                                typeof b.thinkingSignature === "string" &&
+                                b.thinkingSignature.length > 0,
+                        );
+                        const hasNonEmptyThinking = c.some(
+                            (b) =>
+                                isObj(b) &&
+                                b.type === "thinking" &&
+                                typeof b.thinking === "string" &&
+                                b.thinking.trim().length > 0,
+                        );
+                        // anthropic: a block survives when (non-empty
+                        // thinking) OR (signature); responses: a reasoning
+                        // item is pushed iff a signature exists (JSON.parse
+                        // of the signature, thinking text irrelevant);
+                        // openai: nothing survives (the "skip" default).
+                        const keep =
+                            degenerate === "keepAll" ? hasSigBlock || hasNonEmptyThinking
+                            : degenerate === "keepSigned" ? hasSigBlock
+                            : false;
+                        if (!keep) continue; // no wire element → no candidate
+                        out.push({ id, cls: "asst", calls: 0, hasSig: hasSigBlock });
+                        continue;
+                    }
+                    for (const b of c) {
+                        if (!isObj(b)) continue;
+                        if (b.type === "toolCall") calls += 1;
+                        if (b.type === "thinking" && typeof b.thinkingSignature === "string" && b.thinkingSignature.length > 0) hasSig = true;
+                    }
                 }
-                continue;
+                out.push({ id, cls: "asst", calls, hasSig });
+            } else if (msg.role === "toolResult") {
+                // The converter always emits a tool element (empty output
+                // rides as "(no tool output)"), so the candidate exists even
+                // without a toolCallId — with a null id when the call id is
+                // missing, which stamps null and bails.
+                const tc = typeof msg.toolCallId === "string" && msg.toolCallId.length > 0
+                    ? msg.toolCallId
+                    : null;
+                if (tc === null) out.push({ id: null, cls: "toolres" });
+                else out.push({ id, cls: "toolres" });
             }
-            // cross-model: normalizeToolCallId may renumber call ids; the
-            // pinned id is the ENTRY id, so the value drift never reaches
-            // the ledger — accept the pairing when shape and position hold.
-            if (ep.t === "tooluse" && wp.t === "tooluse") {
-                wi++;
-                placeholderOpen = false;
-                continue;
-            }
-            if (ep.t === "toolres" && wp.t === "toolres") {
-                wi++;
-                placeholderOpen = false;
-                continue;
-            }
+            // any other role: no wire element
+        } else if (type === "custom_message") {
+            out.push({ id, cls: "user" });
+        } else if (type === "branch_summary") {
+            if (typeof e.summary === "string" && e.summary.length > 0) out.push({ id, cls: "user" });
+        } else if (type === "compaction") {
+            out.push({ id, cls: "user" });
         }
-        // cross-model: redacted thinking is dropped entirely
-        if (ep.t === "redact") continue;
-        // extra entry images collapsing onto the LAST placeholder consumed
-        if (ep.t === "img" && placeholderOpen) continue;
-        return false;
+        // all other entry types: no wire message — skip silently
     }
-    return wi === wParts.length;
+    return out;
 }
 
-/** Shared lockstep iterator over the branch's VISIBLE entries (next
- *  wire-producing entry past every provably silent one; "bail" = unprovable
- *  shape, "exhausted" = no entries left). */
-function makeEntryTake(branch: unknown[]): () => { id: string; parts: FpPart[] } | "bail" | "exhausted" {
-    const entries = branch as unknown[];
-    let ei = 0;
-    return (): { id: string; parts: FpPart[] } | "bail" | "exhausted" => {
-        while (ei < entries.length) {
-            const raw = entries[ei];
-            ei += 1;
-            if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return "bail";
-            const entry = raw as Record<string, unknown>;
-            if (typeof entry.type !== "string") return "bail";
-            if (entry.type === "message" || entry.type === "custom_message") {
-                const parts = entryFingerprint(entry);
-                if (parts === undefined) return "bail";
-                if (parts.length === 0) continue; // provably invisible on the wire
-                if (typeof entry.id !== "string" || entry.id.length === 0) return "bail";
-                return { id: entry.id, parts };
-            }
-            if (CONTEXT_SILENT_ENTRY_TYPES.has(entry.type)) continue;
-            // compaction / branch_summary / unknown types: the context shape
-            // (compaction-aware prefix replacement) is not derivable here.
-            return "bail";
+/** One wire element's claim on the candidate pool. */
+type SlotSpec =
+    | { kind: "ps" } // leading system/developer → synthetic bili-ps-N slot
+    | { kind: "skip" } // no journal source → null slot → bail
+    | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
+    | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
+
+/** #8098 core walk: one pass over the wire elements, consuming the
+ *  positional candidate pool. Returns the per-element id array (K-part
+ *  elements produce K slots — the flattened-core contract the #4491 pin
+ *  lane's tail-slice depends on), or undefined when ANY slot cannot be
+ *  filled. All-or-nothing, as before — but "cannot be filled" is now a
+ *  STRUCTURAL fact (no candidate, no id, no journal source), never a
+ *  content mismatch.
+ *
+ *  function_call items (responses wire only): an assistant entry with K
+ *  toolCall blocks projects to its text item(s) plus K call items — the
+ *  calls ride on the entry that owns them. The walk keeps a budget:
+ *  stamping an asst candidate with `calls` N opens a budget of N; an fc
+ *  item inside the budget re-stamps the owner's id, and the first fc item
+ *  of a call-only entry (no text item preceded it) consumes the asst
+ *  candidate itself. */
+function walkSlots(
+    wire: Record<string, unknown>[],
+    cands: Candidate[],
+    classify: (el: Record<string, unknown>, i: number) => SlotSpec,
+): string[] | undefined {
+    const slots: (string | null)[] = [];
+    let p = 0;
+    let fcBudget = 0;
+    let fcOwnerId: string | null = null;
+    for (let i = 0; i < wire.length; i++) {
+        const spec = classify(wire[i], i);
+        if (spec.kind === "ps") {
+            slots.push(`bili-ps-${i}`);
+            continue;
         }
-        return "exhausted";
-    };
-}
-
-/** Walk the outgoing wire messages and the branch entries in lockstep; return
- *  the entry id for every wire message (aligned by index), or undefined when
- *  the alignment cannot be proven end-to-end (all-or-nothing). */
-export function laneMsgIdsForWire(wire: unknown, branch: unknown): string[] | undefined {
-    if (!Array.isArray(wire) || !Array.isArray(branch)) return undefined;
-    const take = makeEntryTake(branch);
-    const ids: string[] = [];
-    for (const w of wire) {
-        const wParts = wireFingerprint(w);
-        if (wParts === undefined || wParts.length === 0) return undefined;
-        if (wParts.every((p) => p.t === "toolres")) {
-            // Merged consecutive tool results: ONE wire message, N entries.
-            // Call-id values may drift cross-model (normalizeToolCallId) — the
-            // pairing is positional here, which the transform preserves.
-            for (const part of wParts) {
-                const n = take();
-                if (typeof n === "string" || n.parts.length !== 1 || n.parts[0].t !== "toolres") return undefined;
-                ids.push(n.id);
+        if (spec.kind === "skip") {
+            slots.push(null);
+            continue;
+        }
+        if (spec.kind === "fc") {
+            if (fcBudget > 0) {
+                slots.push(fcOwnerId); // null when the owner had no id
+                fcBudget -= 1;
+            } else if (p < cands.length && cands[p].cls === "asst") {
+                const c = cands[p];
+                slots.push(c.id);
+                fcBudget = Math.max(0, (c.calls ?? 0) - 1);
+                fcOwnerId = c.id;
+                p += 1;
+            } else {
+                slots.push(null);
             }
             continue;
         }
-        const n = take();
-        if (typeof n === "string") return undefined;
-        if (!partsLowerThrough(n.parts, wParts)) return undefined;
-        ids.push(n.id);
+        if (spec.k === 1) {
+            const c = p < cands.length ? cands[p] : undefined;
+            if (c !== undefined && c.cls === spec.cls && (!spec.needSig || c.hasSig === true)) {
+                slots.push(c.id);
+                fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
+                fcOwnerId = spec.cls === "asst" ? c.id : fcOwnerId;
+                p += 1;
+            } else {
+                slots.push(null);
+            }
+            continue;
+        }
+        // k > 1: a merged element (anthropic tool_result parts) consumes k
+        // candidates and stamps each part with ITS OWN candidate's id.
+        let ok = p + spec.k <= cands.length;
+        if (ok) {
+            for (let j = 0; j < spec.k; j++) if (cands[p + j].cls !== spec.cls) { ok = false; break; }
+        }
+        if (!ok) {
+            for (let j = 0; j < spec.k; j++) slots.push(null);
+        } else {
+            for (let j = 0; j < spec.k; j++) {
+                const id = cands[p + j].id;
+                slots.push(id);
+            }
+            p += spec.k;
+            fcBudget = 0;
+        }
     }
-    // A visible entry surviving past the wire's end means the request dropped
-    // a message this walk cannot explain — refuse rather than guess.
-    const leftover = take();
-    return leftover === "exhausted" ? ids : undefined;
+    if (slots.some((s) => s === null)) return undefined;
+    // A candidate the wire cannot explain is a journal entry that produced
+    // no wire element — structural drift, refuse (the old all-or-nothing
+    // contract; a residual misalignment must be loud, never re-aligned).
+    if (p < cands.length) return undefined;
+    return slots as string[];
+}
+
+function isSysdevRole(r: unknown): boolean {
+    return r === "system" || r === "developer";
+}
+
+/* ------------------------------------------------------------------ */
+/* #4491 anthropic wire (legacy pin lane + envelope on the lane)        */
+/* ------------------------------------------------------------------ */
+
+/** #4491: resolve host ids for an anthropic-wire request. `branch` is the
+ *  pi session branch (or dsh's pi-shaped entry list). Returns the id array
+ *  (1:1 with the FLATTENED core count: a user element whose content is all
+ *  tool_result parts yields one id per part) or undefined → the caller
+ *  ships the turn without ids. Positional since #8098: the only bails are
+ *  structural (no candidate / empty id / alien element shape). */
+export function laneMsgIdsForWire(wire: unknown, branch: unknown): string[] | undefined {
+    if (!Array.isArray(wire) || wire.length === 0) return undefined;
+    // Anthropic converter (anthropic-messages.js): a thinking block survives
+    // when (non-empty thinking) OR (signature) — even a thinking-only entry
+    // emits a wire element → keep those candidates (T1 field finding F-DEGEN).
+    const cands = branchCandidates(branch, "keepAll");
+    if (cands === undefined) return undefined;
+    const els = wire as Record<string, unknown>[];
+    return walkSlots(els, cands, (el) => {
+        const role = el.role;
+        if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
+        if (role === "user") {
+            const c = el.content;
+            if (Array.isArray(c)) {
+                const allToolRes =
+                    c.length > 0 &&
+                    c.every((p) => isObj(p) && p.type === "tool_result");
+                if (allToolRes) return { kind: "norm", cls: "toolres", k: c.length };
+            }
+            return { kind: "norm", cls: "user", k: 1 };
+        }
+        return { kind: "skip" }; // system role in the messages array, alien roles
+    });
 }
 
 /** #4491 lane contract: `msgIds` pins 1:1 onto the FLATTENED core messages
@@ -330,309 +353,120 @@ export function lanePinnableContent(content: unknown): boolean {
 }
 
 /* ------------------------------------------------------------------ */
-/* #5403/#5418 unified watermark channel — OpenAI CHAT-family resolver.  */
+/* #5403/#5418 unified watermark channel — OpenAI CHAT-family resolver  */
 /* ------------------------------------------------------------------ */
 
-/** Fingerprint of one OUTGOING openai-chat wire element. undefined =
- *  unprovable (alien role/segment/shape) — the caller bails. */
-function oaiWireFingerprint(role: string, content: unknown, toolCalls: unknown, toolCallId: unknown, reasoningContent: unknown): FpPart[] | undefined {
-    if (role === "tool") {
-        if (typeof toolCallId !== "string" || toolCallId.length === 0) return undefined;
-        return [{ t: "toolres", v: toolCallId }];
-    }
-    if (role !== "user" && role !== "assistant") return undefined;
-    const parts: FpPart[] = [];
-    // pi's openai-compat serializer puts the assistant's thinking into this
-    // field (joined with "\n"), ahead of the text — mirror that ordering.
-    // Empty string (the requiresReasoningContentOnAssistantMessages pad) is
-    // no content: the conversion drops it.
-    if (typeof reasoningContent === "string" && reasoningContent.trim().length > 0) {
-        parts.push({ t: "reason", v: stripLoneSurrogates(reasoningContent) });
-    }
-    if (typeof content === "string") {
-        const p = textPart(content);
-        if (p !== undefined) parts.push(p);
-    } else if (content !== null && content !== undefined) {
-        if (!Array.isArray(content)) return undefined;
-        for (const raw of content) {
-            if (raw === null || typeof raw !== "object") return undefined;
-            const seg = raw as Record<string, unknown>;
-            if (seg.type === "text") {
-                const p = textPart(seg.text);
-                if (p !== undefined) parts.push(p);
-            } else if (seg.type === "image_url") {
-                const u = seg.image_url;
-                const url = (u !== null && typeof u === "object" ? (u as Record<string, unknown>).url : u);
-                if (typeof url !== "string") return undefined;
-                parts.push({ t: "img", v: url });
-            } else {
-                return undefined;
-            }
-        }
-    }
-    if (toolCalls !== undefined) {
-        if (!Array.isArray(toolCalls)) return undefined;
-        for (const raw of toolCalls) {
-            const tc = raw === null || typeof raw !== "object" ? undefined : (raw as Record<string, unknown>);
-            if (tc === undefined || typeof tc.id !== "string" || tc.id.length === 0) return undefined;
-            parts.push({ t: "tooluse", v: tc.id });
-        }
-    }
-    // An empty result means the conversion provably drops the message — that
-    // cannot happen for a message that IS on the wire; refuse instead of
-    // silently misaligning the rest of the list.
-    return parts.length > 0 ? parts : undefined;
-}
-
-/** Can `eParts` (branch-entry fingerprint) lower onto `wParts` (openai-chat
- *  wire fingerprint)? Same documented transform set as partsLowerThrough,
- *  MINUS the cross-model thinking→text tolerance (that shape bails), with
- *  ONE accepted reasoning lowering: thinking entry parts onto a
- *  `reasoning_content` field part — the conversion there is statically
- *  provable (pi joins consecutive thinking blocks with "\n" into the one
- *  field; any byte drift bails). `redact` stays unprovable. */
-function oaiPartsAlign(eParts: FpPart[], wParts: FpPart[]): boolean {
-    let wi = 0;
-    let placeholderOpen = false;
-    let i = 0;
-    while (i < eParts.length) {
-        const ep = eParts[i];
-        if (ep.t === "redact") return false;
-        if (wi < wParts.length) {
-            const wp = wParts[wi];
-            if (ep.t === wp.t && ep.v === wp.v) {
-                wi++;
-                i++;
-                placeholderOpen = false;
-                continue;
-            }
-            if (ep.t === "think" && wp.t === "reason") {
-                // Consecutive thinking blocks join into the one field —
-                // consume the whole run and compare the joined bytes.
-                let j = i;
-                const vals: string[] = [ep.v];
-                while (j + 1 < eParts.length && eParts[j + 1].t === "think") {
-                    j++;
-                    vals.push(eParts[j].v);
-                }
-                if (vals.join("\n") !== wp.v) return false;
-                wi++;
-                i = j + 1;
-                placeholderOpen = false;
-                continue;
-            }
-            if (ep.t === "img" && wp.t === "text" && wp.v === NON_VISION_USER_IMAGE_PLACEHOLDER) {
-                if (!placeholderOpen) {
-                    wi++;
-                    placeholderOpen = true;
-                }
-                i++;
-                continue;
-            }
-            if (ep.t === "tooluse" && wp.t === "tooluse") {
-                wi++;
-                i++;
-                placeholderOpen = false;
-                continue;
-            }
-            if (ep.t === "toolres" && wp.t === "toolres") {
-                wi++;
-                i++;
-                placeholderOpen = false;
-                continue;
-            }
-        }
-        if (ep.t === "img" && placeholderOpen) {
-            i++;
-            continue;
-        }
-        return false;
-    }
-    return wi === wParts.length;
-}
-
-/** Resolve the pi branch-entry id for EVERY element of an openai-chat
- *  (chat-completions) outgoing request — 1:1 with the ELEMENT COUNT, which
- *  is exactly what the watermark tail-ids contract slices on. Differences
- *  from the anthropic resolver:
- *   - the LEADING run of system|developer elements is assembled from
- *     config/state and has no branch entry; it is covered by POSITION-PINNED
- *     synthetic tokens (`bili-ps-<i>`, stable per slot, charset-safe, never
- *     confused with uuid entry ids) — the chain stays alive instead of dying
- *     on its first system element, and a moved slot still breaks the anchor
- *     honestly (uncredited reseed, same as a real edit);
- *   - ANY non-leading system|developer element, or any reasoning-family
- *     field (`thinking`/`redacted_thinking`/`function_call`) anywhere, bails
- *     the whole list — the conversion rules there are not statically
- *     provable, and an absent list costs one count-mode turn. The ONE
- *     accepted reasoning field is `reasoning_content`: its entry-side source
- *     (thinking blocks) and its wire bytes are both statically provable —
- *     pi joins consecutive thinking blocks with "\n" into the single field,
- *     so a drifted byte bails exactly like any other content drift;
- *   - everything else walks the SHARED entry iterator with the same
- *     order-preserving proof (never similarity, never position alone).
- * All-or-nothing: undefined ⇒ the caller sends nothing (cleared, never stale). */
+/** #5403/#5418: positional resolver for the OpenAI CHAT wire (the
+ *  #6525 envelope lane AND the watermark channel). The leading
+ *  system/developer run becomes synthetic `bili-ps-N` slots (the kernel
+ *  hoists it; coreAlignEnvelopeIds strips them, envelopeWireEntriesOf
+ *  slices the wire at the same lead). Positional since #8098: role alone
+ *  decides — assistant elements carrying thinking/redacted_thinking/
+ *  function_call fields are paired like any other assistant element (the
+ *  old fingerprint bails are gone), tool elements consume toolres
+ *  candidates, and a mid-body system/developer element (no journal
+ *  source) still bails. */
 export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[] | undefined {
-    if (!Array.isArray(wire) || !Array.isArray(branch)) return undefined;
-    const els = wire as Array<Record<string, unknown> | null>;
-    let lead = 0;
-    while (lead < els.length) {
-        const r = els[lead] === null || typeof els[lead] !== "object" ? undefined : (els[lead] as Record<string, unknown>).role;
-        if (r !== "system" && r !== "developer") break;
-        lead += 1;
-    }
-    const take = makeEntryTake(branch);
-    const ids: string[] = [];
-    for (let i = 0; i < lead; i++) ids.push(`bili-ps-${i}`);
-    for (let i = lead; i < els.length; i++) {
-        const el = els[i];
-        if (el === null || typeof el !== "object") return undefined;
-        if (
-            el.thinking !== undefined ||
-            el.redacted_thinking !== undefined ||
-            el.function_call !== undefined
-        ) return undefined;
-        const role = typeof el.role === "string" ? el.role : "";
-        if (role === "system" || role === "developer") return undefined; // non-leading: ambiguous placement
-        const wParts = oaiWireFingerprint(role, el.content, el.tool_calls, el.tool_call_id, el.reasoning_content);
-        if (wParts === undefined) return undefined;
-        if (wParts.every((p) => p.t === "toolres")) {
-            for (let j = 0; j < wParts.length; j++) {
-                const n = take();
-                if (typeof n === "string" || n.parts.length !== 1 || n.parts[0].t !== "toolres") return undefined;
-                ids.push(n.id);
-            }
-            continue;
+    if (!Array.isArray(wire) || wire.length === 0) return undefined;
+    // #8098 (T1 review finding 6): a non-object element is a structurally
+    // unalignable wire — bail to "no ids this turn" instead of throwing a
+    // TypeError out of the walker into request handling.
+    for (const el of wire) if (typeof el !== "object" || el === null) return undefined;
+    const cands = branchCandidates(branch);
+    if (cands === undefined) return undefined;
+    const els = wire as Record<string, unknown>[];
+    return walkSlots(els, cands, (el, i) => {
+        const role = el.role;
+        if (isSysdevRole(role)) {
+            // ps only while leading — every earlier element must be sysdev.
+            let lead = true;
+            for (let j = 0; j < i; j++) if (!isSysdevRole(els[j].role)) { lead = false; break; }
+            return lead ? { kind: "ps" } : { kind: "skip" };
         }
-        const n = take();
-        if (typeof n === "string") return undefined;
-        if (!oaiPartsAlign(n.parts, wParts)) return undefined;
-        ids.push(n.id);
-    }
-    const leftover = take();
-    return leftover === "exhausted" ? ids : undefined;
+        if (role === "tool") return { kind: "norm", cls: "toolres", k: 1 };
+        if (role === "user") return { kind: "norm", cls: "user", k: 1 };
+        if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
+        return { kind: "skip" }; // no journal source for other roles
+    });
 }
 
-/** Fingerprint of a responses-wire USER content (string | input_text/
- *  output_text / input_image parts). undefined = unprovable shape; [] = the
- *  conversion provably drops the message. */
-function respUserParts(content: unknown): FpPart[] | undefined {
-    if (content === null || content === undefined) return [];
-    if (typeof content === "string") {
-        const p = textPart(content);
-        return p === undefined ? [] : [p];
-    }
-    if (!Array.isArray(content)) return undefined;
-    const parts: FpPart[] = [];
-    for (const raw of content) {
-        if (raw === null || typeof raw !== "object") return undefined;
-        const part = raw as Record<string, unknown>;
-        if (part.type === "input_text" || part.type === "output_text") {
-            const p = textPart(part.text);
-            if (p !== undefined) parts.push(p);
-        } else if (part.type === "input_image") {
-            if (typeof part.image_url !== "string") return undefined;
-            parts.push({ t: "img", v: part.image_url });
-        } else {
-            return undefined; // unknown part type — refuse
-        }
-    }
-    return parts;
-}
+/* ------------------------------------------------------------------ */
+/* Responses-wire resolver (pi on OpenAI-native/Azure, dsh lane)        */
+/* ------------------------------------------------------------------ */
 
-/** Fingerprint of one OUTGOING responses-wire input item. undefined =
- *  unprovable (opaque / reasoning / unknown item type — the caller bails).
- *  system|developer message items are handled by the caller (leading run →
- *  hoist slots, mid-history → bail) and return undefined here. */
-function respWireFingerprint(item: unknown): FpPart[] | undefined {
-    if (item === null || typeof item !== "object" || Array.isArray(item)) return undefined;
-    const it = item as Record<string, unknown>;
-    switch (it.type) {
-        case "message": {
-            const msg = it as { role?: string; content?: unknown };
-            if (msg.role === "user") return respUserParts(msg.content);
-            if (msg.role === "assistant") {
-                // Text only — tool calls ride as SEPARATE function_call items,
-                // so an assistant message item that would split (text + a call)
-                // never appears here; anything but plain text is unprovable.
-                if (typeof msg.content === "string") {
-                    const p = textPart(msg.content);
-                    return p === undefined ? undefined : [p];
-                }
-                if (!Array.isArray(msg.content)) return undefined;
-                const parts: FpPart[] = [];
-                for (const raw of msg.content) {
-                    if (raw === null || typeof raw !== "object") return undefined;
-                    const part = raw as Record<string, unknown>;
-                    if (part.type === "input_text" || part.type === "output_text") {
-                        const p = textPart(part.text);
-                        if (p !== undefined) parts.push(p);
-                    } else {
-                        return undefined;
-                    }
-                }
-                return parts.length > 0 ? parts : undefined;
-            }
-            return undefined; // system / developer — caller's job
-        }
-        case "function_call":
-            if (typeof it.call_id !== "string" || it.call_id.length === 0) return undefined;
-            return [{ t: "tooluse", v: it.call_id }];
-        case "function_call_output":
-            if (typeof it.call_id !== "string" || it.call_id.length === 0) return undefined;
-            return [{ t: "toolres", v: it.call_id }];
-        default:
-            return undefined; // reasoning / additional_tools / item_reference / … — bail
-    }
-}
-
-/** Resolve the branch-entry id for EVERY item of a responses-wire outgoing
- *  request — 1:1 with the INPUT-ITEM COUNT — or undefined when the alignment
- *  cannot be proven end-to-end (all-or-nothing). The LEADING run of
- *  system|developer message items takes position-pinned bili-ps-N slots (==
- *  the kernel's hoisted head, responsesToCore sysDevHead). ANY non-leading
- *  system|developer item, reasoning item, or opaque item bails: those
- *  placements are not statically provable here, and an absent list costs one
- *  count-mode turn. Every other item walks the SHARED entry iterator with
- *  the same order-preserving proof (never similarity, never position alone).
- *  All-or-nothing: undefined ⇒ the caller sends nothing. */
+/** Responses-wire positional resolver. One assistant branch entry can
+ *  split into SEVERAL items (openai-responses-shared.js: one message item
+ *  per text block + one function_call item per toolCall block + one
+ *  reasoning item per signed thinking block): the call items ride on the
+ *  owning entry's id via the walk's fc budget (walkSlots), tool outputs
+ *  consume toolres candidates, and a reasoning item stamps the entry that
+ *  carries the thinking signature (`hasSig` — structural, not bytes).
+ *  local_shell_call / file_search_call and other server-side items have
+ *  no journal source → bail. */
 export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
-    if (!Array.isArray(input) || !Array.isArray(branch)) return undefined;
-    const items = input as Array<Record<string, unknown> | null>;
-    const isSysDev = (it: unknown): boolean => {
-        if (it === null || typeof it !== "object") return false;
-        const o = it as Record<string, unknown>;
-        return o.type === "message" && (o.role === "system" || o.role === "developer");
+    if (!Array.isArray(input) || input.length === 0) return undefined;
+    // #8098 (T1 review finding 6): non-object items are structurally
+    // unalignable — bail instead of throwing out of the walker.
+    for (const it of input) if (typeof it !== "object" || it === null) return undefined;
+    // Responses converter (openai-responses-shared.js): a thinkingSignature
+    // yields a reasoning item even for a thinking-only entry (the only block
+    // that can rescue an otherwise-empty entry) → keepSigned (T1 field
+    // finding F-DEGEN).
+    const cands = branchCandidates(branch, "keepSigned");
+    if (cands === undefined) return undefined;
+    const items = input as Record<string, unknown>[];
+    const classify = (it: Record<string, unknown>, i: number): SlotSpec => {
+        const type = it.type;
+        if (type === "message") {
+            const role = it.role;
+            if (isSysdevRole(role)) {
+                let lead = true;
+                for (let j = 0; j < i; j++) {
+                    const ok =
+                        isObj(items[j]) &&
+                        items[j].type === "message" &&
+                        isSysdevRole(items[j].role);
+                    if (!ok) { lead = false; break; }
+                }
+                return lead ? { kind: "ps" } : { kind: "skip" };
+            }
+            if (role === "user") return { kind: "norm", cls: "user", k: 1 };
+            if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
+            return { kind: "skip" };
+        }
+        if (type === "function_call" || type === "custom_tool_call") return { kind: "fc" };
+        if (type === "function_call_output" || type === "custom_tool_call_output") {
+            return { kind: "norm", cls: "toolres", k: 1 };
+        }
+        // needSig: the reasoning item may only ride on an entry that
+        // actually carries the thinking signature — a reasoning item with
+        // no signed thinking in the journal means the wire was not produced
+        // from this branch (drift). Structural fact, never bytes.
+        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, needSig: true };
+        return { kind: "skip" }; // local_shell_call, file_search_call, …
     };
-    let lead = 0;
-    while (lead < items.length && isSysDev(items[lead])) lead += 1;
-    const take = makeEntryTake(branch);
-    const ids: string[] = [];
-    for (let i = 0; i < lead; i++) ids.push(`bili-ps-${i}`);
-    for (let i = lead; i < items.length; i++) {
-        if (isSysDev(items[i])) return undefined; // mid-history system/dev — ambiguous placement
-        const wParts = respWireFingerprint(items[i]);
-        if (wParts === undefined || wParts.length === 0) return undefined;
-        const n = take();
-        if (typeof n === "string") return undefined;
-        if (!partsLowerThrough(n.parts, wParts)) return undefined;
-        ids.push(n.id);
-    }
-    const leftover = take();
-    return leftover === "exhausted" ? ids : undefined;
+    return walkSlots(items, cands, classify);
 }
 
-// #6525 (send): full-resend msgid envelope alignment shared by every
-// client's stamp (dsh #6532 reuses this; pi/omp call it directly). Input =
-// the WALKER's wire-aligned output (openai/responses wires keep their
-// leading bili-ps-N hoist slots) + the wire elements. Returns the
-// PER-WIRE-ELEMENT id array (leading hoist slots dropped) — or undefined
-// when the pairing is not provable and the caller must send NO envelope
-// (byte-identical to before, never a misaligned array).
-//
-// #7439 follow-up (cross-lane switching): the array is ELEMENT-aligned, not
-// core-aligned. The kernel splits one wire element into N cores (agentic
-// text+tool_calls, multi-part user) — the old per-element core-count proof
+/* ------------------------------------------------------------------ */
+/* #6525 shared element-alignment gate (UNCHANGED by #8098)             */
+/* ------------------------------------------------------------------ */
+
+// #6525 element-granular alignment: the ENVELOPE's contract with the
+// server is per-WIRE-ELEMENT (one entry per element, post-hoist), while
+// the #4491 pin lane stays flattened-core (msgIds parallel to
+// `messages`, K ids for a K-part merged tool_result element). The two
+// were silently mismatched in the original #6525 ship: an agentic turn
+// (a merged tool_result element flattening to K cores) made the
+// element-aligned array K−1 entries SHORTER than the wire, the length
+// check passed against the core count by accident, and the envelope
+// mis-pinned every element after the merge — the client 400-loops until
+// the malformed latch disables the envelope for the session. The kernel
+// dual-modes the pin (per-core when 1:1, wire-groups when split), so the
+// stamp only has to satisfy the ELEMENT count — the walk below is the
+// whole proof, and coreAlignEnvelopeIds (which enforces it and strips
+// the bili-ps- lead) is the single choke point.
+
 // bailed those turns to content-derived ids. The server now dual-modes:
 // all-1:1 (element count == core count) pins per-core exactly as before;
 // a split envelope (element count == wire-element groups) pins the group
