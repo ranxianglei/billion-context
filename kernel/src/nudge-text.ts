@@ -283,13 +283,13 @@ export function renderNudgeText(
   );
   const blockMapStr = formatBlockMap(decision.activeBlockSpans ?? []);
   const laneNote = protocol === "anthropic" ? ANTHROPIC_LANE_NOTE : null;
+  // #8153: an escalation-band injection reuses the existing T2 emergency
+  // wording verbatim — the context percentage must never be disclosed to the
+  // model, so there is no custom "Context at N%" line for the band.
   const isEmergency =
-    !!decision.breakdown?.emergencyOverride || !!decision.breakdown?.overLimit;
-  // #8153 mechanism 2: the emergency BAND (70-75%: at/above maxContextLimitPct
-  // − 0.05 but below the pressure line) names a T2/T3 distillation without the
-  // limit having been reached — render the honest "Context at N%" voice, never
-  // the "limit reached" emergency line.
-  const isEmergencyBand = !!decision.breakdown?.emergencyBand;
+    !!decision.breakdown?.emergencyOverride ||
+    !!decision.breakdown?.overLimit ||
+    !!decision.breakdown?.escalationBand;
 
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;

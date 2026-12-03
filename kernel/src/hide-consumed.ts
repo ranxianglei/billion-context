@@ -229,93 +229,6 @@ function compactCompressText(text: string | undefined): string | null {
   return changed ? prefix + out : null;
 }
 
-// #8153 mechanism 3 — line-form carrier retirement.
-//
-// The current tool contract sends compress args as a LINE form
-// ({"content": "m00150–m0220 topic\n<summary>"} — a single plain string, not a
-// JSON array). The legacy array-form stub path (parseCallText) cannot see it,
-// so every successful fold left a full-args call+receipt pair in the outbound
-// context forever (#8118: 29 pairs ≈ 113KB ≈ 40% of a 131k-token session).
-// Retire the OLDER successful line-form exchanges: the newest one keeps full
-// args + receipt (a missing receipt reads as a failure to the model), the rest
-// get a short pointer carrying the REAL block id(s) the fold created + a short
-// success line. Failed receipts, pending exchanges (no success receipt), and
-// the legacy JSON array form (#6965 territory) are untouched.
-
-/** Successful compress receipts start with this prefix (failure receipts use
- *  "[Compression …" — note the 'i' — so this prefix is unambiguous). */
-const COMPRESS_SUCCESS_PREFIX = "[Compressed";
-
-/** True when a compress call's text is the current LINE form: `content` is a
- *  plain string (not a JSON array, not a stringified array) that the canonical
- *  compress-args grammar parses into at least one range. Recognition goes
- *  through parseCompressArgs so the stub never drifts off what the kernel will
- *  actually execute (#7487). The legacy array form returns false. */
-function isLineFormCall(text: string | undefined): boolean {
-  if (text === undefined || text.length === 0) return false;
-  const start = text.indexOf("{");
-  if (start < 0) return false;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.slice(start));
-  } catch {
-    return false;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  const obj = parsed as Record<string, unknown>;
-  if (Array.isArray(obj.content) || typeof obj.content !== "string") return false;
-  try {
-    const inner: unknown = JSON.parse(obj.content);
-    if (Array.isArray(inner)) return false; // stringified array form
-  } catch {
-    // not a JSON array → candidate line form
-  }
-  const { ranges } = parseCompressArgs(text.slice(start));
-  return ranges.length > 0;
-}
-
-/** Stub an older successful line-form compress call's args into a short
- *  pointer carrying the REAL block id(s) the fold created — the model can
- *  decompress the block to recall the full summary. Byte-stable: the same
- *  (text, blockIds) always yields the same stub. Null when not a line form or
- *  the ranges can't be recovered. */
-function stubLineFormCall(
-  text: string | undefined,
-  blockIds: string[],
-): string | null {
-  if (text === undefined || text.length === 0) return null;
-  const start = text.indexOf("{");
-  if (start < 0) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.slice(start));
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-  if (typeof obj.content !== "string") return null;
-  const { ranges } = parseCompressArgs(text.slice(start));
-  if (ranges.length === 0) return null;
-  const rangeStr = ranges.map((r) => `${r.startRef}–${r.endRef}`).join(", ");
-  const blockStr = blockIds.length > 0 ? blockIds.join(", ") : "the block";
-  const stubContent = `${rangeStr} [stubbed — full summary in ${blockStr}; decompress to recall]`;
-  return text.slice(0, start) + JSON.stringify({ ...obj, content: stubContent });
-}
-
-/** Stub an older successful line-form compress receipt into a short success
- *  line preserving the "[Compressed " prefix (the model reads it as a
- *  successful fold; a missing receipt would read as a failure). Byte-stable. */
-function stubCompressReceipt(
-  text: string | undefined,
-  rangeStr: string,
-  blockIds: string[],
-): string | null {
-  if (text === undefined || !text.startsWith(COMPRESS_SUCCESS_PREFIX)) return null;
-  const blockStr = blockIds.length > 0 ? blockIds.join(", ") : "the block";
-  return `[Compressed ${rangeStr} → ${blockIds.length} block(s) · ${blockStr}]`;
-}
-
 // #8122: true when the tool-call at index i is the SIGNATURE ANCHOR of its
 // parallel-call group — the FIRST consecutive tool-call, carrying a thought
 // signature, with at least one sibling tool-call following it.
@@ -351,6 +264,73 @@ function isSignatureAnchorAt(
   return (
     i + 1 < messages.length && messages[i + 1]!.contentType === "tool-call"
   );
+}
+
+// #8153: the LINE FORM is the current compress contract ("m00150–m0220 topic\n
+// <summary>" as one `content` string). It is a fold's SUMMARY CARRIER exactly
+// like the array form, but every legacy path in this file (parseCallText,
+// rewrite/compact) only sees the array form — so a successful line-form pair
+// lands in history verbatim and stays there for the life of the session:
+// the cached prefix ratchets ~10-45KB per fold (measured: 44 pairs, 172KB of
+// args + 49KB of receipts standing in one session's every outgoing request).
+// Recognition MUST use the canonical compress-args grammar (parseCompressArgs)
+// so carrier recognition cannot drift off what the kernel executes (#7487),
+// and unparseable args fail safe as NOT a carrier (under-retire is safe,
+// over-retire is not — a retired pair the model still needs is content loss).
+function isLineFormCall(text: string | undefined): boolean {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.content !== "string") return false;
+  const content = obj.content;
+  if (content.trim().length === 0) return false;
+  // A stringified JSON array is the qwen #230 shape, not the line form.
+  try {
+    if (Array.isArray(JSON.parse(content))) return false;
+  } catch {
+    // not JSON at all — line-form candidate; the grammar below decides.
+  }
+  try {
+    // The grammar takes the FULL args text (same input shape as
+    // quotedRangeKeys' canonical leg), not the bare content string.
+    // MESSAGE refs only: a b-ref range ("b1–b3 topic") is a TIER-DISTILL
+    // call, not a raw-range summary carrier — its args summarize blocks, and
+    // retiring one would strip a record this ledger view cannot map to a
+    // fold. Under-retire is the safe direction (see header).
+    const ranges = parseCompressArgs(raw.slice(start)).ranges;
+    return (
+      ranges.length > 0 &&
+      ranges.every((r) => r.startRef.startsWith("m") && r.endRef.startsWith("m"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+// #8153: recall-pointer rewrites for an AGED successful line-form pair. The
+// call args become a stub pointing at the block ledger (decompress restores
+// the exact summary text), and the receipt keeps the success prefix the
+// carrier regime reads (invariant-judge COMPRESS_RECEIPT_PREFIX, #4401) while
+// dropping the per-block lines that duplicate the block ledger. Both stubs
+// are byte-stable: a stub is not re-recognized as a line-form carrier (its
+// content quotes no refs), so the next pass leaves it untouched.
+function staleCallStub(blockIds: string): string {
+  const first = blockIds.split(", ")[0] ?? "";
+  return JSON.stringify({
+    content: `[stale compress — summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}${first ? `; restore with decompress({ blockId: "${first}" })` : ""}]`,
+  });
+}
+
+function staleResultStub(blockIds: string): string {
+  return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
 }
 
 export function hideConsumedCompressCalls(
@@ -484,64 +464,144 @@ export function hideConsumedCompressCalls(
     if (info.isCompressCall && callId) fateByCallId.set(callId, info.fate);
   }
 
-  // #8153 mechanism 3: identify the older successful LINE-FORM compress
-  // exchanges to stub. The newest successful exchange keeps full args + receipt
-  // (a missing receipt reads as a failure to the model); the rest get a short
-  // pointer (real block id) + a short success line. Only exchanges with a known
-  // block id are stubbed (no block id → no decompress anchor → keep full).
-  // Failed receipts, pending exchanges (no success receipt), and the array form
-  // stay untouched.
-  const receiptByCallId = new Map<string, string>();
-  const callTextByCallId = new Map<string, string>();
-  for (const m of messages) {
-    if (m.toolCallId && m.text) {
-      if (m.contentType === "tool-result") receiptByCallId.set(m.toolCallId, m.text);
-      else if (m.contentType === "tool-call") callTextByCallId.set(m.toolCallId, m.text);
-    }
-  }
+  // #8153: recall-pointer retirement of AGED successful line-form pairs.
+  // The LATEST successful pair stays intact — its receipt is how the model
+  // confirms its own compress worked, and stripping it makes the next model
+  // turn re-issue the call believing it failed. A pair is stubbed ONLY when
+  // its claim on every block is UNIQUE: the call is the sole claimant of each
+  // block it touches, whether by the ledger's direct id (block.compressCallId,
+  // recorded from the call's toolCallId in every lane — proxy and plugin,
+  // #2970) or by the block's quoted range. #8082 invariant: two visible calls
+  // can quote the same range (a legacy fold the host resends twice) — then
+  // nothing is guessed and the record is left alone, even if the ledger has
+  // since attributed the block to the first of them. Under-stubbing only
+  // costs the savings on those rare pairs.
   const blockIdsByCallId = new Map<string, string[]>();
+  const blockIdsByRangeKey = new Map<string, string[]>();
+  const activeBlockIds = new Set<string>();
   for (const block of state.blocks) {
-    if (!block.compressCallId) continue;
-    let ids = blockIdsByCallId.get(block.compressCallId);
-    if (!ids) {
-      ids = [];
-      blockIdsByCallId.set(block.compressCallId, ids);
+    if (!block.blockId) continue;
+    if (block.active) activeBlockIds.add(block.blockId);
+    if (block.compressCallId) {
+      const byId = blockIdsByCallId.get(block.compressCallId) ?? [];
+      byId.push(block.blockId);
+      blockIdsByCallId.set(block.compressCallId, byId);
     }
-    ids.push(block.blockId);
-  }
-  // Successful compress exchanges (call + success receipt), in message order.
-  // Only VISIBLE (kept) exchanges count: a hidden exchange's receipt is not
-  // seen by the model, so the "latest" that must keep a full receipt is the
-  // latest one that actually rides the wire.
-  const successCallIds: string[] = [];
-  for (const m of messages) {
-    if (m.contentType !== "tool-call" || !m.toolCallId || !m.toolName) continue;
-    if (!isCompressTool(m.toolName)) continue;
-    if (!keepCallIds.has(m.toolCallId)) continue;
-    const receipt = receiptByCallId.get(m.toolCallId);
-    if (receipt !== undefined && receipt.startsWith(COMPRESS_SUCCESS_PREFIX)) {
-      successCallIds.push(m.toolCallId);
+    if (block.startRef !== undefined && block.endRef !== undefined) {
+      const k = rangeKey(block.startRef, block.endRef);
+      const byRange = blockIdsByRangeKey.get(k) ?? [];
+      byRange.push(block.blockId);
+      blockIdsByRangeKey.set(k, byRange);
     }
   }
-  const latestSuccessCallId =
-    successCallIds.length > 0 ? successCallIds[successCallIds.length - 1] : null;
-  // Older successful LINE-FORM exchanges (not the latest) with a known block id
-  // → stub. rangeStr is cached so the call and its receipt stub agree.
-  const stubInfoByCallId = new Map<
-    string,
-    { rangeStr: string; blockIds: string[] }
-  >();
-  if (latestSuccessCallId !== null) {
-    for (const callId of successCallIds) {
-      if (callId === latestSuccessCallId) continue;
-      const blockIds = blockIdsByCallId.get(callId);
-      if (!blockIds || blockIds.length === 0) continue;
-      const callText = callTextByCallId.get(callId);
-      if (callText === undefined || !isLineFormCall(callText)) continue;
-      const { ranges } = parseCompressArgs(callText.slice(callText.indexOf("{")));
-      if (ranges.length === 0) continue;
-      const rangeStr = ranges.map((r) => `${r.startRef}–${r.endRef}`).join(", ");
-      stubInfoByCallId.set(callId, { rangeStr, blockIds });
+  // Pointers name LIVE blocks first: a range key can carry a superseded
+  // (inactive) block beside the one that replaced it, and a recall pointer
+  // leading with the dead row is recoverable-but-wrong. The inactive fallback
+  // keeps the pointer when the ledger holds nothing active for the claim.
+  const preferActive = (ids: string[]): string[] => {
+    const act = ids.filter((bid) => activeBlockIds.has(bid));
+    return act.length > 0 ? act : ids;
+  };
+  const pairedResultText = (
+    index: number,
+    callId: string,
+  ): string | undefined => {
+    // The pair's result carries the call's unique toolCallId; the search is
+    // over the whole remainder of the view, so no early-break is needed.
+    for (let j = index + 1; j < messages.length; j++) {
+      const m = messages[j]!;
+      if (m.contentType !== "tool-result") continue;
+      if (m.toolCallId === callId) return m.text;
+    }
+    return undefined;
+  };
+  // Bare-name only: foreign-name (MCP-dialect) receipts are host-shaped and
+  // stay under the existing array-form/visibility rules.
+  const isSuccessfulLineForm = (
+    index: number,
+    message: CoreMessage,
+  ): boolean =>
+    message.toolName === COMPRESS_TOOL_NAME &&
+    !!message.toolCallId &&
+    isLineFormCall(message.text) &&
+    (pairedResultText(index, message.toolCallId!) ?? "").startsWith(
+      "[Compressed ",
+    );
+  const staleBlockIds = (callId: string): string => {
+    const direct = blockIdsByCallId.get(callId);
+    return direct && direct.length > 0 ? preferActive(direct).join(", ") : "";
+  };
+  const claimedBlocks = (index: number, callId: string): string[] => {
+    const out: string[] = [];
+    const direct = blockIdsByCallId.get(callId);
+    if (direct) for (const bid of direct) if (!out.includes(bid)) out.push(bid);
+    for (const k of quotedRangeKeys(messages[index]!.text)) {
+      const byRange = blockIdsByRangeKey.get(k);
+      if (byRange) for (const bid of byRange) if (!out.includes(bid)) out.push(bid);
+    }
+    return out;
+  };
+  let newestLineFormSuccess = -1;
+  const successLineFormIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const info = infos[i]!;
+    if (!info.isCompressCall || hiddenCallIds.has(messages[i]!.toolCallId ?? ""))
+      continue;
+    if (isSuccessfulLineForm(i, messages[i]!)) {
+      newestLineFormSuccess = i;
+      successLineFormIndices.push(i);
+    }
+  }
+  // Per-block claimants across ALL visible successful line-form calls (direct
+  // ledger id or quoted block range), used for the #8082 uniqueness gate.
+  const claimants = new Map<string, Set<string>>();
+  for (const i of successLineFormIndices) {
+    const callId = messages[i]!.toolCallId!;
+    for (const bid of claimedBlocks(i, callId)) {
+      const s = claimants.get(bid) ?? new Set<string>();
+      s.add(callId);
+      claimants.set(bid, s);
+    }
+  }
+  const staleLineFormCallIds = new Set<string>();
+  const staleBlockIdsByCall = new Map<string, string>();
+  if (newestLineFormSuccess >= 0) {
+    for (let i = 0; i < newestLineFormSuccess; i++) {
+      const info = infos[i]!;
+      const message = messages[i]!;
+      if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
+        continue;
+      if (!isSuccessfulLineForm(i, message)) continue;
+      // #8122/#8153: never rewrite the args of a SIGNED call (KDD#10).
+      // Gemini verifies the turn's thought signature on the first
+      // functionCall part; whether it also binds the argument bytes is
+      // unknown, so the conservative rule is to leave signed calls full
+      // (same posture as #8124's anchor-keep: signed calls are not the
+      // place to burn cache bytes).
+      const signed = message as CoreMessage & {
+        googleThoughtSignature?: string;
+        thinkingSignature?: string;
+      };
+      if (
+        (typeof signed.googleThoughtSignature === "string" &&
+          signed.googleThoughtSignature.length > 0) ||
+        (typeof signed.thinkingSignature === "string" &&
+          signed.thinkingSignature.length > 0)
+      )
+        continue;
+      const callId = message.toolCallId!;
+      const blocks = claimedBlocks(i, callId);
+      // #8082: stub only when this call is the SOLE claimant of every block it
+      // claims — a shared claimant (e.g. a clone quoting the same range of a
+      // resent legacy fold) means the record is left alone.
+      if (blocks.length === 0) continue;
+      const unique = blocks.every((bid) => {
+        const s = claimants.get(bid);
+        return s !== undefined && s.size === 1 && s.has(callId);
+      });
+      if (!unique) continue;
+      staleLineFormCallIds.add(callId);
+      staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
     }
   }
 
@@ -578,40 +638,42 @@ export function hideConsumedCompressCalls(
       rememberHiddenRef(message);
       continue;
     }
-    // #8153 mechanism 3: stub the receipt of an older successful line-form
-    // exchange into a short success line (the "[Compressed " prefix is kept so
-    // the model still reads a successful fold).
+    // #8153: retire an AGED successful line-form pair to a recall pointer
+    // (boundary and recognition above). The call's args become a stub; the
+    // receipt keeps the "[Compressed " success prefix the carrier regime
+    // reads (invariant-judge, #4401) so the fold's regime marking survives.
+    if (
+      info.isCompressCall &&
+      message.toolCallId &&
+      staleLineFormCallIds.has(message.toolCallId)
+    ) {
+      // Preserve any pre-JSON prefix (adapters persist the rendered ref tag
+      // in front of the args, same as parseCallText's prefix handling).
+      const raw = message.text ?? "";
+      const start = raw.indexOf("{");
+      const prefix = start > 0 ? raw.slice(0, start) : "";
+      result.push({
+        ...message,
+        text: prefix + staleCallStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
+      continue;
+    }
     if (
       message.contentType === "tool-result" &&
       message.toolCallId &&
-      stubInfoByCallId.has(message.toolCallId)
+      staleLineFormCallIds.has(message.toolCallId)
     ) {
-      const stubInfo = stubInfoByCallId.get(message.toolCallId)!;
-      const stubbed = stubCompressReceipt(
-        message.text,
-        stubInfo.rangeStr,
-        stubInfo.blockIds,
-      );
-      if (stubbed !== null) {
-        result.push({ ...message, text: stubbed });
-        continue;
-      }
+      result.push({
+        ...message,
+        text: staleResultStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
+      continue;
     }
     if (
       info.isCompressCall &&
       message.toolCallId &&
       keepCallIds.has(message.toolCallId)
     ) {
-      // #8153 mechanism 3: stub the args of an older successful line-form
-      // exchange into a short pointer carrying the real block id(s).
-      const stubInfo = stubInfoByCallId.get(message.toolCallId);
-      if (stubInfo !== undefined) {
-        const stubbed = stubLineFormCall(message.text, stubInfo.blockIds);
-        if (stubbed !== null) {
-          result.push({ ...message, text: stubbed });
-          continue;
-        }
-      }
       let liveKeys = liveRangeKeysByCallId.get(message.toolCallId);
       if (
         !liveKeys &&

@@ -624,14 +624,10 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
-  /** Denominator for the nudge PERCENTAGE bands (maxContextLimitPct /
-   *  emergencyThresholdPct / the emergency-band clause) — the FULL upstream
-   *  window, before any output-headroom reservation. The host writes the
-   *  pre-reservation native window here so the 70%/75% lines arm against the
-   *  whole window instead of the shrunk judging window (#8153 mechanism 1).
-   *  Absent = fall back to modelContextLimit (byte-identical to before).
-   *  Other consumers (status/absorb/truncate/preflight wall) keep judging
-   *  against modelContextLimit. */
+  /** #8153: denominator for the nudge percentage bands (usage, pressure,
+   *  escalation) — the UNRESERVED window the host declares, while
+   *  `modelContextLimit` may carry the output-headroom-reserved judging
+   *  window. Absent = bands judge against `modelContextLimit` (legacy). */
   bandBaseLimit?: number;
   /** Instant tool-result absorption (see absorb.ts). Absent/disabled = feature off. */
   absorb?: AbsorbConfig;
