@@ -738,9 +738,11 @@ bili storage gc [--days N] [--vacuum full|incremental] [--dry-run]
 bili storage backup [--keep N]   # online-consistent index.db snapshot into <sessions>/backups/ (VACUUM INTO —
                                  # never rewrites the source, no exclusive lock, safe while a proxy runs); the
                                  # snapshot is quick_check-verified before it counts; keeps the newest N (default 3)
-bili storage repair [--from f.db] # with --from: verify the backup (quick_check + readable sessions), quarantine the
-                                 # broken index.db IN PLACE (index.db.corrupt-<ts>, evidence kept), copy the backup in
-                                 # (the backup itself stays untouched), verify again; without --from: salvage the
+bili storage repair [--from f.db] # with --from: verify the source (quick_check + readable sessions), quarantine the
+                                 # broken index.db IN PLACE (index.db.corrupt-<ts>, evidence kept), then restore —
+                                 # byte copy when the source has no uncheckpointed WAL, else a VACUUM INTO snapshot
+                                 # (the source file stays untouched either way), re-verify the restored session count
+                                 # before the swap, verify again after; without --from: salvage the
                                  # corrupt file row-by-row into a freshly-migrated schema (bisects broken page ranges
                                  # to single rows; a corrupt overflow cell nulls its own column, the rest of the row
                                  # survives). Both swap paths refuse to run while another live process holds index.db.lock.
