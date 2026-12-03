@@ -165,6 +165,7 @@ function applyAdoptedLegacyLane(
     target.contentStore = source.contentStore;
     if (source.contentStore) target.contentStoreDirty = true;
 
+    // Keep requests monotonic against the raw key (bumping by 1 if nextBlockId would otherwise trail) so staleDiskPayload accepts the adopted save.
     target.stats = { ...source.stats };
     if (target.stats.requests < priorRequests) {
         target.stats.requests = priorRequests;
@@ -269,6 +270,11 @@ export async function maybeAdoptLegacyForkLaneForSession(args: {
     }
     if (source.metadata?.egressAuthority === true) {
         const reason = "egress-plane legacy lane cannot be adopted into raw key without op-log copy";
+        warnOrphanedLegacyForkLane(rawId, [winner.candidate], reason, log);
+        return { status: "warned", laneId: winner.candidate.sessionId, blocks: winner.candidate.blocks, updatedAt: winner.candidate.updatedAt, reason };
+    }
+    if (session.metadata?.egressAuthority === true) {
+        const reason = "raw key is egress-armed; adopting a messages-table lane would drop its op-log canonical history";
         warnOrphanedLegacyForkLane(rawId, [winner.candidate], reason, log);
         return { status: "warned", laneId: winner.candidate.sessionId, blocks: winner.candidate.blocks, updatedAt: winner.candidate.updatedAt, reason };
     }

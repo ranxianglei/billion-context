@@ -466,6 +466,47 @@ test("matches plugin-mode host-pinned msgIds via ingest identity hash", async ()
     }
 });
 
+test("refuses adoption when the raw key itself is egress-armed", async () => {
+    const dir = makeScratchDir("egress-raw");
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    try {
+        const rawId = "sess-egress-raw";
+        const laneId = `${rawId}|sub:0123456789abcdef:fedcba9876543210`;
+        const allMsgs = makeCoreMessages(10, "egress-raw-history");
+        const now = Date.now();
+
+        const rawSeed = makePersistedSession({ id: rawId, messages: allMsgs.slice(0, 4), blockCount: 2, updatedAt: now - 120_000, requests: 20 });
+        rawSeed.metadata.egressAuthority = true;
+        await seedSession(store, rawSeed);
+        await sleep(5);
+        await seedSession(store, makePersistedSession({ id: laneId, messages: allMsgs.slice(0, 8), blockCount: 5, updatedAt: now - 20_000, requests: 50 }));
+
+        const loaded = await store.loadAsync(rawId);
+        assert.ok(loaded);
+        loaded.metadata.egressAuthority = true;
+
+        const logs: { level: string; msg: string }[] = [];
+        const outcome = await maybeAdoptLegacyForkLaneForSession({
+            session: loaded,
+            incoming: allMsgs,
+            store,
+            log: (level, msg) => logs.push({ level, msg }),
+        });
+
+        assert.equal(outcome.status, "warned");
+        assert.equal(loaded.state.blocks.length, 2, "raw key blocks must stay untouched");
+        assert.equal(loaded.metadata.egressAuthority, true, "egressAuthority latch must survive");
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0]!.level, "warn");
+        assert.ok(logs[0]!.msg.includes(laneId));
+        assert.ok(logs[0]!.msg.includes("egress-armed"));
+        assert.ok(logs[0]!.msg.includes("bili export"));
+    } finally {
+        store.closeQuietly();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("ignores :t: token lanes, |sub:aux, and |sub:task: lanes even when newer and overlapping", async () => {
     const dir = makeScratchDir("ignored-shapes");
     const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
