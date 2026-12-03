@@ -112,6 +112,18 @@ function readOracle(reqLog: string): OracleEntry[] {
 	return fs.readFileSync(reqLog, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as OracleEntry);
 }
 
+async function loadUntilFold(reqLog: string, send: (doc: number, prompt: string) => Promise<void>): Promise<OracleEntry[]> {
+	// Carrier size varies across Codex runs. If three full loads still fit the
+	// 60k window, one half-load can trigger preflight and leave room for drift.
+	for (const [index, lines] of [1400, 1400, 1400, 700].entries()) {
+		const doc = index + 2;
+		await send(doc, `${filler(doc, lines)}\n\n请确认已读取档案#${doc}, 只回复: 收到#${doc}`);
+		const requests = readOracle(reqLog);
+		if (requests.some((row) => row.isSummary)) return requests;
+	}
+	assert.fail("expected a real fold before the perturbation after four load turns");
+}
+
 function freePort(): Promise<number> {
 	return new Promise((resolve) => {
 		const s = net.createServer();
@@ -134,6 +146,7 @@ function windowEnv(contextWindow: number): Record<string, string> {
  * So the oracle is the wire AFTER the perturbation: summary + sentinels +
  * the drift marker present, pre-drift filler docs absent, payload bounded. */
 function assertStateSurvived(oracle: OracleEntry[], planted: number[], marker: string, droppedDoc: string, label: string): void {
+	assert.equal(oracle.filter((o) => o.isSummary).length, 1, `${label}: the same fold must survive the perturbation`);
 	const mains = oracle.filter((o) => !o.isSummary);
 	assert.ok(mains.length >= 2, `${label}: expected several forwarded requests`);
 	const lastMain = allInputText(mains[mains.length - 1].input);
@@ -144,11 +157,8 @@ function assertStateSurvived(oracle: OracleEntry[], planted: number[], marker: s
 	assert.ok(lastMain.includes(marker), `${label}: the post-perturbation turn's prompt must be present`);
 	assert.ok(!lastMain.includes(droppedDoc), `${label}: pre-drift filler (${droppedDoc}) must stay folded — its reappearance means the fold state was lost or re-folded from zero`);
 	const lens = mains.map((m) => m.inputLen);
-	// Loose absolute bound, not a cross-run ratio: at the 60k window the wire
-	// legitimately grows while unfolded fillers sit in the well (min≈61k early
-	// vs ≈16 0k late is fine). What this catches is the catastrophe the suite
-	// exists for — fold state lost → the ENTIRE raw history replays (~290k:
-	// 3×7 8k fillers + carrier + drifts) instead of the folded view.
+	// Replaying the original fillers alongside the larger post-switch carrier
+	// would exceed this bound even if a later turn managed to fold again.
 	assert.ok(Math.max(...lens) <= 220_000, `${label}: forwarded payload looks like a full raw replay, not a folded view (max=${Math.max(...lens)})`);
 }
 
@@ -298,13 +308,14 @@ async function urlTurn(ctx: UrlCtx, prompt: string, extraArgs: string[] = []): P
 	const lastFile = path.join(ctx.work, `${label}.last`);
 	const args = ["exec", "--skip-git-repo-check", "--output-last-message", lastFile, ...extraArgs];
 	if (ctx.resumed) args.push("resume", "--last");
-	args.push(prompt);
+	args.push("-");
 	return new Promise((resolve, reject) => {
 		const child = spawn(CODEX_BIN, args, {
 			cwd: ctx.codexCwd,
 			env: { ...process.env, CODEX_HOME: ctx.codexHome, E2E_UPSTREAM_KEY: "fake", RUST_LOG: "error" },
-			stdio: ["ignore", "ignore", "pipe"],
+			stdio: ["pipe", "ignore", "pipe"],
 		});
+		child.stdin.end(prompt, "utf8");
 		const timer = setTimeout(() => {
 			try { child.kill("SIGKILL"); } catch { /* noop */ }
 			reject(new Error(`turn ${label} timed out after ${TMO}ms`));
@@ -327,8 +338,7 @@ test("URL mode: model switch + AGENTS.md edit mid-session keep the compression s
 	// (~4.3k resume/AGENTS) + slim bulk must fit inside it — at small windows
 	// (18k/24k) the well folds DRY and the drift turn dies structurally in
 	// #1841/#2147 preflight fail-fast instead of exercising identity. At 60k
-	// exactly one load turn folds and the well keeps unfolded fillers, so even
-	// if a drift turn does trigger preflight it finds material, never dead-ends.
+	// the well keeps unfolded fillers so a drift turn can still find material.
 	const ctx = await startUrlCtx(60_000);
 	t.after(() => {
 		for (const pid of [ctx.proxyPid, ctx.fakePid]) {
@@ -340,13 +350,10 @@ test("URL mode: model switch + AGENTS.md edit mid-session keep the compression s
 	const warm = await urlTurn(ctx, `档案摘要:\n${planted.map((s) => `本档案哨兵值 = ${s}`).join("\n")}\n\n请确认收到, 只回复: 收到#1`);
 	assert.equal(warm.code, 0, `warmup failed (code=${warm.code}); log:\n${urlLogs(ctx)}`);
 
-	for (let k = 2; k <= 4; k += 1) {
-		const r = await urlTurn(ctx, `${filler(k, 1400)}\n\n请确认已读取档案#k, 只回复: 收到#${k}`);
+	await loadUntilFold(ctx.reqLog, async (k, prompt) => {
+		const r = await urlTurn(ctx, prompt);
 		assert.equal(r.code, 0, `load turn ${k} failed (code=${r.code}); log:\n${urlLogs(ctx)}`);
-	}
-
-	const before = readOracle(ctx.reqLog);
-	assert.ok(before.some((o) => o.isSummary), "a real fold must have happened before the perturbation");
+	});
 
 	// The perturbation: a fresh AGENTS.md lands in the walk-up dir AND the
 	// model switches to a known family. Drift turns carry a SLIM bulk
@@ -361,7 +368,7 @@ test("URL mode: model switch + AGENTS.md edit mid-session keep the compression s
 	assert.equal(drift2.code, 0, `drift turn (known-family switch) failed (code=${drift2.code}); log:\n${urlLogs(ctx)}`);
 
 	const oracle = readOracle(ctx.reqLog);
-	assertStateSurvived(oracle, planted, "收到#6", "doc#02 ", "URL mode");
+	assertStateSurvived(oracle, planted, "切换后第二轮: 只回复: 收到#6", "doc#02 ", "URL mode");
 	assertPersonaCarrier(oracle, "URL mode");
 	const driftMains = oracle.filter((o) => !o.isSummary).slice(-2);
 	assert.deepEqual(driftMains.map((m) => m.model), [MODEL_B, MODEL_C], "both drift turns must actually carry the switched model on the wire (an ignored -c override would make this suite hollow)");
@@ -432,7 +439,7 @@ async function launchTurn(ctx: LaunchCtx, prompt: string, extraArgs: string[] = 
 	const lastFile = path.join(ctx.work, `${label}.last`);
 	const args = ["exec", "--skip-git-repo-check", "--output-last-message", lastFile, ...extraArgs];
 	if (ctx.resumed) args.push("resume", "--last");
-	args.push(prompt);
+	args.push("-");
 
 	const childEnv: NodeJS.ProcessEnv = { ...process.env };
 	for (const k of [
@@ -458,8 +465,9 @@ async function launchTurn(ctx: LaunchCtx, prompt: string, extraArgs: string[] = 
 			RUST_LOG: "error",
 			...windowEnv(60_000),
 		},
-		stdio: ["ignore", "ignore", "pipe"],
+		stdio: ["pipe", "ignore", "pipe"],
 	});
+	child.stdin.end(prompt, "utf8");
 	child.stderr!.on("data", (c: Buffer) => { try { fs.appendFileSync(launcherLog, c); } catch { /* noop */ } });
 	const code = await new Promise<number>((resolve, reject) => {
 		const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* noop */ } reject(new Error(`bili codex exec timed out (${label})`)); }, TMO * 2);
@@ -486,13 +494,10 @@ test("launcher mode: model switch + AGENTS.md edit across sequential bili codex 
 	const warm = await launchTurn(ctx, `档案摘要:\n${planted.map((s) => `本档案哨兵值 = ${s}`).join("\n")}\n\n请确认收到, 只回复: 收到#1`);
 	assert.equal(warm.code, 0, `warmup failed (code=${warm.code})\nlauncher stderr:\n${warm.launcherOut.slice(-4000)}`);
 
-	for (let k = 2; k <= 4; k += 1) {
-		const r = await launchTurn(ctx, `${filler(k, 1400)}\n\n请确认已读取档案#k, 只回复: 收到#${k}`);
+	const before = await loadUntilFold(ctx.reqLog, async (k, prompt) => {
+		const r = await launchTurn(ctx, prompt);
 		assert.equal(r.code, 0, `load turn ${k} failed (code=${r.code})\nlauncher stderr:\n${r.launcherOut.slice(-4000)}`);
-	}
-
-	const before = readOracle(ctx.reqLog);
-	assert.ok(before.some((o) => o.isSummary), "a real fold must have happened before the perturbation");
+	});
 	// #2197: the launcher must actually own the routing (no /bili/ in config).
 	assert.ok(
 		before.some((o) => !o.isSummary && allInputText(o.input).includes("\x3cacp ")),
@@ -504,7 +509,7 @@ test("launcher mode: model switch + AGENTS.md edit across sequential bili codex 
 	assert.equal(drift.code, 0, `drift turn failed (code=${drift.code})\nlauncher stderr:\n${drift.launcherOut.slice(-4000)}`);
 
 	const oracle = readOracle(ctx.reqLog);
-	assertStateSurvived(oracle, planted, "收到#5", "doc#02 ", "launcher mode");
+	assertStateSurvived(oracle, planted, "切换后第一轮: 只回复: 收到#5", "doc#02 ", "launcher mode");
 	assertPersonaCarrier(oracle, "launcher mode");
 	const driftMain = oracle.filter((o) => !o.isSummary).slice(-1)[0];
 	assert.equal(driftMain.model, MODEL_B, "the drift turn must actually carry the switched model on the wire (an ignored -c override would make this suite hollow)");

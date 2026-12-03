@@ -41,7 +41,7 @@
  * copy of itself) would silently discard newer sessions — the honest
  * rollback move stays a deliberate manual rename.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { sessionsDir } from "./paths.js";
@@ -160,6 +160,23 @@ function indexDbPath(dir: string): string {
 
 // --- backup -----------------------------------------------------------------
 
+function reserveBackupPath(dir: string, stamp: string): { pending: string; published: string } {
+    for (let n = 1; ; n++) {
+        const published = join(dir, `index-${stamp}${n === 1 ? "" : `-${n}`}.db`);
+        const pending = `${published}.pending`;
+        try {
+            closeSync(openSync(pending, "wx"));
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+            throw err;
+        }
+        // Another writer may already have published this slot. Check while
+        // holding its reservation so concurrent backups cannot replace it.
+        if (!existsSync(published)) return { pending, published };
+        unlinkSync(pending);
+    }
+}
+
 export async function runStorageBackupCommand(opts: { keep?: number; dir?: string; json?: boolean }): Promise<CmdResult> {
     const dir = opts.dir ?? sessionsDir();
     const dbPath = indexDbPath(dir);
@@ -167,42 +184,48 @@ export async function runStorageBackupCommand(opts: { keep?: number; dir?: strin
     const keep = opts.keep ?? 3;
     const outDir = join(dir, "backups");
     mkdirSync(outDir, { recursive: true });
-    const stamp = utcStamp();
-    let outPath = join(outDir, `index-${stamp}.db`);
-    for (let i = 2; existsSync(outPath); i++) outPath = join(outDir, `index-${stamp}-${i}.db`);
-
     const startedAt = Date.now();
+    let pending: string | undefined;
+    let outPath: string;
+    let size: number;
     try {
+        const slot = reserveBackupPath(outDir, utcStamp());
+        pending = slot.pending;
+        outPath = slot.published;
         // VACUUM INTO: consistent snapshot, source untouched, no exclusive
         // lock — safe while a proxy serves the same dir (unlike `storage gc
         // --vacuum full`, which #4612 correctly keeps offline-only).
         const { db } = openSqliteDatabase(dbPath);
         try {
-            db.prepare("VACUUM INTO ?").run(outPath);
+            db.prepare("VACUUM INTO ?").run(pending);
         } finally {
             db.close();
         }
+        const verdict = quickCheckVerdict(pending);
+        if (!verdict.ok) return fail(`backup FAILED its own quick_check (${verdict.detail}) — the source db was not touched`);
+        size = statSync(pending).size;
+        renameSync(pending, outPath);
+        pending = undefined; // the name can now be reserved by another writer
     } catch (err) {
         return fail(`backup failed while snapshotting ${dbPath}: ${String((err as Error)?.message ?? err)}`);
-    }
-    const verdict = quickCheckVerdict(outPath);
-    if (!verdict.ok) {
-        try {
-            unlinkSync(outPath);
-        } catch {
-            /* report-only */
+    } finally {
+        if (pending) {
+            try { unlinkSync(pending); } catch { /* an interrupted staging file is outside retention */ }
         }
-        return fail(`backup ${outPath} FAILED its own quick_check (${verdict.detail}) — it was deleted; the source db was not touched`);
     }
-    const size = statSync(outPath).size;
 
     // Retention: newest `keep` snapshots survive, oldest pruned.
     const pruned: string[] = [];
     const snapshots = readdirSync(outDir)
         .filter((f) => /^index-.*\.db$/.test(f))
-        .map((f) => join(outDir, f))
-        .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    for (const p of snapshots.slice(keep)) {
+        .flatMap((f) => {
+            const path = join(outDir, f);
+            const st = statSync(path, { throwIfNoEntry: false });
+            // Older versions could leave a zero-byte final file after VACUUM failed.
+            return st?.isFile() && st.size > 0 ? [{ path, mtimeMs: st.mtimeMs }] : [];
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const { path: p } of snapshots.slice(keep)) {
         try {
             unlinkSync(p);
             pruned.push(p);

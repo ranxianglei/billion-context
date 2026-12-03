@@ -142,6 +142,17 @@ export const LIVE_FILES = [
     "tests/pack-install.test.ts",
     // Runs the Linux janitor shell against per-case local API fixtures; no ports or credentials.
     "tests/ci-janitor-fork-heads.test.ts",
+    // Spawns short-lived `bash -c` children executing the extracted ci.yml plan
+    // script with env fixtures; results land in mkdtemp dirs — no ports, no
+    // credentials, no long-lived listeners, safe under --test-concurrency.
+    "tests/ci-stale-pr-gate.test.ts",
+    // #7858: spawns `node --import tsx src/index.ts -c <name> sessions ls`
+    // in an mkdtemp XDG sandbox (hermetic dirs, no network/ports/creds).
+    "tests/cli-config-flag-store.test.ts",
+    // #7806: spawns short-lived fake `git`/`npm` PATH-shim children against
+    // mkdtemp dirs (shimmed global root, fixture source tree); no network,
+    // no ports, no credentials, safe under --test-concurrency.
+    "tests/install-ref.test.ts",
     // Heap-bounded log readers in isolated children; private files, no sockets.
     "tests/web-logs-query.test.ts",
     // Native-zstd absence is simulated in an isolated Node child; it binds
@@ -166,6 +177,11 @@ export const LIVE_FILES = [
     // synchronous, binds no port, does no network I/O, so no zone band is
     // needed — the entry is for the SPAWN_RE tripwire alone, like #3890/#5114
     "tests/kernel-guard-declare.test.ts",
+    // #8167: two real `node --import tsx` store children on one mkdtemp
+    // index.db (cross-process lock ownership); binds no ports, no servers,
+    // children SIGKILL'd in t.after, so the zone band is irrelevant — the
+    // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
+    "tests/issue8167-lock-lifecycle.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

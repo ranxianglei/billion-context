@@ -129,6 +129,12 @@ export function applyEstimateCalibration(raw: number, k: number | undefined, kOr
     return raw * k;
 }
 
+/** #5952: the provenance stamp a published k̂ carries when every sample in
+ *  its ring came from a text-only final wire estimate (per-request capture
+ *  pair, #4430 discipline). Only this value ever decides: a factor whose
+ *  evidence may include image-billed usage must not scale a text estimate. */
+export const CALIBRATION_PROVENANCE_TEXT_ONLY = "text-only-v1";
+
 /** #2117: read-side gate for the learned estimator scale — the model dimension
  *  of k̂ provenance. A factor published against model X must not decide on
  *  model Y: tokenizers bill differently, and a stale cross-model factor can be
@@ -138,10 +144,19 @@ export function applyEstimateCalibration(raw: number, k: number | undefined, kOr
  *  string → factor kept as-is, so factors published before this field existed
  *  (or requests without a model stamp) are never invalidated by missing
  *  information — they retire through the normal ring rollover when new samples
- *  land. Invalid factors degrade to absent. */
-export function currentCalibrationFactor(stats: { calibratedEstimate?: number; calibratedEstimateModel?: string }, lastModel?: unknown): number | undefined {
+ *  land. Invalid factors degrade to absent.
+ *  #5952: the provenance dimension is STRICT where the model dimension is
+ *  lenient — a factor with no text-only stamp is absent, however well it
+ *  matches on route+model. The incident proved a legacy multiplier can be
+ *  image-contaminated (the shared prepare slot records text + image reserve
+ *  under a "TextEstimate" name), and no amount of route/model matching can
+ *  vouch for its evidence. Sessions re-train within two fresh text-only
+ *  settles; a ring that still holds a legacy sample stays inert until the
+ *  window flushes it out. */
+export function currentCalibrationFactor(stats: { calibratedEstimate?: number; calibratedEstimateModel?: string; calibratedEstimateProvenance?: string }, lastModel?: unknown): number | undefined {
     const k = stats.calibratedEstimate;
     if (k === undefined || !Number.isFinite(k) || k <= 0) return undefined;
+    if (stats.calibratedEstimateProvenance !== CALIBRATION_PROVENANCE_TEXT_ONLY) return undefined;
     if (stats.calibratedEstimateModel !== undefined && typeof lastModel === "string" && lastModel !== "" && stats.calibratedEstimateModel !== lastModel) return undefined;
     return k;
 }
@@ -171,10 +186,26 @@ export type WireProtocol = "anthropic" | "openai" | "responses" | "google";
  * portion, inflating the reported context size (→ premature compression) and
  * deflating the reported cache-hit rate.
  */
+// An advisor reply bundles several model calls and its top-level usage sums
+// them; `iterations` lists each call, and the last executor call read the
+// context the next request will carry. Undefined for a one-call reply.
+export function lastIterationContext(usage: Record<string, unknown>): number | undefined {
+    const its = usage["iterations"];
+    if (!Array.isArray(its) || its.length < 2) return undefined;
+    for (let i = its.length - 1; i >= 0; i--) {
+        const it = its[i] as Record<string, unknown> | null;
+        if (!it || it["type"] !== "message") continue;
+        const n = (k: string): number => (typeof it[k] === "number" && Number.isFinite(it[k]) ? (it[k] as number) : 0);
+        const sum = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        return sum > 0 ? sum : undefined;
+    }
+    return undefined;
+}
+
 export function usageTotals(
     protocol: WireProtocol,
     usage: Record<string, unknown>,
-): { total: number | undefined; cached: number | undefined; creation?: number | undefined } {
+): { total: number | undefined; cached: number | undefined; creation?: number | undefined; context?: number | undefined } {
     const num = (v: unknown): number | undefined =>
         typeof v === "number" && Number.isFinite(v) ? v : undefined;
     if (protocol === "anthropic") {
@@ -190,6 +221,7 @@ export function usageTotals(
             // #4899: anthropic is the only wire with a cache-WRITE premium —
             // surface creation tokens for the USD ledger (billing.ts).
             creation,
+            context: lastIterationContext(usage),
         };
     }
     if (protocol === "openai") {
@@ -331,15 +363,6 @@ export interface ContextOverflowInfo {
      *  provider bills OUTPUT against the same wall as input, so preflight
      *  must fold against window − reservation. */
     requestedCompletion?: number;
-    /** #4124: per-prompt IMAGE-COUNT hard cap stated in the error body
-     *  ("Too many images in request: 165 > 30"). A COUNT, not tokens — it must
-     *  never ride the window/lastInputTokens channel (toTokenNumber rejects
-     *  sub-1000 numbers, and that channel drives TOKEN-space shrink). Presence
-     *  marks an image-count overflow; isOverflow stays token/context-only. */
-    imageCountCap?: number;
-    /** #4124: the request's own image count as the upstream counted it ("165")
-     *  — cross-check/log evidence only; bili counts occurrences itself. */
-    imageCountSeen?: number;
     /** Truncated error-body text, for logging. */
     message: string;
 }
@@ -414,45 +437,6 @@ function toTokenNumber(s: string): number | undefined {
     // A plausible window is at least a few thousand tokens; smaller numbers in
     // the message (e.g. "5 inputs", a request id) are not the window.
     return Number.isFinite(n) && n >= 1000 ? n : undefined;
-}
-
-// #4124: per-prompt IMAGE-COUNT walls — a different dimension from the token
-// patterns above. vLLM (--limit-mm-per-prompt) and gateway equivalents reject
-// by COUNT of images, so a payload far under its token window still 400s on
-// every round: images meter into tokens, but no fold decision ever looks at
-// count. The cap is small (tens), which is exactly why it cannot ride the
-// token-window channel (toTokenNumber rejects <1000; that channel drives
-// token-space shrink). Known shapes:
-//   vLLM: "Too many images in request: 165 > 30" — gateways re-serialize error
-//         bodies with HTML-style escapes, so the wire form of ">" is "\u003e"
-//         (#4124 field log); both spellings must match. $1 = the request's own
-//         count (cross-check only), $2 = the cap.
-//   generic: "At most N image(s) may be provided" — cap only.
-const IMAGE_COUNT_OVERFLOW_PATTERNS: RegExp[] = [
-    /too many images in request:\s*(\d+)\s*(?:>|\\u003e)\s*(\d+)/i,
-    /at most\s+(\d+)\s+images?\s+may be provided/i,
-];
-
-/** #4124: extract the per-prompt image-count cap (+ the request's own count,
- *  when the body states both) from an error body. Returns an empty object
- *  unless a positive finite cap is present — a wrong guess would shed images
- *  the upstream actually accepts. */
-function parseImageCountCap(text: string): { cap?: number; seen?: number } {
-    let m = text.match(IMAGE_COUNT_OVERFLOW_PATTERNS[0]);
-    if (m) {
-        const seen = Number(m[1]);
-        const cap = Number(m[2]);
-        if (Number.isFinite(cap) && cap > 0) {
-            return { cap, ...(seen > 0 ? { seen } : {}) };
-        }
-        return {};
-    }
-    m = text.match(IMAGE_COUNT_OVERFLOW_PATTERNS[1]);
-    if (m) {
-        const cap = Number(m[1]);
-        if (Number.isFinite(cap) && cap > 0) return { cap };
-    }
-    return {};
 }
 
 /** Best-effort extraction of the real context window from an overflow error
@@ -547,16 +531,10 @@ export function inspectContextOverflow(status: number, bodyText: string): Contex
     if (!plausible) return { isOverflow: false, message };
     if (!bodyText) return { isOverflow: false, message };
     const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(bodyText));
-    // #4124: the image-count wall is checked INDEPENDENTLY of the token markers
-    // — a "Too many images" body matches none of them (and must not arm any
-    // token-space machinery), yet every call site sees ONE inspection result.
-    const imageCount = parseImageCountCap(bodyText);
-    if (!isOverflow && imageCount.cap === undefined) return { isOverflow: false, message };
+    if (!isOverflow) return { isOverflow: false, message };
     const counts = parseOverflowCounts(bodyText);
     return {
         isOverflow,
-        ...(imageCount.cap !== undefined ? { imageCountCap: imageCount.cap } : {}),
-        ...(imageCount.seen !== undefined ? { imageCountSeen: imageCount.seen } : {}),
         ...(isOverflow
             ? {
                 window: parseOverflowWindow(bodyText),
