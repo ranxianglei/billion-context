@@ -108,6 +108,10 @@ async function main() {
       url,
       close: () => new Promise((r) => { child.once("exit", () => r()); child.kill("SIGTERM"); }),
     };
+    // Safety net for every exit path after spawn (preflight exit(4), crash
+    // exit(5), main().catch): without it a leaked stub child keeps holding
+    // its port for the rest of the batch. No-op after the normal close().
+    process.on("exit", () => child.kill("SIGTERM"));
     G.sglangUrl = url;
     // The 16K small window overflows on the post-t1 context even with zero
     // new growth — the product's preflight overflow-compress then fires in
