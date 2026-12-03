@@ -1783,6 +1783,37 @@ function livePersonaDescendant(parent: Session, maxCited?: number): Session | un
     return cands[0];
 }
 
+/** #8189: the lineage's live VERIFIED derived child when the host-stamped RAW
+ *  parent went FROZEN before the child was born — the #1486 resume-inheritance
+ *  no-witness shape (host-initiated nudge / acp_status forwards that keep
+ *  stamping the raw id). Same discriminator as #2601 (birth order:
+ *  `child.createdAt > parent.lastSeen` means the parent saw NO traffic after
+ *  the child was minted, so the child's namespace is the only one the host's
+ *  refs can live in; a parent that kept receiving turns stays authoritative).
+ *  The child's `metadata.derivedFromSessionId` link is proxy-verified, so
+ *  following it is the same class of decision as #2601. #3397: among several
+ *  live children, the args' cited refs pick the child whose minted ref space
+ *  can hold them (frontier ≥ max cited); with no fit or no citation the pick
+ *  falls back to recency (listSessions order = lastSeen desc). */
+function liveDerivedChild(parent: Session, maxCited?: number): Session | undefined {
+    if (parent.id.includes("|sub:")) return undefined;
+    const now = Date.now();
+    const cands = listSessions().filter((s) =>
+        (s.metadata?.derivedFromSessionId === parent.id || s.metadata?.derivedFrom === parent.id) &&
+        (s.stats?.requests ?? 0) > 0 &&
+        now - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS &&
+        holdsRefs(s) &&
+        (s.createdAt ?? 0) > (parent.lastSeen ?? 0)
+    );
+    if (cands.length === 0) return undefined;
+    const cited = maxCited ?? 0;
+    if (cited > 0) {
+        const fits = cands.filter((s) => highestMintedRefNum(s) >= cited);
+        if (fits.length > 0) return fits[0];
+    }
+    return cands[0];
+}
+
 /** #2601: pick the witness session when it is a fresh `|sub:` fork of the
  *  stale parent — the #2601 incident shape: the host-stamped native caller
  *  (raw id) conflicts with the outbound witness because the tool call was
@@ -1798,6 +1829,28 @@ function personaLineageWitness(witnessIds: Set<string>, resolvedId: string): Ses
         if (w.includes("|sub:") && w.split("|sub:")[0] !== base) continue;
         const s = peekSession(w);
         if (s && (s.stats?.requests ?? 0) > 0 && Date.now() - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS) return s;
+    }
+    return undefined;
+}
+
+/** #8189: pick the witness session when it is a VERIFIED derived child of the
+ *  stale parent — the #1486 resume-inheritance shape: the host-stamped native
+ *  caller (raw id) conflicts with the outbound witness because the tool call
+ *  was minted in the resumed child's ref space (new refs allocated above the
+ *  parent's frontier). The child's `metadata.derivedFromSessionId` (or
+ *  `derivedFrom`) link is proxy-verified — persisted at inheritance time — so
+ *  it is definitive evidence the two ids belong to the same host conversation:
+ *  a lineage witness is not a spoof, same class of decision as #2601. A
+ *  FOREIGN witness (no verified link) keeps the #2024 rules unchanged.
+ *  Freshness + ref-holding are required for the same reason as #2948: a
+ *  ref-less or stale child is not a routing target. */
+function derivedChildWitness(witnessIds: Set<string>, resolvedId: string): Session | undefined {
+    for (const w of witnessIds) {
+        if (w === resolvedId) continue;
+        const s = peekSession(w);
+        if (!s) continue;
+        if (s.metadata?.derivedFromSessionId !== resolvedId && s.metadata?.derivedFrom !== resolvedId) continue;
+        if ((s.stats?.requests ?? 0) > 0 && Date.now() - (s.lastSeen ?? 0) <= PERSONA_LINEAGE_FRESH_MS && holdsRefs(s)) return s;
     }
     return undefined;
 }
@@ -2488,13 +2541,20 @@ export async function handlePluginTool(
             // #2601: a persona-lineage witness is not a spoof — the host stamps
             // its own raw conversation id while the live traffic (and the ref
             // space that minted this tool call) has moved to its `|sub:` fork.
-            // Follow the lineage witness instead of dying on the stale parent;
-            // foreign witnesses keep the #2024 rules unchanged.
-            const lineage = nativeCaller ? personaLineageWitness(witnessIds, session.id) : undefined;
+            // #8189: a VERIFIED derived child (metadata.derivedFromSessionId,
+            // the #1486 resume-inheritance shape) is the same class of lineage
+            // witness — the host keeps stamping the raw id while the live
+            // traffic (and the refs minted above the parent's frontier) have
+            // moved to the resumed child. Follow the lineage witness instead of
+            // dying on the stale parent; foreign witnesses keep the #2024 rules
+            // unchanged.
+            const lineage = nativeCaller
+                ? (personaLineageWitness(witnessIds, session.id) ?? derivedChildWitness(witnessIds, session.id))
+                : undefined;
             if (lineage) {
                 session = lineage;
                 routedBy = "witness";
-                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale persona parent — following live lineage witness "${lineage.id}" (#2601)`);
+                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale parent — following live lineage witness "${lineage.id}" (#2601/#8189)`);
             } else if (!nativeCaller) {
                 // #4168: a static env binding (the claude MCP shim's captured
                 // CLAUDE_CODE_SESSION_ID) goes stale when the host moves the
@@ -2539,11 +2599,17 @@ export async function handlePluginTool(
             // #3397: among several live forks, the args' cited refs pick the
             // fork whose ref space can hold them (recency alone chased dsh's
             // chatty sidecar persona instead of the owner conversation).
-            const live = livePersonaDescendant(session, maxCitedRefNum(bodyArgs));
+            // #8189: a VERIFIED derived child (metadata.derivedFromSessionId,
+            // the #1486 resume-inheritance shape) is the same no-witness
+            // lineage case — the host keeps stamping the raw id while the
+            // resumed child holds the live refs minted above the parent's
+            // frontier.
+            const live = livePersonaDescendant(session, maxCitedRefNum(bodyArgs))
+                ?? liveDerivedChild(session, maxCitedRefNum(bodyArgs));
             if (live) {
                 session = live;
                 routedBy = "native";
-                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale persona parent — following live fork "${live.id}" (#2601)`);
+                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" resolves to a stale parent — following live lineage "${live.id}" (#2601/#8189)`);
             }
         }
     } else if (witnessIds.size === 1) {
