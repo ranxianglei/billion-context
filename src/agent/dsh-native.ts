@@ -525,6 +525,11 @@ const MODEL_INFO_CACHE_CAP = 32;
 // against its unconfigured fallback. A failed resolve now retries after this
 // cooldown instead of latching.
 const MODEL_INFO_RETRY_COOLDOWN_MS = 30_000;
+// #8199: how long the first send may wait for the host's model-info resolve
+// after an adapter update. A stalled resolver must not hold sends
+// indefinitely — the send proceeds headerless (proxy fallback window) and a
+// late result still warms the cache for the current adapter generation.
+const MODEL_INFO_RESOLVE_BUDGET_MS = 1500;
 function modelInfoRetryCooldownMs(): number {
     // BILI_MODEL_INFO_RETRY_MS: test hook to exercise the retry cadence without wall-clock waits.
     const raw = process.env.BILI_MODEL_INFO_RETRY_MS;
@@ -704,7 +709,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     // Bound the first send even if the host resolver stalls. Late results
     // still warm the cache, but only for the current adapter generation.
     const ready = new Promise<void>(done => {
-        const timer = setTimeout(done, 1500);
+        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
         void lookup.then(() => {
             clearTimeout(timer);
             done();
