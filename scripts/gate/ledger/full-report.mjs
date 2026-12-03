@@ -69,7 +69,7 @@ function bitsColumn(v, layersForCell, cell) {
     (byLayer[L] ??= []).push(bit);
   }
   const parts = [];
-  for (const L of ["D", "A", "B", "G", "H"]) {
+  for (const L of ["D", "A", "B", "G", "H", "P"]) {
     const bits = byLayer[L];
     if (!bits) continue;
     parts.push(`${L}:${bits.map((b) => BIT_CHAR[v?.layers?.[L]?.[b]?.status] ?? "·").join("")}`);

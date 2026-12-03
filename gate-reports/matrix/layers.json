@@ -86,6 +86,13 @@
           "H5"
         ]
       }
+    },
+    "P": {
+      "perCell": [
+        "P1"
+      ],
+      "perScenario": {},
+      "desc": "协议转换门禁 (protocol-conversion gate): egress must render the wire the session declared. P1 = egress-wire fidelity across every cell (door wire at start, then each mid-session wire-switch)."
     }
   },
   "assertions": {
@@ -294,6 +301,11 @@
     },
     "D8": {
       "desc": "pck（prompt_cache_key）平面，egress 侧判定（gate 恒用默认配置 promptCache.routing=disabled，bili 不得自铸 key）：R1 AM/GA egress 绝不可带 pck（AM 侧代理已消费、GA wire 无此字段，出现即泄漏）；R2 IC/IR 上 pck 必须是客户端自己的稳定 per-conversation id——主调用值序列出现 A,B,A 式 churn 即 fail（跨 proxy 重启的单调换值合法：S5 重启相换新会话新 id）；R3 发送 key 的客户端从第一轮就发——同一 wire 段首调用无 pck 而段中出现 = bili 注入（#5079 默认禁自铸）；R4 正断言：dsh/pi/codex 在 responses lane 自带 key，该 lane 被跑到时 key 必须到达 egress（verbatim-forward 契约，keep-client）。",
+      "source": "recorder",
+      "status": "enforced"
+    },
+    "P1": {
+      "desc": "P1 出站线形保真：recorder 逐调观测的出站 wire 必须跟随会话声明序列（起始 door 线 + 每次 wire-switch 的 to）。对角格退化为『每个出站调用都跑在声明线上』；S6 格是真正的跨线测试（door→ew→door）。发散=出站停止渲染会话声明的目标协议（协议转换门禁，owner 决策 2026-12-02）。",
       "source": "recorder",
       "status": "enforced"
     }

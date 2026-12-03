@@ -351,6 +351,46 @@ function h6CellInfo(cell) {
   return { host: m[1], ew: m[3], c: m[5] };
 }
 
+// Cell-id wires. Format: host-<door>-<ew>-S?-C? — m[2] is the wire the host
+// declares it speaks at session start (the "door"/ingress wire); m[3] is the
+// egress wire the gate wants rendered. For every runnable steady-state cell
+// door===ew (off-diagonal is only reachable mid-session via the S6 switch).
+function cellWires(cell) {
+  const m = /^([a-z0-9]+)-([A-Z0-9]+)-([A-Z0-9]+)-(S\d)-(C[A-Z])$/.exec(String(cell.id ?? ""));
+  if (!m) return { iw: null, ew: null };
+  return { iw: m[2], ew: m[3] };
+}
+
+// Collapse a sequence to its run-length segments ([IC,IC,IR,IR,IC] -> [IC,IR,IC]).
+function collapseSeq(a) { return a.filter((v, i) => i === 0 || v !== a[i - 1]); }
+
+/**
+ * P1 — protocol-conversion gate: egress wire fidelity (owner decision 2026-12-02,
+ * 协议转换门禁). The egress wire bili actually renders (recorder truth, per call)
+ * must follow the session's DECLARED wire sequence: the door wire (cell.iw) at
+ * start, then each mid-session wire-switch's `to`. A divergence means the
+ * outbound stopped rendering the wire the session declared — the exact failure
+ * the gate exists to force closed (出站必须渲染为会话声明的目标协议).
+ * Diagonal cells have no switches, so this reduces to "every egress call rides
+ * the declared wire" (a cheap, always-on regression guard). S6 cells get the
+ * real cross-wire test (door → ew → door).
+ */
+function p1Eval(calls, scenario, cell) {
+  const { iw } = cellWires(cell);
+  if (!iw) return { status: "collect", detail: "no door wire in cell id" };
+  const obs = calls.map((c) => c.wire).filter(Boolean);
+  if (!obs.length) return { status: "collect", detail: "no egress calls observed" };
+  const switches = (scenario ?? []).filter((e) => e.kind === "wire-switch").map((e) => e.to).filter(Boolean);
+  const expected = collapseSeq([iw, ...switches]);
+  const observed = collapseSeq(obs);
+  if (JSON.stringify(expected) === JSON.stringify(observed)) {
+    return { status: "pass", value: { expected, observed, egressCalls: obs.length },
+      detail: "egress wire follows the declared session wire sequence" };
+  }
+  return { status: "fail", value: { expected, observed, egressCalls: obs.length },
+    detail: `egress wire diverged from the declared session wire — expected ${expected.join("→")} but observed ${observed.join("→")} (protocol-conversion gate)` };
+}
+
 /** Read-only SELECT against a sqlite file; rows as objects, null = unreadable. */
 function h6Query(dbPath, sql) {
   if (h6DbSync) {
@@ -936,6 +976,9 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
     B: evalB(ledger, b, cell),
     G: evalG(ledger, b, cell),
     H: evalH(ledger, b, cell, storageDir),
+    // P — protocol-conversion gate (协议转换门禁): egress must render the wire
+    // the session declared. P1 is perCell (every cell with egress traffic).
+    P: { P1: p1Eval(calls(ledger), scenario, cell) },
   };
   const all = Object.entries(layers).flatMap(([ln, bits]) => Object.entries(bits))
     // Overall = aggregation over the bits this cell OWNS (layers.json

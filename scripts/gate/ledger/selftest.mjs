@@ -531,6 +531,55 @@ console.log("case 13: D8 pck plane (leak / churn / mid-lane / not-forwarded):");
   ok(rF.layers.D.D8.status === "pass", "D8 = pass (monotonic session-restart value change is legal)", `${rF.layers.D.D8.status} ${rF.layers.D.D8.detail ?? ""}`);
 }
 
+// ---- case 14: P1 egress-wire fidelity (协议转换门禁) ------------------------
+// P1 asserts the egress wire bili actually renders (recorder truth, per call)
+// follows the session's DECLARED wire sequence: the door wire (cell.iw) at
+// start, then each mid-session wire-switch's `to`. Case 1 already pins the
+// diagonal pass path; here we pin the S6 cross-wire path and the divergence
+// red (a switch the egress failed to honor).
+console.log("case 14: P1 egress-wire fidelity (diagonal / cross-wire / divergence):");
+// P1 rides on case 1's green diagonal run: every egress call stays on IC.
+ok(g.layers.P?.P1?.status === "pass", "P1 = pass (diagonal IC cell, all egress on the declared wire)", JSON.stringify(g.layers.P?.P1));
+// A req/resp pair on an explicit egress path (wire = f(path) per ledger.wireOf).
+const mkCall = (seq, hm, path) => ({
+  req: { seq, tag: "req", t: T(0, hm[0], hm[1]), method: "POST", path, headers: {},
+    body: { model: "test", messages: [{ role: "user", content: "x" }], tools: [{ type: "function", function: { name: "read" } }] } },
+  resp: { seq, tag: "resp", t: T(0, hm[0], hm[1] + 1), status: 200, ms: 900, bytes: 10,
+    body: JSON.stringify({ choices: [{ message: { content: "ok" } }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, prompt_tokens_details: { cached_tokens: 0 } } }) },
+});
+const s6Scen = [
+  { t: T(0, 0, 0), kind: "run-start", cell: "dsh-IC-IR-S6-CB", config: { egressPlane: true }, model: "test", version: "0.0.0-test" },
+  { t: T(0, 0, 2), kind: "wire-switch", n: 1, from: "IC", to: "IR" },
+  { t: T(0, 0, 8), kind: "wire-switch", n: 2, from: "IR", to: "IC" },
+  { t: T(0, 0, 12), kind: "run-end" },
+];
+const recS6 = (paths) => {
+  const f = path.join(tmp, `upstream-s6-${paths.join("").replaceAll("/", "_")}.jsonl`);
+  fs.writeFileSync(f, paths.map((p, i) => mkCall(i + 1, [1 + i, 0, 0], p)).flatMap((c) => [c.req, c.resp]).map((l) => JSON.stringify(l)).join("\n") + "\n");
+  return f;
+};
+const runS6 = (recFileX, cellId) => {
+  const ledger = buildLedger({ recorder: readScen(recFileX), bililog: biliFile, scenario: s6Scen, cell: cellId });
+  return evaluate({ ledger, cell: { id: cellId, s: "S6", c: "CB" }, baseline: { ...baseline, perf: {} }, storageDir: path.join(tmp, "storage"), scenario: s6Scen });
+};
+// b) the switch is honored: egress rides IC → IR → IC, matching the declared seq.
+const rP1pass = runS6(recS6(["/v1/chat/completions", "/v1/chat/completions", "/v1/responses", "/v1/responses", "/v1/chat/completions", "/v1/chat/completions"]), "dsh-IC-IR-S6-CB");
+ok(rP1pass.layers.P?.P1?.status === "pass", "P1 = pass (S6 switch honored: egress IC→IR→IC matches the declared sequence)", JSON.stringify(rP1pass.layers.P?.P1));
+// c) the switch is NOT honored: egress stays on IC through the whole run, but
+// the scenario declared an IC→IR switch — the outbound stopped rendering the
+// declared wire. This is the red the gate exists to force closed.
+const rP1fail = runS6(recS6(["/v1/chat/completions", "/v1/chat/completions", "/v1/chat/completions", "/v1/chat/completions", "/v1/chat/completions", "/v1/chat/completions"]), "dsh-IC-IR-S6-CB");
+ok(rP1fail.layers.P?.P1?.status === "fail", "P1 = fail (declared IC→IR switch never rendered — egress stuck on IC)", JSON.stringify(rP1fail.layers.P?.P1));
+ok(rP1fail.overall === "fail", "P1 divergence flips overall to fail (owned perCell bit)", rP1fail.overall);
+// d) no egress traffic → collect (nothing observed to judge).
+const rP1empty = (function () {
+  const f = path.join(tmp, "upstream-s6-empty.jsonl");
+  fs.writeFileSync(f, "");
+  const ledger = buildLedger({ recorder: readScen(f), bililog: biliFile, scenario: s6Scen, cell: "dsh-IC-IR-S6-CB" });
+  return evaluate({ ledger, cell: { id: "dsh-IC-IR-S6-CB", s: "S6", c: "CB" }, baseline: { ...baseline, perf: {} }, storageDir: path.join(tmp, "storage"), scenario: s6Scen });
+})();
+ok(rP1empty.layers.P?.P1?.status === "collect", "P1 = collect (no egress calls observed)", JSON.stringify(rP1empty.layers.P?.P1));
+
 // ---- report rendering smoke --------------------------------------------------
 console.log("report rendering:");
 const sum = renderSummary(g);
