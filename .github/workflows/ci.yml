@@ -407,6 +407,112 @@ jobs:
         env:
           BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
 
+  # #8046: regression-matrix data selftest (offline, no model, no npm install —
+  # pure .mjs over gate-reports/matrix/*.json). Locks the cell counts and the
+  # verdict chain (green path + two red paths), so a drift in the matrix data
+  # or a broken verdict computation fails the PR instead of silently reshaping
+  # or rubber-stamping the gate.
+  gate-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/gate/ledger/selftest.mjs
+      - run: node scripts/gate/ledger/selftest-pi.mjs
+      - run: node scripts/gate/ledger/selftest-codexoc.mjs
+      - run: node scripts/gate/ledger/selftest-claudeomp.mjs
+      - run: node scripts/gate/ledger/selftest-s1s3.mjs
+      - run: node scripts/gate/ledger/selftest-s2.mjs
+      - run: node scripts/gate/ledger/selftest-s4s6.mjs
+      - run: node scripts/gate/ledger/selftest-s5.mjs
+
+  # #8117 / audit B-3: envelope reject-surface probe (gate-off 400 drift,
+  # malformed 400, wrong-lane 400, well-formed 200+ack). Runs the real bili
+  # build against an in-process stub upstream, so it needs a packed tarball.
+  gate-envelope-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-envelope-gate.mjs
+
+  gate-dsh-extensions-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-dsh-extensions.mjs
+
+  # #8117 / owner decision 2026-12-02: protocol-conversion gate (协议转换门禁).
+  # Per-leg wire-shape probes (GA :generateContent model-in-path, AM
+  # thinking+signature byte-fidelity, #2645 pck A/B-withhold) plus two
+  # by-design GATE-RED legs (off-diagonal egress rendering) that fail the
+  # DESIRED contract on purpose — tracked, reported, never failing CI, to
+  # force the feature (用回归倒逼功能完善).
+  gate-wire-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-wire-matrix.mjs
+
+  # Fault-tolerance probe (fault 容错族): drives a REAL built bili against the
+  # stub upstream (scripts/gate/ledger/stubs/upstream.mjs) — no model, no 8299.
+  # Pins the upstream-failure recovery ladders that never surface on a healthy
+  # upstream: 500 verbatim passthrough (no retry), #732/#821 degenerate
+  # terminal turn auto-retry (continuation nudge rides the egress), first-byte
+  # latency injection, #4124 context-overflow pck exoneration (A/B skipped),
+  # #5998 AM signature-less thinking strip-retry-accept + learn + proactive
+  # drop. Exits non-zero on ANY real failure — no tracked gate-red in this
+  # probe; a red here is a regression, not a feature gap.
+  gate-fault-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-fault.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as

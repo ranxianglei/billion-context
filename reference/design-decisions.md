@@ -117,3 +117,19 @@ Full text: discussion #7064 §8；实现：本 PR（#6785）。
 **纪律产物**：docs/egress-plane.md §11（+zh，准文档）；docs/deprecations.md 五行登记（+zh：kv 大 blob 三键、kv 256 上限+白名单、legacy 表创建门、l1 死行自动清理、flag 默认值修正）；退役登记表自此覆盖 kv 面。
 
 **后续（不在本条）**：匿名客户端在 eg 模式下的连续性来源（flow 内容寻址反查或宿主显式 uuid）；egress-on 冷加载 seed 载荷落 flow（fastpath 首轮直接命中而非 legacy 全解析 reseed——现状 reseed 是固有代价，与 pf:state 无关）；`egressBlockCompact` 生产调用方；归档格式承载 op log；12 表物理 DROP 批次（仍按 l1_world 行门槛）。
+
+### KDD #26 — dist 入口 chunk 化：共享模块图进 dist/chunks/、整包分发、引擎惰性保留（#8074 后续，owner 指令 2026-12-02）
+
+**起点是打包重复的实测。** 旧契约「每个入口一个自包含文件」（`splitting: false`，为 #3425/#3516/#4008/#1234 的薄安装/宿主加载器问题而设）让 undici（1.23MB 源码，含 2×llhttp wasm）、node-forge（0.85MB）、acp-kernel（0.35MB）、launcher/store/persist/preflight 等共享图在 20 个 tsup 入口里各复制一份：dist 总量 62MB，pi-native.js 6.95MB、omp-native 6.93、dsh-native 6.48、opencode-native 6.45、opencode.js 6.40、pi.js/omp.js 3.86、mcp.js 1.73、六个 mcp/hook 入口各 ~2.3MB、index.js 6.79MB。直接后果即 #8074：pi 冷启动均值 1543ms，其中 `import()` pi-native.js 单项 796-817ms（CPU profile：文件读取 475ms + 编译 134ms）。
+
+**裁决（owner 2026-12-02：「这个风险其实不大，其他插件也不一定是一个文件」）**：重复的根源不是「多文件」而是「单文件车道假设」——而所有车道的分发事实本来就是整包：npm install 装整个 tarball、src/update.ts 原位自更新是**整 tarball 覆盖**（无硬编码文件清单，#2894 桌面端规格同步只认版本号）、dsh profile bundle 拷整个包目录、宿主加载器（opencode/pi/omp/kimi/zcode/claude）`import()` 入口后由 Node 自己跟随静态 import。据此 `splitting: true`，让 esbuild 做模块图切分。
+
+**机制**：
+1. **共享 chunk**：tsup 主配置 `splitting: true` + `chunkNames: "chunks/bili-[hash]"`（内容哈希：同输入构建稳定、内容变则换名）。共享代码（undici/node-forge/ws/semver/jsonc-parser/tar/kernel/launcher/store/…）落 `dist/chunks/bili-*.js`，入口以**静态相对 import** 引用（合法 ESM，Node 加载期解析）。源码级惰性 import（`src/storage/backend.ts` 的 `await import("./mysql.js")`、opencode-native 的 `import("./shared.js")`）被 esbuild 重写为指向兄弟 chunk 的动态 import——目标文件真实存在，Node 与宿主加载器均可解析。结果：dist 62MB → **7.8MB**；pi-native 6.95MB → 8.9KB（chunk 另计）、index.js 6.79 → 132KB、mcp.js 1.73 → 646B、六 hook 入口 2.3 → ~1.3KB；最大 chunk 1.94MB（全入口共享图）。
+2. **引擎仍是独立入口且惰性**：`src/inline-engine.ts` 保持单独 tsup 入口（产物 dist/inline-engine.js），宿主入口**禁止静态 import** 它——静态引用会把引擎图并入入口自己的加载期解析（#8074 本病）。`src/agent/inline-engine-ref.ts` 以 opaque runtime specifier（`["..", "inline-engine.js"].join("/")`，打包器无法解析故不内联、dist 文本无相对 import('…') 字面量故过 annotation gate）在首次使用时 `import()`。spawn 模式（各包默认）永不触碰引擎。
+3. **registry-snapshot 去内联**：`src/registry.ts` 原 `import bundledSnapshot from "./registry-snapshot.json" with { type: "json" }` 把 1.05MB 模型快照 JSON 拷进每个入口；改为运行时 `readFileSync` 读 `dist/registry-snapshot.json`（`scripts/write-build-info.mjs` 构建期复制），候选路径覆盖 dist/*.js 与 dist/agent/*.js 两种入口深度 + src/ 测试态，缺失 → null 降级（同 zod/jimp 纪律），`BILI_REGISTRY_SNAPSHOT` 可覆写。
+4. **Gate 调整**：`scripts/check-dist-import-annotations.mjs` 语义由「相对 import()/require() 一律失败」放宽为「**目标文件不存在才失败**」——拦截的仍是 #1234 的 ENOENT 类（JSDoc 注解泄漏/未解析动态 import），真实 chunk 引用放行；`check-dist-external.mjs` 不变（递归扫含 chunks，允许清单照旧）；`check-dist-thin-install.mjs` 在 scratch 整包安装上跑全部 11 个 agent 入口 import + 引擎/快照探针。
+
+**不变量（红线）**：零运行时依赖契约不变（KDD #1）——chunks 是包内文件不是依赖；zod/jimp/mysql2 的惰性 external 形态不变；minifyWhitespace-only（不 mangle）不变（#1234 注释面治理仍靠它）；`dsh-native-client` 浏览器构建仍是独立单文件 CJS（不受影响）。**新分发契约**：任何车道若出现「只拷单个 dist 文件」的行为即违规——评审时按此拦截。
+
+**验证矩阵**：typecheck + 全量单测 + 构建 gate 双绿；`check:dist-thin` scratch 整包安装 11 入口 import OK；冷启动实测 pi-native import 166ms（旧 6.95MB 整文件 ~800ms 级）；本地 gate（release-gate-local，A/B/U 三车道）真模型回归。
