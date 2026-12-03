@@ -66,41 +66,35 @@ function tablesOf(db: Db): string[] {
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
 const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
-// #7976: eg_debug is the unconditional wire-evidence table — created in BOTH
-// modes (idempotent, no legacy shapes), so it joins every table-count
-// assertion below (fresh eg db = 9, legacy/converged = 21).
-const EG_DEBUG_TABLE = "eg_debug";
-const FRESH_EG_TABLES = [EG_DEBUG_TABLE, ...EG_CORE_TABLES]; // sorted: "eg_debug" < "egress_*"
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 9 tables incl. shared eg_debug;
-// convergence back to 21)
+// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables + shared eg_debug; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db, { legacyTables: false });
-        assert.deepEqual(tablesOf(db), FRESH_EG_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
+        assert.deepEqual(tablesOf(db), EG_CORE_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
         // Convergence: the same file reopened with the gate ON (egressPlane
         // flipped off) must get the 12 legacy tables back in one probe pass.
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length + 1, `exactly 21 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
     }
 });
 
-test("A1b: a fresh LEGACY database carries the 12 legacy + 8 core + shared eg_debug (21 tables)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 21, `legacy fresh db keeps all 21 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -458,7 +452,7 @@ function readOnlyDb(p: string): InstanceType<typeof DatabaseSync> {
 }
 
 for (const options of [{ debug: false, status: 200 }, { debug: false, status: 422 }, { debug: true, status: 200 }]) {
-    test(`eg_debug records HTTP ${options.status} and filtered response headers with debug=${options.debug}`, async () => {
+    test(`egress_debug records HTTP ${options.status} and filtered response headers with debug=${options.debug}`, async () => {
         const h = await harness("1", { ...options, log: true });
         let headerLogCount = 0;
         setLogCapture((_level, message) => {
@@ -469,7 +463,7 @@ for (const options of [{ debug: false, status: 200 }, { debug: false, status: 42
             assert.equal(headerLogCount, options.debug ? 1 : 0, "only verbose mode emits the response header log");
             const db = readOnlyDb(join(h.dir, "sessions", "index.db"));
             try {
-                const rows = db.prepare("SELECT status, resp_headers FROM eg_debug WHERE session_id = ?").all("evidence");
+                const rows = db.prepare("SELECT status, resp_headers FROM egress_debug WHERE session_id = ?").all("evidence");
                 assert.equal(rows.length, 1, "the response completes the original request row");
                 assert.equal(rows[0].status, options.status, JSON.stringify(rows[0]));
                 assert.ok(typeof rows[0].resp_headers === "string");
@@ -485,7 +479,12 @@ for (const options of [{ debug: false, status: 200 }, { debug: false, status: 42
     });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — exactly the 8 core+egress + shared eg_debug tables, identity row first request, no big kv blobs", async () => {
+test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
+    // egress_debug (2026-11-30 owner ruling) is created ONLY under the
+    // egress-plane gate — pin the gate on BEFORE the harness creates the
+    // fresh DB so the expected table set below is deterministic.
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     const h = await harness("1");
     try {
         // --- the identity row lands with the FIRST request (before any flush)
@@ -509,7 +508,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly the 8 core
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, FRESH_EG_TABLES, `fresh eg db after real traffic has exactly the 8 core+egress + shared eg_debug tables (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, [...EG_CORE_TABLES, "egress_debug"].sort(), `fresh eg db after real traffic has the 8 core+egress tables + egress_debug (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)
@@ -548,6 +547,7 @@ test("B1: fresh eg-mode database after a real pinned lane — exactly the 8 core
             assert.ok(!existsSync(join(h.dir, "billion-context", "prefix-affinity.json")), "no legacy prefix-affinity file in eg mode (identified client, gated)");
         } finally { db.close(); }
     } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
         await h.close();
     }
 });
