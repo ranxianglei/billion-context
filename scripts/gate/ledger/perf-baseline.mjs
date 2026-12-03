@@ -174,7 +174,12 @@ if (flag("update")) {
   const b = JSON.parse(fs.readFileSync(BASELINE, "utf8"));
   b.perf ??= {};
   for (const [id, p] of Object.entries(result)) b.perf[id] = p;
-  b.provenance = { ...(b.provenance ?? {}), perf: "perf-baseline.mjs — median across the runs passed via --runs; G1/G2 enforce with margin thresholds.G*.margin once a cell has an entry (2026-12-01, #8046)" };
+  // provenance may pre-date this script as a plain string — spreading a
+  // string shatters it into char-index keys (that is how baseline.json's
+  // original note was destroyed; guard before merging).
+  const prov = typeof b.provenance === "string" ? { initial: b.provenance } : { ...(b.provenance ?? {}) };
+  prov.perf = "perf-baseline.mjs — median across the runs passed via --runs; G1/G2 enforce with G*.margin once a cell has an entry (2026-12-01, #8046)";
+  b.provenance = prov;
   fs.writeFileSync(BASELINE, JSON.stringify(b, null, 2) + "\n");
   console.log(`baseline.json perf section updated (${Object.keys(result).length} cells)`);
 }

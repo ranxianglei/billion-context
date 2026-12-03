@@ -50,6 +50,11 @@ Kept as-is. If the owner wants bili-config to be able to cap below the
 plugin window, that is a product decision (min(configured, plugin) at
 handle.ts:1162) — filed as a question, not a PR.
 
+Status (2026-12-03): the min(plugin, configured) cap was implemented in
+PR #8055 (commit 218fcf43, `src/server/handle.ts` ladder +
+`tests/configured-window-caps-plugin.test.ts`); the re-run section below
+predates that change.
+
 ## 2. pi/omp S4 reds otherwise = known product reds only
 
 All five finished pi cells (IC-CB, IR-CA, IR-CB, AM-CA, AM-CB) show
@@ -80,31 +85,6 @@ Fix (commit 2974d066): hosts/pi.mjs materialize now runs
 already had them) + retry-once with an `install-retry` scenario event;
 hosts/omp.mjs gets the same retry-once. The three crashed cells were
 re-queued after the fix; the omp cells run with it from the start.
-
-## 4. Re-run outcomes (22:35–22:57, npm-fixed code)
-
-- `omp-IC-IC-S4-CA` **pass 160s** (/tmp/bili-cell-1796223289092) — the
-  first crash was a degenerate model final (`Working...` at t7,
-  /tmp/bili-cell-1796222308904), not a driver bug. omp S4 = 1 pass
-  (CA) + 1 warn (CB, D5 preflight only) — clean.
-- pi re-runs (22:52–22:54): every red on the three re-queued cells is a
-  known flaky-plane family, never a driver/gate artifact:
-  - `pi-IC-IC-S4-CA` fail: A2/A3 (§1) + B2 (1 of 15 calls minHitPct=0)
-    + B4 (49.3%, 2 calls) — cache-degradation flake
-    (/tmp/bili-cell-1796223061945)
-  - `pi-IC-IC-S4-CB` fail: A2/A3 + D6 t1 recall miss — model skipped
-    the 13-block read instruction (/tmp/bili-cell-1796223171358)
-  - `pi-IR-IR-S4-CA` fail: A2/A3 + H6 #8100 (58 identity rows,
-    /tmp/bili-cell-1796223226265)
-  The reruns also surfaced that H6 is turn-composition-dependent:
-  pass on some runs, fail on others (the #8100 plane degrades only
-  tool-call turns).
-
-Accepted as the standing record: each pi S4 cell has at least one
-complete run; on the complete runs every S4 core assertion (D6 across
-the four restart rounds, H3/H4/H5, B4) is green; every remaining red
-classifies to a tracked product red (#8100) or a model-behavior flake
-(D6 recall / B2-B4 cache). No further re-queues planned.
 
 ## 4. Re-run outcomes (22:35–22:57, npm-fixed code)
 
