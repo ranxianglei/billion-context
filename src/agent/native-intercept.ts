@@ -26,7 +26,7 @@ import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, 
  *  (protocol-shaped 422, the #2709 precedent) because forwarding it
  *  uncompressed cannot succeed — the body provably exceeds the model's
  *  context window. */
-export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed";
+export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed" | "refuse-host-dying";
 
 /** #3304: prepareDirectSend's verdict for one fall-back send to the real
  *  upstream (see the state field). */
@@ -158,10 +158,10 @@ export interface NativeInterceptState {
      *  stamped with the passthrough marker instead. Undefined (hosts without
      *  an attribution signal) keeps URL-shape claiming for every caller.
      *  #2924: the verdict may be a Promise (dsh-native's `threw` path retries
-     *  attribution before deciding) and may be `"refuse-oversized"` — a local,
-     *  recoverable refusal for a body that provably cannot fit the model's
-     *  window; the fetch lane answers it with a protocol-shaped 422 instead
-     *  of an upstream 400. The optional body size lets the gate make that
+     *  attribution before deciding) and may be `"refuse-oversized"`,
+     *  `"refuse-oversized-unattributed"` or `"refuse-host-dying"` (#8051) —
+     *  local policy refusals the transport answers with a 422 instead of a
+     *  direct send. The optional body size lets the gate make that
      *  call without re-reading the request. */
     takeoverGate?: (url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>;
     /** How long a pre-ready model request waits for the bootstrap before
@@ -860,6 +860,24 @@ function unattributedOversizeRefusal(url: string): Response {
         return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
     }
     return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed", message, retryable: false } }), { status: 422, headers });
+}
+
+/** #8051: local refusal when the HOST ITSELF is tearing down — its service
+ *  context that carries session identity is disposed (host quit / self-update
+ *  / runtime rebuild). Distinct from every other refusal: size is irrelevant,
+ *  and the identity loss CANNOT recover in-process (a disposed context never
+ *  self-heals, #3578) — so bili stops managing model requests for this host
+ *  and hands every one back with the full-restart remedy instead of riding
+ *  the dying host direct. The latch clears on the first ok attribution
+ *  (plugin re-apply after an in-process rebuild), which is the self-heal leg. */
+function hostDyingRefusal(url: string): Response {
+    const message =
+        "billion-context refused this request locally: your host app is quitting or restarting (its session identity is no longer available), so bili cannot bind this turn to the saved session. Fully quit and reopen the app to continue — your conversation is saved on disk and will come back after the restart. This refusal repeats for every model request until the app is restarted.";
+    const headers = { "content-type": "application/json", "x-bili-gate": "host-dying-refusal" };
+    if (url.endsWith("/messages")) {
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
+    }
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_host_dying_refusal", message, retryable: false } }), { status: 422, headers });
 }
 
 /** #5686: local refusal for a MARKER-DECISIVE dsh native-compaction summarize
@@ -1950,15 +1968,17 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // carries unattributed riders along (still passthrough-marked).
             if (state.takeoverGate !== undefined) {
                 const verdict = await state.takeoverGate(routedTarget, bodyByteSizeOf(init), init);
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     // #2924 direction 1 (routed lane): an already-routed body
                     // the gate could not claim and that provably cannot fit
                     // fails LOCALLY here too — the #1117 passthrough marker
                     // would forward it verbatim into the very upstream 400 the
                     // raw lane already refuses. The unattributed variant
-                    // (#4068) covers the same shape without a broken scope.
+                    // (#4068) covers the same shape without a broken scope;
+                    // the host-dying verdict (#8051) covers a host whose
+                    // session identity is gone for good (teardown in flight).
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 if (verdict !== true) {
                     const stamped = withHeaders(input, init, { [BILI_PASSTHROUGH_HEADER]: "1" });
@@ -2162,9 +2182,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // riding #1117's direct send into a guaranteed upstream 400 —
                 // on a >window local history that 400 kills the whole session,
                 // because every later request carries the same history.
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                // #8051: a host-dying attribution fails locally too — the
+                // identity loss cannot recover in-process, so direct would
+                // ride the dying host with an unbound session.
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 return directSendOrRefuse(url, input, init);
             }

@@ -2606,6 +2606,83 @@ test("#3581 recovery clears the episode, re-arms settle-retry, and reports ok", 
     }
 });
 
+test("#8051 gate `threw` with a dead host context: refuse locally (no settle-retry), self-heal on recovery; transient disposal keeps #2924 semantics", async () => {
+    const attrCalls: MockAttributionCall[] = [];
+    const proxy = await startMockProxy([], undefined, undefined, undefined, false, attrCalls);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-8051a-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-8051a-home-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            _resetAttributionHealthForTest();
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            _setThrewRetryForTest({ attempts: 3, delayMs: 1 });
+            let probes = 0;
+            ctx.agents.currentInitiator = () => {
+                probes += 1;
+                throw new Error('cannot get required service "agents" in inactive context');
+            };
+            const url = "https://api.gate-8051a.test/v1/chat/completions";
+            const logFile = path.join(stateHome, "billion-context", "bili.log");
+            const hostDyingLines = (): string[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "").split("\n").filter((l) => l.includes("quitting or restarting"));
+            // Direction 1 (triggers when it should): the host's service context
+            // is disposed — whole-runtime teardown — the request fails LOCALLY,
+            // the settle-retry is skipped (a dead context never self-heals,
+            // #3578), and exactly one durable line names the remedy.
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(probes, 1, "dead context: one gate probe only — no settle-retries");
+            let lines = hostDyingLines();
+            assert.equal(lines.length, 1, `expected one durable host-dying line, got: ${lines.join(" | ")}`);
+            assert.match(lines[0]!, /refuses model requests locally \(422\)/);
+            assert.match(lines[0]!, /fully quit and reopen the app/);
+            assert.match(lines[0]!, /#8051/);
+            // repeats keep refusing locally without re-printing
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(hostDyingLines().length, 1, "repeats stay silent");
+            assert.equal(_attributionHealthForTest().hostDying, true, "host-dying latch armed");
+            // #3651 diagnosable-failure contract: the report carries the thrown error
+            await waitFor(() => attrCalls.length >= 1, "attribution health report");
+            assert.equal(attrCalls[0]!.state, "threw");
+            assert.match(attrCalls[0]!.error ?? "", /in inactive context/);
+            // Self-heal leg: attribution recovers (plugin re-apply after an
+            // in-process host rebuild, or a fresh agent scope) → the latch
+            // clears and the request is claimed again.
+            ctx.agents.currentInitiator = () => ({ session: { id: "s8051a" } });
+            assert.equal(await gate(url), true, "recovered attribution claims the request");
+            const healed = _attributionHealthForTest();
+            assert.equal(healed.state, "ok");
+            assert.equal(healed.hostDying, false, "host-dying latch cleared on the first ok claim");
+            // Direction 2 (must NOT trigger): the transient per-agent disposal
+            // keeps the legacy #2924 settle-retry + direct-refusal semantics —
+            // only the whole-runtime signature arms the new path.
+            probes = 0;
+            ctx.agents.currentInitiator = () => {
+                probes += 1;
+                throw new Error("agent initiator scope is disposed");
+            };
+            assert.equal(await gate(url), false, "transient disposal still rides the legacy refuse path");
+            // #3581 probe arithmetic at attempts: 3 → initial gate probe + two
+            // settle-retries + the oversize arm's window resolution + the final
+            // refuse(attributionOf) re-probe = 5.
+            assert.equal(probes, 5, "transient disposal keeps initial + two settle-retries + window + final re-probe");
+            assert.equal(_attributionHealthForTest().hostDying, false, "transient disposal never arms the host-dying latch");
+            assert.equal(hostDyingLines().length, 1, "no extra host-dying line for the transient case");
+        });
+    } finally {
+        _setThrewRetryForTest();
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+        _resetAttributionHealthForTest();
+    }
+});
+
 // #3578/#3581 combined contract (#3617-E③): the transition-window shape — old
 // injected code whose agent scope is disposed (a version swap left the LIVE
 // proxy behind) must fail VISIBLE: the gate refuses to claim model traffic AND
@@ -2724,7 +2801,7 @@ test("#3651 owner contract: agentless `none` lanes NEVER report; none→threw fl
             ctx.agents.currentInitiator = () => undefined;
             const url = "https://api.gate-3651a.test/v1/chat/completions";
             for (let i = 0; i < 6; i++) assert.equal(await gate(url), false, "agentless lane still refused direct");
-            assert.deepEqual(_attributionHealthForTest(), { state: "ok", refusals: 0, since: 0, threwStreak: 0, gaveUp: false }, "`none` episodes touch no reported state");
+            assert.deepEqual(_attributionHealthForTest(), { state: "ok", refusals: 0, since: 0, threwStreak: 0, gaveUp: false, hostDying: false }, "`none` episodes touch no reported state");
             assert.equal(attrCalls.length, 0, "six agentless refusals report nothing — banner cannot light on them");
             // the durable per-endpoint line still fires (diagnostic record), masked
             const content = fs.readFileSync(path.join(stateHome, "billion-context", "bili.log"), "utf8");

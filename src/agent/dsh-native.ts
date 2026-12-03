@@ -2538,6 +2538,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (attr.state === "ok") {
             threwStreak = 0;
             threwGiveUpNoticed = false;
+            hostDyingNoticed = false;
             noteAttrRecovery();
             return true;
         }
@@ -2572,10 +2573,27 @@ export async function apply(ctx: PluginContext): Promise<void> {
             });
         }
         if (attr.state === "threw") {
+            // #8051: the host's own service container is gone (its error names
+            // an inactive context — the host is quitting, self-updating or
+            // rebuilding its runtime). That context never self-heals in-process
+            // (#3578), so settle-retry is pure latency and a direct send would
+            // ride the dying host with an unbound session — refuse locally with
+            // the full-restart remedy instead. The first ok attribution (plugin
+            // re-apply after an in-process rebuild, or a fresh agent scope)
+            // clears the latch above: the self-heal leg.
+            if (HOST_DYING_CONTEXT.test(attr.message)) {
+                if (!hostDyingNoticed) {
+                    hostDyingNoticed = true;
+                    persistClientEvent(`bili-native-dsh: the host is quitting or restarting (session identity lost: ${attr.message}) — bili now refuses model requests locally (422) instead of sending them uncompressed; fully quit and reopen the app to continue, the conversation is saved on disk (#8051)`);
+                }
+                noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
+                return "refuse-host-dying";
+            }
             return settleThrewAttribution(attr.message, url, body, init).then((verdict) => {
                 if (verdict === true) {
                     threwStreak = 0;
                     threwGiveUpNoticed = false;
+                    hostDyingNoticed = false;
                 } else {
                     threwStreak += 1;
                     if (threwStreak >= threwRetry.giveUpStreak && !threwGiveUpNoticed) {
@@ -3338,6 +3356,23 @@ export function _resetCompactionCoverageNoteForTest(): void {
 const DEFAULT_THREW_RETRY = { attempts: 3, delayMs: 250, giveUpStreak: 3 };
 let threwRetry = { ...DEFAULT_THREW_RETRY };
 
+/** #8051: dead-context signature — the host's DI container rewrites the
+ *  service-lookup error to `cannot get required service "<name>" in inactive
+ *  context` when the providing fiber has been unloaded (reflect.ts in
+ *  deepseek-harness's vendored cordis — the only cordis message that can
+ *  reach attr.message through currentInitiator()). A per-AGENT disposal
+ *  throws a different message ("agent initiator scope is disposed"), which
+ *  keeps the #2924 settle-retry semantics; this one means the whole host
+ *  runtime went down and can never recover in-process, so the gate refuses
+ *  locally instead of retrying/direct. The regex is pinned to the lookup
+ *  shape deliberately: cordis' OTHER "inactive context" message (fiber.ts,
+ *  "cannot create effect on inactive context") has no path into
+ *  attr.message today, and if a future host ever surfaces a different
+ *  wording the safe behavior is the pre-#8051 settle/retry, not a
+ *  misclassified refusal.
+ */
+const HOST_DYING_CONTEXT = /cannot get required service .* in inactive context/;
+
 /** Test hook (#2924/#3581): override the `threw` settle-retry cadence (merge;
  *  missing fields keep production defaults); no argument restores all defaults. */
 export function _setThrewRetryForTest(cfg?: Partial<typeof DEFAULT_THREW_RETRY>): void {
@@ -3353,10 +3388,11 @@ let attrHealth: { state: "ok" | "none" | "threw"; refusals: number; since: numbe
 let attrReportedRefusals = 0;
 let threwStreak = 0;
 let threwGiveUpNoticed = false;
+let hostDyingNoticed = false;
 
 /** Test hook (#3581): snapshot the attribution-health counters and give-up latch. */
-export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean } {
-    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed };
+export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean; hostDying: boolean } {
+    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed, hostDying: hostDyingNoticed };
 }
 
 /** Test hook (#3581): reset the attribution-health counters between scenarios. */
@@ -3365,6 +3401,7 @@ export function _resetAttributionHealthForTest(): void {
     attrReportedRefusals = 0;
     threwStreak = 0;
     threwGiveUpNoticed = false;
+    hostDyingNoticed = false;
 }
 
 /** Test hook (#2924): seed the model-info cache the gate's oversize arm
