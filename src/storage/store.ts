@@ -1092,9 +1092,11 @@ export class UnifiedStore {
      *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
      *  pointing at another live pid — #8167: the file records the FIRST live
      *  writer (later openers no longer overwrite it), so this source proves the
-     *  first writer's liveness even when we opened second; a LATER writer is
-     *  invisible to the file and is covered by the #394 instance warning and
-     *  the per-session split-brain contest instead.
+     *  first writer's liveness even when we opened second. A LATER writer is
+     *  invisible to the file, so this guard cannot see it: the #4612 refusal is
+     *  best-effort, only as strong as the two sources above. The #394 instance
+     *  warning and the per-session split-brain contest are informational alarms
+     *  — neither refuses a full VACUUM, so neither backs this guard up.
      *  Null when no live foreign writer is provably present; an unreadable
      *  lockfile means "no evidence" (fail-open) — callers need proof of
      *  liveness to refuse, not certainty of absence. */
