@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 import { WebSocketServer } from "ws";
+import { dataDirName } from "../../src/paths.js";
 
 process.env.NODE_ENV = "test";
 
@@ -414,7 +415,7 @@ function biliLog(ctx: Ctx): string {
 type SessionFile = { payload?: { metadata?: { pluginAgent?: string }; stats?: { requests?: number }; state?: { blocks?: unknown[] } } };
 
 function sessionFiles(ctx: Ctx): SessionFile[] {
-    const dir = path.join(ctx.xdg.data, "billion-context", "sessions");
+    const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
     const out: SessionFile[] = [];
     try {
         for (const prov of fs.readdirSync(dir)) {
