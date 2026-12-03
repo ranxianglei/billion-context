@@ -7,12 +7,13 @@
 # nothing host-specific belongs in this repo (that is the contract the
 # operator docs enforce for gate tooling).
 #
-#   usage: bili-gate.sh --config <path> [--rev REF] [--skip a,b,u,i,x,p,r]
+#   usage: bili-gate.sh --config <path> [--rev REF] [--skip a,b,u,i,x,p,r,w,c]
 #                                    [--keep] [--dry-run] [--help]
 #
 # Lanes (all on by default):
 #   A compression | B model switch | U registry | I install | X auto-update
 #   P host/plugin lanes (real CLIs) | R restart (kill matrix)
+#   W wire switch (mid-session) | C compressed cache (daemon steady state)
 #
 # See config.example.json for the full key list.
 set -euo pipefail
@@ -81,6 +82,10 @@ R_CORPUS=$(jget r.corpusTokens "80000")
 R_WINDOW=$(jget r.window "16384")
 R_CAP=$(jget r.capRatio "0.4")
 R_CACHE=$(jget r.cacheRatio "0.5")
+CC_CORPUS=$(jget cc.corpusTokens "80000")
+CC_WINDOW=$(jget cc.window "16384")
+CC_TURNS=$(jget cc.steadyTurns "4")
+CC_CACHE=$(jget cc.cacheRatio "0.5")
 NETWORK=$(jget network "host")
 OUT_DIR=$(jget outDir "$PWD/out")
 KEEP_CFG=$(jget keep "0")
@@ -139,6 +144,8 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_AGENTS="$AGENTS" -e GATE_AGENTS_R="${AGENTS_R}" \
   -e GATE_R_CORPUS_TOKENS="$R_CORPUS" -e GATE_R_WINDOW="$R_WINDOW" \
   -e GATE_R_CAP_RATIO="$R_CAP" -e GATE_R_CACHE_RATIO="$R_CACHE" \
+  -e GATE_CC_CORPUS_TOKENS="$CC_CORPUS" -e GATE_CC_WINDOW="$CC_WINDOW" \
+  -e GATE_CC_STEADY_TURNS="$CC_TURNS" -e GATE_CC_CACHE_RATIO="$CC_CACHE" \
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
   -v bili-gate-npm-cache:/root/.npm \
@@ -158,7 +165,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

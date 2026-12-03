@@ -16,6 +16,8 @@
 | **CLI flag** | `--config <NAME\|FILE>` (short: `-c`) | same as `BILI_CONFIG_FILE`; highest precedence for the file path |
 | **Session data** | `~/.local/share/billion-context/sessions/` | persisted compression state, grows over time |
 
+> **Data-dir channel:** the directory name above is the *released* (main-channel) root. Builds stamped with a non-main channel — e.g. local `tsx` runs and unstamped local builds, which resolve to `dev` — use `billion-context-<channel>/` instead. The channel is a **build-time** property stamped into `build-info.json` next to `dist/` by `npm run build`: the five release workflows stamp `main`; set `BILI_DATA_CHANNEL=<name>` at build time to give a build its own isolated root (`billion-context-<name>/`), and any missing/invalid value falls back to `dev` — a corrupt stamp can never route into the production root (see `src/paths.ts`). This keeps dev/test trees out of the production database that a released instance shares (#8167). An explicit `BILI_SESSIONS_DIR` or `sessions.dir` config still wins over both.
+
 On first run, `billion-context` seeds an empty template (`{ "providers": {} }`) at the config path so you have something to edit. It never overwrites an existing file.
 
 A bare **name** (no directory separator, and no matching file in the CWD) is not a path but a **named config**: it resolves to `<configDir>/<name>.json` — e.g. `bili start -c dsh-test` uses `~/.config/billion-context/dsh-test.json`. Keep one file per model/purpose and switch with `-c` instead of the `BILI_CONFIG_FILE` env var. A typo'd name refuses to start and lists the names that exist (a missing explicit *path* keeps its historical empty-config behavior).
