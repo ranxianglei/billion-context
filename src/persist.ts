@@ -4730,7 +4730,13 @@ export function storageStatusLabel(): string {
  *  config sessions.dir / opts.dir) still wins — same layering as
  *  tests/preload-test-env.mjs (#5107). One throwaway root per test process:
  *  node --test gives every file its own process, so files never collide; OS
- *  tmp cleanup discards the root. */
+ *  tmp cleanup discards the root. XDG_DATA_HOME pointing INSIDE the OS temp
+ *  dir also stands the guard down: tests that point XDG at their own mkdtemp
+ *  home (the standard self-isolation pattern, e.g. the #4804/#2180
+ *  web-sessions families) place the store DELIBERATELY, and those placements
+ *  must resolve as-is — the guard exists only for the AMBIENT inherited
+ *  root (a profile data dir under $HOME / %LOCALAPPDATA%), which is the
+ *  incident's vector. */
 let testRunnerStoreDir: string | undefined;
 function inTestRunnerTestFile(): boolean {
     if (process.env.NODE_TEST_CONTEXT === undefined) return false;
@@ -4738,6 +4744,15 @@ function inTestRunnerTestFile(): boolean {
     if (entry === undefined) return false;
     const base = path.basename(entry);
     return base.endsWith(".test.ts") || base.endsWith(".test.mjs") || base.endsWith(".test.js") || base.endsWith(".test.cjs");
+}
+/** #8167: true when the ambient XDG data root is itself a throwaway temp
+ *  placement (see the guard note above) — the default sessions dir then
+ *  resolves as-is instead of being diverted. */
+function ambientXdgUnderTemp(): boolean {
+    const xdg = process.env.XDG_DATA_HOME;
+    if (xdg === undefined || xdg === "") return false;
+    const base = os.tmpdir();
+    return xdg === base || xdg.startsWith(base + path.sep);
 }
 function ensureTestRunnerStoreDir(): string {
     if (testRunnerStoreDir === undefined) {
@@ -4748,12 +4763,12 @@ function ensureTestRunnerStoreDir(): string {
     return testRunnerStoreDir;
 }
 function defaultDir(): string {
-    if (inTestRunnerTestFile() && !sessionsDirRelocated()) return ensureTestRunnerStoreDir();
+    if (inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp()) return ensureTestRunnerStoreDir();
     return sessionsDir();
 }
 /** #8167 test seam: the guard's decision, for the unit truth table. */
 export function _defaultDirForTest(): { guard: boolean; dir: string } {
-    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated(), dir: defaultDir() };
+    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp(), dir: defaultDir() };
 }
 
 function defaultDebounce(): number {

@@ -196,19 +196,30 @@ test("#8167 point 5: test-runner guard truth table — ambient XDG never resolve
     const fakeXdgData = mkdtempSync(path.join(os.tmpdir(), "bili-8167-xdg-"));
     const fakeXdgConfig = mkdtempSync(path.join(os.tmpdir(), "bili-8167-xdgcfg-"));
     try {
-        process.env.XDG_DATA_HOME = fakeXdgData;
         process.env.XDG_CONFIG_HOME = fakeXdgConfig;
         delete process.env.BILI_SESSIONS_DIR;
         process.argv[1] = path.join(HERE, "issue8167-lock-lifecycle.test.ts");
         process.env.NODE_TEST_CONTEXT = "child-v8";
 
-        // (a) runner + test-file entry + no explicit channel → throwaway root
+        // (a) runner + test-file entry + no explicit channel + AMBIENT XDG
+        //     (XDG_DATA_HOME unset → fallback root under $HOME, outside tmp)
+        //     → throwaway root: this is the incident's exact vector
+        delete process.env.XDG_DATA_HOME;
         let r = _defaultDirForTest();
-        assert.equal(r.guard, true, "guard fires inside the test runner with no explicit channel");
+        assert.equal(r.guard, true, "guard fires inside the test runner with no explicit channel and an ambient XDG root");
         assert.ok(
             r.dir.startsWith(os.tmpdir() + path.sep) && r.dir.includes("bili-test-store-"),
             `guard dir is a throwaway tmp root, got ${r.dir}`,
         );
+
+        // (a2) XDG_DATA_HOME pointing at the test's OWN mkdtemp home (the
+        //      standard self-isolation pattern, e.g. the #4804/#2180
+        //      web-sessions families) → the guard stands down: the placement
+        //      is deliberate, the default resolves under it as-is
+        process.env.XDG_DATA_HOME = fakeXdgData;
+        r = _defaultDirForTest();
+        assert.equal(r.guard, false, "deliberate temp XDG placement is not the ambient vector");
+        assert.equal(r.dir, path.join(fakeXdgData, "billion-context", "sessions"), "default resolves under the test's own XDG home");
 
         // (b) explicit BILI_SESSIONS_DIR always wins over the guard
         process.env.BILI_SESSIONS_DIR = path.join(fakeXdgData, "explicit");
