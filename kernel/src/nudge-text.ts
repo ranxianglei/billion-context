@@ -298,12 +298,9 @@ export function renderNudgeText(
     const startId = targets[0]?.blockId ?? "b1";
     const endId = targets[targets.length - 1]?.blockId ?? "b5";
     const voice: NudgeVoice = isEmergency ? "emergency" : "gentle";
-    const pct = Math.round(decision.contextUsage * 100);
     const triggerLine = isEmergency
       ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
-      : isEmergencyBand
-        ? `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} — CONTEXT AT ${pct}%] Context at ${pct}% — distill the tier-${decision.tier} summaries now to reclaim headroom.`
-        : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
+      : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
     const guidance = tierGuidance(isT2 ? 2 : 3, sections);
     const head = efficiencyNote(prompts, sections);
     return {

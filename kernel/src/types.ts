@@ -795,11 +795,6 @@ export interface NudgeBreakdown {
    *     (NudgeConfig.requireUsageSampleForPressure); the host early-
    *     advertising arm (emergencyNudge) must mirror this bit. Absent on
    *     hand-built decisions — pre-fix semantics apply there.
-   *   - emergencyBand (1/0): the injection came from the emergency-band
-   *     clause (#8153 mechanism 2) — a named T2/T3 distillation in the
-   *     70-75% band where the limit was NOT reached. The renderer uses it to
-   *     emit the honest "Context at N%" voice instead of the "limit reached"
-   *     emergency line. Absent on hand-built decisions — pre-fix semantics.
    */
   [key: string]: number;
 }
