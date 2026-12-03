@@ -175,7 +175,7 @@ for (const wire of ["anthropic", "responses"] as const) {
         : sseEvent(terminalType, { response: { id: "resp_test", status: "completed" } });
 
     for (const disconnect of ["before terminal", "on terminal write", "after terminal"] as const) {
-        test(`${wire}: client disconnect ${disconnect} only re-anchors growth if the reply is partial`, async () => {
+        test(`#8202 ${wire}: client disconnect ${disconnect} only re-anchors growth if the reply is partial`, async () => {
             const writes: string[] = [];
             const logs: string[] = [];
             const res = makeRes(writes);
