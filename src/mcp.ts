@@ -39,13 +39,17 @@ import { parseBlocksCreated, parseToolOutcome, partialOutcomeNote } from "./prox
 import type { ToolOutcomeKind } from "./proxy-tool-result.js";
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 type JsonRpcId = string | number | null;
 

@@ -29,21 +29,31 @@
 
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "./launcher.js";
 import { resolveClaudeNativePort } from "./config.js";
-import { postIdentityRegister } from "./agent/shared.js";
+import { postIdentityRegister, runSessionStartHook } from "./agent/shared.js";
 import { lanePreferredPort } from "./instance.js";
 import { claudeNativeInstalled, isBiliClaudeBaseUrl, repinClaudeManagedBaseUrl } from "./plugin-install.js";
 import { claudeRoutingWarningFile } from "./paths.js";
 import { nativeBootstrapGate, proxyEnvOrigin } from "./agent/native-bootstrap.js";
 import { vertexEnabled } from "./vertex.js";
 
-/** dist/claude-native-bootstrap.js → sibling dist/index.js (the package
- *  bin). ensureProxyRunning's default (process.argv[1]) would re-invoke THIS
- *  hook script as the proxy — infinite self-spawn. */
+/** dist/claude-native-bootstrap.js → the package bin dist/index.js.
+ *  ensureProxyRunning's default (process.argv[1]) would re-invoke THIS hook
+ *  script as the proxy — infinite self-spawn. #8131/KDD #26: this function's
+ *  code can live in a shared dist/chunks/*.js, so the old fixed-depth
+ *  `dirname/…/index.js` (written for the single-file dist entry) resolved to
+ *  dist/chunks/index.js and the spawn died with MODULE_NOT_FOUND — walk up
+ *  from wherever this code actually sits until the real bin appears. */
 function proxyScriptPath(): string {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 3; hops++) {
+        const candidate = path.join(dir, "index.js");
+        if (existsSync(candidate)) return candidate;
+        dir = path.dirname(dir);
+    }
     return path.join(path.dirname(fileURLToPath(import.meta.url)), "index.js");
 }
 
@@ -545,26 +555,23 @@ export function hookMainWithDeps(deps: {
     runImpl?: (payload: string) => Promise<void>;
     exit?: (code: number) => void;
     drainTimeoutMs?: number;
+    backstopMs?: number;
 } = {}): void {
     const input = deps.input ?? process.stdin;
     const runImpl = deps.runImpl ?? run;
-    const exit = deps.exit ?? ((code: number) => process.exit(code));
-    const destroyInput = (): void => {
-        try {
-            (input as { destroy?: () => void }).destroy?.();
-        } catch {
-            // already closed
-        }
-    };
     let payload = "";
     let started = false;
     const start = (): void => {
         if (started) return;
         started = true;
         clearTimeout(timer);
-        void runImpl(payload).finally(() => {
-            destroyInput();
-            exit(0);
+        // #2943: stdin destroy + process.exit in the same tick races libuv's
+        // Windows async-handle close and aborts before Claude sees exit 0.
+        // Shared helper tears stdin down and lets the loop drain naturally.
+        runSessionStartHook(() => runImpl(payload), {
+            input: input as { destroy?: () => void },
+            exit: deps.exit,
+            backstopMs: deps.backstopMs,
         });
     };
     const timer = setTimeout(start, deps.drainTimeoutMs ?? HOOK_STDIN_DRAIN_TIMEOUT_MS);
