@@ -615,6 +615,8 @@
 - **状态：** ACTIVE
 - **说明：** 代理自身出站连接的选择模式（完整阶梯见 [`proxy`](#proxy) 解析顺序）：`"manual"` 用 Web UI 手动代理（`upstreamProxy`），其为空时回落顶层 `proxy`；`"auto"` 与 `"direct"` 用顶层 `proxy`；**显式设置**为 `"direct"` 还会让辅助出网（MITM 盲隧道）退出代理回退。`BILI_UPSTREAM_PROXY` 无论何种模式都作为显式代理优先。可由 `BILI_UPSTREAM_PROXY_MODE` 覆盖。
 
+  **Windows + Clash（fake-ip）用户：** Clash 运行在 fake-ip 模式时，上游 host（如 `api.deepseek.com`）的 DNS 回答是 `198.18.0.0/15` 地址，这些地址**只能**通过 Clash 混合端口到达。`upstreamProxyMode` 未设置时，bili 按设计走**直连**（#346/#357）—— 每个请求都会对一个代理之外没有路由的地址 connect 超时，三次连击后该 host 的熔断器打开且保持打开（半开探测复用的是同一条坏掉的直连通道）。请设置 `"upstreamProxyMode": "auto"`（或 `BILI_UPSTREAM_PROXY_MODE=auto`）让 bili 跟随检测到的代理；熔断前的失败提示会明确点名被跳过的代理（#2809/#8173）。
+
 ### `imageBilling`
 
 - **类型：** `"auto" | "pixels" | "bytes"`
