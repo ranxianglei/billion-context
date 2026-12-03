@@ -49,6 +49,8 @@ import os from "node:os";
 import path from "node:path";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { defaultConfig } from "acp-kernel";
+import { openaiToCore } from "acp-kernel/wire";
 import { assertPortDead } from "../port-race.js";
 import { dataDirName } from "../../src/paths.js";
 
@@ -242,7 +244,7 @@ function cleanEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function startCtx(): Promise<Ctx> {
+async function startCtx(options: { defaultCompression?: boolean; captureRequests?: boolean } = {}): Promise<Ctx> {
   fs.mkdirSync(WORK_ROOT, { recursive: true });
   const work = fs.mkdtempSync(path.join(WORK_ROOT, "e2e-native-dsh-"));
   fs.mkdirSync(CWD_ROOT, { recursive: true });
@@ -281,6 +283,7 @@ async function startCtx(): Promise<Ctx> {
       FAKE_PORT: String(ctx.fakePort),
       FAKE_HOST: UPSTREAM_HOST,
       FAKE_REQLOG: ctx.reqLog,
+      ...(options.captureRequests ? { FAKE_DUMP: path.join(work, "requests.jsonl") } : {}),
     },
     stdio: ["ignore", "ignore", "ignore"],
   });
@@ -292,7 +295,7 @@ async function startCtx(): Promise<Ctx> {
   );
 
   wireProfile(ctx);
-  writeBiliConfig(ctx);
+  if (!options.defaultCompression) writeBiliConfig(ctx);
   return ctx;
 }
 
@@ -466,10 +469,11 @@ type RunResult = { code: number; stdout: string; stderr: string };
 // guaranteed alive, used to probe the /acp status endpoint (acceptance #2).
 function dshRun(
   ctx: Ctx,
-  task: string,
+  task: string | { stdin: string },
   onFirstStamped?: (conv: string) => Promise<void>,
 ): Promise<RunResult> {
-  const child = spawn(DSH_SCRIPT ? process.execPath : DSH_BIN, DSH_SCRIPT ? [DSH_BIN, "--profile", "headless", task] : ["--profile", "headless", task], {
+  const args = ["--profile", "headless", typeof task === "string" ? task : "-"];
+  const child = spawn(DSH_SCRIPT ? process.execPath : DSH_BIN, DSH_SCRIPT ? [DSH_BIN, ...args] : args, {
     cwd: ctx.dshCwd,
     env: {
       ...cleanEnv(),
@@ -494,14 +498,15 @@ function dshRun(
       HTTP_PROXY: "http://127.0.0.1:1",
       HTTPS_PROXY: "http://127.0.0.1:1",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [typeof task === "string" ? "ignore" : "pipe", "pipe", "pipe"],
   });
+  if (typeof task !== "string") child.stdin!.end(task.stdin);
   let out = "";
   let err = "";
-  child.stdout.on("data", (c) => {
+  child.stdout!.on("data", (c) => {
     out += c;
   });
-  child.stderr.on("data", (c) => {
+  child.stderr!.on("data", (c) => {
     err += c;
   });
   const timer = setTimeout(() => {
@@ -812,6 +817,41 @@ if (checkOnly) {
         withBlocks.length >= 1,
         `at least one persisted session must carry compressed blocks (got ${sessions.length} sessions)`,
       );
+    },
+  );
+
+  test(
+    "#7762: native dsh can correct an overlong summary on the same range",
+    { skip: suiteSkipReason },
+    async (t) => {
+      const ctx = await startCtx({ defaultCompression: true, captureRequests: true });
+      t.after(() => teardown(ctx));
+      fs.writeFileSync(path.join(ctx.dshCwd, "field-notes.txt"), filler(800));
+      // The first read and its result form the foldable pair after the user's task.
+      const content = (summary: string) => JSON.stringify({ content: `m00002–m00003 Field notes\n${summary}` });
+      const max = defaultConfig(60_000).compress.maxSummaryLength;
+      const lengths = [max + 1, max + 2, max + 3];
+      const corrected = "The field notes record the catalogue references and the review outcome.";
+      const task = [
+        '请调用read{"file_path":"field-notes.txt"}',
+        "请调用acp_status。",
+        ...lengths.map((n) => `请调用compress${content("s".repeat(n))}`),
+        `请调用compress${content(corrected)}`,
+      ].join("\n");
+      const run = await dshRun(ctx, { stdin: task });
+      assert.equal(run.code, 0, run.stderr);
+      assert.equal(readOracle(ctx.reqLog).at(-1)?.plugin, "dsh");
+      const last = fs.readFileSync(path.join(ctx.work, "requests.jsonl"), "utf8").trimEnd().split("\n").at(-1)!;
+      const receipts = openaiToCore(JSON.parse(last)).msgs
+        .filter((msg) => msg.contentType === "tool-result" && msg.toolName === "compress")
+        .map((msg) => msg.text ?? "");
+      assert.equal(receipts.length, lengths.length + 1);
+      assert.match(receipts.at(-1)!, /Compressed m00002–m00003 → 1 block\(s\)/);
+      assert.ok(receipts.at(-1)!.includes(corrected));
+      for (const [i, n] of lengths.entries()) {
+        assert.ok(receipts[i].includes(`Summary too long (${n} chars, max ${max})`), receipts[i]);
+        assert.doesNotMatch(receipts[i], /CIRCUIT BREAKER|STOP calling compress now/);
+      }
     },
   );
 
