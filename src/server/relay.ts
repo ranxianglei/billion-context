@@ -62,9 +62,9 @@ import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
 import { rewriteJsonResponseAsync, type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
-import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds } from "../upstream-alerts.js";
+import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";
 import { describeUpstreamFailure, formatUpstreamError, proxyDispatcher, recordUpstreamConnection } from "../upstream-proxy.js";
-import { markExpectedFailFast, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
+import { markExpectedFailFast, skippedProxySuffix, withUpstreamFailure, type UpstreamFailureKind } from "../upstream-fail.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, releaseUpstreamThrottleProbe, requestModelFromBody, throttle429ModelScope, type ThrottleLocalReject, upstreamThrottleGate, upstreamThrottlePeekReject } from "../upstream-throttle.js";
 import { applyEstimateCalibration, BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP, currentCalibrationFactor, inspectContextOverflow, isMarkerlessOverflowReject, MIN_ASSUMED_WINDOW_TOKENS, normalizeUpstreamOrigin, usageOutputTotal, usageTotals, type ContextOverflowInfo, type WireProtocol } from "../util.js";
 import { billOutputUsage } from "../billing.js";
@@ -901,14 +901,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             gcDumpDirIfConfigured(path.dirname(rawBase));
         } catch (err) { logDumpFailure("REQ dump", err); }
     }
-    // eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+    // egress_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`
     // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
     // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
-    // ids are HEADERS. Never folded into the header JSON. Evidence table:
-    // never pruned, and this must NEVER break the request path.
+    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
+    // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
+    // count) plus its x-bili-ack reply header. Never folded into the header
+    // JSON. Evidence table: never pruned, and this must NEVER break the
+    // request path.
     let egDebugRowId = 0;
     try {
         const store = getStore();
@@ -925,6 +928,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
+            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
+            // during prepare (never forwarded upstream), so the regex above
+            // can never see it — the prepare lane hands its identity over via
+            // Prepared.envDebug. Identity only: cmd + anchorId + entry count.
+            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
+            // The matching ack (x-bili-ack, bili→client) is built at prepare
+            // time and rides responseExtraHeaders — the upstream reply never
+            // carries it, so it is recorded here too (it is the fence the
+            // client's next append anchors to).
+            const ack = prepared?.responseExtraHeaders?.["x-bili-ack"];
+            if (typeof ack === "string" && ack.length > 0) idsObj["resp.x-bili-ack"] = ack;
             egDebugRowId = store.egressOpLogStore()?.egDebugInsert({
                 sessionId: sid,
                 ts: Date.now(),
@@ -1300,7 +1314,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             ...(displayHost !== undefined ? { host: displayHost } : {}),
             circuitOpen: true,
             ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
-            hint: "upstream circuit open — the endpoint is unreachable and bili is failing fast instead of resending full context until a probe succeeds",
+            // #8173: the fail-fast hint is the ONLY client-facing text while the
+            // circuit is open — carry the skipped-proxy suffix when the circuit
+            // recorded one, so the actionable "which proxy was skipped" survives.
+            hint: `upstream circuit open — the endpoint is unreachable and bili is failing fast instead of resending full context until a probe succeeds${skippedProxySuffix(upstreamCircuitSkippedProxy(upstreamUrl))}`,
         }));
     }
     // #4204: account-wide holds stay origin+credential scoped. KeyRing's
@@ -1342,7 +1359,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             recordUpstreamConnection(upstreamUrl, proxyUrl, error, skippedProxy);
             recordUpstreamAlert(upstreamUrl, error, proxyUrl !== undefined, skippedProxy);
             const failure = describeUpstreamFailure(error, upstreamUrl, proxyUrl, skippedProxy);
-            recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message);
+            recordUpstreamCircuitFailure(upstreamUrl, error, proxyUrl !== undefined, failure.message, skippedProxy);
             // #604: a network-level failure (socket reset, timeout abort) also never
             // reports usage — arm the emergency shrink like the 5xx branch below.
             if (prepared && req.method !== "GET" && req.method !== "HEAD") armFailureShrink(prepared, log, "network failure", outboundPayloadBreakdown(prepared, opts, route, req.url ?? "").armEstimate);

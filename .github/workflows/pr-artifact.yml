@@ -32,7 +32,8 @@ jobs:
 
             - run: npm install --ignore-scripts --no-fund --no-audit
 
-            - run: npm run build
+            # Published build: main data channel, so the stamp keeps the production data root (#8167).
+            - run: BILI_DATA_CHANNEL=main npm run build
 
             - name: Publish to npm with rolling pr tag
               # Repository secrets (NPM_TOKEN) are not available to workflows
