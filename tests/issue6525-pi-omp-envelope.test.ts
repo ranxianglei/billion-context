@@ -282,10 +282,13 @@ test("laneMsgIdsForResponsesWire: leading system run → position-pinned bili-ps
     assert.deepEqual(laneMsgIdsForResponsesWire(wire, minimal), ["bili-ps-0", "u1", "a2"]);
 });
 
-test("laneMsgIdsForResponsesWire: multi-part user (kernel splits it) → bail", () => {
+// #8098: a multi-part user element (which the kernel splits into N cores)
+// no longer bails — positionally it is the ONE user entry. The split is
+// handled server-side (wire pin groups), not by refusing the field.
+test("laneMsgIdsForResponsesWire: multi-part user (kernel splits it) → stamps the entry (#8098)", () => {
     const wire = [{ type: "message", role: "user", content: [{ type: "input_text", text: "a" }, { type: "input_text", text: "b" }] }];
     const branch = [{ type: "message", id: "u1", message: { role: "user", content: "a b" } }];
-    assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1"]);
 });
 
 test("laneMsgIdsForResponsesWire: mid-history system item → bail (ambiguous sidecar placement)", () => {
