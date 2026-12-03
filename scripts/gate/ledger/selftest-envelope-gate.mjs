@@ -144,13 +144,18 @@ const appLog = (b) => {
   return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
 };
 
-const post = async (port, urlPath, body) => {
+const post = async (port, urlPath, body, extraHeaders = {}) => {
   // bili only serves model traffic under the /bili/<provider-key>/
   // prefix (bare /v1/… is 403 "Request not allowed" — the same routing
   // every real host rides).
+  // extraHeaders: the minimal-body legs (D/E/F) carry NO vendor conversation
+  // field, so there is no content-prefix-affinity history signal — the
+  // session-resolution gate (#309) needs an explicit stable identity, which
+  // every real host (pi/dsh) sends. Leg B's openai body has `messages`, so it
+  // resolves by affinity and needs none.
   const r = await fetch(`http://127.0.0.1:${port}/bili/${upUrl}${urlPath}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
     body: JSON.stringify(body),
   });
   const text = await r.text();
@@ -227,7 +232,7 @@ try {
   {
     const r = await post(bili.port, "/v1/messages", {
       model: "probe", x_bili_env: WELL_FORMED,
-    });
+    }, { "x-session-id": "env-gate-d" });
     const ack = r.headers.get("x-bili-ack");
     check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("D2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
@@ -241,7 +246,7 @@ try {
   {
     const r = await post(bili.port, "/v1/responses", {
       model: "probe", x_bili_env: WELL_FORMED,
-    });
+    }, { "x-session-id": "env-gate-e" });
     const ack = r.headers.get("x-bili-ack");
     check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("E2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
@@ -256,7 +261,7 @@ try {
     const r = await post(bili.port, "/v1/responses", {
       model: "probe",
       x_bili_env: { v: 2, cmd: "create", entries: [{ id: "env-probe-f1", msg: { role: "user", content: "x" } }] },
-    });
+    }, { "x-session-id": "env-gate-f" });
     const fault = r.headers.get("x-bili-env-fault");
     check("F1 malformed → 400", r.status === 400, `status=${r.status}`);
     check("F2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
