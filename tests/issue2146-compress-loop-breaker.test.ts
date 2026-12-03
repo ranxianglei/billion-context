@@ -73,7 +73,13 @@ test("#2146: distinct-spec failure streak arms the circuit breaker at 3", () => 
     assert.match(f3, /STOP calling compress/, "breaker demands a full stop");
 
     const f4 = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    assert.match(f4, /COMPRESS CIRCUIT BREAKER: 4 consecutive/, "count continues while armed");
+    // #8193: past the arm moment the gate receipt collapses to the short
+    // refusal (the incident's bleed path) — the armed count must stay visible
+    // in it, and the verbatim paragraph stays arm-moment-only (#4812
+    // invariant).
+    assert.match(f4, /Compression refused/, "armed gate receipt collapses to the short refusal (#8193)");
+    assert.match(f4, /still armed \(4 consecutive failures\)/, "count continues while armed");
+    assert.ok(!f4.includes("COMPRESS CIRCUIT BREAKER"), "verbatim paragraph stays arm-moment only");
 
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] circuit breaker armed after 3 consecutive")), "arm event logged for operator diagnosis");
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] failure 4 in armed streak")), "subsequent armed failures logged");
