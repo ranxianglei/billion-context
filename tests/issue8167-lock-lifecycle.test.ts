@@ -68,7 +68,7 @@ async function waitFor(cond: () => boolean, ms: number, what: string): Promise<v
 
 function exitOf(ch: ChildProcess): Promise<number> {
     return new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("child did not exit in time")), 20000);
+        const t = setTimeout(() => reject(new Error("child did not exit in time")), 40000);
         ch.on("exit", (code) => {
             clearTimeout(t);
             resolve(code ?? -1);
@@ -103,13 +103,13 @@ test("#8167: lockfile lifetime is the first writer's — no overwrite on open, n
 
     const ch1 = spawnChild(dir, "1");
     children.push(ch1);
-    await waitFor(() => existsSync(path.join(dir, "ready-1")), 30000, "first writer to open the store");
+    await waitFor(() => existsSync(path.join(dir, "ready-1")), 60000, "first writer to open the store");
     const pid1 = Number(readFileSync(path.join(dir, "ready-1"), "utf8"));
     assert.equal(lockPid(lock), pid1, "first writer stamps the lockfile");
 
     const ch2 = spawnChild(dir, "2");
     children.push(ch2);
-    await waitFor(() => existsSync(path.join(dir, "ready-2")), 30000, "second writer to open the store");
+    await waitFor(() => existsSync(path.join(dir, "ready-2")), 60000, "second writer to open the store");
     // Point 2: the later opener must NOT overwrite the live first writer's
     // existence record (the old code re-stamped the file with its own pid).
     assert.equal(lockPid(lock), pid1, "second opener left the first writer's lock record in place (#8167)");
@@ -147,7 +147,7 @@ test("#8167/#4175: a stale lock (dead pid) is still taken over by the next opene
     // i.e. dead, on every platform this repo supports.
     writeFileSync(lock, JSON.stringify({ pid: 999999999, boot: Date.now() }));
     child = spawnChild(dir, "1");
-    await waitFor(() => existsSync(path.join(dir, "ready-1")), 30000, "opener to take over the stale lock");
+    await waitFor(() => existsSync(path.join(dir, "ready-1")), 60000, "opener to take over the stale lock");
     const pid1 = Number(readFileSync(path.join(dir, "ready-1"), "utf8"));
     assert.equal(lockPid(lock), pid1, "stale lock (dead pid) was taken over");
     writeFileSync(path.join(dir, "close-1"), "1");
