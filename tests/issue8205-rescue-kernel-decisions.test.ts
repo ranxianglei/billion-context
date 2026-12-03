@@ -7,6 +7,7 @@ import type { Session } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { breakerRescueGrant, withBreakerRescueSuffix, compressBreakerArmed } from "../src/stream.ts";
+import { nudgeOn } from "../src/server/lane-decisions.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 
 /**
@@ -123,4 +124,36 @@ test("#8205: decay restarts the streak and hands out exactly one fresh grant", (
     assert.equal(breakerRescueGrant(ctx.session, true), true, "one fresh grant after re-arm");
     withBreakerRescueSuffix(ctx.session, "x");
     assert.equal(breakerRescueGrant(ctx.session, true), false, "…and exactly one");
+});
+
+test("#8205/#2432: a substrate-destruction-armed breaker refuses the rescue (the DSH 0.1.188 shape)", () => {
+    const ctx = makeCtx(fixtureMessages());
+    armBreaker(ctx);
+    // The DSH 0.1.188 bug shape: host native compaction landed, the fold
+    // substrate is destroyed, the same range stays un-anchorable — the
+    // streak carries the substrate-destruction cause (compressFailureCause,
+    // the prefix stays stable for startsWith matching).
+    ctx.session.metadata["compressFailStreak"] = {
+        n: 3,
+        lastAt: Date.now(),
+        cause: "substrate-destruction — host-native compaction or bulk client-side history rewrite landed outside bili's knowledge (#1729/#2193); structural, report it",
+    };
+    assert.equal(compressBreakerArmed(ctx.session), true, "still armed");
+    assert.equal(breakerRescueGrant(ctx.session, true), false, "substrate cause → no rescue even with a kernel decision (#2432 core)");
+
+    // Lane shape: the nudge gate sees armed + grant=false → sealed, exactly
+    // the pre-#8196 behavior for this cause class. The recovery path stays
+    // the receipt's acp_status + live-range steps (never collapsed).
+    assert.equal(
+        nudgeOn({
+            injectNudge: true, hasNudgePlan: true, compressSurfaceOn: true,
+            compactionTrigger: false, suppressionBypassed: true,
+            breakerArmed: true,
+            breakerRescue: breakerRescueGrant(ctx.session, true),
+            autoFoldEngaged: false, growthFoldingArmed: false,
+            modelWantsIt: true,
+        }),
+        false,
+        "lane sealed for substrate-destruction — no compress prompt invites the un-anchorable range again",
+    );
 });

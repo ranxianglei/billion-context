@@ -357,6 +357,13 @@ export function markBreakerRescued(session: Session): void {
  *  rescue is safe; the one-shot consumption (markBreakerRescued) and the
  *  short refusal receipts are unchanged (#8193). */
 export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
+    // #2432: a substrate-destruction-armed breaker recovers through the
+    // acp_status + live-range steps carried by its (never-collapsed, see
+    // above) failure receipt — a kernel-named compress prompt would invite
+    // exactly the failing call #2432 sealed (the DSH 0.1.188 shape: host
+    // native compaction destroys the fold substrate, the same range stays
+    // un-anchorable). No rescue in that cause class.
+    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
     return modelWantsIt && breakerRescueAvailable(session);
 }
 
