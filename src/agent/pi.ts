@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
 import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
-import { EnvelopeClientState } from "./envelope-client.js";
+import { buildMinimalBody, envelopeClient, extractSystemContent } from "./envelope-shared.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
@@ -681,8 +681,8 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // count>"). The state machine (ack tracking, create/append shaping,
 // malformed-disable / reanchor-recover) lives in ./envelope-client.ts
 // (unit-testable without a live pi process); this module keeps the wire
-// extraction + the openai-only gate around it.
-const envelopeClient = new EnvelopeClientState();
+// extraction + the openai-only gate around it. The shared instance +
+// minimal-body helpers live in ./envelope-shared.js.
 
 /** The OUTBOUND body's non-system wire elements as {id, msg}, 1:1 with
  *  `payload.messages` minus the leading system/developer run. The ids come
@@ -762,64 +762,14 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
     // The conversation now lives in env + the server's ledger; the vendor
     // messages array is dead weight (and would leak client bytes into the
     // request). Keep only the scalars the upstream call still needs.
-    const body: Record<string, unknown> = {};
-    for (const k of MINIMAL_BODY_KEYS) {
-        if (k in payload) body[k] = payload[k];
-    }
-    if (sys !== undefined) body["x_bili_system"] = sys;
-    body["x_bili_env"] = env;
-    return body;
+    return buildMinimalBody(payload, sys, env);
 }
 
 export { attachEnvelope as _attachEnvelopeForTest };
 
-// Vendor keys a minimal envelope body keeps (upstream-call scalars + the
-// model's capability surface). Everything else — messages, reasoning_* —
-// is dropped: the envelope + the server ledger own the conversation.
-// tools / tool_choice / parallel_tool_calls ARE host state, not
-// conversation (v5 ruling 2026-11-30 — an agentic turn is dead without the
-// tool schemas, same justification as x_bili_system).
-const MINIMAL_BODY_KEYS = [
-    "model",
-    "stream",
-    "stream_options",
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "max_completion_tokens",
-    "stop",
-    "presence_penalty",
-    "frequency_penalty",
-    "seed",
-    "n",
-    "user",
-    "logit_bias",
-    "response_format",
-    "tools",
-    "tool_choice",
-    "parallel_tool_calls",
-] as const;
-
-// The leading system/developer block as plain text (string content, or a
-// pure-text parts array). undefined = no system block. "" = an exotic
-// system (tool-bearing etc.) the minimal body can't carry — the caller
-// then keeps the full body.
-function extractSystemContent(payload: Record<string, unknown>): string | undefined {
-    const msgs = payload["messages"];
-    if (!Array.isArray(msgs)) return undefined;
-    for (const m of msgs as Record<string, unknown>[]) {
-        if (m === null || typeof m !== "object" || Array.isArray(m)) continue;
-        const role = m["role"];
-        if (role !== "system" && role !== "developer") break; // leading block only
-        const c = m["content"];
-        if (typeof c === "string") return c;
-        if (Array.isArray(c) && c.length > 0 && c.every((p) => p !== null && typeof p === "object" && !Array.isArray(p) && (p as Record<string, unknown>)["type"] === "text" && typeof (p as Record<string, unknown>)["text"] === "string")) {
-            return (c as Record<string, unknown>[]).map((p) => p["text"] as string).join("");
-        }
-        return "";
-    }
-    return undefined;
-}
+// MINIMAL_BODY_KEYS + extractSystemContent now live in ./envelope-shared.js
+// (shared by every host's attach path — one definition of the minimal-body
+// contract).
 
 /** Record (or reset) the ack from a response. Only consulted for the sid
  *  that just sent an envelope — a concurrent legacy response never stamps
