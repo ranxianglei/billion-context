@@ -26,6 +26,10 @@
 //   zcode    ~/.zcode/cli/config.json  hooks.enabled + SessionStart hook +
 //            mcp.servers.bili (stdio MCP); provider-store routing happens
 //            per-session, see src/zcode/ (no URL frozen at install time)
+//   workbuddy ~/.workbuddy/settings.json  env.CODEBUDDY_BASE_URL wraps the
+//            product endpoint into the resident proxy + autoCompactEnabled
+//            gate (pure wire mode — desktop-spawned CLI sessions run with
+//            --strict-mcp-config, so no host tool face is possible, #7456)
 // Installers throw on failure (bad/locked config, missing host CLI); the CLI
 // layer catches, prints `bili plugin: <msg>` and exits 1.
 
@@ -39,7 +43,7 @@ import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError
 import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings } from "./client-config.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
-import { lanePreferredPort, readProxyInstanceFile } from "./instance.js";
+import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
 import { DSH_PACKAGE, dshBundleInstalled, dshHasLegacyManagedBlock, dshProfileDependsOnBili, dshProfileDepSpec, dshProfileDirs, isRegistryDepSpec, planDshSpawn, refreshDshProfileBundles, runDshPlugin, stripLegacyManagedBlock } from "./dsh-channel.js";
 import { piNpmCopyRoot } from "./pi-channel.js";
 import { clearOwnerLaneBackoff, fetchRegistryVersion } from "./update.js";
@@ -85,13 +89,21 @@ export function portableHookCommand(exe: string, args: string[] = []): string {
     return /\s/.test(head) ? [`& "${head}"`, ...tail].join(" ") : [head, ...tail].join(" ");
 }
 
-export const PLUGIN_AGENTS = ["pi", "omp", "claude", "codex", "opencode", "dsh", "kimi", "hermes", "zcode"] as const;
+export const PLUGIN_AGENTS = ["pi", "omp", "claude", "codex", "opencode", "dsh", "kimi", "hermes", "zcode", "workbuddy"] as const;
 export type PluginAgent = (typeof PLUGIN_AGENTS)[number];
 
 export function selfPackageRoot(): string {
-    // dist/plugin-install.js -> package root two levels up.
-    const here = fileURLToPath(import.meta.url);
-    return path.resolve(path.dirname(here), "..");
+    // #8131 / KDD #26: chunk-safe — this function now lives in a shared
+    // dist/chunks/*.js, so the old fixed `dirname/..` (written for a flat
+    // dist/plugin-install.js) resolved to dist/, not the package root.
+    // Walk up until package.json (bounded); dev checkouts land at the repo
+    // root, which carries it too.
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 6; hops++) {
+        if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+        dir = path.dirname(dir);
+    }
+    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 }
 
 function homeFile(rel: string, envOverride?: string): string {
@@ -227,13 +239,33 @@ function isBiliPiString(p: unknown, root: string): boolean {
     return typeof p === "string" && isPiEntry(p, root);
 }
 
-function piInstall(): string {
+export type LaneInstallSpec =
+    | { kind: "version"; value: string }
+    | { kind: "git"; root: string; ref: string; label: string };
+
+function piInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     const file = piSettingsFile();
     const settings = readJson(file);
     const rawPackages = Array.isArray(settings.packages) ? (settings.packages as unknown[]) : [];
     const strings = piPackageStrings(settings.packages);
-    const entry = piEntryFor(root);
+    let entry: string;
+    let specNote = "";
+    if (spec?.kind === "version") {
+        // pi-managed PINNED spec: pi installs billion-context@<ver> itself at
+        // startup and `pi update` honors the pin (it keeps the @ver suffix),
+        // so the lane stays on the chosen version across node prefix moves.
+        entry = `npm:billion-context@${spec.value}`;
+        specNote = ` (pinned npm spec — pi installs billion-context@${spec.value} at startup; \`pi update\` keeps the pin)`;
+    } else if (spec?.kind === "git") {
+        if (!fs.existsSync(path.join(spec.root, "package.json"))) {
+            throw new Error(`pi: git spec copy not found or incomplete: ${spec.root} (rebuild it — the lane copy is missing package.json)`);
+        }
+        entry = path.resolve(spec.root);
+        specNote = ` (git pin: ${spec.label} -> ${entry}; machine-local, like a checkout install)`;
+    } else {
+        entry = piEntryFor(root);
+    }
     if (strings.includes(entry)) return `pi: already installed (${file})`;
     const removed = strings.filter((p) => isPiEntry(p, root));
     const kept = rawPackages.filter((p) => !isBiliPiString(p, root));
@@ -250,7 +282,7 @@ function piInstall(): string {
           + "\npi: also check <project>/.pi/settings.json — a project-scope billion-context-pi entry (pi install -l) lives there, not in this global settings"
         : "";
     const form = entry === PI_NPM_ENTRY ? " (pi-managed — pi installs it; the proxy self-refreshes it via `pi update --extension npm:billion-context`, or run that manually)" : "";
-    return `pi: installed -> ${file} packages += ${entry}${form}${note}`;
+    return `pi: installed -> ${file} packages += ${entry}${specNote}${form}${note}`;
 }
 
 function piRemove(): string {
@@ -1391,6 +1423,11 @@ export function isNpmInstallForm(root: string): boolean {
 
 export const OPENCODE_NPM_ENTRY = "billion-context";
 
+// #NNNN: a pinned npm-spec entry (`billion-context@<spec>`) written by
+// `bili plugin install opencode <spec>` — same resolution class as the bare
+// name (host npm slot `npm/billion-context@<spec>`), just version-pinned.
+const OPENCODE_PIN_RE = /^billion-context@[\w.+-]+$/;
+
 const DEV_FORM_NOTE = "dev form: machine-local shim, not portable across machines — an npm install writes the bare package name instead";
 
 const V2_NPM_SHIM_NOTE = "OpenCode 2.x host: machine-local shim dir instead of the bare package name — 2.x loads bare names via the package main field, which is not the plugin (#3976)";
@@ -1412,15 +1449,23 @@ const V2_NPM_SHIM_NOTE = "OpenCode 2.x host: machine-local shim dir instead of t
 // main field (dist/index.js — the CLI, no default export) on 2.x hosts such
 // as Windows and loads no plugin at all. 1.x keeps the portable bare name
 // for npm-form installs; dev form always shims (no published entry).
-export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; root: string; shimDir: string; agentJs: string; key?: "plugin" | "plugins"; touched?: Set<string> }): string[] {
+export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; root: string; shimDir: string; agentJs: string; key?: "plugin" | "plugins"; touched?: Set<string>; entryOverride?: string; forceShim?: boolean }): string[] {
     const { data, root, shimDir, agentJs } = args;
     const key = args.key ?? "plugin";
     const touched = args.touched ?? new Set<string>();
+    // #NNNN: an explicit spec (pinned npm entry, or a git pin via forceShim)
+    // takes precedence over the default form and owns the WHOLE bili entry
+    // set — other pins included — so a spec change REPLACES instead of
+    // duplicating. Default installs claim only their own forms (bare name +
+    // shim) and never silently rewrite a user's manual pin (§7.3).
+    const pinned = args.entryOverride !== undefined;
+    const wideOurs = pinned || args.forceShim === true;
     const ours = [OPENCODE_NPM_ENTRY, shimDir];
     const npmForm = isNpmInstallForm(root);
-    const useShim = !npmForm || key === "plugins";
-    const entry = useShim ? shimDir : OPENCODE_NPM_ENTRY;
-    const isOurs = (x: unknown): boolean => typeof x === "string" && ours.includes(x);
+    const useShim = !pinned && (args.forceShim === true || !npmForm || key === "plugins");
+    const entry = pinned ? args.entryOverride! : useShim ? shimDir : OPENCODE_NPM_ENTRY;
+    const isOurs = (x: unknown): boolean =>
+        typeof x === "string" && (ours.includes(x) || (wideOurs && OPENCODE_PIN_RE.test(x)));
     const raw = data[key];
     const oursIn = (): string[] => {
         if (Array.isArray(raw)) return raw.filter((x): x is string => isOurs(x));
@@ -1428,6 +1473,18 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
         return [];
     };
     const replaced = oursIn();
+    // #NNNN single-owner guard: a PINNED entry (written by a spec install or
+    // hand-pinned by the user) already owns this lane. A default install must
+    // not stack the bare/shim entry next to it — two bili plugins loading at
+    // once = two compression owners in one host. Leave the key untouched.
+    const pinIn = ((): string[] => {
+        if (Array.isArray(raw)) return raw.filter((x): x is string => OPENCODE_PIN_RE.test(x));
+        if (raw !== null && typeof raw === "object") return Object.keys(raw as Record<string, unknown>).filter((k) => OPENCODE_PIN_RE.test(k));
+        return [];
+    })();
+    if (!wideOurs && pinIn.length > 0) {
+        return [`${key} present (pinned ${pinIn.join(", ")}) — left in place; reinstall with a spec to change the version`];
+    }
     if (!useShim && replaced.includes(shimDir)) fs.rmSync(shimDir, { recursive: true, force: true });
     if (useShim) {
         fs.mkdirSync(shimDir, { recursive: true });
@@ -1453,15 +1510,120 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
     }
     touched.add(key);
     if (!useShim) {
-        if (replaced.length === 0) return [`${key} -> ${OPENCODE_NPM_ENTRY}`];
-        return [`${key} -> ${OPENCODE_NPM_ENTRY} (replaced ${replaced.join(", ")})`];
+        const formNote = pinned
+            ? " (pinned npm spec — resolves through the pre-seeded host cache slot; reinstall without a spec to go back to host-managed upgrades)"
+            : "";
+        if (replaced.length === 0) return [`${key} -> ${entry}${formNote}`];
+        return [`${key} -> ${entry}${formNote} (replaced ${replaced.join(", ")})`];
     }
-    const note = npmForm ? V2_NPM_SHIM_NOTE : DEV_FORM_NOTE;
+    const note = args.forceShim === true
+        ? "git pin: machine-local copy under the bili cache (lane-copies) — deleting that dir breaks the shim, same as deleting a checkout"
+        : npmForm ? V2_NPM_SHIM_NOTE : DEV_FORM_NOTE;
     if (replaced.length === 0) return [`${key} -> ${shimDir}`, note];
     return [`${key} -> ${shimDir} (replaced ${replaced.join(", ")})`, note];
 }
 
-function opencodeInstall(withMcp = false): string {
+// #6816: OpenCode 2.x ships a built-in Claude Agent provider (claude-agent/*)
+// that drives a local Claude Code binary and makes NO HTTP request from
+// OpenCode — the plugin's HTTP-hook routing never sees its traffic, so the
+// provider silently runs uncompressed while `bili doctor` stays green. The
+// fix routes it by pointing it at the proxy in the host config (the
+// reporter's verified workaround), pinned to the LIVE lane port — the port
+// drifts (#5127/#5129), so it is resolved per install, never hardcoded.
+const OPENCODE_CLAUDE_AGENT_PROVIDER = "claude-agent";
+
+/** #6816: the proxy origin a claude-agent baseURL must point at. */
+export function opencodeClaudeAgentBaseUrl(): string {
+    return `http://127.0.0.1:${lanePreferredPort("opencode")}/bili/https://api.anthropic.com`;
+}
+
+/** #6816: the claude-agent baseURL currently in the opencode config, if any.
+ *  Fail-open: an unreadable or malformed config reads as "not configured"
+ *  (the install path refuses to overwrite such a file anyway, §7.3). */
+export function inspectOpencodeClaudeAgent(): { file: string; baseUrl: string | undefined } {
+    const file = opencodeTargetFile();
+    let baseUrl: string | undefined;
+    try {
+        const { data } = loadOpencodeConfig(file);
+        const providers = data.providers;
+        if (isPlainMcpObject(providers)) {
+            const entry = providers[OPENCODE_CLAUDE_AGENT_PROVIDER];
+            if (isPlainMcpObject(entry)) {
+                const settings = entry.settings;
+                if (isPlainMcpObject(settings) && typeof settings.baseURL === "string") baseUrl = settings.baseURL;
+            }
+        }
+    } catch {
+        baseUrl = undefined;
+    }
+    return { file, baseUrl };
+}
+
+// #6816: route the built-in Claude Agent provider at the live lane port.
+// Merge-preserving: foreign providers and existing claude-agent settings
+// survive; a foreign baseURL is the user's explicit choice and is never
+// clobbered (§7.3). 1.x hosts have no such provider — skip there.
+function applyOpencodeClaudeAgentEntry(data: Record<string, unknown>, touched: Set<string>, notes: string[]): void {
+    if (detectOpencodeMajor() < 2) {
+        notes.push("claude-agent baseURL skipped (OpenCode 1.x has no built-in Claude Agent provider)");
+        return;
+    }
+    const url = opencodeClaudeAgentBaseUrl();
+    const providers = data.providers;
+    if (providers !== undefined && !isPlainMcpObject(providers)) {
+        notes.push('claude-agent baseURL skipped ("providers" is not an object)');
+        return;
+    }
+    const existing = isPlainMcpObject(providers) ? providers[OPENCODE_CLAUDE_AGENT_PROVIDER] : undefined;
+    if (existing !== undefined && !isPlainMcpObject(existing)) {
+        notes.push('claude-agent baseURL skipped ("providers.claude-agent" is not an object)');
+        return;
+    }
+    const settings = isPlainMcpObject(existing) ? existing.settings : undefined;
+    if (settings !== undefined && !isPlainMcpObject(settings)) {
+        notes.push('claude-agent baseURL skipped ("providers.claude-agent.settings" is not an object)');
+        return;
+    }
+    const current = isPlainMcpObject(settings) ? settings.baseURL : undefined;
+    if (typeof current === "string" && !isBiliClaudeBaseUrl(current)) {
+        notes.push(`claude-agent baseURL untouched (foreign: ${current})`);
+        return;
+    }
+    if (current === url) {
+        notes.push("claude-agent baseURL present");
+        return;
+    }
+    const nextProviders = isPlainMcpObject(providers) ? providers : {};
+    const nextEntry = isPlainMcpObject(existing) ? existing : {};
+    const nextSettings = isPlainMcpObject(settings) ? settings : {};
+    nextSettings.baseURL = url;
+    nextEntry.settings = nextSettings;
+    nextProviders[OPENCODE_CLAUDE_AGENT_PROVIDER] = nextEntry;
+    data.providers = nextProviders;
+    touched.add("providers");
+    notes.push(current === undefined ? `claude-agent baseURL -> ${url}` : `claude-agent baseURL re-pinned ${current} -> ${url}`);
+}
+
+// #6816: take back only a baseURL we could have written — a foreign one is
+// the user's and stays. Prune the emptied parents so remove leaves no husk.
+function removeOpencodeClaudeAgentEntry(data: Record<string, unknown>, touched: Set<string>, notes: string[]): void {
+    const providers = data.providers;
+    if (!isPlainMcpObject(providers)) return;
+    const entry = providers[OPENCODE_CLAUDE_AGENT_PROVIDER];
+    if (!isPlainMcpObject(entry)) return;
+    const settings = entry.settings;
+    if (!isPlainMcpObject(settings)) return;
+    const current = settings.baseURL;
+    if (typeof current !== "string" || !isBiliClaudeBaseUrl(current)) return;
+    delete settings.baseURL;
+    if (Object.keys(settings).length === 0) delete entry.settings;
+    if (Object.keys(entry).length === 0) delete providers[OPENCODE_CLAUDE_AGENT_PROVIDER];
+    if (Object.keys(providers).length === 0) delete data.providers;
+    touched.add("providers");
+    notes.push("claude-agent baseURL removed");
+}
+
+function opencodeInstall(withMcp = false, spec?: LaneInstallSpec): string {
     const file = opencodeTargetFile();
     const { original, data } = loadOpencodeConfig(file);
     const notes: string[] = [];
@@ -1525,14 +1687,28 @@ function opencodeInstall(withMcp = false): string {
     // (host-managed, portable); every 2.x install and any dev-form install →
     // local shim dir (bare names do not load under 2.x hosts, #3976).
     const root = selfPackageRoot();
-    const agentJs = path.join(root, "dist", "agent", "opencode-native.js");
+    let agentJs = path.join(root, "dist", "agent", "opencode-native.js");
+    let entryOverride: string | undefined;
+    let forceShim = false;
+    if (spec?.kind === "version") {
+        // Pinned npm spec: entry `billion-context@<value>` resolves through
+        // the host cache slot `npm/billion-context@<value>` which the CLI
+        // pre-seeds — no network hop at host startup, version fixed.
+        entryOverride = `billion-context@${spec.value}`;
+    } else if (spec?.kind === "git") {
+        // Git pin: the host loads the built lane copy directly via the shim
+        // (same mechanism as a checkout install).
+        agentJs = path.join(spec.root, "dist", "agent", "opencode-native.js");
+        requireDistFile(agentJs);
+        forceShim = true;
+    }
     requireDistFile(agentJs);
     // Single compression owner FIRST: drop any opencode-acp entry before
     // adding ours, so both never load armed in one host (#918). The write
     // below snapshots the original config to .bili-bak (first write only).
     stripLegacyOpencodeAcp(data, notes, touched);
     // #927 entry key for this host + #925 entry form for this install form.
-    notes.push(...applyOpencodePluginEntry({ data, root, shimDir: opencodePluginDir(file), agentJs, key: pickPluginKey(detectOpencodeMajor()), touched }));
+    notes.push(...applyOpencodePluginEntry({ data, root, shimDir: opencodePluginDir(file), agentJs, key: pickPluginKey(detectOpencodeMajor()), touched, entryOverride, forceShim }));
 
     // Single compression owner: with the native plugin installed, ACP owns
     // compression — disable host auto-compaction (merge-preserving; the key is
@@ -1548,6 +1724,10 @@ function opencodeInstall(withMcp = false): string {
         touched.add("compaction");
         notes.push("compaction.auto set to false");
     }
+
+    // #6816: the built-in Claude Agent provider bypasses HTTP-hook routing —
+    // point it at the proxy (live lane port) or leave a foreign baseURL alone.
+    applyOpencodeClaudeAgentEntry(data, touched, notes);
 
     writeOpencodeConfig(file, original, data, touched);
     return `opencode: installed -> ${file} (${notes.join("; ")})`;
@@ -1575,7 +1755,7 @@ function opencodeRemove(): string {
     const removed: string[] = [];
     for (const key of PLUGIN_KEYS) {
         const v = data[key];
-        const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir;
+        const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir || OPENCODE_PIN_RE.test(x);
         if (Array.isArray(v)) {
             const survivors = v.filter((x) => !(typeof x === "string" && hit(x)));
             if (survivors.length === v.length) continue;
@@ -1600,6 +1780,9 @@ function opencodeRemove(): string {
         if (removed.includes(dir)) fs.rmSync(dir, { recursive: true, force: true });
         notes.push(`plugin removed (${removed.join(", ")})`);
     }
+
+    // #6816: take back only a bili baseURL — a foreign one is the user's.
+    removeOpencodeClaudeAgentEntry(data, touched, notes);
 
     if (notes.length > 0) {
         const cur = data.compaction as Record<string, unknown> | undefined;
@@ -1635,7 +1818,7 @@ function opencodeStatus(): string {
     const { data } = loadOpencodeConfig(file);
     const mcp = data.mcp;
     const dir = opencodePluginDir(file);
-    const listed = PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || p === dir));
+    const listed = PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || p === dir || OPENCODE_PIN_RE.test(p)));
     return (isPlainMcpObject(mcp) && "bili" in mcp) || listed ? "installed" : "not installed";
 }
 
@@ -1651,19 +1834,47 @@ function opencodeStatus(): string {
 // bili was installed (#925 rule): npm form → bare package name (registry),
 // checkout/dev → absolute path (pnpm link:, tracks the live source).
 
-function dshInstall(): string {
+function dshInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     requireDistFile(path.join(root, "dist", "agent", "dsh-native.js"));
+    let depSpec: string;
+    let specNote = "";
+    if (spec?.kind === "version") {
+        depSpec = `${DSH_PACKAGE}@${spec.value}`;
+        specNote = ` — pinned: dsh resolves ${depSpec} through its registry channel; a plain reinstall restores the default`;
+    } else if (spec?.kind === "git") {
+        if (!fs.existsSync(path.join(spec.root, "dist", "agent", "dsh-native.js"))) {
+            throw new Error(`dsh: git spec copy not found or incomplete: ${spec.root} (missing dist/agent/dsh-native.js)`);
+        }
+        depSpec = path.resolve(spec.root);
+        specNote = ` — git pin: ${spec.label} -> ${depSpec} (machine-local, like a checkout install)`;
+    } else {
+        // #925 spec rule: npm-form install → registry name (the forwarder resolves
+        // it through the registry channel); checkout/dev build → abs path (the
+        // forwarder turns it into a link: dep). No managed blocks, no patch
+        // rewriting — dsh plugin is the channel.
+        depSpec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
+    }
     const dirs = dshProfileDirs();
     const notes: string[] = [];
     for (const dir of dirs) {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
-    const spec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
+    // A spec change must REPLACE the previous dep (dsh has no in-place dep
+    // update): remove the exact spec the profile currently declares first.
+    const replacing = spec !== undefined;
     for (const dir of dirs) {
-        runDshPlugin(["plugin", "--profile", path.basename(dir), "add", spec]);
+        const name = path.basename(dir);
+        if (replacing) {
+            const cur = dshProfileDepSpec(dir);
+            if (cur !== undefined) {
+                runDshPlugin(["plugin", "--profile", name, "remove", cur]);
+                notes.push(`${name}: previous dep ${cur} removed (spec change)`);
+            }
+        }
+        runDshPlugin(["plugin", "--profile", name, "add", depSpec]);
     }
-    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${spec}'${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
+    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
 }
 
 function dshRemove(): string {
@@ -1696,20 +1907,29 @@ function dshStatus(): string {
     return "not installed";
 }
 
-/** True when any profile carries the persistent native install — either the
- *  bundle-channel dep or a pre-unification managed block. The `bili dsh`
- *  launcher consults this before adding its own --patch overlay: cordis
- *  rejects duplicate loader entry ids across layers, so a second
- *  `id: bili-native` insert would hard-fail dsh boot whenever the persistent
- *  install is present. */
-export function dshNativeInstalled(env: NodeJS.ProcessEnv = process.env): boolean {
+/** True when the given profile (or, with no profile, ANY profile) carries the
+ *  persistent native install — either the bundle-channel dep or a
+ *  pre-unification managed block. The `bili dsh` launcher consults this
+ *  before adding its own --patch overlay.
+ *
+ *  #7155: the launcher must ask about the profile it is ABOUT TO BOOT, not
+ *  the machine. The old any-profile form made a bundle-less profile look
+ *  installed whenever a sibling profile had the bundle: the overlay was
+ *  skipped, the session ran with zero bili entries (no compression tools, no
+ *  takeover, native compaction armed) and the launch note described the OTHER
+ *  profile's state. Omitting `profile` keeps the machine-wide answer for the
+ *  callers that genuinely need it (status/tests). */
+export function dshNativeInstalled(env: NodeJS.ProcessEnv = process.env, profile?: string): boolean {
     let dirs: string[];
     try {
         dirs = dshProfileDirs(env);
     } catch {
         return false;
     }
-    return dirs.some((dir) => dshBundleInstalled(dir) || dshHasLegacyManagedBlock(dir));
+    const scoped = profile === undefined || profile === ""
+        ? dirs
+        : dirs.filter((dir) => path.basename(dir) === profile);
+    return scoped.some((dir) => dshBundleInstalled(dir) || dshHasLegacyManagedBlock(dir));
 }
 
 // — kimi ————————————————————————————————————————————————————————————————
@@ -2102,6 +2322,180 @@ function zcodeStatus(): string {
     return status;
 }
 
+// — workbuddy (#7456) ————————————————————————————————————————————————————————
+// WorkBuddy Desktop (Electron) embeds a CodeBuddy Code CLI fork: every agent
+// session — the desktop-hosted sidecar and manual CLI runs — is that CLI, so
+// its model traffic can be routed through bili by wrapping the endpoint in
+// the user settings file. The CLI resolves `env.CODEBUDDY_BASE_URL` from
+// settings BEFORE process.env (per-key settings read, decompiled evidence in
+// issue #7456), which is what makes the desktop path work despite the app
+// spawning its CLI with an explicit env allowlist. Pure wire mode by design:
+// desktop-spawned sessions run with --strict-mcp-config, which blocks every
+// user/project/local MCP scope, so a host tool face (MCP entry, plugin
+// header) is impossible for the app's own sessions — compression rides the
+// proxy instead.
+
+/** WorkBuddy's product endpoint — the upstream baked in when no relay is
+ *  configured and the settings file carries no base URL of its own. */
+export const WORKBUDDY_DEFAULT_UPSTREAM = "https://www.workbuddy.ai";
+
+/** <WORKBUDDY_CONFIG_DIR | CODEBUDDY_CONFIG_DIR | ~/.workbuddy> — the CLI
+ *  resolves the config home in exactly this order. */
+export function workbuddyConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+    const raw = (env.WORKBUDDY_CONFIG_DIR || env.CODEBUDDY_CONFIG_DIR)?.trim();
+    return raw !== undefined && raw.length > 0 ? raw : path.join(os.homedir(), ".workbuddy");
+}
+
+export function workbuddySettingsFile(env: NodeJS.ProcessEnv = process.env): string {
+    return path.join(workbuddyConfigDir(env), "settings.json");
+}
+
+/** True for a base-URL value written by a bili managed block: loopback
+ *  /bili/-wrapped upstream. Same ownership rule as the claude lane — any
+ *  port matches, so an older install's port is rewritten, not orphaned. */
+export function isBiliWorkbuddyBaseUrl(value: unknown): boolean {
+    if (typeof value !== "string") return false;
+    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/bili\/https?:\/\//.test(value);
+}
+
+/** The inverse of the wrap: strip a bili wrapper (any loopback port) from a
+ *  base URL. Returns undefined for anything not written by us. */
+function unwrapBiliWbBaseUrl(value: string): string | undefined {
+    const m = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/bili\/(https?:\/\/.+)$/.exec(value);
+    return m ? m[1] : undefined;
+}
+
+/** Upstream to bake at INSTALL time: an explicit BILI_WORKBUDDY_UPSTREAM relay wins
+ *  (documented user override); otherwise preserve the relay a previous
+ *  install wrapped; otherwise the product endpoint. A foreign, un-wrapped
+ *  value is never fed back as an upstream — apply skips foreign values. */
+export function workbuddyInstallUpstream(existingBaseUrl: unknown, env: NodeJS.ProcessEnv = process.env): string {
+    const relay = env.BILI_WORKBUDDY_UPSTREAM?.trim();
+    if (relay !== undefined && relay.length > 0) return relay.replace(/\/+$/, "");
+    const raw = typeof existingBaseUrl === "string" ? existingBaseUrl.trim() : "";
+    return (raw.length > 0 ? unwrapBiliWbBaseUrl(raw) : undefined) ?? WORKBUDDY_DEFAULT_UPSTREAM;
+}
+
+/** The loopback origin the managed block bakes in: an explicit BILI_WORKBUDDY_PROXY
+ *  override, else the resident default (manual `bili start`, the panel). The
+ *  block is static config with no per-session bootstrap, so it pins the
+ *  resident — a lane-zone port would die with its session. */
+export function workbuddyNativeOrigin(env: NodeJS.ProcessEnv = process.env): string {
+    const explicit = env.BILI_WORKBUDDY_PROXY?.trim();
+    if (explicit !== undefined && explicit.length > 0) return explicit.replace(/\/+$/, "");
+    return "http://127.0.0.1:8787";
+}
+
+/** Install-time liveness for the warning: a proxy instance is recorded AND
+ *  its origin matches the one the managed block pins AND its pid is alive.
+ *  Origin-matching keeps the check honest — a live LANE-zone instance on
+ *  another port does not make the pinned origin reachable, and a dead pid
+ *  with a stale record does not fake health. */
+function pinnedOriginLive(origin: string): boolean {
+    const inst = readProxyInstanceFile();
+    if (inst === undefined || inst.origin !== origin) return false;
+    if (!isProxyInstanceFile(inst)) return true;
+    return isPidAlive(inst.pid);
+}
+
+/** Pure merge of the #7456 managed block into parsed settings (install
+ *  path). Never clobbers user keys: a foreign CODEBUDDY_BASE_URL is reported
+ *  and skipped, not overwritten (same rule as the claude lane); an explicit
+ *  `autoCompactEnabled: true` is honored. Returns the mutated copy plus human
+ *  notes. Exported for tests. */
+export function applyWorkbuddyManagedSettings(settings: Record<string, unknown>, opts: { origin: string; upstream: string; relay?: string }): { data: Record<string, unknown>; notes: string[] } {
+    const data = structuredClone(settings);
+    const notes: string[] = [];
+    const env = (data.env !== null && typeof data.env === "object" && !Array.isArray(data.env) ? data.env : {}) as Record<string, unknown>;
+    const cur = env.CODEBUDDY_BASE_URL;
+    const prefix = opts.origin.replace(/\/+$/, "") + "/bili/";
+    const target = prefix + opts.upstream;
+    const isRelayMatch = opts.relay !== undefined && opts.relay.length > 0 && typeof cur === "string" && cur.replace(/\/+$/, "") === opts.relay.replace(/\/+$/, "");
+    const isWrappingCur = typeof cur === "string" && unwrapBiliWbBaseUrl(target) === cur.replace(/\/+$/, "");
+    if (cur === undefined || cur === null || isBiliWorkbuddyBaseUrl(cur) || isRelayMatch || isWrappingCur) {
+        if (cur !== target) {
+            env.CODEBUDDY_BASE_URL = target;
+            notes.push("env.CODEBUDDY_BASE_URL pinned to the bili proxy");
+        }
+        const gated = data.autoCompactEnabled;
+        if (gated === undefined || gated === null) {
+            data.autoCompactEnabled = false;
+            notes.push("autoCompactEnabled=false (bili owns compression; manual compaction survives)");
+        } else if (gated === false) {
+            // Already gated — an earlier install or the user set it.
+        } else if (gated === true) {
+            notes.push("autoCompactEnabled left untouched (explicit true — host auto-compact stays on)");
+        } else {
+            notes.push(`autoCompactEnabled left untouched (foreign value ${JSON.stringify(gated)})`);
+        }
+    } else {
+        notes.push(`env.CODEBUDDY_BASE_URL left untouched (foreign value ${JSON.stringify(cur)} — unset it or set BILI_WORKBUDDY_UPSTREAM, then reinstall)`);
+        notes.push("autoCompactEnabled left untouched (bili proxy bypassed — foreign CODEBUDDY_BASE_URL)");
+    }
+    if (Object.keys(env).length > 0) data.env = env;
+    return { data, notes };
+}
+
+export function stripWorkbuddyManagedSettings(settings: Record<string, unknown>): { data: Record<string, unknown>; removed: string[] } {
+    const data = structuredClone(settings);
+    const removed: string[] = [];
+    const env = (data.env !== null && typeof data.env === "object" && !Array.isArray(data.env) ? data.env : undefined) as Record<string, unknown> | undefined;
+    if (env !== undefined) {
+        if (isBiliWorkbuddyBaseUrl(env.CODEBUDDY_BASE_URL)) {
+            delete env.CODEBUDDY_BASE_URL;
+            removed.push("env.CODEBUDDY_BASE_URL");
+        }
+        if (Object.keys(env).length === 0) delete data.env;
+    }
+    if (data.autoCompactEnabled === false) {
+        delete data.autoCompactEnabled;
+        removed.push("autoCompactEnabled");
+    }
+    return { data, removed };
+}
+
+function workbuddyInstall(): string {
+    const file = workbuddySettingsFile();
+    const settings = readJson(file);
+    const cur = (settings.env as Record<string, unknown> | undefined)?.CODEBUDDY_BASE_URL;
+    const origin = workbuddyNativeOrigin();
+    const { data, notes } = applyWorkbuddyManagedSettings(settings, { origin, upstream: workbuddyInstallUpstream(cur), relay: process.env.BILI_WORKBUDDY_UPSTREAM?.trim() });
+    if (JSON.stringify(data) !== JSON.stringify(settings)) writeJson(file, data);
+    if (!pinnedOriginLive(origin)) notes.push(`no bili proxy reachable at ${origin} — start a resident bili (panel or 'bili start') first; WorkBuddy sessions cannot reach their model until it is up`);
+    return `wrote the billion-context WorkBuddy routing into ${file} (${notes.join("; ")}) — start or restart WorkBuddy to activate`;
+}
+
+function workbuddyRemove(): string {
+    const file = workbuddySettingsFile();
+    const notes: string[] = [];
+    try {
+        const { data, removed } = stripWorkbuddyManagedSettings(readJson(file));
+        if (removed.length > 0) {
+            writeJson(file, data);
+            for (const r of removed) notes.push(`removed ${r}`);
+        }
+    } catch {}
+    return notes.length > 0 ? `removed the billion-context WorkBuddy lane (${notes.join("; ")}) — restart WorkBuddy to finish` : "not installed";
+}
+
+function workbuddyStatus(): string {
+    let installed = false;
+    let origin: string | undefined;
+    let gated = false;
+    try {
+        const doc = readJson(workbuddySettingsFile());
+        const cur = (doc.env as Record<string, unknown> | undefined)?.CODEBUDDY_BASE_URL;
+        if (typeof cur === "string" && isBiliWorkbuddyBaseUrl(cur)) {
+            installed = true;
+            const i = cur.indexOf("/bili/");
+            origin = i > 0 ? cur.slice(0, i) : undefined;
+        }
+        gated = doc.autoCompactEnabled === false;
+    } catch {}
+    if (!installed) return "not installed";
+    return `installed${origin !== undefined ? ` (routing ${origin})` : ""}${gated ? " (auto-compact gated)" : ""}`;
+}
+
 // — doctor (#1235) —————————————————————————————————————————————————————
 
 /** Structured per-lane presence for `bili doctor`: what the lane's entries
@@ -2325,7 +2719,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         const file = opencodeTargetFile();
         const { data } = loadOpencodeConfig(file);
         const dir = opencodePluginDir(file);
-        const listed = PLUGIN_KEYS.flatMap((k) => pluginEntries(data, k)).filter((p) => p === OPENCODE_NPM_ENTRY || p === dir);
+        const listed = PLUGIN_KEYS.flatMap((k) => pluginEntries(data, k)).filter((p) => p === OPENCODE_NPM_ENTRY || p === dir || OPENCODE_PIN_RE.test(p));
         const hasMcp = isPlainMcpObject(data.mcp) && "bili" in data.mcp;
         if (listed.length === 0 && !hasMcp) return laneAbsent();
         const out: LanePresence = { installed: true, pointers: [...listed], targets: [], form: "none" };
@@ -2417,6 +2811,15 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {}
         return out;
     }
+    if (agent === "workbuddy") {
+        try {
+            const cur = (readJson(workbuddySettingsFile()).env as Record<string, unknown> | undefined)?.CODEBUDDY_BASE_URL;
+            if (typeof cur === "string" && isBiliWorkbuddyBaseUrl(cur)) {
+                return { installed: true, pointers: [`env.CODEBUDDY_BASE_URL=${cur}`], targets: [], form: "managed-block" };
+            }
+        } catch {}
+        return laneAbsent();
+    }
     // zcode
     const doc = readJson(zcodeUserConfigFile());
     const sessionStart = zcodeAsPlain(zcodeAsPlain(doc.hooks)?.events)?.SessionStart;
@@ -2448,12 +2851,22 @@ export function isPluginAgent(value: string): value is PluginAgent {
     return (PLUGIN_AGENTS as readonly string[]).includes(value);
 }
 
-export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean } = {}): string {
-    return agent === "pi" ? piInstall() : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall() : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : opencodeInstall(opts.withMcp === true);
+export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean; spec?: LaneInstallSpec } = {}): string {
+    if (opts.spec !== undefined) {
+        const supported: PluginAgent[] = ["opencode", "pi", "dsh"];
+        if (!supported.includes(agent)) {
+            throw new Error(
+                `${agent}: per-lane spec is not supported — this lane is PATH-BASED: it loads the dist/ of the ACTIVE global bili install (see #925), ` +
+                `so its version follows the global one. Change it with \`bili update [version]\` (published) or \`bili install <ref>\` (git). ` +
+                `Lanes with their own version channel: ${supported.join(", ")}.`,
+            );
+        }
+    }
+    return agent === "pi" ? piInstall(opts.spec) : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall(opts.spec) : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true, opts.spec);
 }
 
 export function pluginRemove(agent: PluginAgent): string {
-    return agent === "pi" ? piRemove() : agent === "omp" ? ompRemove() : agent === "claude" ? claudeRemove() : agent === "codex" ? codexRemove() : agent === "dsh" ? dshRemove() : agent === "kimi" ? kimiRemove() : agent === "hermes" ? hermesRemove() : agent === "zcode" ? zcodeRemove() : opencodeRemove();
+    return agent === "pi" ? piRemove() : agent === "omp" ? ompRemove() : agent === "claude" ? claudeRemove() : agent === "codex" ? codexRemove() : agent === "dsh" ? dshRemove() : agent === "kimi" ? kimiRemove() : agent === "hermes" ? hermesRemove() : agent === "zcode" ? zcodeRemove() : agent === "workbuddy" ? workbuddyRemove() : opencodeRemove();
 }
 
 /** #2155 uninstall guardrail (advisory half): `bili plugin remove <agent>`
@@ -2517,6 +2930,7 @@ export function pluginStatusAll(): PluginStatusRow[] {
         ["kimi", kimiStatus],
         ["hermes", hermesStatus],
         ["zcode", zcodeStatus],
+        ["workbuddy", workbuddyStatus],
     ];
     return checks.map(([agent, check]) => {
         let copyVersion: string | undefined;
@@ -2551,6 +2965,7 @@ export const UPDATE_CHANNEL: Record<PluginAgent, string> = {
     kimi: "the global bili install (plugin points at its dist)",
     hermes: "the global bili install (sidecar points at its dist); `bili plugin update hermes` re-copies the plugin",
     zcode: "the global bili install (hook/MCP point at its dist)",
+    workbuddy: "the resident bili proxy (pure config routing — no copy to update)",
 };
 
 /** Render `bili plugin list` as an aligned table with a version column (#2325).
@@ -2647,7 +3062,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
         const file = opencodeTargetFile();
         const { data } = loadOpencodeConfig(file);
         const dir = opencodePluginDir(file);
-        if (PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY))) {
+        if (PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || OPENCODE_PIN_RE.test(p)))) {
             const root = opencodeCacheCopyRoot();
             const ver = root !== undefined ? pkgVersionAt(root) : undefined;
             const where = root !== undefined ? ` (${root})` : "";
