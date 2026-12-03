@@ -387,3 +387,49 @@ test("#8153 C × review: the recall pointer prefers the live (active) block", ()
     assert.ok(staleContent.includes('decompress({ blockId: "b2" })'), `pointer leads with the live block, got: ${staleCall.text}`);
     assert.ok(!staleContent.includes("b1, "), `dead block must not lead the pointer, got: ${staleCall.text}`);
 });
+
+test("#8153 C × #8122: a signed aged line-form call is never stubbed (KDD#10)", () => {
+    // Gemini verifies the turn's thought signature on the first functionCall
+    // part of a model turn. Whether it also binds the argument bytes is
+    // unknown, so the conservative rule: a call carrying a thought signature
+    // keeps its full args even when it is aged (the cache cost of ONE signed
+    // pair is not worth a 400 risk on every following native-Gemini request).
+    // Three folds: A = signed + oldest, B = unsigned + aged, C = newest.
+    // Expected: A full (guard), B stubbed (normal), C full (keep-latest).
+    const state = createInitialState();
+    state.blocks.push(
+        block({ blockId: "b1", compressCallId: "callA", startRef: "m00001", endRef: "m00010" }),
+        block({ blockId: "b2", compressCallId: "callB", startRef: "m00011", endRef: "m00020" }),
+        block({ blockId: "b3", compressCallId: "callC", startRef: "m00021", endRef: "m00030" }),
+    );
+    const long = "s".repeat(4_000);
+    const signedCallA = {
+        ...lineCall("callA", "m00001", "m00010", "setup", long),
+        googleThoughtSignature: "sig-anchor-abc",
+    } as CoreMessage;
+    const msgs = [
+        textMsg("u1", "work"),
+        signedCallA,
+        receipt("callA", "b1", "m00001–m00010 setup → 1 block(s), ~1000 tokens saved."),
+        textMsg("u2", "more work"),
+        lineCall("callB", "m00011", "m00020", "second", "y".repeat(4_000)),
+        receipt("callB", "b2", "m00011–m00020 second → 1 block(s), ~1000 tokens saved."),
+        textMsg("u3", "even more"),
+        lineCall("callC", "m00021", "m00030", "third", "z".repeat(4_000)),
+        receipt("callC", "b3", "m00021–m00030 third → 1 block(s), ~1000 tokens saved."),
+    ];
+    const { messages } = hideConsumedCompressCalls(state, msgs);
+    const kept = messages.find((m) => m.toolCallId === "callA")!;
+    assert.ok(kept, "the signed call must stay visible (never hidden, never stubbed away)");
+    assert.ok(
+        kept.text!.includes(long.slice(0, 64)),
+        "the signed call keeps its FULL args, got: " + kept.text!.slice(0, 200),
+    );
+    // The unsigned aged sibling still retires normally — the guard is per-call.
+    const stubbedB = messages.find((m) => m.toolCallId === "callB")!;
+    assert.ok(!stubbedB.text!.includes("y".repeat(64)), "unsigned aged pair still stubs");
+    assert.ok(stubbedB.text!.includes("[stale compress"), stubbedB.text);
+    // The newest pair stays intact (keep-latest boundary).
+    const newest = messages.find((m) => m.toolCallId === "callC")!;
+    assert.ok(newest.text!.includes("z".repeat(64)), "newest pair intact");
+});

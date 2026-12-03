@@ -572,6 +572,23 @@ export function hideConsumedCompressCalls(
       if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
         continue;
       if (!isSuccessfulLineForm(i, message)) continue;
+      // #8122/#8153: never rewrite the args of a SIGNED call (KDD#10).
+      // Gemini verifies the turn's thought signature on the first
+      // functionCall part; whether it also binds the argument bytes is
+      // unknown, so the conservative rule is to leave signed calls full
+      // (same posture as #8124's anchor-keep: signed calls are not the
+      // place to burn cache bytes).
+      const signed = message as CoreMessage & {
+        googleThoughtSignature?: string;
+        thinkingSignature?: string;
+      };
+      if (
+        (typeof signed.googleThoughtSignature === "string" &&
+          signed.googleThoughtSignature.length > 0) ||
+        (typeof signed.thinkingSignature === "string" &&
+          signed.thinkingSignature.length > 0)
+      )
+        continue;
       const callId = message.toolCallId!;
       const blocks = claimedBlocks(i, callId);
       // #8082: stub only when this call is the SOLE claimant of every block it
