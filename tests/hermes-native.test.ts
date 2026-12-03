@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { PLUGIN_AGENTS, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
+import { dataDirName } from "../src/paths.js";
 import { rmrf } from "./tmp-rm.ts";
 
 const ROOT = selfPackageRoot();
@@ -359,6 +360,15 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 PLUGIN_DIR = os.path.join(BASE, "plugins", "billion-context")
 shutil.copyfile(os.path.join(os.environ["BC_PLUGIN_SRC"], "__init__.py"), os.path.join(PLUGIN_DIR, "__init__.py"))
 
+def _ca_dir():
+    # The real plugin resolves the data-dir name from the sidecar dist's
+    # build-info.json stamp; the dummy proxy.js has none, so it falls back to
+    # "dev" exactly like src/paths.ts dataChannel(). The TS harness injects
+    # the same name via BC_TEST_BILI_DATA_DIR_NAME so the fixture lands where
+    # the plugin reads it (default = the documented unstamped fallback).
+    name = os.environ.get("BC_TEST_BILI_DATA_DIR_NAME", "billion-context-dev")
+    return os.path.join(os.environ["XDG_DATA_HOME"], name, "ca")
+
 def install_sidecar(bad):
     script = os.path.join(BASE, "proxy.js")
     # binary write: text mode would CRLF-convert on Windows and desync the
@@ -690,7 +700,7 @@ elif SCENARIO.startswith("attach-window"):
     # rides both report channels; the ambiguous leg pins "no guess" on conflicting entries.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -790,7 +800,7 @@ elif SCENARIO.startswith("attach"):
     # These scenarios assert the registration shape; keep the #7491 owner heartbeat out of the
     # watcher call log (a 5 s beat could land on a slow machine and change the shape).
     mod.OWNER_HEARTBEAT_INTERVAL_S = 3600.0
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     ca_file = os.path.join(ca_dir, "root-ca.pem")
     with open(ca_file, "w") as f:
@@ -1196,7 +1206,7 @@ elif SCENARIO == "ready-unload":
     # plugin no longer serves; a leftover HTTPS_PROXY breaks every LLM call in the process.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -1422,7 +1432,7 @@ function runDriver(scenario: string, extraEnv: Record<string, string> = {}): { o
         encoding: "utf8",
         timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, ...extraEnv },
+        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, BC_TEST_BILI_DATA_DIR_NAME: dataDirName(), ...extraEnv },
     });
     if (r.error || r.status !== 0) return { out: null, err: `${r.error?.message ?? ""} stdout=${r.stdout} stderr=${r.stderr}` };
     try {

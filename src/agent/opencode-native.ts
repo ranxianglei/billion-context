@@ -87,7 +87,8 @@ import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpM
 import { logHostEvent } from "./host-log.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { loadConfigFile } from "../config.js";
-import { getInlineEngine, INLINE_ORIGIN } from "../inline-engine.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
 // request whose origin is INLINE_ORIGIN dispatches to the in-process engine.
 import { installInlineTransport } from "./pi-inline.js";
@@ -580,10 +581,12 @@ interface V1ToolContext {
     messageID?: string;
     agent?: string;
     abort?: AbortSignal;
-    // #7505: Tool.Context.id — the host's tool-call id (opencode schema/tool.ts
-    // CallID), the same id that rides the model wire and is resent verbatim.
-    // Forward it so the server can key the fold block on it and drop the
-    // redundant inline anchor (see dsh-native.ts ToolExec for the twin).
+    // opencode 1.x hands the plugin the model's tool-call id as `callID`
+    // (Tool.Context, session/prompt.ts + session/tools.ts) — the id that rides
+    // the model wire and is resent verbatim; no 1.x build sets `id`. Forward it
+    // so the server can key the fold block on it and drop the redundant inline
+    // anchor (see dsh-native.ts ToolExec for the twin).
+    callID?: string;
     id?: string;
 }
 
@@ -969,7 +972,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         }
                         const base = getOrigin();
                         if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                        const out = await forward(base, v1ctx.sessionID, name, args, true, v1ctx.id);
+                        const out = await forward(base, v1ctx.sessionID, name, args, true, v1ctx.callID ?? v1ctx.id);
                         // #2204: V1 tool results are plain strings — a business
                         // failure throws so the host renders an error, not text.
                         if (out.failed) throw new Error(out.text);
@@ -989,7 +992,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         execute: async (args, v1ctx) => {
                             const base = getOrigin();
                             if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true, v1ctx.id);
+                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true, v1ctx.callID ?? v1ctx.id);
                             // #2204: same as the legacy-lane slot above — plain-string
                             // results have no error flag, so failures throw.
                             if (out.failed) throw new Error(out.text);
