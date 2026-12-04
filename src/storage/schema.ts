@@ -154,6 +154,7 @@ export const STORAGE_PRAGMAS = storagePragmas(WAL_JOURNAL_SIZE_LIMIT);
 
 import { identityOfStoredContent } from "./identity.js";
 import { log as loggerLog } from "../logger.js";
+import { egressPlaneGateOn } from "../knobs.js";
 
 /** egress-mode table creation gate (KDD #25, discussions/7735). The CORE
  *  group — sessions (identity rows + R3 latch + point-fork children),
@@ -489,12 +490,12 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_num is the INT part ordinal when the row is a #pN part of the element ("clearly flagged p1 p2", owner ruling 2026-11-29; INT not string, owner re-ruling 2026-12-02 — #8098: the loose string key was what the boundary-parse bug matched against). The wire id is RENDERED at read time (renderCoreId(msgid, part_num)); the cold-load refs map must key the rendered part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for head rows / single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS egress_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
-    part_id TEXT,
+    part_num INTEGER,
     pos INTEGER NOT NULL,
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
@@ -512,7 +513,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     row_type TEXT NOT NULL CHECK (row_type IN ('I','D','U')),
     rid INTEGER,
     msgid TEXT,
-    part_id TEXT,
+    part_num INTEGER,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -523,14 +524,16 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 `;
 
-// eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+// egress_debug (wire evidence table, 2026-11-29 owner ruling, renamed
+// eg_debug→egress_debug 2026-11-30 owner ruling): ONE row per
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
 // `ids` records the id channels observed (body x-bili-msg-ids count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids) — a SEPARATE plane from the
-// header JSON (a body field is not a header); never folded into headers.
+// x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
+// Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
+// the header JSON (a body field is not a header); never folded into headers.
 // Evidence table: NEVER pruned ("大了就大了").
-const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
+const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS egress_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
     ts INTEGER NOT NULL,
@@ -541,7 +544,7 @@ const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS eg_debug (
     resp_headers TEXT,
     ids TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_eg_debug_session_ts ON eg_debug(session_id, ts);`
+CREATE INDEX IF NOT EXISTS idx_egress_debug_session_ts ON egress_debug(session_id, ts);`
 
 
 /** #7577 (follow-up to #7439, owner design 2026-11-23): the BLOCK LIFECYCLE
@@ -712,9 +715,15 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
     if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-    // eg_debug: fresh evidence table — idempotent, unconditional, no legacy
-    // shapes (created 2026-11-29, never shipped before this build).
-    db.exec(EG_DEBUG_DDL);
+    // egress_debug: fresh evidence table — no legacy shapes (created
+    // 2026-11-29, never shipped before this build). Created ONLY under
+    // the egress-plane gate (owner ruling 2026-11-30): the table exists
+    // purely to record the egress plane's wire evidence, so a gate-off
+    // install must not grow schema for a plane it never runs. Idempotent
+    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
+    // any SQL failure, so a missing table can never hurt the request
+    // path.
+    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
@@ -753,10 +762,14 @@ export function migrateSchema(db: {
     // latest U applied to it). A state table WITHOUT op_seq is old shape
     // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
     // is retired with this reversal.
-    // 2026-11-29 (owner ruling): both tables gained part_id — the explicit
-    // wire (kernel) id for #pN-part messages, distinct from the element
-    // msgid. Missing = old shape, same one-step drop + recreate.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-11-29 (owner ruling): both tables gained the part column — the
+    // explicit wire (kernel) id for #pN-part messages, distinct from the
+    // element msgid. Missing = old shape, same one-step drop + recreate.
+    // 2026-12-02 (owner ruling, #8098): the column is part_num (INT part
+    // ordinal), not part_id (the full wire string). A table still carrying
+    // part_id (or lacking part_num) is old shape — egress is not GA, the
+    // same one-step drop + recreate applies.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).

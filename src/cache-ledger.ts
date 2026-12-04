@@ -503,16 +503,33 @@ export interface InboundSlot {
 // this list before shipping (evidence-permitlist, same discipline as #1104/#1107).
 const GENERATED_METERING_FIELDS: readonly string[] = ["thinkingTokens"];
 
+// Server-minted content-hash id — the same shape as snapshot/stage0's
+// MINTED_ROW_RE and preflight's KERNEL_MINTED_ID (duplicated, not imported,
+// matching that pair's existing convention). The `id` field on a core is
+// never in the client's openai body bytes: it is either a content-hash mint
+// stamped by bili at conversion, or the client's DECLARED msgid re-stamped by
+// the stage-0 pin. A minted id is server-owned churn (it re-mints when the
+// session's pin identity namespace moves, e.g. the bootstrap h_ -> host
+// transition), so counting it as origin evidence makes detectSeam's #3023
+// client arm blame "the client's resent history diverged" for a flip that is
+// bili's own. Host-declared ids stay full evidence: the client changing its
+// declared identity for a standing message is a real client-side change.
+const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
+
 /** Canonical JSON of ONE message as ORIGIN EVIDENCE — the message minus the
- *  host-generated metering fields above. Fast path: messages without any
- *  generated field stringify byte-identically to before this exclusion
- *  existed, so every unaffected session keeps its legacy fingerprints. */
+ *  host-generated metering fields above and minus a server-minted id. Fast
+ *  path: messages without any generated field stringify byte-identically to
+ *  before this exclusion existed, so every unaffected session keeps its
+ *  legacy fingerprints. */
 function originEvidenceJson(m: CoreMessage): string {
     const r = m as unknown as Record<string, unknown>;
-    if (!GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
+    const idMinted = typeof r.id === "string" && MINTED_ID_RE.test(r.id);
+    if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {
-        if (!GENERATED_METERING_FIELDS.includes(k)) stripped[k] = v;
+        if (k === "id" && idMinted) continue;
+        if (GENERATED_METERING_FIELDS.includes(k)) continue;
+        stripped[k] = v;
     }
     return JSON.stringify(stripped);
 }

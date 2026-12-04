@@ -244,7 +244,8 @@ jobs:
           npm ci
           npm run typecheck
           npm test
-          npm run build
+          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          BILI_DATA_CHANNEL=main npm run build
 
       - name: Pre-flight gate (fast mode — build sanity only)
         # EMERGENCY fast mode: keep the cheap sanity (install/typecheck/build)
@@ -255,7 +256,8 @@ jobs:
           echo "::warning::FAST MODE by '${{ github.actor }}' (workflow_dispatch fast=true + typed confirmation) — full CI lanes and the full npm test SKIPPED. Publish sanity = version guards + npm ci + typecheck + build only."
           npm ci
           npm run typecheck
-          npm run build
+          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          BILI_DATA_CHANNEL=main npm run build
 
       - name: Full CI gate (all lanes green at this sha)
         # Hard precondition for publish: lanes dispatched above (plus the PR's

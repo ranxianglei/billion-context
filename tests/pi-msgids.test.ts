@@ -331,17 +331,21 @@ test("pi msgids unit: tool-call id renumbered cross-model — ids still ship", (
     assert.deepEqual(laneMsgIdsForWire(wire, branch), ["e1", "e2"]);
 });
 
-test("pi msgids unit: genuine text drift still refuses the whole field", () => {
+// #8098: genuine text drift no longer refuses — position owns the stamp.
+// A mispositioned stamp is caught loud on the server by the #8098 ledger
+// gates (identity-collision 400 / frozen-row 500) instead of silently
+// degrading to content-derived h_ ids that permanently re-hash the session.
+test("pi msgids unit: genuine text drift still stamps positionally (#8098)", () => {
     const branch = [
         msgEntry("e1", "assistant", [{ type: "thinking", thinking: "plan x" }, { type: "text", text: "answer" }]),
         msgEntry("e2", "user", "next question"),
     ];
     const wire = [
-        // thinking flattened BUT the text was edited — not a transform, refuse
+        // thinking flattened AND the text was edited — positionally still e1
         { role: "assistant", content: [{ type: "text", text: "plan x" }, { type: "text", text: "EDITED answer" }] },
         { role: "user", content: "next question" },
     ];
-    assert.equal(laneMsgIdsForWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForWire(wire, branch), ["e1", "e2"]);
 });
 
 test("pi msgids unit: an inserted wire message still refuses the whole field", () => {

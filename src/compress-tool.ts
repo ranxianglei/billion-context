@@ -55,6 +55,7 @@ import {
     buildCompressSystemPrompt,
     buildCompressHybridSystemPrompt,
     defaultPrompts,
+    WHEN_NOT_TO_COMPRESS,
     ACP_TOOL_NAMES,
     COMPRESS_TOOL_NAME,
 } from "acp-kernel";
@@ -135,18 +136,22 @@ export function buildAcpTagsOnlyPrompt(
     const p = prompts ?? defaultPrompts;
     const overrides: CompressPromptSections = { ...(sections ?? {}) };
     for (const key of NON_ACP_TAGS_SECTIONS[family]) overrides[key] = null;
-    // The builder joins [philosophy?, rules?, ...sections] with "\n\n" and a null
-    // override omits its element entirely, so everything after the lead prefix is
-    // exactly the acpTags section (kernel default or user override). Since #2335
-    // the two lead blocks are pack-overridable — lean nulls philosophy and swaps
-    // rules — so the prefix must be computed from the EFFECTIVE sections; the old
-    // hardcoded prompts.* prefix made the guard fail for any trimming pack and
-    // silently dropped the whole ACP-TAGS prompt (injectTool=false + lean). The
-    // startsWith guard still fails safe to "" (no injection) if the kernel ever
-    // changes the builder's structure instead of slicing garbage into every prompt.
+    // The builder joins [philosophy?, whenNotToCompress?, rules?, ...sections]
+    // with "\n\n" and a null override omits its element entirely, so everything
+    // after the lead prefix is exactly the acpTags section (kernel default or
+    // user override). Since #2335 the two lead blocks are pack-overridable —
+    // lean nulls philosophy and swaps rules — so the prefix must be computed
+    // from the EFFECTIVE sections; the old hardcoded prompts.* prefix made the
+    // guard fail for any trimming pack and silently dropped the whole ACP-TAGS
+    // prompt (injectTool=false + lean). The whenNotToCompress gate block (a
+    // kernel constant, not a prompts.* rule) sits between them. The
+    // startsWith guard still fails safe to "" (no injection) if the kernel
+    // ever changes the builder's structure instead of slicing garbage into
+    // every prompt.
     const lead: string[] = [];
     for (const eff of [
         effectiveLeadSection(overrides.philosophy, p.compressPhilosophy),
+        effectiveLeadSection(overrides.whenNotToCompress, WHEN_NOT_TO_COMPRESS),
         effectiveLeadSection(overrides.howToCompress, p.howToCompressRules),
     ]) if (eff !== null) lead.push(eff);
     const prefix = lead.length > 0 ? `${lead.join("\n\n")}\n\n` : "";
