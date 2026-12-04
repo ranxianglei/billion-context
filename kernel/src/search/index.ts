@@ -160,11 +160,11 @@ export async function searchBlocksAsync(
  */
 function makePreview(text: string, query: string, len: number): string {
   if (!text) return "";
-  const terms = query
-    .toLowerCase()
-    .trim()
-    .split(/\s+/)
-    .filter((t) => t.length > 1);
+  const words = query.toLowerCase().trim().split(/\s+/);
+  // Prefer longer terms in query order. A single character may be the only literal hit.
+  const terms = words
+    .filter((t) => t.length > 1)
+    .concat(words.filter((t) => t.length === 1));
   if (terms.length === 0) return clampPrefix(text, len);
 
   const lower = text.toLowerCase();

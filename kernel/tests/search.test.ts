@@ -771,6 +771,26 @@ test("preview: anchored on FIRST hit term only, later terms ignored (pinned, def
   );
 });
 
+test("preview: a single-character hit anchors the window when no longer query term matches (#7950)", () => {
+  const padding = "记录一件普通样品。".repeat(17);
+  const text = padding + "蓝柜。" + padding + "采样标签写着锆砂。";
+  const docs = messageDocs([{ ref: "m1", role: "user", blockId: "b1", text }]);
+  const options = { algorithm: "substring", minScore: 1e-9, previewLength: 40 };
+
+  for (const query of ["锆", "absent 锆", "锆砂"]) {
+    const [hit] = searchBlocks(docs, query, options);
+    assert.equal(hit?.blockId, "b1");
+    assert.match(hit.preview, /采样标签写着锆砂/, query);
+  }
+  const [longer] = searchBlocks(docs, "锆 蓝柜", options);
+  assert.match(longer.preview, /蓝柜/);
+  assert.doesNotMatch(longer.preview, /锆/);
+  assert.deepEqual(searchBlocks(docs, "钨", options), []);
+  // Include the zero-score document to observe the no-literal-hit preview.
+  const [miss] = searchBlocks(docs, "钨", { ...options, minScore: 0 });
+  assert.equal(miss.preview, text.slice(0, options.previewLength));
+});
+
 test("tokenize: empty / punctuation / pure digits (edge)", async () => {
   const { tokenize } = await import("../src/search/tokenizer.js");
   assert.deepEqual(tokenize(""), []);
