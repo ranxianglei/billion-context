@@ -29,7 +29,28 @@ function buildCommit() {
     }
 }
 
-const info = { commit: buildCommit() };
+// Data-channel stamp: which persistent data root THIS build writes. "main"
+// = the historical $XDG_DATA_HOME/billion-context root — only published
+// releases / npm @master / @pr artifacts stamp it (the only builds that may
+// touch the production index.db); every other build (local `npm run build`,
+// CI test lanes, ad-hoc packaging) stays on the default "dev" channel and
+// writes billion-context-dev instead. BILI_DATA_CHANNEL accepts a version
+// number or any special name as the channel value; absent/invalid → "dev".
+// Never let a corrupt stamp default to "main": worst case a build gets its
+// own root, never the production one.
+function buildChannel() {
+    const RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+    const v = process.env.BILI_DATA_CHANNEL;
+    if (v === undefined || v.length === 0) return "dev";
+    if (v === "main") return "main";
+    if (!RE.test(v)) {
+        console.warn(`build-info: WARN invalid BILI_DATA_CHANNEL "${v}" (want ^[A-Za-z0-9][A-Za-z0-9._-]*$ or "main") — stamping "dev"`);
+        return "dev";
+    }
+    return v;
+}
+
+const info = { commit: buildCommit(), channel: buildChannel() };
 const distDir = resolve(root, "dist");
 mkdirSync(resolve(distDir, "agent"), { recursive: true });
 writeFileSync(resolve(distDir, "build-info.json"), `${JSON.stringify(info, null, 2)}\n`);

@@ -16,6 +16,8 @@
 | **CLI flag** | `--config <NAME\|FILE>` (short: `-c`) | same as `BILI_CONFIG_FILE`; highest precedence for the file path |
 | **Session data** | `~/.local/share/billion-context/sessions/` | persisted compression state, grows over time |
 
+> **Data-dir channel:** the directory name above is the *released* (main-channel) root. Builds stamped with a non-main channel — e.g. local `tsx` runs and unstamped local builds, which resolve to `dev` — use `billion-context-<channel>/` instead. The channel is a **build-time** property stamped into `build-info.json` next to `dist/` by `npm run build`: the five release workflows stamp `main`; set `BILI_DATA_CHANNEL=<name>` at build time to give a build its own isolated root (`billion-context-<name>/`), and any missing/invalid value falls back to `dev` — a corrupt stamp can never route into the production root (see `src/paths.ts`). This keeps dev/test trees out of the production database that a released instance shares (#8167). An explicit `BILI_SESSIONS_DIR` or `sessions.dir` config still wins over both.
+
 On first run, `billion-context` seeds an empty template (`{ "providers": {} }`) at the config path so you have something to edit. It never overwrites an existing file.
 
 A bare **name** (no directory separator, and no matching file in the CWD) is not a path but a **named config**: it resolves to `<configDir>/<name>.json` — e.g. `bili start -c dsh-test` uses `~/.config/billion-context/dsh-test.json`. Keep one file per model/purpose and switch with `-c` instead of the `BILI_CONFIG_FILE` env var. A typo'd name refuses to start and lists the names that exist (a missing explicit *path* keeps its historical empty-config behavior).
@@ -364,6 +366,9 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `compress.reasoning.threshold` | number | 2048 | — | Character threshold above which finished reasoning runs are dropped. |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 follow-up) Also drop reasoning from any CLOSED round in the protected tail, not only compress turns — a tool call whose result arrived with at least one message after it, or an assistant text turn that is no longer the last message. Those rounds leave the protected window at the next fold anyway, so dropping early reclaims the tokens now; the in-flight round is never touched. Strict-echo upstreams are unaffected: #762/#2169 blank-echo normalization runs after the drop. |
 | `compress.minCompressRange` | number | same as minCompressRangeChars | — | Deprecated alias of minCompressRangeChars (accepted, mapped onto it). _(deprecated)_ |
+| `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost. |
+| `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | Length of the fold order backbone (ids + positional canon) persisted in session metadata, and the anchor window kept alongside it. Larger values tolerate longer client resends before the backbone is treated as stale; the default keeps the blob near 4.6 MB on a 1,400-block session. |
+| `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | Largest appended tail (in messages) still recognized as a clean resend: the fold reconcile pass then rolls the backbone forward instead of walking the full claim ladder. On a 78k-message steady-state turn that walk cost 3.2 s of a 7.5 s local turn. |
 
 **Provider route fields**
 
@@ -612,6 +617,8 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Default:** *(unset — resolves to `"manual"` when `upstreamProxy` is set, else `"direct"`)*
 - **Status:** ACTIVE
 - **Description:** Selection mode for the proxy's own outbound connections (see the [`proxy`](#proxy) resolution order for the full ladder): `"manual"` uses the Web UI manual proxy (`upstreamProxy`), falling back to the top-level `proxy` when it is empty; `"auto"` and `"direct"` use the top-level `proxy`; an EXPLICITLY set `"direct"` additionally opts the auxiliary egress (MITM blind tunnels) out of proxy fallbacks. `BILI_UPSTREAM_PROXY` always wins as an explicit proxy regardless of mode. Overridden by `BILI_UPSTREAM_PROXY_MODE`.
+
+  **Windows + Clash (fake-ip) users:** with Clash in fake-ip mode, DNS answers for upstream hosts (e.g. `api.deepseek.com`) come back as `198.18.0.0/15` addresses that are reachable *only through* the Clash mixed port. With `upstreamProxyMode` unset, bili goes **direct** by design (#346/#357) — every request then connect-times out against an address that has no route outside the proxy, and after three strikes the host's circuit opens and stays open (its half-open probe reuses the same broken direct lane). Set `"upstreamProxyMode": "auto"` (or `BILI_UPSTREAM_PROXY_MODE=auto`) so bili follows your detected proxy; the pre-circuit failure hint names the skipped proxy explicitly (#2809/#8173).
 
 ### `imageBilling`
 
@@ -1998,6 +2005,7 @@ File keys resolve only when the matching env var is unset. Defaults in parenthes
 | `BILI_CACHE_KEEPALIVE_MAX_DURATION_MS` | `cacheKeepalive.maxDurationMs` | 86400000 |
 | `BILI_CACHE_KEEPALIVE_MAX_PINGS` | `cacheKeepalive.maxConcurrentPings` | 4 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | `cacheKeepalive.ttlFactor` | 0.9 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 0 |
 | `BILI_CA_FILE` | `network.caFile` | unset |
 | `BILI_CCR_RETRIEVAL_TTL_MS` | `ccrRetrievalTtlMs` | 600000 (0 disables retrieval) |
 | `BILI_CHAIN_CONTENT` | `chainContentDetection` | false |
@@ -2018,6 +2026,8 @@ File keys resolve only when the matching env var is unset. Defaults in parenthes
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | `network.exposureLogIntervalMs` | 3600000 (0 disables the log) |
 | `BILI_FAKE_BUF_CAP` | `fakeCompletion.bufCapBytes` | 16777216 |
 | `BILI_FAKE_COMPLETION_RETRIES` | `fakeCompletion.retries` | 0 (opt-in) |
+| `BILI_FOLD_FAST_RESEND_DELTA` | `compress.foldFastResendDelta` | 512 |
+| `BILI_FOLD_MAX_ORDER` | `compress.foldMaxOrder` | 32768 |
 | `BILI_FOLD_RECONCILE` | `compress.reconcile` | "repair" |
 | `BILI_FORK_ADOPTION` | `forkAdoption` | false |
 | `BILI_GUARDRAIL_BASH_TIMEOUT` | `guardrails.bashTimeout` | 60 |

@@ -21,7 +21,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
-import { compressBreakerArmed } from "../stream.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -769,39 +769,61 @@ export async function prepareOpenai(
         // — and it stays the RAW client resend (never the D-lane view: its
         // synthetic acp_summary anchor is not a transcript message). The
         // watermark window pin is preserved.
-        // #7366: on a pinned HIT turn the ledger window must carry the
-        // DECLARED ids, not the window cores' fresh content-hash ids.
-        // wpHit.windowCores is the tail fragment re-converted by openaiToCore
-        // (fresh h_… mints), while s0.pinned is the SAME view with the id
-        // field re-stamped to the client-declared host msgids (stage 0).
-        // Ingesting the raw window cores wrote h_… into the ledger for every
-        // post-seed row (msg_id is write-once — INSERT OR IGNORE on
-        // (session_id, seq)), so the next turn's KDD#22 tail-overlap check
-        // compared declared host ids against h_… rows → guaranteed drift →
-        // full form every turn. pinned is element-wise a map of the same
-        // view (ids only), so its tail slice aligns position-for-position
-        // with windowCores; the length guard falls back to the legacy cores
-        // on any shape anomaly, and unpinned turns are byte-identical.
-        const ledgerWindow =
-            wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.totalT
-                ? s0.pinned.slice(s0.pinned.length - wpHit.windowCores.length)
-                : wpHit?.windowCores;
-        snapshotMessages(session, ledgerWindow ?? originalMessages);
-        // #7064 ledger drain: on a watermark-HIT turn that snapshot is the
-        // ~2-row tail WINDOW — a verified suffix of the ledger (head check +
-        // pf-seq vouch for the prefix), NOT the complete log. Claiming rawness
-        // (lastMessagesFolded=false) makes the save present it as the raw tail,
-        // and the #3285 authoritative-set sweep then retires every prefix row
-        // the window omits — draining the msgid pin ledger (snapMsgIdLiveIds)
-        // to the window, so tryIncrementalPin sees ledger≈2 and the KDD#22
-        // tail form degrades to the full form every turn (full-list body +
-        // 100k id validation + path=full ingest, alternating with window turns).
-        // Mark the tail non-raw: persist presents the envelope view, the sweep
-        // stays off, and the ledger keeps the watermark-protected prefix live
-        // (KDD#21 水位线以下存活行). Every consumer of the flag already treats
-        // "pruned view, not raw log" as the skip-sweep / skip-append contract
-        // (persist tail selection, ingest tail_json, handoff stash, export).
-        if (wpHit !== undefined) session.lastMessagesFolded = true;
+        // #7366: the ledger rows must carry the DECLARED ids, not the
+        // content-hash ids minted when the tail fragment is re-converted by
+        // openaiToCore (msg_id is write-once — INSERT OR IGNORE on
+        // (session_id, seq) — so a h_… mint poisons the row for good and the
+        // next turn's KDD#22 tail-overlap check drifts → full form forever).
+        // s0.pinned is the same view with the id field re-stamped to the
+        // client-declared host msgids (stage 0), so it is the safe source
+        // for every presentation below; unpinned turns fall back to the
+        // legacy windowCores and are byte-identical to pre-fix behavior.
+        if (wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.view.length) {
+            // PINNED HIT turn: present the FULL stamped view as the raw tail
+            // and claim rawness. The full view is honest rawness — every
+            // position carries a stable id (declared host ids, re-stamped
+            // from the ledger prefix), so the #3285 authoritative-set sweep
+            // sees the complete set, retires nothing, and the pin ledger
+            // densifies by the window's worth. That is what tryIncrementalPin
+            // needs: with the ledger lagging the view (the #7064 pruned
+            // envelope only lands ~2-3 rows/turn while a tool_calling host
+            // appends ~5 wire elements/turn), n = T-C outruns the client's
+            // tail list L, the tail form degrades to the full signal every
+            // turn, and the anchor/unpinned ping-pong re-mints the id
+            // namespace turn after turn (h_ <-> host) — the ref/ts churn
+            // that rewrites acp tags mid-history and forks the prompt-cache
+            // prefix. Dense ledger + stable restamp = steady-state pure
+            // append. UNPINNED hit turns keep the #7064 behavior below.
+            // (The guard itself compares in CORE space: s0.pinned is the core
+            // array — one assistant message with tool_calls is ONE wire
+            // element but several cores — while wpHit.totalT is the RAW wire
+            // element count including the system row; comparing them only
+            // held in tool-call-free conversations, so every agent session
+            // fell through to the h_ windowCores fallback. On hit turns
+            // pinned derives from msgs, which IS wpHit.view, so view.length
+            // is the same-space shape check.)
+            snapshotMessages(session, s0.pinned);
+            session.lastMessagesFolded = false;
+        } else {
+            const ledgerWindow = wpHit?.windowCores;
+            snapshotMessages(session, ledgerWindow ?? originalMessages);
+            // #7064 ledger drain (UNPINNED hit turns only): that snapshot is
+            // the ~2-row tail WINDOW — a verified suffix of the ledger (head
+            // check + pf-seq vouch for the prefix), NOT the complete log.
+            // Claiming rawness (lastMessagesFolded=false) makes the save
+            // present it as the raw tail, and the #3285 authoritative-set
+            // sweep then retires every prefix row the window omits — draining
+            // the msgid pin ledger (snapMsgIdLiveIds) to the window, so
+            // tryIncrementalPin sees ledger≈2 and the KDD#22 tail form
+            // degrades to the full form every turn (full-list body + 100k id
+            // validation + path=full ingest, alternating with window turns).
+            // Mark the tail non-raw: persist presents the envelope view, the
+            // sweep stays off, and the ledger keeps the watermark-protected
+            // prefix live (KDD#21 水位线以下存活行). Pinned hit turns take
+            // the full-view branch above and claim rawness there instead
+            // (complete authoritative set — the sweep retires nothing).
+            if (wpHit !== undefined) session.lastMessagesFolded = true;
+        }
         snapFlush = await SessionStore.flushOrSkip(session);
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
@@ -874,6 +896,20 @@ export async function prepareOpenai(
         // explicit inputs on the responses lane. The standalone `shouldInject`
         // conjunct is subsumed by compressSurfaceOn (=== shouldInject &&
         // compressReachable).
+        // #8193: hoist the emergency-bar check so the rescue permission and
+        // modelWantsIt share ONE call — emergencyNudgeArmed ARMS its gate on
+        // first sight (metadata side effect), so it must not run twice in one
+        // turn. The ternary mirrors the old `shouldInject ||
+        // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
+        // same first-seen arm).
+        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
+            ? false
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+        // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
+        // the SAME value — the grant must cover kernel-driven decisions
+        // (shouldInject), not only the host emergency arm (see
+        // breakerRescueGrant).
+        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
@@ -881,9 +917,10 @@ export async function prepareOpenai(
             compactionTrigger: false,
             suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
+            breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
             growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct)),
+            modelWantsIt,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -1033,7 +1070,7 @@ export async function prepareOpenai(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -1056,7 +1093,7 @@ export async function prepareOpenai(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -1076,7 +1113,7 @@ export async function prepareOpenai(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "openai");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });

@@ -16,6 +16,8 @@
 | **CLI フラグ** | `--config <FILE>` | `BILI_CONFIG_FILE` と同じ; ファイルパスに対して最優先 |
 | **セッションデータ** | `~/.local/share/billion-context/sessions/` | 永続化された圧縮状態、時間とともに増加します |
 
+> **データディレクトリチャネル：** 上表のディレクトリ名は*正式リリース*（main チャネル）のルートです。main 以外のチャネルスタンプが打たれたビルド —— 例：ローカル `tsx` 実行やスタンプなしのローカルビルド（`dev` に解決）—— は `billion-context-<channel>/` を使います。チャネルは**ビルド時**プロパティで、`npm run build` が `dist/` 隣の `build-info.json` にスタンプします：5 つのリリース workflow は `main` をスタンプ；ビルド時に `BILI_DATA_CHANNEL=<名前>` を設定するとそのビルドに独立ルート（`billion-context-<名前>/`）を指定でき、欠落/無効の値はすべて `dev` にフォールバックします —— 破損したスタンプが本番ルートにルーティングされることは決してありません（`src/paths.ts` 参照）。これにより dev/テストツリーは、リリースインスタンスが共有する本番データベースから分離されます（#8167）。明示的な `BILI_SESSIONS_DIR` や `sessions.dir` 設定は依然として両者に優先します。
+
 初回実行時、`billion-context` は設定パスに空のテンプレート (`{ "providers": {} }`) をシードし、編集対象を用意します。既存のファイルを上書きすることはありません。
 
 設定ファイルは純粋なオーバーライドレイヤーであり、すべてのフィールドは任意です。未設定の項目は組み込みのデフォルト値にフォールバックします。
@@ -361,6 +363,9 @@
 | `compress.reasoning.threshold` | number | 2048 | — | 完了推論実行を破棄する文字数閾値。 |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。 |
 | `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。 _(非推奨)_ |
+| `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。 |
+| `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。 |
+| `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。 |
 
 **プロバイダールートフィールド**
 
@@ -608,6 +613,8 @@
 - **Default:** *(未設定 — `upstreamProxy` が設定されている場合は `"manual"` に解決、それ以外は `"direct"`)*
 - **Status:** ACTIVE
 - **Description:** プロキシ自身のアウトバウンド接続の選択モード（完全なラダーについては [`proxy`](#proxy) の解決順序を参照）: `"manual"` は Web UI の手動プロキシ（`upstreamProxy`）を使用し、空の場合はトップレベルの `proxy` にフォールバックします；`"auto"` と `"direct"` はトップレベルの `proxy` を使用します；明示的に設定された `"direct"` は、補助エグレス（MITM ブラインドトンネル）のプロキシフォールバックからもオプトアウトします。モードに関係なく、`BILI_UPSTREAM_PROXY` は常に明示的なプロキシとして優先されます。`BILI_UPSTREAM_PROXY_MODE` によってオーバーライドされます。
+
+  **Windows + Clash（fake-ip）ユーザー：** Clash が fake-ip モードで動作している場合、アップストリームホスト（例: `api.deepseek.com`）の DNS 応答は `198.18.0.0/15` のアドレスになり、これらは Clash のミックスドポート**経由でしか**到達できません。`upstreamProxyMode` が未設定のとき、bili は設計どおり**直結**します（#346/#357）— 各リクエストがプロキシ外にルートのないアドレスに対して接続タイムアウトし、3 回の連続失敗でホストのサーキットがオープンしたままになります（ハーフオープンプローブは同じ壊れた直結レーンを再利用します）。`"upstreamProxyMode": "auto"`（または `BILI_UPSTREAM_PROXY_MODE=auto`）を設定して、bili が検出されたプロキシに従うようにしてください；サーキット前の失敗ヒントはスキップされたプロキシを明示的に名指しします（#2809/#8173）。
 
 ### `imageBilling`
 
@@ -1976,6 +1983,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_CACHE_KEEPALIVE_MAX_DURATION_MS` | `cacheKeepalive.maxDurationMs` | 86400000 |
 | `BILI_CACHE_KEEPALIVE_MAX_PINGS` | `cacheKeepalive.maxConcurrentPings` | 4 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | `cacheKeepalive.ttlFactor` | 0.9 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 0 |
 | `BILI_CA_FILE` | `network.caFile` | unset |
 | `BILI_CCR_RETRIEVAL_TTL_MS` | `ccrRetrievalTtlMs` | 600000 (0 disables retrieval) |
 | `BILI_CHAIN_CONTENT` | `chainContentDetection` | false |
@@ -1996,6 +2004,8 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | `network.exposureLogIntervalMs` | 3600000 (0 disables the log) |
 | `BILI_FAKE_BUF_CAP` | `fakeCompletion.bufCapBytes` | 16777216 |
 | `BILI_FAKE_COMPLETION_RETRIES` | `fakeCompletion.retries` | 0 (opt-in) |
+| `BILI_FOLD_FAST_RESEND_DELTA` | `compress.foldFastResendDelta` | 512 |
+| `BILI_FOLD_MAX_ORDER` | `compress.foldMaxOrder` | 32768 |
 | `BILI_FOLD_RECONCILE` | `compress.reconcile` | "repair" |
 | `BILI_FORK_ADOPTION` | `forkAdoption` | false |
 | `BILI_GUARDRAIL_BASH_TIMEOUT` | `guardrails.bashTimeout` | 60 |
