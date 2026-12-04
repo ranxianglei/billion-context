@@ -2739,7 +2739,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // Usage-grade baselines pass through; estimate-grade reads
                         // as 0 ("unknown") and leaves the bands dark.
                         tokenCount: usageGradeInputBaseline(prepared.session),
-                        renderTags: prepared.renderTags ?? "text-only",
+                        renderTags: prepared.renderTags ?? "text-plus-tool-result",
                         contentStore: contentStoreOf(prepared.session),
                     });
                     prepared.session.state = turn.state;

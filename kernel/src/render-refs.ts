@@ -10,11 +10,20 @@ import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
  * governs text rendering:
  *  - "all": tag every mapped message (in-process hosts like pai-acp)
  *  - "text-only": tag only user/assistant text; leave tool-call args and
- *    tool-result content pristine (proxy hosts — structured content must not
- *    be polluted)
+ *    tool-result content pristine (legacy proxy default — structured content
+ *    must not be polluted)
+ *  - "text-plus-tool-result": tag user/assistant text AND tool-result
+ *    content (current proxy default). Tool results are plain string content
+ *    on every wire (openai `content`, google text part, anthropic
+ *    `tool_result.content`), so a leading <acp> line is wire-safe — unlike
+ *    tool-call args, which stay pristine. The model-facing system prompt
+ *    already promises "User/tool messages carry hidden <acp> refs"; this
+ *    strategy makes that promise true for tool results, so the model can
+ *    cite the ref of its most recent work instead of extrapolating refs it
+ *    can only see on its own calls.
  *  - "none": leave all text untouched (hosts that read the ref map directly)
  */
-export type RenderStrategy = "all" | "text-only" | "none";
+export type RenderStrategy = "all" | "text-only" | "text-plus-tool-result" | "none";
 
 /** Format token count: <1K raw, <10K "X.YK", >=10K "XK". */
 function formatTokens(tokens: number): string {
@@ -98,6 +107,16 @@ function renderMessage(
 
   // text-only: never tag structured tool content. Refs are still assigned.
   if (strategy === "text-only" && message.contentType !== "text") {
+    return message;
+  }
+
+  // text-plus-tool-result: tag text and tool results, but never tool-call
+  // args (those are structured JSON that must not be polluted).
+  if (
+    strategy === "text-plus-tool-result" &&
+    message.contentType !== "text" &&
+    message.contentType !== "tool-result"
+  ) {
     return message;
   }
 
