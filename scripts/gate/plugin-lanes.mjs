@@ -48,7 +48,10 @@
 //      reservation + dsh cordis maxTokens, default 4096 — thinking models
 //      need more or they degenerate to zero-visible-text turns),
 //      GATE_DSH_SMALL_WINDOW (fixed override for the dsh lanes' phase-3
-//      window; by default it derives from the live t2-end payload)
+//      window; by default it derives from the live t2-end payload),
+//      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
+//      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
+//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE)
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -103,16 +106,27 @@ const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Bo
 // forces egressPlane=true. The egress plane has NO per-protocol cohort
 // surface (one switch for all lanes, ruling 7439), so every on-value turns
 // the whole plane on.
+// GATE_ENVELOPE (owner ruling 2026-12-05): the x_bili_env lane — forces
+// pluginEnvelope=true. It REQUIRES the egress plane (the envelope pins ids
+// into the egress op-log ledger), so it turns egressPlane on as well.
+// DEFAULTS ON whenever GATE_SNAPBASE is on — the egressplane gate exercises
+// the full egress surface, envelope included (native-lane hosts with a body
+// seam ride it; prefix lanes simply never attach it). GATE_ENVELOPE=0 keeps
+// a snapbase run on the pre-envelope egress behavior for contrast.
 // GATE_SNAPSHOT_RENDER: snapshotRender plus the msgid-plane rollouts that
 // ship with this candidate (pluginMsgIdIncremental, identityChannelHarvest).
 export function gateRolloutCfg() {
   const snap = String(process.env.GATE_SNAPBASE || "");
   const render = String(process.env.GATE_SNAPSHOT_RENDER || "");
+  const envl = String(process.env.GATE_ENVELOPE || "");
   const snapOn = !!snap && snap !== "0" && snap.toLowerCase() !== "off";
   const renderOn = !!render && render !== "0" && render.toLowerCase() !== "off";
-  if (!snapOn && !renderOn) return {};
+  // explicit on/off wins; unset inherits the egressplane lane (snapbase).
+  const envlOn = envl !== "" && envl !== "0" && envl.toLowerCase() !== "off" ? true : snapOn;
+  if (!snapOn && !renderOn && !envlOn) return {};
   const features = {};
-  if (snapOn) features.egressPlane = true;
+  if (snapOn || envlOn) features.egressPlane = true;
+  if (envlOn) features.pluginEnvelope = true;
   if (renderOn)
     Object.assign(features, {
       snapshotRender: true,
@@ -682,6 +696,61 @@ async function runLane(agent, recipe) {
       claim ? `session metadata.pluginAgent=${claim} (${claimSrc})` : `no pluginAgent in index.db or session files; log source=plugin=${/source=plugin/.test(log)}`);
   } else {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
+  }
+
+  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
+  // The egress plane writes ONE row per forwarded request; the `ids` JSON
+  // records the wire channels observed — "body.x_bili_env" (the envelope,
+  // stripped before egress so it is recorded from prepare, not the body) and
+  // "resp.x-bili-ack" (the ack that went back). The header half of the same
+  // proof: inc_headers (client→bili as received) must carry the plugin
+  // identity headers on native lanes. Native lanes have a body seam, so with
+  // pluginEnvelope armed they MUST show the envelope row; prefix lanes ride
+  // the plain relay (no host-side plugin to attach) → row presence only.
+  {
+    const feats = (gateRolloutCfg().rollout || {}).features || {};
+    const egressOn = feats.egressPlane === true;
+    const envelopeOn = feats.pluginEnvelope === true;
+    if (!egressOn) {
+      record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
+    } else {
+      const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      let rows = null, dbErr = "";
+      try {
+        const { DatabaseSync } = requireSync("node:sqlite");
+        const db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
+        try {
+          const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+          if (has.n) rows = db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all();
+          else rows = [];
+        } finally { db.close(); }
+      } catch (e) { dbErr = String(e?.message ?? e); }
+      if (dbErr) {
+        record(agent, "egress_debug evidence (db)", false, `could not open ${dbFile}: ${dbErr.slice(0, 120)}`);
+      } else if (rows.length === 0) {
+        // A client-blocked lane never forwarded anything — no evidence is
+        // the CORRECT evidence there; everything else with egressPlane on
+        // must have rows (one per forwarded request).
+        record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
+          BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
+      } else {
+        const envRows = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+        if (envelopeOn && recipe.type === "native") {
+          const good = envRows.filter((r) => {
+            let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
+            return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
+              && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
+          });
+          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
+            good.length > 0
+              ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
+              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — expected the envelope lane on this native host`);
+        } else {
+          record(agent, "egress_debug evidence rows (db)", true,
+            `${rows.length} row(s) recorded${envelopeOn ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}`);
+        }
+      }
+    }
   }
 
   const wireNudge = reqs.some((r) => NUDGE_WIRE_RE.test(JSON.stringify(r.body || {})));
