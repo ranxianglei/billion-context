@@ -358,6 +358,7 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { model: "mimo-v2.5-tts", messages: [{ role: "system", content: "ACP TAGS" }, { role: "user", content: "hi" }], audio: { format: "mp3", voice: "mimo_default" } },
         ],
         responses: [
+            { input: [{ type: "function_call_output", call_id: "", output: "completion" }] },
             { type: "response.create", input: [], stream: true },
             { input: [{ type: "message", role: "assistant", id: "marker-1791393957942-2", content: "marker" }] },
             { input: [{ type: "compaction", id: "fc_bili_local", encrypted_content: "bili:acp:summary" }] },

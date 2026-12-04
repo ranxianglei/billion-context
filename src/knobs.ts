@@ -697,6 +697,33 @@ export function decompressTmpCap(): number {
     return Number.isFinite(v) && v > 0 ? v : 50;
 }
 
+// --- session-metadata retention caps (compress block) ---
+// These bound engine state that is rewritten as one metadata blob per save;
+// all three are resolved once at import (the callers are module-level
+// constants), so a config-file edit takes effect on the next start.
+
+/** BILI_CACHE_LEDGER_LINES_MAX > compress.cacheLedgerLinesMax > 0 (unlimited).
+ *  Bounds the cache-ledger `lines` window kept inside session.metadata;
+ *  0 disables the cap. */
+export function cacheLedgerLinesMax(): number {
+    const v = tNumLoose("BILI_CACHE_LEDGER_LINES_MAX", loadConfigFile().compress?.cacheLedgerLinesMax);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+/** BILI_FOLD_MAX_ORDER > compress.foldMaxOrder > 32768 (floor 1024). Cap on
+ *  the persisted fold alignment backbone (foldAnchorOrder/foldPositions). */
+export function foldMaxOrder(): number {
+    const v = tNumLoose("BILI_FOLD_MAX_ORDER", loadConfigFile().compress?.foldMaxOrder);
+    return Number.isFinite(v) ? Math.max(1024, Math.floor(v)) : 32768;
+}
+
+/** BILI_FOLD_FAST_RESEND_DELTA > compress.foldFastResendDelta > 512. Longest
+ *  appended tail (wire messages) still treated as a clean resend. */
+export function foldFastResendDelta(): number {
+    const v = tNumLoose("BILI_FOLD_FAST_RESEND_DELTA", loadConfigFile().compress?.foldFastResendDelta);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 512;
+}
+
 // --- image rescale (#3400) ---
 
 /** Default longest-edge target of the egress rescale pass (single source of

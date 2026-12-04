@@ -1917,15 +1917,25 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const coveredIds = new Set<string>();
         for (const b of res.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) coveredIds.add(id);
         let coveredTok = 0;
+        let clientPruned = 0;
         for (const id of coveredIds) {
             const t = viewTokById.get(id);
             if (t !== undefined) coveredTok += t;
+            else clientPruned++;
         }
         const postCtx = Math.max(0, viewTokens - coveredTok);
         const cumSaved = Math.max(0, viewTokens - postCtx);
         const cumShrinkRatio = viewTokens > 0 ? Math.min(1, cumSaved / viewTokens) : 0;
         const ceiling = postCtx > 0 ? Math.floor((100 * anchorTok) / postCtx) : 0;
-        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok) foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
+        // #8219: in the client-native-fold lane (#1685) the client deletes the
+        // folded originals from its own resend by design, so the covered ids are
+        // ABSENT from the live view and coveredTok reads 0 — the cumulative
+        // ratio is structurally ~0%, not a zombie. Surface the client-pruned
+        // count so the structural artifact is visible next to the on-wire
+        // covered tokens (the two rows answer "how much is on the wire vs how
+        // much the client already pruned").
+        const prunedNote = clientPruned > 0 ? ` · client-pruned ${clientPruned} covered id(s) off the wire (native-fold lane, cumulative ratio reads on-wire only)` : "";
+        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
         // #1911: a fold covering most of the live context is a degenerate reset —
         // legitimate as a marathon-session strategy, but it rewrites the whole
         // prefix and leaves only the anchor summaries. Hosts need a
