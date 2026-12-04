@@ -20,12 +20,13 @@
 
 ## 3. 传输形态(id 怎么上行)
 
-四种载体,**全部在转发上游前剥除**——上游模型线至今没有消息级 id(#2821 教义):
+四种身份载体外加一个按 id 键控的出处 sidecar，**全部在转发上游前剥除**——上游模型线至今没有消息级 id 或来源 kind 元数据（#2821 教义）：
 
 1. **信封字段** `biliMsgIds`:全量重发模型线的 body 平行数组,与 messages 等长、同生命周期(入站即剥,src/server/prepare-anthropic.ts 等)。
 2. **增量 turn payload** `msgIds`:`POST /__bili/plugin/turn` 信封(src/agent/incremental-client.ts);服务端重打 `biliMsgIds`(src/incremental-lane.ts)。
 3. **水位头** `x-bili-pf-tail-ids`(v2-v4,#5403/#5418):仅窗口段 = 上一锚点元素 + K 之后新增元素的宿主 msgid,逐段百分号编码、逗号分隔(id 内逗号走 `%2C`,分离符保持字面);伴生 `x-bili-pf-count` 计数戳。pf-* 是**协议头不是 hop 头**:转发上游前经 `UPSTREAM_HOP_HEADERS` 剥掉。
 4. **ledger seq 兄弟字段** `biliLedgerSeqs` / `ledgerSeq` 戳(#4316 层3 PR2/3):1-based 正整数平行数组,`validateMsgSeqs` 校验,同样严格+降级同生命周期。
+5. **出处 sidecar** `x-bili-msg-provenance`:用同一批宿主 msgid 键控规范百分号编码的 `id:kind` 对,携带原始 `source.kind`(空 kind = 显式 `null`)。它是分类 sidecar,**不是身份载体**:只有精确的 `user` 有锚点资格;`null`/未知 kind 是可折叠的非锚点注入。生产端与解析端都限制最新 64 对/4096 字符;格式错误整头作废,头缺失或 id 未匹配则保持 legacy marker 行为。条目用于当前请求分类,并作为瞬态数据放在已接受的 `pluginMessages` 快照旁;之后被接受的无头请求会清空,被拒绝的辅助请求不会替换,fork 克隆父会话的实时条目。它们不持久化、不作为 `effectiveConfig` 字段保存,因此重启/淘汰后会丢失,直到下一次被接受的请求。转发上游前由 `UPSTREAM_HOP_HEADERS` 剥掉。
 
 ## 4. 校验副本(为什么有六份、如何同步)
 

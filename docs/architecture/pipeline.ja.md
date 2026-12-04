@@ -19,7 +19,7 @@
 
 **受信 (Inbound)。** マーカーストリップ (`src/marker/`) は、ワイヤーごとに ACP レンダリングタグを認識・除去する順序付きパイプラインです。`handle.ts` はルートをトリアージし、ワイヤーを検出してから、対応する `prepare-*` に引き継ぎます。
 
-**準備 (Prepare) (ワイヤーごと)。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` は、リクエストを正規コアに変換します（ホスト msgid などのインフライトエンベロープフィールドはここでストリップされます — [identity](./identity.md) を参照）、フォールド→再構築→注入のシーケンスを実行し、そのワイヤーが要求する場所にシステムメッセージとナッジを配置します。
+**準備 (Prepare) (ワイヤーごと)。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` は、リクエストを正規コアに変換します（ホスト msgid などのインフライトエンベロープフィールドはここでストリップされます — [identity](./identity.md) を参照）、フォールド→再構築→注入のシーケンスを実行し、そのワイヤーが要求する場所にシステムメッセージとナッジを配置します。その引き継ぎ前に、`handle.ts` は `x-bili-msg-provenance` を一度だけ解析し、ID キー付きの生の `source.kind` マップを durable-message 分類に適用します。同じ条目は `pluginMessages` スナップショットが受け入れられたときにのみ、その一時スナップショットに加わります。
 
 **カーネル。** 正規コアとセッションの `CompressionState` が acp-kernel に渡され、判定とその成果物が返されます — [カーネルモジュール](./kernel.md) を参照してください。
 

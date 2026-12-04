@@ -18,7 +18,7 @@ import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-mode
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
-import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
+import { MSG_PROVENANCE_HEADER, durableMessageToolPaths, msgProvenanceFromHeader, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
@@ -3347,7 +3347,14 @@ async function handleRequest(
         // /__bili/plugin/tool sees them too.
         storeEffectiveConfig(session, reqConfig);
         const durableClassifier = pluginAgent ? durableMessageToolPaths[pluginAgent] : undefined;
-        if (durableClassifier !== undefined) reqConfig = withDurableProtection(reqConfig, durableClassifier);
+        // Parse once. The request config uses the map now; the same clone-safe
+        // entries join the admitted pluginMessages snapshot only after forward
+        // succeeds, so a failed prepare/forward cannot retag the old snapshot.
+        const msgProvenance = durableClassifier === undefined ? undefined : msgProvenanceFromHeader(req.headers[MSG_PROVENANCE_HEADER]);
+        const pluginProvenanceEntries = msgProvenance === undefined ? undefined : Array.from(msgProvenance.entries());
+        if (durableClassifier !== undefined) {
+            reqConfig = withDurableProtection(reqConfig, durableClassifier, msgProvenance);
+        }
         // acquireInFlight must precede the lock so evictOldest() cannot flush
         // this session between getSession and lock acquisition (inFlight===0
         // window). Released in the outer finally after forward completes.
@@ -4009,7 +4016,7 @@ async function handleRequest(
                 // plugin tool call sees a consistent window.
                 if (pendingForward.prepared) {
                     const preparedToRemember = pendingForward.prepared;
-                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata));
+                    await withSessionLock(session, () => rememberPluginMessages(sessionId, preparedToRemember.processedMessages, preparedToRemember.originalMessages, preparedToRemember.nudge, rawWireMetadata, pluginProvenanceEntries));
                 }
             }
         } finally {

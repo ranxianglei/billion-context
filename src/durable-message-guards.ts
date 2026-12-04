@@ -66,10 +66,24 @@
 // survivor. The role gate is checked first in every classifier below.
 
 import type { Config, CoreMessage } from "acp-kernel";
+import { elementOfCore } from "./msgid-pin.js";
+
+/** Host-declared message provenance (`x-bili-msg-provenance`): host message id
+ *  → its raw source.kind. Null is the explicit no-source declaration. */
+type MessageProvenance = ReadonlyMap<string, string | null>;
+export type MessageProvenanceEntries = readonly (readonly [string, string | null])[];
+
+/** The request header carrying it. The wire body cannot: serialize.ts sends
+ *  only {role, content}, so the structured source.kind is dropped before the
+ *  proxy ever sees the request. Mirrored by name in src/agent/dsh-native.ts —
+ *  the host-side helper must not import server modules. */
+export const MSG_PROVENANCE_HEADER = "x-bili-msg-provenance";
 
 /** Projects a plain-text message to a canonical `durable/<name>` virtual tool
- *  path (or undefined when the message is no durable carrier). */
-type DurableMessageClassifier = (msg: CoreMessage) => string | undefined;
+ *  path (or undefined when the message is no durable carrier). The optional
+ *  provenance map is the host-declared source channel; when present it
+ *  outranks the text-marker classifiers. */
+type DurableMessageClassifier = (msg: CoreMessage, provenance?: MessageProvenance) => string | undefined;
 
 /** The machine frame every dsh durable injection is wrapped in
  *  (\x3csystem-reminder\x3e … \x3c/system-reminder\x3e). Both producers that
@@ -452,13 +466,76 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
     return true;
 }
 
+function decodeProvenanceComponent(raw: string): string | undefined {
+    try {
+        const decoded = decodeURIComponent(raw);
+        return encodeURIComponent(decoded) === raw ? decoded : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Parse the canonical pair list (`<encodeURIComponent(id)>:<encoded kind>,…`;
+ *  an empty kind is the explicit no-source value). Any malformed encoding,
+ *  repeated id, repeated header line, over-budget value, or ambiguous entry
+ *  invalidates the WHOLE header. Undefined means the legacy marker fallback. */
+export function msgProvenanceFromHeader(raw: string | string[] | undefined): MessageProvenance | undefined {
+    if (Array.isArray(raw) && raw.length !== 1) return undefined;
+    const text = Array.isArray(raw) ? raw[0] : raw;
+    if (typeof text !== "string" || text.length === 0 || text.length > 4096 || !/^[\x21-\x7e]+$/.test(text)) return undefined;
+    const entries = text.split(",");
+    if (entries.length > 64) return undefined;
+    const map = new Map<string, string | null>();
+    for (const entry of entries) {
+        const parts = entry.split(":");
+        if (parts.length !== 2 || parts[0]!.length === 0) return undefined;
+        const id = decodeProvenanceComponent(parts[0]!);
+        if (id === undefined || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || id.startsWith("x") || /[\s\p{C}]/u.test(id) || map.has(id)) return undefined;
+        const kind = parts[1]!.length === 0 ? null : decodeProvenanceComponent(parts[1]!);
+        if (kind === undefined) return undefined;
+        map.set(id, kind);
+    }
+    return map;
+}
+
+function injectedKindPath(kind: string): string {
+    return `injected/kind/${encodeURIComponent(kind)}`;
+}
+
+/** Explicit host provenance → the existing canonical carrier path. Only the
+ *  real user kind remains anchor-eligible. Known workspace/one-shot kinds
+ *  reuse their strict shape classifiers; a shape mismatch stays a foldable
+ *  injection rather than falling through to unrelated text markers. */
+export function dshProvenancePath(msg: CoreMessage, provenance?: MessageProvenance): string | undefined {
+    if (msg.role !== "user" || msg.contentType !== "text" || typeof msg.text !== "string" || provenance === undefined) return undefined;
+    const kind = provenance.get(elementOfCore(msg.id).element);
+    if (kind === undefined) return undefined;
+    if (kind === null) return "injected/no-source";
+    switch (kind) {
+        case "user": return undefined;
+        case "skill-catalog": return "durable/skill-catalog";
+        case "agent-instructions": return dshWorkspaceInstructionsPath(msg) ?? injectedKindPath(kind);
+        case "runtime-context": return "durable/runtime-context";
+        case "mcp-catalog": return "durable/mcp-catalog";
+        case "time-context": return "oneshot/time-context";
+        case "dsh-mnemon": return dshMnemonPath(msg) ?? injectedKindPath(kind);
+        case "agent/inbox/spliced": return dshSubagentSettledPath(msg) ?? dshAgentRelayPath(msg) ?? injectedKindPath(kind);
+        default: return injectedKindPath(kind);
+    }
+}
+
 /** dsh lane classifier: any of the twelve evidence-backed identities → its
  *  canonical path (four durable carriers + eight foldable one-shot injections).
  *  Every classified message loses Rule-3 last-user anchor eligibility (#5109/
  *  #5173); only `durable/*` paths are actually pinned by the default policy —
  *  the oneshot/ families ride here purely so an injection can never displace
- *  the newest human request from the protected zone. */
-function dshDurableToolPath(msg: CoreMessage): string | undefined {
+ *  the newest human request from the protected zone. The host-declared
+ *  provenance leads: an explicit source kind outranks any text marker. */
+function dshDurableToolPath(msg: CoreMessage, provenance?: MessageProvenance): string | undefined {
+    // A declared entry is authoritative, including explicit `user`: never
+    // reclassify it from a quoted marker. An id outside the bounded tail has
+    // no entry and deliberately keeps the legacy marker behavior.
+    if (provenance?.has(elementOfCore(msg.id).element)) return dshProvenancePath(msg, provenance);
     return (
         dshSkillCatalogPath(msg) ??
         dshWorkspaceInstructionsPath(msg) ??
@@ -500,13 +577,22 @@ function classifiesDurable(patterns: readonly string[] | undefined): boolean {
  *  protectedTools/protectedLatestTools, their policy wins verbatim
  *  (whole-identity takeover: one durable pattern anywhere takes over the
  *  whole durable policy — no per-carrier merging). */
-export function withDurableProtection(config: Config, classifier: DurableMessageClassifier): Config {
+export function withDurableProtection(
+    config: Config,
+    classifier: DurableMessageClassifier,
+    provenance?: MessageProvenance,
+): Config {
+    // Undeclared provenance attaches the classifier VERBATIM: the attached
+    // function's identity is the long-standing diagnostic contract, and the
+    // no-header path must stay byte-identical to the marker-only behavior.
+    const pathOf =
+        provenance === undefined ? classifier : (msg: CoreMessage) => classifier(msg, provenance);
     const classified =
         classifiesDurable(config.protectedTools) || classifiesDurable(config.protectedLatestTools);
     if (classified) {
-        return { ...config, messagePathOf: classifier };
+        return { ...config, messagePathOf: pathOf };
     }
-    return { ...config, protectedLatestTools: [...(config.protectedLatestTools ?? []), "durable/*"], messagePathOf: classifier };
+    return { ...config, protectedLatestTools: [...(config.protectedLatestTools ?? []), "durable/*"], messagePathOf: pathOf };
 }
 
 /** #5142: lane → ONE-SHOT carrier classifier for FOLD-DRIFT ACCOUNTING only

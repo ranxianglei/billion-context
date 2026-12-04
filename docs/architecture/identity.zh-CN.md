@@ -21,6 +21,8 @@
 
 **消息身份。** 插件车道把逐元素宿主 msgid 装在 bili 信封里上行（`POST /__bili/plugin/turn` 的 `msgIds`）——入站即剥、永不出现在模型线上（#4491/#4834/#5842）。账本键是三元组 `(session_id, msg_id, content_hash)`：msgid 定身份，hash 是防错绑的安全带。legacy 全量重发会话跑顺序为中心的 reconcile 阶梯：位置认领带逐格指纹门，id/内容为辅助证据，每一档软失败，在同索引连续命中（MIN_RESYNC_RUN）处重新同步；只有所有通道都空了才升级「substrate destroyed」，否则就是 total-unfold 死循环（#2821）。
 
+**消息出处 sidecar。** `x-bili-msg-provenance` 用同一批宿主 id 键控原始 `source.kind` 声明。它不创建身份：只有精确的 `user` 仍有锚点资格，`null` 与未知 kind 都是可折叠的非锚点注入。解析出的条目既用于当前请求分类，也与已接受的 `pluginMessages` 快照同放，因此工具调用看到同一视图；fork 克隆父会话的实时条目。这些条目仅是瞬态数据，不持久化、不作为 `effectiveConfig` 字段保存，并在重启或淘汰后丢失，直到下一次被接受的请求重新建立。
+
 **服务端渲染（D-lane，#3756）。** 对绑定了可读统一存储的会话，出站**前缀**由服务端正史行渲染——行 `seq` 就是消息身份，签名/hash 只做链回溯兜底；尾巴保持客户端逐字以稳住前缀缓存。观察（`reconcileFoldCoverage`）与渲染刻意分离。
 
 ## 关键入口
