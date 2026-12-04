@@ -157,7 +157,7 @@
 | `BILI_DUMP_4XX` | `=1` 或 diagnostics.dump4xx：4xx 时落盘精确重放 body（#762/#276，默认 off） |
 | `BILI_DUMP_4XX_MAX_BYTES` | dump 单文件上限，2 MiB（floor 1 KiB） |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | dump 总量上限，默认 off(null) |
-| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 off(null) |
+| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 3 天（#2412 默认开启；0/负数 = 关闭；启动时还有一次清扫，捕获关闭时也回收陈旧 dump） |
 | `BILI_FAKE_BUF_CAP` | fake-completion 缓冲上限，16 MiB |
 | `BILI_CONFLICT_SCAN` | thirdparty-scan 冲突扫描开关 |
 | `BILI_INVARIANT_JUDGE` | diagnostics.invariantJudge，默认 on——I1/I2 出站不变量法官（L1 顾问：violation 只 warn、流量永不拦；`=0` 解除武装，#3938 decision ②） |

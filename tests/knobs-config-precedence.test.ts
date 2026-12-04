@@ -321,10 +321,11 @@ test("hot reload: rewriting the file between calls changes resolution", () => {
     assert.equal(knobs.streamKeepAliveMs(), 15_000);
 });
 
-test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
+test("dump GC caps: age defaults to 3 days, floors, explicit-off env wins (#2412)", () => {
     clearConfig();
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
-    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    // Default-on 3-day age cap (owner ruling 2026-12-04); the byte cap stays opt-in.
+    assert.equal(knobs.dumpGcMaxAgeMs(), 3 * 86_400_000);
 
     setConfig({ diagnostics: { maxTotalBytes: 8 * 1024 * 1024, maxAgeDays: 7 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), 8 * 1024 * 1024);
