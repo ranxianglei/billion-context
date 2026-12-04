@@ -62,6 +62,22 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = process.env.PLUGIN_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "plugin-lanes");
 fs.mkdirSync(WORK, { recursive: true });
 
+// Data root is channel-suffixed for non-published builds (#8167): the channel
+// is stamped into dist/build-info.json at build time. The gate lane installs a
+// locally-built (dev-channel) bili, so its sessions land under
+// billion-context-dev/, never the production billion-context/ root. Read the
+// candidate's stamp to follow the exact dir name the installed bili writes to
+// (mirrors src/paths.ts dataDirName; a corrupt/absent stamp stays "dev").
+function dataDirNameFor(candDir) {
+  let ch = "dev";
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(candDir, "dist", "build-info.json"), "utf8"));
+    if (raw.channel === "main") ch = "main";
+    else if (typeof raw.channel === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.channel)) ch = raw.channel;
+  } catch {}
+  return ch === "main" ? "billion-context" : `billion-context-${ch}`;
+}
+
 const TGZ = process.env.TGZ;
 const REPO = process.env.REPO;
 const MODEL1 = {
@@ -648,7 +664,7 @@ async function runLane(agent, recipe) {
     };
     let claim = null;
     let claimSrc = "";
-    const sessRoot = path.join(ctx.laneDir, "xdg/data/billion-context/sessions");
+    const sessRoot = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions");
     if (fs.existsSync(sessRoot)) {
       claim = claimFromIndexDb(sessRoot);
       if (claim) claimSrc = "index.db";
