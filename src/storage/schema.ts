@@ -128,17 +128,27 @@ export const WAL_JOURNAL_SIZE_LIMIT = 0;
  *  fast path) and tests apply. */
 export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
     const pragmas = [
-        // #3901/#3463: with auto_vacuum=INCREMENTAL, freed pages can be handed
-        // back to the filesystem by `PRAGMA incremental_vacuum`
-        // (gc({vacuum:"incremental"})) without the offline full rewrite.
-        // MUST stay FIRST: SQLite only honours auto_vacuum while the database
-        // file is still empty, and switching to WAL already writes page 1 —
-        // set after journal_mode, a brand-new index.db silently stays at
-        // auto_vacuum=0 and incremental_vacuum reclaims nothing. On an
-        // existing file the pragma only arms the mode for this connection's
-        // next full VACUUM: a database created with auto_vacuum=0 keeps that
-        // layout until a one-time gc({vacuum:"full"}) / ?vacuum=full.
-        "PRAGMA auto_vacuum = INCREMENTAL",
+        // #8215 (owner decision 2026-12-04): index.db files are created with
+        // auto_vacuum=0 — the opencode-aligned layout (same field record the
+        // WAL_JOURNAL_SIZE_LIMIT note above cites: 13 concurrent writers,
+        // 9.55 GB db, zero corruption). The INCREMENTAL layout (#3901/#3463,
+        // bought for online `incremental_vacuum` reclamation) makes SQLite
+        // move pages and rewrite the page map on every reclaim; #8210's
+        // corruption signature (bad page-map entries under hours of
+        // dual-writer load) is the field evidence for retiring it. Trade-off
+        // (accepted): on a 0-layout file `incremental_vacuum` reclaims
+        // nothing — freed pages are reused in place and the file only shrinks
+        // with the offline full VACUUM (#4612 discipline unchanged).
+        // The pragma is issued EXPLICITLY rather than dropped even though 0
+        // is the fresh-file default: on an EXISTING INCREMENTAL-layout file
+        // the pragma only arms the mode for this connection, and the next
+        // full VACUUM (gc --vacuum full / ?vacuum=full / `bili sessions rm`)
+        // converts the header to 0 in the same atomic rewrite — that is the
+        // one-time migration for existing databases (SOP: README "Storage
+        // maintenance CLI"). Kept FIRST per #6323 (SQLite only honours
+        // auto_vacuum while the file is empty; WAL switch writes page 1) —
+        // harmless at 0, and it keeps the migration arming in one place.
+        "PRAGMA auto_vacuum = 0",
         "PRAGMA journal_mode = WAL",
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
