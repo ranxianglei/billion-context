@@ -13,7 +13,7 @@ process.env.BILI_PERSIST_ZSTD = "0";
 function input(id = "target", rich = false): IngestSessionInput {
     const view = JSON.stringify({ text: "shared block 海🌊", count: 2 });
     const media = Buffer.from("shared image bytes").toString("base64");
-    const content = "shared CCR original 海🌊";
+    const content = "shared original 海🌊";
     return {
         session: {
             sessionId: id, protocol: "openai", createdAt: 1, updatedAt: 2, nextBlockId: 2, nextRunId: 2,
@@ -33,7 +33,6 @@ function input(id = "target", rich = false): IngestSessionInput {
         }] : [],
         refs: rich ? [0, 1].map((ord) => ({ ord, rawId: `m${ord}`, ref: `m0000${ord + 1}`, refNum: ord + 1 })) : [],
         deadRefs: rich ? [{ ord: 0, ref: "m00003", refNum: 3, recordedAt: 1 }] : [],
-        ccrEntries: rich ? [0, 1].map((ord) => ({ ord, key: `m0000${ord + 1}`, content, contentHash: sha256Hex(content), origContent: content, origHash: sha256Hex(content) })) : [],
     };
 }
 
@@ -122,12 +121,12 @@ test("shared content held by another session survives", (t) => {
     const report = store.sessionStorageStats("target");
     store.deleteSession("target");
     assert.equal(report.casExclusiveBytes, 0);
-    assert.equal(report.casSharedBlobs, 5);
+    assert.equal(report.casSharedBlobs, 4);
     assert.equal(casBytes(db), before);
     assert.equal(store.getMessages("other").length, 2);
 });
 
-test("message, media, paired block views and CCR references match actual CAS deletion", (t) => {
+test("message, media, paired block views and references match actual CAS deletion", (t) => {
     const { store, db } = fixture(t);
     store.ingestSession(input("target", true));
     const before = casBytes(db);

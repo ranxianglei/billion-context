@@ -554,7 +554,7 @@ export function tryIncrementalPin(
     const out: BiliMessage[] = new Array(msgs.length);
     // #7836 Path A: the egress ledger stores a message's parts under ONE
     // element msgid ("no #pN in the log") while the kernel keeps per-core
-    // uniqueness (compression/CCR need per-core ids). A run of consecutive
+    // uniqueness (compression needs per-core ids). A run of consecutive
     // identical ledger rows is one split element — re-derive the parts' ids
     // with the SAME renderCoreId scheme as applyWireMsgIdPin and the
     // new-core loop below. Legacy ledgers never repeat an id → the restamp
