@@ -15,7 +15,7 @@ import { parseDataUrl, type BiliMessage } from "./bili-message.js";
 export type ResponseContentPart =
   | { type: "input_text"; text: string; [key: string]: unknown }
   | { type: "output_text"; text: string; [key: string]: unknown }
-  | { type: "input_image"; image_url: string; [key: string]: unknown }
+  | { type: "input_image"; image_url?: string; file_id?: string; [key: string]: unknown }
   | { type: string; [key: string]: unknown };
 
 export type ResponseInputMessage = {
@@ -346,7 +346,16 @@ export function responsesToCore(
                 part !== null &&
                 (part.type === "input_text" ||
                   part.type === "output_text" ||
-                  part.type === "input_image"),
+                  // #8025 Plan B (follow-up to #8026 Plan A): an input_image
+                  // may enter the split path only if we can emit a core for
+                  // it — a renderable image_url or a durable file_id upload
+                  // reference. A part with NEITHER falls back to the merged
+                  // path, whose raw sidecar round-trips it verbatim (#1205).
+                  (part.type === "input_image" &&
+                    (typeof (part as { image_url?: unknown }).image_url ===
+                      "string" ||
+                      typeof (part as { file_id?: unknown }).file_id ===
+                        "string"))),
             );
           if (splittable) {
             for (const rawPart of message.content) {
@@ -405,6 +414,43 @@ export function responsesToCore(
                         imageBase64: image.base64,
                       }
                     : {}),
+                });
+              } else if (
+                part.type === "input_image" &&
+                typeof (part as { file_id?: unknown }).file_id === "string"
+              ) {
+                // #8025 Plan B: a file_id upload reference gets its own image
+                // core carrying the "[image]" marker (model visibility) and the
+                // raw item as its byte-fidelity sidecar (egress round-trip).
+                // No imageMediaType/imageBase64 — the bytes live behind the
+                // upload reference, not on the wire. media-refs.ts records the
+                // file_id as a durable re-access handle so fold protection
+                // recovers it instead of pin-walling the message (#5620 split).
+                const fileId = part.file_id as string;
+                const base = deriveCanonicalMessageId(
+                  "user",
+                  "text",
+                  CANONICAL_IMAGE_TEXT,
+                  {
+                    // #3751: payload-addressed id — the durable file_id handle.
+                    mediaFingerprint: imageMediaFingerprint(fileId),
+                  },
+                );
+                msgs.push({
+                  id: clusters.next(base),
+                  role: "user",
+                  contentType: "text",
+                  text: CANONICAL_IMAGE_TEXT,
+                  imagePart: true,
+                  rawResponsesItem: item,
+                  // #7824 contract: bind the exact source part so egress
+                  // re-emits THIS part — the legacy positional cursor
+                  // mis-attributes when a sibling image core is folded.
+                  rawResponseImagePart: {
+                    ...(part as object),
+                    type: "input_image",
+                    file_id: fileId,
+                  } as { type: "input_image"; file_id: string; [key: string]: unknown },
                 });
               }
             }
@@ -466,6 +512,16 @@ export function responsesToCore(
                       const raw = part.image_url;
                       const decoded = parseDataUrl(raw);
                       return [imageMediaFingerprint(decoded ? decoded.base64 : raw)];
+                    }
+                    // #8025 Plan B: a file_id upload reference is the payload
+                    // address for that image — same #3751 contract, so the
+                    // single-part (merged) and multi-part (split) forms of one
+                    // logical message share one id.
+                    if (
+                      part?.type === "input_image" &&
+                      typeof part.file_id === "string"
+                    ) {
+                      return [imageMediaFingerprint(part.file_id)];
                     }
                     return [];
                   })
