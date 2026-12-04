@@ -73,6 +73,16 @@ function pragmaNumber(dbPath: string, name: "auto_vacuum" | "page_count" | "free
     }
 }
 
+function quickCheckOk(dbPath: string): boolean {
+    const { db } = openSqliteDatabase(dbPath);
+    try {
+        const row = db.prepare("PRAGMA quick_check").get() as Record<string, unknown>;
+        return String(row["quick_check"]) === "ok";
+    } finally {
+        db.close();
+    }
+}
+
 const rmDir = (dir: string): void => {
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handles */ }
 };
@@ -165,6 +175,7 @@ test("legacy INCREMENTAL file: incremental still works until one full VACUUM con
         store.close();
         assert.equal(pragmaNumber(dbPath, "auto_vacuum"), 0, "the full rewrite applies the armed #8215 default — this is the migration");
         assert.equal(pragmaNumber(dbPath, "freelist_count"), 0);
+        assert.ok(quickCheckOk(dbPath), "the migrated file passes the SOP's integrity verification (PRAGMA quick_check = ok)");
     } finally {
         rmDir(dir);
     }
