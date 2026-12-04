@@ -26,6 +26,8 @@
 // 262144 · GATE_CORPUS_TOKENS 9000 · GATE_PREFLIGHT_BUDGET_MS 30000 ·
 // GATE_STUB 1 = Tier-1 model-free mode (shared stub upstream; model-behavior
 // bits excluded) · GATE_STUB_FILLER_TOKENS 128 (canned response size) ·
+// GATE_STUB_FOLD_EVERY 24 (stub fold cadence: fold after this many reads in
+// one turn — deterministic, nudge-independent; see stubs/upstream.mjs) ·
 // GATE_STUB_SMALL_WINDOW 65536 (stub-mode shrink window; see the in-code
 // note on why 16K storms)
 
@@ -90,7 +92,9 @@ async function main() {
     const { spawn } = await import("node:child_process");
     const { fileURLToPath } = await import("node:url");
     const stubPath = fileURLToPath(new URL("./stubs/upstream.mjs", import.meta.url));
-    const stubArgs = [stubPath, "--port", "0", "--prefix-cache"];
+    const stubFoldEvery = Number(env("GATE_STUB_FOLD_EVERY", 24)) || 24;
+    const stubArgs = [stubPath, "--port", "0", "--prefix-cache",
+      "--fold-every", String(stubFoldEvery)];
     stubArgs.push("--trace", path.join(baseDir, "stub-trace.jsonl"));
     if (G.stubFillerTokens > 0) stubArgs.push("--filler-tokens", String(G.stubFillerTokens));
     const child = spawn(process.execPath, stubArgs, { stdio: ["ignore", "pipe", "inherit"] });

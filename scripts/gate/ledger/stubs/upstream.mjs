@@ -37,23 +37,30 @@
 //     a fold prunes the read calls → the same chunks get re-read forever →
 //     nudge→fold storm, observed runs 5-7). Drives the S0 growth sequence on
 //     every egress wire.
-//   • nudge-reactive compress (cell-mode folds, priority: summary > nudge >
-//     read > text) — fires ONLY on the EMERGENCY nudge voice ("Context limit
-//     reached", kernel nudge-text.ts: usage ≥ maxContextLimitPct of the
-//     effective window): a compliant model folds under pressure and freely
-//     ignores the gentle "efficiency nudge to compress early" voice; five
-//     ignored rounds also latch the product's self-heal 10-min suppression,
-//     so non-emergency folding is never expected of the stub. Guards:
-//     hasCompressInHistory TAIL-SCOPED (a compress tool call within the last
-//     2 messages = the ACP-loop re-request right after a fold → never double
-//     fold; older compress calls in re-sent history are the normal plugin-lane
-//     wire carrier, KDD #7, and must not block later folds); ≥2 ACP-tagged
-//     refs visible (AM tool messages carry no tag — an untagged-mass estEnd
-//     fallback extends the span to ≥4). Range = first visible ref .. the
-//     second-to-last (the live tail is the nudge message itself; overlap with
-//     an already-folded head is safe — KDD #12 shared unit projection
-//     re-screens). The dsh host executes it server-side (plugin lane, KDD #7)
-//     → a real fold, model-free.
+//   • DETERMINISTIC FOLD CADENCE (cell-mode folds, priority: summary >
+//     fold-cadence > read > text) — the stub is a well-behaved model that
+//     folds once its turn has grown a lot: read tool calls issued in the
+//     CURRENT turn (user-prompt fingerprint boundary) ≥ foldEvery (default
+//     24, opts.foldEvery / --fold-every) → answer with the compress tool
+//     call, then the counter resets. The read plan is a byte-sequence in the
+//     prompt and dsh issues exactly one read per plan line (idempotent below),
+//     so the fold fires at a FIXED plan position on any machine: t1 (13
+//     reads) never folds (A1), t2/t5a fold exactly once each at read #foldEvery
+//     (A2/A3), short turns do no reads (A1). Deliberately NOT nudge-gated:
+//     whether the product's nudge reaches the wire depends on the self-heal
+//     latch (#4578, fix #6194 open), which fires non-deterministically with
+//     round interleaving — a nudge-gated trigger made the t5a fold a
+//     per-machine coin flip (first CI run: all six cells folds=1, A2/A3 red).
+//     The nudge itself stays measured product-side (bit D5, log-based).
+//     Guards: hasCompressInHistory TAIL-SCOPED (a compress tool call within
+//     the last 2 messages = the ACP-loop re-request right after a fold →
+//     never double fold; older compress calls in re-sent history are the
+//     normal plugin-lane wire carrier, KDD #7); ≥2 ACP-tagged refs visible
+//     (AM tool messages carry no tag — an untagged-mass estEnd fallback
+//     extends the span to ≥4). Range = first visible ref .. the
+//     second-to-last (live tail excluded; overlap with an already-folded head
+//     is safe — KDD #12 shared unit projection re-screens). The dsh host
+//     executes it server-side (plugin lane, KDD #7) → a real fold, model-free.
 //   • summary guard — a request whose first system-ish content starts with
 //     "Compression Philosophy" (the kernel defaultPrompts marker, golden
 //     pinned) is a POST-FOLD summary turn: the stub answers plain short text
@@ -240,6 +247,55 @@ function headRefsOf(lane, body) {
     if (n != null) nums.push(n);
   }
   return nums;
+}
+
+/** Kernel nudge injections arrive as role:"user" TEXT messages appended
+ *  AFTER the turn's prompt (fix1 AM-CA forensics: the 9.1K "This is an
+ *  efficiency nudge…" message sat at the tail of the AM history, and its
+ *  rendered bytes changed between requests — token attrs / tag re-render —
+ *  so a last-user-text boundary chased it and reset the cadence counter
+ *  every round). They are not turn boundaries: skip them. */
+function isNudgeText(s) {
+  return s.startsWith("This is an efficiency nudge") || s.includes("Context limit reached");
+}
+
+/** Fingerprint of the LAST USER prompt (content len + tail 200 chars) — the
+ *  turn boundary for the read-cadence fold counter: a new prompt resets the
+ *  counter, so folds can only happen INSIDE the turn that did the reading. */
+function lastUserFingerprint(lane, body) {
+  let content = null;
+  if (lane === "ir") {
+    for (let i = (body?.input ?? []).length - 1; i >= 0; i--) if (body.input[i]?.role === "user") { content = body.input[i]?.input_content ?? body.input[i]?.content; break; }
+  } else if (lane === "ga") {
+    // GA: tool results arrive as role:"user" contents with functionResponse
+    // parts (no text) — same skip rule as AM tool_result.
+    for (let i = (body?.contents ?? []).length - 1; i >= 0; i--) {
+      const c = body.contents[i];
+      if (c?.role !== "user") continue;
+      if (!(c?.parts ?? []).some((p) => typeof p?.text === "string" && p.text.length > 0)) continue;
+      const ptexts = (c.parts ?? []).filter((p) => typeof p?.text === "string").map((p) => p.text).join("");
+      if (!ptexts.length) continue;
+      if (isNudgeText(ptexts)) continue;
+      content = ptexts;
+      break;
+    }
+  } else {
+    // AM: tool results arrive as role:"user" messages whose content is an
+    // array of tool_result blocks — they are NOT turn boundaries. Skip
+    // them; the boundary is the last user message carrying real text.
+    for (let i = (body?.messages ?? []).length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m?.role !== "user") continue;
+      const texts = typeof m.content === "string" ? m.content : (Array.isArray(m.content) ? m.content.filter((b) => (typeof b === "string" ? b.length > 0 : b?.type === "text")).map((b) => (typeof b === "string" ? b : b?.text ?? "")).join("") : "");
+      if (!texts.length) continue;
+      if (isNudgeText(texts)) continue;
+      content = texts;
+      break;
+    }
+  }
+  if (content == null) return null;
+  const s = typeof content === "string" ? content : JSON.stringify(content);
+  return s.length + ":" + s.slice(-200);
 }
 
 /** m-refs inside ACP tags only (prose examples carry bare refs — never trust
@@ -471,6 +527,8 @@ export function startStubUpstream(opts = {}) {
     stubEvents: [],         // cell-mode decisions: {lane, seq, kind, range?, read?}
     flushes: [],            // /flush_cache hits {at, lane?}
     readIssued: new Set(), // "path:offset" plan items already served (idempotent reads across folds)
+    lastTurnFp: null,       // fingerprint of the user prompt the turnReads counter belongs to
+    turnReads: 0,           // read tool calls issued since the current turn's prompt (or last fold)
   };
   const seq = { ic: 0, ir: 0, am: 0, ga: 0 };
   // prefix-cache simulation bookkeeping: the cacheable prefix of request N is
@@ -607,27 +665,25 @@ export function startStubUpstream(opts = {}) {
       if (hasCompressionSystem(lane, body)) {
         mode = "summary";
       } else {
-        // EMERGENCY VOICE ONLY ("Context limit reached"): the gentle
-        // "efficiency nudge to compress early" is advisory — real models
-        // frequently answer it without folding, and a stub that folds on
-        // EVERY nudge poisons the short no-fold turns of the S0 sequence
-        // (am10 t5b: a spurious 64% fold landed in the t5b window → A1
-        // red). Emergency = the product says the context is over the line,
-        // folding is the expected behavior, and the nudge self-heal counts
-        // a fold-less emergency round as idle.
-        let nudgeHere = raw.includes(NUDGE_EMERGENCY) && !hasCompressInHistory(lane, body);
+        // DETERMINISTIC FOLD CADENCE (the gate's core property): the stub is
+        // a well-behaved model that folds once the conversation has grown a
+        // lot — measured as "read tool calls issued THIS TURN ≥ foldEvery".
+        // The read plan is a byte-sequence in the prompt, dsh issues exactly
+        // one read per plan line (idempotent below), so the fold fires at a
+        // FIXED plan position on any machine: t1 (13 reads) never folds (A1),
+        // t2/t5a fold exactly once each at read #foldEvery (A2/A3), the short
+        // turns do no reads (A1). Deliberately NOT nudge-gated: whether the
+        // product's nudge reaches the wire depends on the self-heal latch
+        // (#4578), which fires non-deterministically with round interleaving
+        // — a nudge-gated trigger made the t5a fold a per-machine coin flip
+        // (CI: all six cells folds=1, A2/A3 red). The nudge itself stays
+        // measured product-side (bit D5, log-based, no stub dependency).
+        const fp = lastUserFingerprint(lane, body);
+        if (fp !== null && fp !== state.lastTurnFp) { state.lastTurnFp = fp; state.turnReads = 0; }
+        const foldEvery = opts.foldEvery ?? 24;
         let folded = false;
-        if (nudgeHere) {
-          // FIRST-EMERGENCY FOLD: a compliant model folds the first time the
-          // product says the context is over the line — 5 emergency rounds
-          // without a compression let the nudge self-heal latch the session
-          // (10-min suppression, src/session-self-heal.ts) and t5a dies
-          // (AM stub14: latch at 01:23:13.218, whole t5a ARMED-SUPPRESSED).
-          // No new-mass gate: in a correctly working flow the short turns
-          // (t2b/t5b/t6) see POST-FOLD usage below the 70% emergency band,
-          // so they never carry an emergency nudge at all; the spurious
-          // am10 t5b fold was an artifact of t5a never folding. Re-
-          // overlapping an already-folded head is safe (KDD #12 re-screens).
+        if (state.turnReads >= foldEvery && !hasCompressInHistory(lane, body)) {
+          // Re-overlapping an already-folded head is safe (KDD #12 re-screens).
           const headNums = [...new Set([...headRefsOf(lane, body)].sort((a, b) => a - b))];
           if (headNums.length >= 2) {
             const endNum = headNums.length >= 3 ? headNums[headNums.length - 2] : headNums[headNums.length - 1];
@@ -660,6 +716,7 @@ export function startStubUpstream(opts = {}) {
               };
               mode = "compress";
               folded = true;
+              state.turnReads = 0;
             }
           }
         }
@@ -676,6 +733,7 @@ export function startStubUpstream(opts = {}) {
           const names = readToolArgNames(body);
           const c = plan[nextIdx];
           state.readIssued.add(c.path + ":" + c.offset);
+          state.turnReads++;
           readArg = { [names.path]: c.path, [names.offset]: c.offset, [names.limit]: c.limit };
           readIdx = nextIdx;
           mode = "read";
@@ -687,6 +745,8 @@ export function startStubUpstream(opts = {}) {
           appendFileSync(opts.trace, JSON.stringify({
             lane, seq: n, mode,
             nudge: raw.includes(NUDGE_EMERGENCY) ? "emergency" : raw.includes("efficiency nudge") ? "gentle" : null,
+            fp: (() => { const k = lastUserFingerprint(lane, body); return k ? k.slice(0, 16) : null; })(),
+            turnReads: state.turnReads, foldEvery: opts.foldEvery ?? 24,
             compressInHistory: hasCompressInHistory(lane, body),
             msgs: laneMsgsAll.length,
             range: range ? `${range.min}..${range.max}` : undefined,
@@ -836,6 +896,8 @@ if (isMain) {
   if (fillerArg && /^\d+$/.test(fillerArg)) opts.fillerTokens = Number(fillerArg);
   const faultFile = arg("--fault");
   if (faultFile) opts.fault = JSON.parse(readFileSync(faultFile, "utf8"));
+  const foldEveryArg = arg("--fold-every");
+  if (foldEveryArg && /^\d+$/.test(foldEveryArg)) opts.foldEvery = Number(foldEveryArg);
   const traceFile = arg("--trace");
   if (traceFile) opts.trace = traceFile;
   const think = arg("--thinking");
