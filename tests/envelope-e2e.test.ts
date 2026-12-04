@@ -359,21 +359,22 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
             db6d.close();
         }
 
-        // 7. LANE GUARD — x_bili_env on a non-openai lane is stripped and a
-        //    hard 400 (the gate-e1416 field mode: a message-less minimal
-        //    body relayed verbatim upstream is an undiagnosable 400 from the
-        //    model, never from the proxy).
-        for (const path of ["/v1/messages", "/v1/responses"]) {
+        // 7. 4-LANE ACCEPT — x_bili_env is honored on EVERY host wire (openai,
+        //    anthropic, responses): the lane is a render surface and the
+        //    ledger is one (the pre-4-lane "OpenAI lane" 400 was the wrong-
+        //    lane drift mode — gone). An append from another lane of the same
+        //    session must 200 + ack exactly like the openai lane.
+        for (const [path, zid] of [["/v1/messages", "z1"], ["/v1/responses", "z2"]] as const) {
             const resp = await fetch(`${base}${path}`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
-                body: JSON.stringify(mbody({ v: 1, cmd: "append", anchorId: "u4", entries: [{ id: "z1", msg: { role: "user", content: "x" } }] })),
+                body: JSON.stringify(mbody({ v: 1, cmd: "append", anchorId: "u4", entries: [{ id: zid, msg: { role: "user", content: "x" } }] })),
                 signal: AbortSignal.timeout(30_000),
             });
             const text = await resp.text();
-            assert.equal(resp.status, 400, `x_bili_env on ${path} must 400 (got ${resp.status}: ${text.slice(0, 200)})`);
-            assert.equal(resp.headers.get("x-bili-env-fault"), "envelope_malformed");
-            assert.ok(text.includes("OpenAI lane"), `the fault names the openai-only scope (got ${text.slice(0, 200)})`);
+            assert.equal(resp.status, 200, `x_bili_env on ${path} must be accepted by that lane (got ${resp.status}: ${text.slice(0, 200)})`);
+            assert.equal(resp.headers.get("x-bili-env-fault"), null, `an accepted lane carries no fault (got ${resp.headers.get("x-bili-env-fault")})`);
+            assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+,\d+$/, `the lane acks its envelope turn (got ${resp.headers.get("x-bili-ack")})`);
         }
 
         // 8. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
@@ -382,9 +383,9 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.equal(r5.header("x-bili-env-fault"), "envelope_malformed");
 
         // 9. VERSION SKEW — a v4 core-shaped entry ({text}, no `content`) is
-        //    a 400 malformed: the client's state machine disables the session
-        //    and the legacy full-resend lane takes over (self-healing skew,
-        //    the livelock escape).
+        //    a 400 malformed: the envelope client stays on the protocol
+        //    (no-fallback design) and retries loudly — the stuck-400 is
+        //    visible in its lastError, never hidden behind a legacy lane.
         const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
         assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
         assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
