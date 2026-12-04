@@ -485,7 +485,7 @@ type NameCall = { conversationId: string; name: string };
 
 type MockAttributionCall = { agent: string; state: string; refusals: number; since: number; error?: string; endpoint?: string };
 
-function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
     const manifestTools: MockTool[] = [
         {
             name: "compress",
@@ -528,8 +528,8 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
             let body = "";
             req.on("data", (c) => (body += c));
             req.on("end", () => {
-                const parsed = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown; nativeCaller?: unknown };
-                toolCalls.push({ conversationId: parsed.conversationId ?? "", tool: parsed.tool ?? "", args: parsed.args, ...(parsed.nativeCaller === true ? { nativeCaller: true } : {}) });
+                const parsed = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown; nativeCaller?: unknown; toolCallId?: unknown };
+                toolCalls.push({ conversationId: parsed.conversationId ?? "", tool: parsed.tool ?? "", args: parsed.args, ...(parsed.nativeCaller === true ? { nativeCaller: true } : {}), ...(typeof parsed.toolCallId === "string" ? { toolCallId: parsed.toolCallId } : {}) });
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: true, result: "compressed 42 tokens" }));
             });
@@ -580,7 +580,7 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
     };
 }
 
-function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
+function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
     const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest));
     return new Promise((resolve) => {
         server.listen(0, "127.0.0.1", () => {
@@ -605,7 +605,7 @@ type RegisteredTool = {
     description?: string;
     parameters: unknown;
     output: { schema: unknown; render: (args: unknown, value: unknown) => Array<{ type: string; text: string }> };
-    execute: (args: Record<string, unknown>, exec: { agent?: { session?: { id?: unknown } }; signal?: AbortSignal }) => Promise<unknown>;
+    execute: (args: Record<string, unknown>, exec: { agent?: { session?: { id?: unknown } }; signal?: AbortSignal; callId?: string }) => Promise<unknown>;
 };
 
 // #1785: poll budget raised 5s→15s so a loaded dev host clears a loopback round-trip (fast CI is sub-second).
@@ -777,6 +777,32 @@ test("apply() attach mode: registers manifest tools verbatim, gates headers, for
 // the stale origin and tool calls followed it there (windows-22 CI: the call
 // was answered by the previous test's still-alive mock). The held manifest
 // keeps world 1's probe IN FLIGHT across the reset deterministically.
+test("#7505: dsh forwards exec.callId as the toolCallId when the host supplies it (and omits it when not)", async () => {
+    const calls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }> = [];
+    const cap = await startMockProxy(calls);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-callid-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: cap.origin }, async () => {
+            _resetRegisterForTest(cap.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (callid)");
+            const tool = ctx.registeredTools[0];
+            await tool.execute({ summary: "s" }, { agent: { session: { id: "session-cid" } }, callId: "call_9f8e7d" });
+            await tool.execute({ summary: "s" }, { agent: { session: { id: "session-cid" } } });
+        });
+        // direction 1: host-minted id arrives on the wire
+        assert.equal(calls[0]?.toolCallId, "call_9f8e7d");
+        assert.equal(calls[0]?.conversationId, "session-cid");
+        // direction 2: no id in exec → no toolCallId key in the body (no empty-string noise)
+        assert.equal("toolCallId" in (calls[1] ?? {}), false);
+    } finally {
+        cap.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 test("#3616 apply() attach mode: a superseded verify landing must not revert the registered origin", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gen-"));
     try {
@@ -2417,7 +2443,7 @@ test("#4111 mediaBytesOfWireBody/bodyOverWindowDetail: prices the inline-media s
     const mixedDoom = bodyOverWindowDetail({ bytes: mixedBytes }, mixedInit, 1000);
     assert.ok(mixedDoom !== undefined, "same media PLUS >4MB of text stays over");
     assert.equal(mixedDoom?.provablyOver, true, ">4MB of text: even the optimistic floor alone exceeds the window");
-    assert.equal(mixedDoom?.estTokens, Math.ceil((mixedDoom?.floorTokens ?? 0) * 1.14), "calibrated tier = floor × CALIBRATED_TEXT_TOKEN_RATIO (src/util.ts)");
+    assert.equal(mixedDoom?.estTokens, mixedDoom?.floorTokens, "#7106: a shape-priced prompt mass is compared to the window as-is (no 1.14 re-calibration); only the byte fallback keeps the calibration bias");
     assert.equal(mixedDoom?.mediaBytes, Buffer.byteLength(bigUrl), "doom numbers carry the excluded media mass");
     assert.equal(mixedDoom?.coreBytes, mixedBytes - Buffer.byteLength(bigUrl), "doom numbers carry media-excluded core bytes");
     assert.equal(mixedDoom?.window, 1_000_000, "#4079 floor never assumes below the 1M common window");
@@ -2580,6 +2606,83 @@ test("#3581 recovery clears the episode, re-arms settle-retry, and reports ok", 
     }
 });
 
+test("#8051 gate `threw` with a dead host context: refuse locally (no settle-retry), self-heal on recovery; transient disposal keeps #2924 semantics", async () => {
+    const attrCalls: MockAttributionCall[] = [];
+    const proxy = await startMockProxy([], undefined, undefined, undefined, false, attrCalls);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-8051a-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-8051a-home-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            _resetAttributionHealthForTest();
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            _setThrewRetryForTest({ attempts: 3, delayMs: 1 });
+            let probes = 0;
+            ctx.agents.currentInitiator = () => {
+                probes += 1;
+                throw new Error('cannot get required service "agents" in inactive context');
+            };
+            const url = "https://api.gate-8051a.test/v1/chat/completions";
+            const logFile = path.join(stateHome, "billion-context", "bili.log");
+            const hostDyingLines = (): string[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "").split("\n").filter((l) => l.includes("quitting or restarting"));
+            // Direction 1 (triggers when it should): the host's service context
+            // is disposed — whole-runtime teardown — the request fails LOCALLY,
+            // the settle-retry is skipped (a dead context never self-heals,
+            // #3578), and exactly one durable line names the remedy.
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(probes, 1, "dead context: one gate probe only — no settle-retries");
+            let lines = hostDyingLines();
+            assert.equal(lines.length, 1, `expected one durable host-dying line, got: ${lines.join(" | ")}`);
+            assert.match(lines[0]!, /refuses model requests locally \(422\)/);
+            assert.match(lines[0]!, /fully quit and reopen the app/);
+            assert.match(lines[0]!, /#8051/);
+            // repeats keep refusing locally without re-printing
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(await gate(url), "refuse-host-dying");
+            assert.equal(hostDyingLines().length, 1, "repeats stay silent");
+            assert.equal(_attributionHealthForTest().hostDying, true, "host-dying latch armed");
+            // #3651 diagnosable-failure contract: the report carries the thrown error
+            await waitFor(() => attrCalls.length >= 1, "attribution health report");
+            assert.equal(attrCalls[0]!.state, "threw");
+            assert.match(attrCalls[0]!.error ?? "", /in inactive context/);
+            // Self-heal leg: attribution recovers (plugin re-apply after an
+            // in-process host rebuild, or a fresh agent scope) → the latch
+            // clears and the request is claimed again.
+            ctx.agents.currentInitiator = () => ({ session: { id: "s8051a" } });
+            assert.equal(await gate(url), true, "recovered attribution claims the request");
+            const healed = _attributionHealthForTest();
+            assert.equal(healed.state, "ok");
+            assert.equal(healed.hostDying, false, "host-dying latch cleared on the first ok claim");
+            // Direction 2 (must NOT trigger): the transient per-agent disposal
+            // keeps the legacy #2924 settle-retry + direct-refusal semantics —
+            // only the whole-runtime signature arms the new path.
+            probes = 0;
+            ctx.agents.currentInitiator = () => {
+                probes += 1;
+                throw new Error("agent initiator scope is disposed");
+            };
+            assert.equal(await gate(url), false, "transient disposal still rides the legacy refuse path");
+            // #3581 probe arithmetic at attempts: 3 → initial gate probe + two
+            // settle-retries + the oversize arm's window resolution + the final
+            // refuse(attributionOf) re-probe = 5.
+            assert.equal(probes, 5, "transient disposal keeps initial + two settle-retries + window + final re-probe");
+            assert.equal(_attributionHealthForTest().hostDying, false, "transient disposal never arms the host-dying latch");
+            assert.equal(hostDyingLines().length, 1, "no extra host-dying line for the transient case");
+        });
+    } finally {
+        _setThrewRetryForTest();
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+        _resetAttributionHealthForTest();
+    }
+});
+
 // #3578/#3581 combined contract (#3617-E③): the transition-window shape — old
 // injected code whose agent scope is disposed (a version swap left the LIVE
 // proxy behind) must fail VISIBLE: the gate refuses to claim model traffic AND
@@ -2698,7 +2801,7 @@ test("#3651 owner contract: agentless `none` lanes NEVER report; none→threw fl
             ctx.agents.currentInitiator = () => undefined;
             const url = "https://api.gate-3651a.test/v1/chat/completions";
             for (let i = 0; i < 6; i++) assert.equal(await gate(url), false, "agentless lane still refused direct");
-            assert.deepEqual(_attributionHealthForTest(), { state: "ok", refusals: 0, since: 0, threwStreak: 0, gaveUp: false }, "`none` episodes touch no reported state");
+            assert.deepEqual(_attributionHealthForTest(), { state: "ok", refusals: 0, since: 0, threwStreak: 0, gaveUp: false, hostDying: false }, "`none` episodes touch no reported state");
             assert.equal(attrCalls.length, 0, "six agentless refusals report nothing — banner cannot light on them");
             // the durable per-endpoint line still fires (diagnostic record), masked
             const content = fs.readFileSync(path.join(stateHome, "billion-context", "bili.log"), "utf8");
