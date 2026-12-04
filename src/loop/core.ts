@@ -40,7 +40,6 @@ import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKin
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { shedEgressIfOverBudget } from "../egress-shed.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
@@ -317,7 +316,7 @@ export interface RequestOptions {
     /** #6003 phase 2: user egress-transform pipeline hook for the compress-loop
      *  lane's own re-requests / round-2+ rebuilds. Pre-bound by the host with the
      *  session context (stage "loop"); returns the (possibly rewritten) outbound
-     *  body. Runs AFTER the budget shed and BEFORE resign so the signature covers
+     *  body. Runs BEFORE resign so the signature covers
      *  the shipped bytes. undefined when unconfigured — exact no-op. */
     egress?: (body: string | Buffer) => Promise<string | Buffer>;
 }
@@ -602,33 +601,11 @@ export async function* runCompressLoop(
         // consumer below accepts string|Buffer except noteForwardedBody (coerced).
         let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
         let wireShedRewrote = false;
-        // #3701/#3909: internal re-requests ride the same transport as the outer turn
-        // (AsyncLocalStorage) — WS or plain HTTP relay — so an oversized rebuild dies the
-        // same way; run the same lane-keyed soft byte budget here, before resign/forensics,
-        // so both see the bytes actually transmitted.
-        if (ctx.protocol) {
-            const shedBody = (await shedEgressIfOverBudget(wireBodyStr, ctx.protocol, {
-                sessionId: ctx.session.id,
-                session: ctx.session,
-                // Single sink: ctx.log routes into the same tee logger
-                // (server.ts logMsg → loggerLog), so calling both would
-                // write each line twice (#3701 review Finding 2).
-                log: (level, msg) => loggerLog(level, `[acp-loop] ${msg}`),
-                phase: "loop",
-            })).body;
-            // The budget rewrites only an over-limit body; an unchanged body
-            // is already scrubbed and the scrub is idempotent, so re-scrub
-            // (another full-text scan) only when the bytes actually changed.
-            if (shedBody !== wireBodyStr) {
-                wireShedRewrote = true;
-                wireBodyStr = scrubLoneSurrogateEscapesOnJson(shedBody);
-            }
-        }
         // #6003 phase 2: user egress-transform pipeline on the loop lane's own
-        // re-request bodies — after the budget shed, before resign, so the
+        // re-request bodies — before resign, so the
         // signature covers the shipped bytes. A rewrite makes the body opaque to
         // provenance / image-fact parsing, so mark it (raw-count fallback + skip
-        // the separator-index exemption), exactly as a budget shed does.
+        // the separator-index exemption).
         if (requestOptions.egress) {
             const beforeEgress = wireBodyStr;
             wireBodyStr = await requestOptions.egress(wireBodyStr);
@@ -652,7 +629,7 @@ export async function* runCompressLoop(
         // provenance judge below already skips when the body was rewritten.
         noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
         // #564/#2627: provenance is resolved against the array that belongs to
-        // `wireBodyStr`. Shedding rewrites the body wholesale, so the pre-shed
+        // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which
         // would exempt the wrong element), hand over NO array and let the judge
         // skip the separator exemption for that round. The markers proven for the
@@ -666,10 +643,9 @@ export async function* runCompressLoop(
         // wire overhead) so observed image mass = billed total - textSide.
         if (ctx.imageLearn && ctx.protocol) {
             // Count from the exact object serialized into wireBodyStr instead
-            // of re-probing and re-parsing the string form — unless a budget
-            // shed rewrote the bytes since that serialization, in which case
-            // the pre-shed object overcounts the images actually sent (rare
-            // path: sheds fire only above the lane byte budget).
+            // of re-probing and re-parsing the string form — unless the bytes
+            // were rewritten after that serialization (user egress-transform), in
+            // which case the pre-rewrite object no longer describes what was sent.
             const nImages = wireShedRewrote
                 ? countImagesInRawBody(ctx.protocol, wireBodyStr)
                 : countImagesInParsedBody(ctx.protocol, wireObj);

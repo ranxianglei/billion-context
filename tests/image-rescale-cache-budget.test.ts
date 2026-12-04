@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Jimp } from "jimp";
+import type { BiliMessage } from "acp-kernel/wire";
 import { createSession } from "../src/session.ts";
-import { applyImageRescalePass, clearRescaleEncodeCache, shedDownscaleImage } from "../src/image-rescale.ts";
+import { applyImageRescalePass, clearRescaleEncodeCache } from "../src/image-rescale.ts";
 
 // Isolate the rescale knob from any host config: the pass must run on the
 // default (enabled) posture, matching the issue3400 suite's isolation.
 process.env.BILI_CONFIG_FILE = "/nonexistent/bili-image-rescale-cache-budget.json";
 
 // Exercise the production admission/eviction paths with small payloads; the
-// real-codec benchmark uses the unchanged default 64 MiB budget.
+// real-codec benchmark uses the unchanged default 64 MiB budget. The encode
+// cache is process-wide, so every probe runs the production rescale pass —
+// the forced-ladder seam (shedDownscaleImage) was removed with the byte shed
+// (#7693); a 2x1 mock image at maxDim 1 rides the dimension gate instead.
 test.beforeEach(() => clearRescaleEncodeCache(64));
 test.afterEach(() => clearRescaleEncodeCache());
 
@@ -22,9 +26,24 @@ function input(index: number): string {
     return header.toString("base64");
 }
 
+type ProbeCtx = { session: ReturnType<typeof createSession>; sessionId: string; maxDim: number; toolArmed: boolean; log: () => void };
+let probeCtx: ProbeCtx | undefined;
+function ctx(): ProbeCtx {
+    probeCtx ??= (() => { const s = createSession("image-cache-budget"); return { session: s, sessionId: s.id, maxDim: 1, toolArmed: false, log: () => {} }; })();
+    return probeCtx;
+}
+/** One sidecar image through the production pass; undefined when the
+ *  original is forwarded untouched (rescale returned null). */
+async function rescaleProbe(index: number): Promise<string | undefined> {
+    const c = ctx();
+    const msg: BiliMessage = { id: `image-${index}`, role: "user", contentType: "text", text: "look", imageBase64: input(index), imageMediaType: "image/png" };
+    const [out] = await applyImageRescalePass([msg], c);
+    return out === msg ? undefined : (out as { imageBase64?: string }).imageBase64;
+}
+
 test("image encodes evict retained payloads before the 512-entry count cap", async (t) => {
     // Isolate cache ownership from codec cost: seven 12-byte base64 results
-    // exceed the test budget. Both egress paths share that same budget.
+    // exceed the test budget.
     const pixels = new Jimp({ width: 2, height: 1 });
     const encoded = Buffer.alloc(8);
     let reads = 0;
@@ -34,14 +53,12 @@ test("image encodes evict retained payloads before the 512-entry count cap", asy
         reads++;
         return pixels;
     });
-    const session = createSession("image-cache-budget");
-    const ctx = { session, sessionId: session.id, maxDim: 1, toolArmed: false, log: () => {} };
     const encode = async (index: number) => {
-        const [out] = await applyImageRescalePass([{ id: `image-${index}`, role: "user", contentType: "text", imageBase64: input(index), imageMediaType: "image/png" }], ctx);
+        const [out] = await applyImageRescalePass([{ id: `image-${index}`, role: "user", contentType: "text", text: "look", imageBase64: input(index), imageMediaType: "image/png" } as BiliMessage], ctx());
         assert.equal(out!.imageBase64!.length, encoded.toString("base64").length);
     };
     for (let i = 0; i < 6; i++) await encode(i);
-    assert.equal(await shedDownscaleImage("image/png", input(99), 1), encoded.toString("base64"));
+    await encode(99);
     assert.equal(reads, 7);
     await encode(5);
     assert.equal(reads, 7, "the newest image stays cached");
@@ -57,8 +74,8 @@ test("simultaneous requests share one image encode", async (t) => {
     let reads = 0;
     t.mock.method(pixels, "getBuffer", async () => encoded);
     t.mock.method(Jimp, "read", async () => { reads++; await gate; return pixels; });
-    const a = shedDownscaleImage("image/png", input(0), 1);
-    const b = shedDownscaleImage("image/png", input(0), 1);
+    const a = rescaleProbe(0);
+    const b = rescaleProbe(0);
     release!();
     assert.equal(await a, encoded.toString("base64"));
     assert.equal(await b, encoded.toString("base64"));
@@ -72,13 +89,13 @@ test("an oversized result is returned without evicting smaller cached images", a
     t.mock.method(pixels, "resize", () => pixels);
     t.mock.method(pixels, "getBuffer", async () => encoded);
     t.mock.method(Jimp, "read", async () => { reads++; return pixels; });
-    const small = await shedDownscaleImage("image/png", input(0), 1);
+    const small = await rescaleProbe(0);
     encoded = Buffer.alloc(60); // 80 base64 bytes, larger than the entire budget
-    const large = await shedDownscaleImage("image/png", input(1), 1);
+    const large = await rescaleProbe(1);
     assert.equal(large, encoded.toString("base64"));
-    assert.equal(await shedDownscaleImage("image/png", input(0), 1), small);
+    assert.equal(await rescaleProbe(0), small);
     assert.equal(reads, 2, "an oversized result must not displace the useful small entry");
-    assert.equal(await shedDownscaleImage("image/png", input(1), 1), large, "re-encoding is byte-identical");
+    assert.equal(await rescaleProbe(1), large, "re-encoding is byte-identical");
     assert.equal(reads, 3, "the oversized result is not retained");
 });
 
@@ -95,23 +112,23 @@ test("clearing during an encode does not let its completion alter a newer entry"
         });
         return pixels;
     });
-    const old = shedDownscaleImage("image/png", input(0), 1);
+    const old = rescaleProbe(0);
     clearRescaleEncodeCache(64);
-    const current = await shedDownscaleImage("image/png", input(0), 1);
+    const current = await rescaleProbe(0);
     release!();
     assert.equal(await old, Buffer.alloc(60).toString("base64"));
-    assert.equal(await shedDownscaleImage("image/png", input(0), 1), current);
+    assert.equal(await rescaleProbe(0), current);
     assert.equal(reads, 2, "the older completion cannot evict/account the replacement entry");
 });
 
 test("failed encodes retain the existing 512-entry bound", async (t) => {
     let reads = 0;
     t.mock.method(Jimp, "read", async () => { reads++; throw new Error("decode failure"); });
-    for (let i = 0; i < 513; i++) assert.equal(await shedDownscaleImage("image/png", input(i), 1), null);
+    for (let i = 0; i < 513; i++) assert.equal(await rescaleProbe(i), undefined);
     assert.equal(reads, 513);
-    assert.equal(await shedDownscaleImage("image/png", input(512), 1), null);
+    assert.equal(await rescaleProbe(512), undefined);
     assert.equal(reads, 513, "negative results still share the cache");
-    assert.equal(await shedDownscaleImage("image/png", input(0), 1), null);
+    assert.equal(await rescaleProbe(0), undefined);
     assert.equal(reads, 514, "zero-byte results cannot grow without the count cap");
 });
 
@@ -128,9 +145,9 @@ test("payload pressure retains pending entries for in-flight de-duplication", as
         });
         return pixels;
     });
-    const first = shedDownscaleImage("image/png", input(0), 1);
-    for (let i = 1; i <= 6; i++) await shedDownscaleImage("image/png", input(i), 1);
-    const same = shedDownscaleImage("image/png", input(0), 1);
+    const first = rescaleProbe(0);
+    for (let i = 1; i <= 6; i++) await rescaleProbe(i);
+    const same = rescaleProbe(0);
     release!();
     assert.equal(await first, await same);
     assert.equal(reads, 7, "byte eviction only removes completed payloads");
@@ -143,11 +160,11 @@ test("a normal reset restores the production budget after a test override", asyn
     t.mock.method(pixels, "getBuffer", async () => Buffer.alloc(8));
     t.mock.method(Jimp, "read", async () => { reads++; return pixels; });
     clearRescaleEncodeCache(1);
-    await shedDownscaleImage("image/png", input(0), 1);
-    await shedDownscaleImage("image/png", input(0), 1);
+    await rescaleProbe(0);
+    await rescaleProbe(0);
     assert.equal(reads, 2);
     clearRescaleEncodeCache();
-    await shedDownscaleImage("image/png", input(0), 1);
-    await shedDownscaleImage("image/png", input(0), 1);
+    await rescaleProbe(0);
+    await rescaleProbe(0);
     assert.equal(reads, 3, "the default reset restores normal cache admission");
 });

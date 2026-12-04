@@ -2,7 +2,7 @@
  * E2E — server restart + client restart, before AND after compression:
  * the numbering never moves and the 2026-11-28/29/29b incident classes are
  * structurally impossible (2026-11-28 owner ruling, discussions/7903,
- * PR #7910; 2026-11-29 live rid stamp; 2026-11-29b part_id).
+ * PR #7910; 2026-11-29 live rid stamp; 2026-11-29b part flag; 2026-12-02 part_num INT (#8098)).
  *
  * Incident 1 (2026-11-28, session 01a2222a, owner's box): a turn with a
  * MULTI-PART assistant message (reasoning + text → two rows under one
@@ -28,7 +28,7 @@
  * kernel looks up by the WIRE id ("92673bc1#p1") → miss; the stamped
  * number then failed the kernel's collision check (byRef was seeded by
  * the overlay) and the counter re-minted it. Fixed by the explicit
- * part_id column (owner ruling: "clearly flagged p1 p2") — the overlay
+ * part_num column (owner ruling: "clearly flagged p1 p2"; INT since 2026-12-02, #8098) — the overlay
  * keys BOTH ids. THIS TEST MISSED INCIDENT 3 ON PURPOSE-BUILD: the old
  * version drove only the proxy-side record+stamp and never ran the
  * kernel's assignRefs — the drift happens in the kernel's in-memory
@@ -185,13 +185,14 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
             ["egress-system", 0], ["u1", 1], ["a1", 2], ["a1", 3],
         ], "turn 1: system sentinel 0, user + two parts of the assistant element (shared element msgid, Path A), rids dense from 1");
         // the state rows carry the explicit part flag (owner ruling
-        // "clearly flagged p1 p2"): the text part's wire id is stored,
-        // the head part (wire id == element id) is NULL.
-        const partRows = vd().prepare("SELECT rid, msgid, part_id FROM egress_state WHERE session_id = ? ORDER BY pos").all(SID) as Array<{ rid: number; msgid: string; part_id: string | null }>;
+        // "clearly flagged p1 p2"; INT ordinal since 2026-12-02, #8098):
+        // the text part's ordinal is stored, the head part
+        // (wire id == element id) is NULL.
+        const partRows = vd().prepare("SELECT rid, msgid, part_num FROM egress_state WHERE session_id = ? ORDER BY pos").all(SID) as Array<{ rid: number; msgid: string; part_num: number | null }>;
         assert.deepEqual(
-            partRows.map((r) => [r.rid, r.msgid, r.part_id]),
-            [[0, "egress-system", null], [1, "u1", null], [2, "a1", null], [3, "a1", "a1#p1"]],
-            "part_id: only the #pN part is flagged (NULL when wire id == element id)",
+            partRows.map((r) => [r.rid, r.msgid, r.part_num]),
+            [[0, "egress-system", null], [1, "u1", null], [2, "a1", null], [3, "a1", 1]],
+            "part_num: only the #pN part is flagged (NULL for the head row — wire id == element id)",
         );
         // the LIVE numbers: u1=m00001, a1=m00002, a1#p1=m00003 — exactly
         // the fresh-session kernel values (the stamp IS the kernel space).

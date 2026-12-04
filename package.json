@@ -11,6 +11,7 @@
     "./dsh-compaction-gate": "./dist/agent/dsh-compaction-gate.js",
     "./package.json": "./package.json",
     "./dsh/package.json": "./package.json",
+    "./envelope-client": "./dist/agent/envelope-client.js",
     "./client": "./dist/agent/dsh-native-client.js"
   },
   "bin": {
