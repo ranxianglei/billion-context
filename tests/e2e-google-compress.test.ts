@@ -60,6 +60,7 @@ type RelayState = {
     failedCompressions: number;
     lastDemandBytes: number;
     sinceDemand: number;
+    firstBodyBytes: number | null;
     toolsInjected: number;
     systemForwarded: number;
     foldedReqs: number;
@@ -139,8 +140,17 @@ function parseRefIds(body: string): string[] {
 }
 
 /** Mock Gemini upstream: SSE frames in the real shape, demanding a `compress`
- *  function call whenever the replayed payload has grown past the threshold. */
-function startMockGemini(state: RelayState, threshold: number = LIVE_BYTES_THRESHOLD): http.Server {
+ *  function call whenever the replayed conversation has grown past the demand
+ *  threshold. The demand is measured on `contents` alone and, when no explicit
+ *  threshold is passed, calibrated against the session's OWN fixed overhead
+ *  (first request body = system prompt + tools + client systemInstruction):
+ *  trigger = max(4KB, 35% of that overhead). A fixed whole-body threshold made
+ *  the demand point depend on the prompt's size — the when-not-to-compress gate
+ *  (+~2KB per request) pushed the first demand so late that the pre-compress
+ *  peak breached the "client history far exceeds upstream" bound. Sizing the
+ *  trigger off the overhead keeps the conversation-growth trigger stable as the
+ *  prompt text grows. */
+function startMockGemini(state: RelayState, threshold: number | null = null): http.Server {
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -148,12 +158,19 @@ function startMockGemini(state: RelayState, threshold: number = LIVE_BYTES_THRES
             const body = Buffer.concat(chunks).toString("utf8");
             const bytes = Buffer.byteLength(body);
             let contents = 0;
+            // The demand tracks the CONVERSATION's growth (contents), not the whole body:
+            // the system prompt (philosophy + when-not-to-compress gate + how-to-compress
+            // + acp tags) is fixed per-request overhead and must not pull the demand forward.
+            let contentBytes = 0;
             try {
                 const parsed = JSON.parse(body) as { contents?: unknown[] };
                 contents = Array.isArray(parsed.contents) ? parsed.contents.length : 0;
+                contentBytes = Buffer.byteLength(JSON.stringify(parsed.contents ?? []));
             } catch {
                 contents = 0;
             }
+            if (state.firstBodyBytes === null && contents > 0) state.firstBodyBytes = bytes;
+            const trigger = threshold ?? (state.firstBodyBytes ? Math.max(4096, Math.round(state.firstBodyBytes * 0.35)) : LIVE_BYTES_THRESHOLD);
             for (const problem of geminiShapeViolations(body)) state.shapeViolations.push(`req ${state.upstreamReqs.length + 1}: ${problem}`);
             if (body.includes("Compression FAILED")) state.failedCompressions++;
             if (body.includes('"functionDeclarations"') && body.includes('"compress"')) state.toolsInjected++;
@@ -163,13 +180,18 @@ function startMockGemini(state: RelayState, threshold: number = LIVE_BYTES_THRES
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             const refIds = parseRefIds(body);
             state.sinceDemand++;
-            const noShrinkAfterDemand = state.sinceDemand <= 2 && bytes >= state.lastDemandBytes * 0.9;
-            const shouldCompress = bytes > threshold && refIds.length >= 12 && !noShrinkAfterDemand;
+            const noShrinkAfterDemand = state.sinceDemand <= 2 && contentBytes >= state.lastDemandBytes * 0.9;
+            const shouldCompress = contentBytes > trigger && refIds.length >= 12 && !noShrinkAfterDemand;
             if (shouldCompress) {
-                state.lastDemandBytes = bytes;
+                state.lastDemandBytes = contentBytes;
                 state.sinceDemand = 0;
                 state.compressCalls++;
                 const callId = `fc_compress_${state.compressCalls}`;
+                // Fold a PROPORTIONAL slice (first two thirds of the refs, keeping
+                // a recent tail): a fixed [2 .. len-10] span is empty/too small
+                // while the session is young, which the early (overhead-calibrated)
+                // trigger hits first — the kernel then rejects "too small".
+                const foldEnd = Math.max(4, Math.floor(refIds.length * 0.66));
                 res.write(
                     googleFrame([
                         {
@@ -180,9 +202,9 @@ function startMockGemini(state: RelayState, threshold: number = LIVE_BYTES_THRES
                                     content: [
                                         {
                                             startId: refIds[2]!,
-                                            endId: refIds[refIds.length - 10]!,
+                                            endId: refIds[foldEnd]!,
                                             topic: "google grow compress e2e",
-                                            summary: `${SUMMARY_TEXT} — ${refIds[2]!}..${refIds[refIds.length - 10]!}`,
+                                            summary: `${SUMMARY_TEXT} — ${refIds[2]!}..${refIds[foldEnd]!}`,
                                         },
                                     ],
                                 },
@@ -286,7 +308,7 @@ async function runConversation(url: string, headers: Record<string, string>, sta
 test("e2e google: session-identified Gemini stream compresses and keeps the upstream payload bounded", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
+    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state);
     await listen(upstream);
     const upstreamPort = (upstream.address() as { port: number }).port;
@@ -326,7 +348,7 @@ test("e2e google: session-identified Gemini stream compresses and keeps the upst
 test("e2e google: an anonymous Gemini client (no headers, omp's shape) attaches by prefix affinity and still compresses", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
+    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state);
     await listen(upstream);
     const upstreamPort = (upstream.address() as { port: number }).port;
@@ -356,7 +378,7 @@ const PLUGIN_TURNS = 8;
 test("e2e google: plugin mode (omp) keeps the agent's tool call, credits usage and ends the stream cleanly", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
+    const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state, 2 * 1024);
     await listen(upstream);
     const upstreamPort = (upstream.address() as { port: number }).port;
