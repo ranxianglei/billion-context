@@ -59,6 +59,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { gateRolloutCfg } from "./rollout-cfg.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -92,49 +93,10 @@ const MODEL1 = {
 // drive with the first (matches Lane A's model rotation semantics).
 const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Boolean);
 
-// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER (#6785 verification): flip the
-// candidate's new-plane rollouts LIVE through the CONFIG tier —
-// rollout.features.<name>=true (a forced-on shorthand the rollout resolver
-// honors above bucketing). The env tier (BILI_ROLLOUT_*) does NOT reach the
-// lane proxies: cleanEnv() strips BILI_* from the spawn env by design
-// (2026-11-16 gate run 3 showed snapshotRender=off(bucket) with the env set).
-//
-// GATE_SNAPBASE: the EGRESS op-log plane — successor of the retired snapBase
-// v2 plane (bc51c9445, ruling 7439: `storage.snapBase.*` left the config
-// surface, `rollout.egressPlane` is the one switch). Unset/0/off = off
-// (byte-identical gate); any other value ("all" or a protocol cohort list)
-// forces egressPlane=true. The egress plane has NO per-protocol cohort
-// surface (one switch for all lanes, ruling 7439), so every on-value turns
-// the whole plane on.
-// GATE_ENVELOPE (owner ruling 2026-12-05): the x_bili_env lane — forces
-// pluginEnvelope=true. It REQUIRES the egress plane (the envelope pins ids
-// into the egress op-log ledger), so it turns egressPlane on as well.
-// DEFAULTS ON whenever GATE_SNAPBASE is on — the egressplane gate exercises
-// the full egress surface, envelope included (native-lane hosts with a body
-// seam ride it; prefix lanes simply never attach it). GATE_ENVELOPE=0 keeps
-// a snapbase run on the pre-envelope egress behavior for contrast.
-// GATE_SNAPSHOT_RENDER: snapshotRender plus the msgid-plane rollouts that
-// ship with this candidate (pluginMsgIdIncremental, identityChannelHarvest).
-export function gateRolloutCfg() {
-  const snap = String(process.env.GATE_SNAPBASE || "");
-  const render = String(process.env.GATE_SNAPSHOT_RENDER || "");
-  const envl = String(process.env.GATE_ENVELOPE || "");
-  const snapOn = !!snap && snap !== "0" && snap.toLowerCase() !== "off";
-  const renderOn = !!render && render !== "0" && render.toLowerCase() !== "off";
-  // explicit on/off wins; unset inherits the egressplane lane (snapbase).
-  const envlOn = envl !== "" && envl !== "0" && envl.toLowerCase() !== "off" ? true : snapOn;
-  if (!snapOn && !renderOn && !envlOn) return {};
-  const features = {};
-  if (snapOn || envlOn) features.egressPlane = true;
-  if (envlOn) features.pluginEnvelope = true;
-  if (renderOn)
-    Object.assign(features, {
-      snapshotRender: true,
-      pluginMsgIdIncremental: true,
-      identityChannelHarvest: true,
-    });
-  return { rollout: { features } };
-}
+// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER / GATE_ENVELOPE rollout mapping lives
+// in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
+// scripts keep importing it from here.
+export { gateRolloutCfg };
 const MODEL_MAIN = MODEL_IDS[0];
 const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
