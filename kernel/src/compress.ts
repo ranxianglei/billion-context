@@ -1,4 +1,4 @@
-import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refToIndex } from "./refs.js";
+import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
@@ -54,7 +54,7 @@ import {
   mergeRangesToThreshold,
   screenRecommendedUnits,
   warnScreenDrop,
-  consoleWarnSink,
+  createConsoleWarnSink,
   type WarnSink,
 } from "./recommend.js";
 import {
@@ -372,7 +372,12 @@ export function createCore(ports: Ports = {}): CompressionCore {
   // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
   // interactive agent process inject their durable-log writer here; everything
   // else keeps the byte-identical `console.warn` behavior.
-  const warn: WarnSink = ports.warn ?? consoleWarnSink;
+  // #8016: the default is a FRESH sink per core (not the module-level
+  // consoleWarnSink singleton), so two unwired cores no longer share one
+  // screen-drop budget — the counter is keyed by the sink object, and the
+  // singleton was one object for the whole process, letting a busy core
+  // silence a sibling's diagnostics.
+  const warn: WarnSink = ports.warn ?? createConsoleWarnSink();
   // #4313 toggle: single gate for both pipeline nodes (stamp + render);
   // captured once per core so every lane built from this core agrees.
   const timestampsOn = ports.timestamps === true;
@@ -2045,6 +2050,24 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
         input.config.anchorSidecar,
       )
     : summaryWithMedia;
+  // #8015: an auto-split stripped the kept higher-tier block's ids from the
+  // coverage but the requested refs still span them — persisting them would
+  // claim ownership the block does not have (two active blocks with overlapping
+  // recorded spans, refold "partially covered" on the real coverage). Record
+  // the covered frontier instead; untouched folds keep the requested refs.
+  const coveredRefs =
+    boundaryKeptBlockIds.length > 0
+      ? [...effectiveMessageIds]
+          .map((id) => refForRaw(input.state.messageRefs, id))
+          .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
+          .sort((a, b) => (refToIndex(a) ?? 0) - (refToIndex(b) ?? 0))
+      : [];
+  const ledgerStartRef =
+    coveredRefs.length > 0 ? coveredRefs[0]! : input.spec.startRef;
+  const ledgerEndRef =
+    coveredRefs.length > 0
+      ? coveredRefs[coveredRefs.length - 1]!
+      : input.spec.endRef;
   const block: CompressionBlock = {
     blockId,
     runId: input.runId,
@@ -2060,8 +2083,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     generation: "young",
     active: true,
     compressCallId: input.spec.compressCallId,
-    startRef: input.spec.startRef,
-    endRef: input.spec.endRef,
+    startRef: ledgerStartRef,
+    endRef: ledgerEndRef,
     ...(interval
       ? { startSeq: interval.start, endSeq: interval.end }
       : {}),
