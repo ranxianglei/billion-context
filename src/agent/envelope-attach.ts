@@ -138,7 +138,13 @@ const LANE_ENTRY_ROLES: Record<WireFormat, readonly string[]> = {
     openai: ["user", "assistant", "tool"],
     anthropic: ["user", "assistant"],
     google: ["user", "model"],
-    responses: ["user", "assistant", "system", "developer"],
+    // system/developer deliberately ABSENT (mirrors the server's
+    // assertLaneWireEntry, envelope.ts:294): entries are conversation rows
+    // on EVERY lane — a system/developer entry 400s as malformed. The
+    // responses host normalizes a leading system run into `instructions`
+    // (the wire's native carrier) before calling; if one still rides the
+    // entries we refuse to stamp rather than ship a guaranteed 400.
+    responses: ["user", "assistant"],
 };
 
 /** The leading system/developer block as plain text (string content, or a
@@ -178,11 +184,15 @@ function extractSystemContentForWire(payload: Record<string, unknown>, wire: Wir
     if (wire === "openai") return extractLeadingSystemRun(payload["messages"]);
     if (wire === "responses") {
         // `instructions` is the wire's NATIVE system carrier — it wins (the
-        // host id seam never covers it). A leading system/developer RUN in
+        // host id seam never covers it). A leading system/developer run in
         // the input rides the ENTRIES (positioned cores), not x_bili_system
         // — using it here would double-carry (entries AND the system field)
         // or drop the real instructions. The run fallback below only serves
-        // an exotic client with no instructions at all.
+        // an exotic role-based run with no instructions at all; a canonical
+        // `{type:"system"}` item is NOT picked up (extractLeadingSystemRun
+        // skips the typed item form) — the host normalizes that shape into
+        // `instructions`, and a system item left in the entries is refused
+        // by the role table (the server would 400 it).
         const ins = payload["instructions"];
         if (typeof ins === "string") return ins.length > 0 ? ins : undefined;
         return extractLeadingSystemRun(payload["input"]);

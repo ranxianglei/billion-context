@@ -164,6 +164,29 @@ test("4-LANE: anthropic / google / responses bodies stamp with per-wire minimal 
     assert.deepEqual(Object.keys(rOut).sort(), ["model", "x_bili_env", "x_bili_system"], "responses minimal body");
     assert.equal(rOut["x_bili_system"], "stay focused");
     assert.equal("input" in rOut, false);
+
+    // A system/developer ENTRY on the responses lane is refused: entries
+    // are conversation rows on EVERY lane (the server 400s a system entry —
+    // assertLaneWireEntry rejects role system/developer before the lane
+    // switch), so the client bails instead of stamping a guaranteed-400
+    // body. The host normalizes system into `instructions` (the native
+    // carrier) before calling.
+    const r2 = sdk.attach(
+        {
+            model: "gpt-r2",
+            input: [
+                { type: "message", role: "system", content: [{ type: "input_text", text: "lane system" }] },
+                { type: "message", role: "user", content: [{ type: "input_text", text: "y" }] },
+            ],
+        },
+        "conv-r2",
+        () => [
+            { id: "s1", msg: { type: "message", role: "system", content: [{ type: "input_text", text: "lane system" }] } },
+            { id: "u2", msg: { type: "message", role: "user", content: [{ type: "input_text", text: "y" }] } },
+        ],
+    );
+    assert.equal(r2, undefined, "a system entry cannot ride responses entries");
+    assert.match(String(sdk.lastBail), /role "system"/);
 });
 
 test("4-LANE: an entry role the wire cannot carry bails loudly (host pairing off)", () => {
