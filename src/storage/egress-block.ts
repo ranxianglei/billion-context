@@ -467,6 +467,33 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
     };
 }
 
+/** 2026-12-04 (owner ruling: a folded block's coords are frozen at birth).
+ *  A block's covered rids are one-shot and immutable, so its startSeq/endSeq
+ *  (the join to the flow clock) never legitimately change after the I row.
+ *  Re-resolving them every turn against the live view collapses them to 0/0
+ *  the first turn the covered rids are D-retired (the fold shape — they leave
+ *  BOTH the current live view and this turn's pre-turn view), emitting a
+ *  spurious U per turn; and the collapsed value is then written back to the
+ *  materialized state, permanently losing the birth coords. For any block
+ *  already in `prev` (the materialized table, not reaped) keep its stored
+ *  coord fields; only a brand-new block (I) carries freshly resolved coords.
+ *  The kernel-owned fields (one/full/active/…) still flow through `current` —
+ *  this freezes ONLY the four coord fields, so a legitimate state change
+ *  (active, generation/full) still diffs. */
+export function freezeBlockCoords(
+    prev: Map<string, EgressBlockSnapshot>,
+    current: Map<string, EgressBlockSnapshot>,
+): void {
+    for (const [blockId, snap] of current) {
+        const old = prev.get(blockId);
+        if (old === undefined || old.reaped) continue;
+        snap.startMsgid = old.startMsgid;
+        snap.startSeq = old.startSeq;
+        snap.endMsgid = old.endMsgid;
+        snap.endSeq = old.endSeq;
+    }
+}
+
 /** Deterministic diff between the previous LIVE set (the materialized state
  *  view — reaped blocks are physically gone from it) and the current LIVE
  *  set. New blocks emit I; changed blocks emit U; a block that was live but

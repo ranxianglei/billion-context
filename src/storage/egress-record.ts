@@ -43,7 +43,7 @@
  */
 
 import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, freezeBlockCoords, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 
@@ -845,6 +845,12 @@ function ledgerEgressBlocks(
     try {
         const current = buildEgressBlockSnapshots(ledger, view, prevView);
         const prev = store.egressBlockView(sessionId);
+        // 2026-12-04 (owner ruling: coords frozen at birth) — an existing
+        // block keeps its stored startSeq/endSeq; re-resolving against the
+        // shrinking live view collapses them to 0/0 once the covered rids are
+        // D-retired, emitting a spurious U per turn and clobbering the birth
+        // coords. Only a fresh block (I) carries resolved coords.
+        freezeBlockCoords(prev, current);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);

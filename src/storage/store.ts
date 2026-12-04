@@ -46,6 +46,7 @@ import {
     egressBlockReplay,
     egressBlockView,
     egressPointFork,
+    freezeBlockCoords,
     serializeKstateResidual,
     serializeKstateResidualFromKstateJson,
     type EgressBlockOp,
@@ -2379,6 +2380,11 @@ export class UnifiedStore {
                         });
                     }
                     const prevBlocks = this.egressBlockView(s.sessionId);
+                    // 2026-12-04 (owner ruling: coords frozen at birth) — unified
+                    // leg twin of the egress-leg freeze (ledgerEgressBlocks): an
+                    // existing block keeps its stored startSeq/endSeq so the
+                    // shrink-to-0/0 re-resolution never emits a spurious U.
+                    freezeBlockCoords(prevBlocks, currentBlocks);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
                         const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
