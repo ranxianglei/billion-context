@@ -60,7 +60,9 @@ import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, egressPlaneGateOn, limitsDecodedBytes } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
+import { buildMinimalBody, envelopeClient, extractSystemContent } from "./envelope-shared.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
 import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
@@ -1398,6 +1400,55 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // any future fix to the proof must land once, not per-host).
     return coreAlignEnvelopeIds(wireAligned, wire);
 }
+
+/** #8187 P1: the dsh openai-wire envelope attach. Mirrors pi.ts's
+ *  attachEnvelope but uses dsh's own resolver output (coreAligned — dsh's
+ *  flat host messages, not pi's session branch) + dsh's sid. Returns the
+ *  minimal envelope body when the turn qualifies, else undefined (the
+ *  caller then falls through to the legacy biliMsgIds stamp, byte-identical
+ *  to pre-envelope behavior). `ids` is the core-aligned id list from
+ *  resolveEnvelopeMsgIds (non-system wire elements only) — passed in so the
+ *  resolver runs once per request, not once per channel.
+ *
+ *  Wire: openai only — the envelope's msg field is OpenAI-wire verbatim;
+ *  anthropic/responses/google ride the legacy biliMsgIds channel until wire
+ *  completion (#8187 item 3). The gate (egressPlane + pluginEnvelope) is
+ *  checked by the caller before invoking this.
+ *
+ *  Any doubt (non-openai / empty wire / length mismatch / shape undefined /
+ *  exotic system) → undefined → legacy path. */
+function attachDshEnvelope(
+    parsed: Record<string, unknown>,
+    sid: string,
+    ids: string[],
+): Record<string, unknown> | undefined {
+    if (detectWireFormat(parsed) !== "openai") return undefined;
+    const msgs = parsed["messages"];
+    if (!Array.isArray(msgs)) return undefined;
+    // Skip the leading system/developer run — the envelope never carries
+    // system as an entry (it rides x_bili_system, mirroring pi.ts). The
+    // resolver's ids are already core-aligned (non-system elements only),
+    // so the two must line up 1:1.
+    let lead = 0;
+    while (lead < (msgs as unknown[]).length) {
+        const m = (msgs as unknown[])[lead];
+        const role = m !== null && typeof m === "object" && !Array.isArray(m) ? (m as Record<string, unknown>)["role"] : undefined;
+        if (role !== "system" && role !== "developer") break;
+        lead += 1;
+    }
+    const wire = (msgs as Record<string, unknown>[]).slice(lead);
+    if (wire.length === 0 || ids.length !== wire.length) return undefined;
+    const entries = wire.map((msg, i) => ({ id: ids[i], msg }));
+    const env = envelopeClient.shape(sid, entries);
+    if (env === undefined) return undefined;
+    const sys = extractSystemContent(parsed);
+    if (sys === "") return undefined; // exotic system — keep the full body
+    return buildMinimalBody(parsed, sys, env);
+}
+
+/** Test-only accessor (#8187): pins the dsh attach against the shared
+ *  envelope state + minimal-body contract. */
+export const _attachDshEnvelopeForTest = attachDshEnvelope;
 
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
  *  src/msgid-pin.ts MSG_IDS_BODY_FIELD — host code is injected into a foreign
@@ -2898,7 +2949,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
-        if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
+        if (turnId === undefined) {
+            // #8187 P1: full-resend envelope ack — the sid rides the request
+            // header (headersFor stamps x-bili-plugin-conversation on every
+            // model request); noteResponse reads x-bili-ack / x-bili-env-fault
+            // from the RESPONSE headers. No-ops for a sid that did not send an
+            // envelope this turn (its `sent` entry is absent), so a concurrent
+            // legacy response never stamps the shared state.
+            const envSid = headers?.["x-bili-plugin-conversation"];
+            if (envSid !== undefined) {
+                envelopeClient.noteResponse(envSid, response.status, Object.fromEntries(response.headers.entries()));
+            }
+            return; // not an incremental dispatch — nothing else to attribute (#3329)
+        }
         const pending = incPendingAcks.get(turnId);
         if (pending === undefined) return; // unknown/stale turn — nothing to attribute
         const seq = response.headers.get("x-bili-applied-seq");
@@ -2968,6 +3031,23 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (parsed === undefined) return;
         const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
         if (coreAligned === undefined) return;
+        // #8187 P1: the envelope is the ONLY id channel on the openai wire
+        // when the gate is on — try it FIRST. On a hit the body becomes the
+        // minimal envelope form (no vendor messages, no biliMsgIds) and the
+        // legacy stamp below is skipped. Any bail (gate off / non-openai /
+        // exotic system / shape undefined) falls through to the legacy
+        // biliMsgIds path, byte-identical to pre-envelope behavior.
+        if (detectWireFormat(parsed) === "openai" && egressPlaneGateOn() && featureEnabled("pluginEnvelope")) {
+            const envBody = attachDshEnvelope(parsed, attr.sid, coreAligned);
+            if (envBody !== undefined) {
+                init.body = JSON.stringify(envBody);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`bili-native-dsh: envelope attached on full-resend for ${attr.sid} (${coreAligned.length} ids) — minimal body, x_bili_env (#8187)`);
+                }
+                return;
+            }
+        }
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
