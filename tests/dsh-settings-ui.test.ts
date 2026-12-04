@@ -2236,6 +2236,14 @@ test("#5701: shell.overlay upstream pill — softened chrome; ✕ dismisses unti
     // The overlay slot floats above host chrome: the banner body must stay
     // click-through so it never blocks the controls underneath it.
     assert.equal(st.pointerEvents, "none", "banner body is click-through (overlap report #5701)");
+    // #5701 positioning: the shell.overlay layer is position:absolute;inset:0 with no
+    // layout, so an in-flow child lands at the layer's (0,0) — top-left, over the
+    // sidebar. The banner pins itself fixed and top-center (mirroring the host Toast)
+    // so it clears the sidebar chrome without a host-side slot move.
+    assert.equal(st.position, "fixed", "banner positions itself fixed, not in-flow at the slot's (0,0)");
+    assert.equal(st.top, 40, "top offset mirrors the host Toast");
+    assert.equal(st.left, "50%", "horizontally centered");
+    assert.equal(st.transform, "translateX(-50%)", "centered via translateX(-50%)");
     // ✕ dismisses ...
     const btn = findButton(tree);
     assert.ok(btn !== undefined, "the dismiss control exists");
