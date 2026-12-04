@@ -34,12 +34,12 @@ const ALLOWED_RED = {
   "dsh-IC-IC-S0-CA": ["H6"],
   "dsh-IR-IR-S0-CA": ["H6"],
   "dsh-AM-AM-S0-CA": ["H6"],
-  // A-layer is NOT tolerated anymore: folds are deterministic under the
-  // read cadence (two local batteries + first CI run: all six cells folds=2,
-  // this cell overall=pass) — any future A red here is a real regression.
-  // B layer only: steady-window knife edge (one ~50%-hit call flips B2,
-  // observed pre-cadence; post-cadence CI steadyHit 62.5% clean) — revisit
-  // after two clean CI rounds.
+  // No A-layer tolerance: folds are deterministic under the read cadence
+  // (two local batteries + two CI runs: all six cells folds=2, this cell
+  // overall=pass) — any future A red here is a real regression. B layer
+  // only: steady-window knife edge (one ~50%-hit call flips B2, observed
+  // pre-cadence; post-cadence steadyHit 62.1-62.5% clean in 3 rounds) —
+  // revisit after the next clean CI round.
   "dsh-IC-IC-S0-CB": ["B1", "B2", "B3", "B4", "B5", "B6", "B7"],
 };
 
