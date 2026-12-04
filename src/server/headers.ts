@@ -1,4 +1,5 @@
 import { BILI_HOST_RECOVERY_OWNER_HEADER } from "../util.js";
+import { DSH_COMPACTION_ORIGIN_HEADER } from "./dsh-compaction-guard.js";
 
 /** Session ids are client-provided verbatim (#286) — sanitize before using
  *  one in a debug-dump FILENAME so a hostile value cannot escape the dir. */
@@ -28,6 +29,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // #1117: bili-internal passthrough marker (native fetch patch → proxy);
     // never meaningful to a real upstream.
     "x-bili-passthrough",
+    DSH_COMPACTION_ORIGIN_HEADER,
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
     // #5418: watermark fastpath handshake — client→proxy watermark claim and

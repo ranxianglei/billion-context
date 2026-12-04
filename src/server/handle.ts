@@ -69,7 +69,7 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, DSH_COMPACTION_OBS_LOG_EVERY, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACTION_SHAPE_MSGS, DSH_COMPACTION_OBS_LOG_EVERY, DSH_COMPACTION_ORIGIN_HEADER, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionCounts, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
@@ -2285,7 +2285,8 @@ async function handleRequest(
         // The same three signals are also pollable on /__bili/sessions.
         if (pluginAgent === "dsh" || session.metadata.clientHint === "dsh") {
             if (session.stats.requests === 0 || session.stats.requests % DSH_COMPACTION_OBS_LOG_EVERY === 0) {
-                log("info", `[${session.id}] dsh compaction obs: auto=${session.metadata["dshCompactionCallsAuto"] ?? 0}, manual=${session.metadata["dshCompactionCallsManual"] ?? 0}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokens=${session.stats.contextTokens}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
+                const counts = dshCompactionCounts(session.metadata);
+                log("info", `[${session.id}] dsh compaction obs: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokens=${session.stats.contextTokens}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
             }
         }
         // #1206: first request of this session — identify the client and scan
@@ -2839,22 +2840,15 @@ async function handleRequest(
             const identifiedAs = declaredDshCompaction
                 ? "declared purpose=compaction (#6880)"
                 : "final user message = COMPACTION_INSTRUCTION";
-            // #7744: track compaction calls per session, distinguishing auto/manual.
-            // Manual = text match (final user message starts with
-            // COMPACTION_INSTRUCTION); auto = declaration-only
-            // (purpose=compaction without text match).
-            // When BOTH match (text + declaration), the text match wins (manual)
-            // — the text is the stronger signal (a user-typed instruction
-            // outranks a machine-stamped header). This priority is deliberate;
-            // do not swap it without re-reading #7744's rationale.
-            const isManualCompaction = isDshCompactionCall(protocol, parsed);
-            if (isManualCompaction) {
-                session.metadata["dshCompactionCallsManual"] = (typeof session.metadata["dshCompactionCallsManual"] === "number" ? session.metadata["dshCompactionCallsManual"] as number : 0) + 1;
-            } else {
-                session.metadata["dshCompactionCallsAuto"] = (typeof session.metadata["dshCompactionCallsAuto"] === "number" ? session.metadata["dshCompactionCallsAuto"] as number : 0) + 1;
-            }
+            const origin = declaredDshCompaction && pluginConversationHeader(req.headers)
+                ? req.headers[DSH_COMPACTION_ORIGIN_HEADER] : undefined;
+            const counts = dshCompactionCounts(session.metadata);
+            counts[origin === "auto" || origin === "manual" ? origin : "unknown"]++;
+            session.metadata.dshCompactionCallsAuto = counts.auto;
+            session.metadata.dshCompactionCallsManual = counts.manual;
+            session.metadata.dshCompactionCallsUnknown = counts.unknown;
             markDirty(session);
-            log("info", `[${session.id}] dsh compaction call tracked: auto=${session.metadata["dshCompactionCallsAuto"] ?? 0}, manual=${session.metadata["dshCompactionCallsManual"] ?? 0}, inboundMsgs=${inboundMsgs}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
+            log("info", `[${session.id}] dsh compaction call tracked: auto=${counts.auto}, manual=${counts.manual}, unknown=${counts.unknown}, inboundMsgs=${inboundMsgs}, maxInboundMsgs=${session.metadata["dshMaxInboundMsgs"] ?? 0}, contextTokensSource=${session.stats.contextTokensSource ?? "unknown"}`);
             // #3733: AUTHORED compaction — when the knob is on and the session
             // holds active fold blocks, answer the call LOCALLY with our folded
             // snapshot instead of refusing: zero egress (autoModeForge #2740
