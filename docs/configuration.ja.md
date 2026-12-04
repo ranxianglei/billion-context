@@ -16,6 +16,8 @@
 | **CLI フラグ** | `--config <FILE>` | `BILI_CONFIG_FILE` と同じ; ファイルパスに対して最優先 |
 | **セッションデータ** | `~/.local/share/billion-context/sessions/` | 永続化された圧縮状態、時間とともに増加します |
 
+> **データディレクトリチャネル：** 上表のディレクトリ名は*正式リリース*（main チャネル）のルートです。main 以外のチャネルスタンプが打たれたビルド —— 例：ローカル `tsx` 実行やスタンプなしのローカルビルド（`dev` に解決）—— は `billion-context-<channel>/` を使います。チャネルは**ビルド時**プロパティで、`npm run build` が `dist/` 隣の `build-info.json` にスタンプします：5 つのリリース workflow は `main` をスタンプ；ビルド時に `BILI_DATA_CHANNEL=<名前>` を設定するとそのビルドに独立ルート（`billion-context-<名前>/`）を指定でき、欠落/無効の値はすべて `dev` にフォールバックします —— 破損したスタンプが本番ルートにルーティングされることは決してありません（`src/paths.ts` 参照）。これにより dev/テストツリーは、リリースインスタンスが共有する本番データベースから分離されます（#8167）。明示的な `BILI_SESSIONS_DIR` や `sessions.dir` 設定は依然として両者に優先します。
+
 初回実行時、`billion-context` は設定パスに空のテンプレート (`{ "providers": {} }`) をシードし、編集対象を用意します。既存のファイルを上書きすることはありません。
 
 設定ファイルは純粋なオーバーライドレイヤーであり、すべてのフィールドは任意です。未設定の項目は組み込みのデフォルト値にフォールバックします。
@@ -259,8 +261,8 @@
 | `diagnostics.rawDumpDir` | string | <state dir>/raw | ACP_RAW_DUMP_DIR | 生ワイヤダンプのディレクトリ。 |
 | `diagnostics.dump4xx` | boolean | false | BILI_DUMP_4XX | 事後検証のために、アップストリームの 4xx レスポンスをディスクに永続化します。ボディは PLAINTEXT であり、認証情報が含まれる可能性があります — 共有前にスクラブしてください（#4482）。 |
 | `diagnostics.dump4xxMaxBytes` | number | 2097152 (floor 1024) | BILI_DUMP_4XX_MAX_BYTES | 単一の 4xx ダンプファイルのサイズ上限。 |
-| `diagnostics.maxTotalBytes` | number | unset (off) | BILI_DUMP_MAX_TOTAL_BYTES | デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。デフォルトではダンプにローテーションがなく、アクティブなキャプチャ下では 1 日に数十 GB まで増加する可能性があります（#2412）。 |
-| `diagnostics.maxAgeDays` | number | unset (off) | BILI_DUMP_MAX_AGE_DAYS | デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。デフォルトではオフです。 |
+| `diagnostics.maxTotalBytes` | number | unset (off) | BILI_DUMP_MAX_TOTAL_BYTES | デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。バイト上限は任意のまま — 日常増加は下記の 3 日年齢上限がカバーします（アクティブなキャプチャで 1 日約 63 GB を測定、#2412）。 |
+| `diagnostics.maxAgeDays` | number | 3 | BILI_DUMP_MAX_AGE_DAYS | デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。**デフォルトでは 3 日で ON**（#2412 — 書込み専用のディレクトリには他のローテーションがなく、数日でディスクを満たし得る）；キャプチャを OFF にしても、起動時の一括スイープが古いダンプを回収する。設定ファイルまたは環境変数で `0`（または負値）にすれば完全に無効化できる。 |
 | `diagnostics.logRetentionHours` | number | 48 (floor 1) | BILI_LOG_RETENTION_HOURS | PRIVATE 実行ログ（`bili.log`）を保持する時間（時間単位）で、カバーする範囲を指定します。ロガーはアクティブファイルを 10 MiB でシールし、1 つの `bili.log.old` ではなく、不変で一意の名前を持つジェネレーションに変換するため、保持されるすべてのジェネレーションが列挙可能であり、ウィンドウは偶然ではなく実在のものとなります。これは TARGET であり、約束ではありません：`diagnostics.logBudgetBytes` がハードバウンドであり、常に優先されます — より短いウィンドウは報告されますが、完全にカバーされていると黙って主張されることはありません。報告されるカバレッジは、最も古い保持行から現在までの測定されたスパンです。ジェネレーションファイルには系譜のエビデンスがないため、`continuity` は常に `unknown` となり、未断絶のウィンドウを主張するステータスはありません（順序が乱れたタイムスタンプも、履歴の欠落として扱われません）。下限 1 h。正でない値または数値でない値は 48 h のデフォルトにフォールバックし、SET された環境変数がスイッチを所有するため、不正な `BILI_LOG_RETENTION_HOURS` はこのキーではなくそのデフォルトにフォールバックします。 |
 | `diagnostics.logBudgetBytes` | number | 268435456 (256 MiB, floor 1 MiB) | BILI_LOG_BUDGET_BYTES | アクティブログおよびすべてのシール済みジェネレーション全体でのハードな総バイト予算。超過時は最も古いジェネレーションから削除されます — シール済みタイムスタンプ順に最も古いものから（レガシーの `.old` は独自の mtime を採用）ため、移行されたレガシー成果物は新しいタイムスタンプ付きジェネレーションを優先してスキップされるのではなく、実際の年代順の位置で回収されます。デフォルトのウィンドウがこれの何倍にも及ぶ多忙なマシンにおいて、ディスクコストとプライバシーリスクを制限します。`logRetentionHours` に必要なバイト数が予算を超える場合、BUDGET が優先され、不足分が表面化します（開始時の `[warn]`、および `GET /__bili/logs` の `retention` オブジェクト）。ACTIVE ファイルは決して削除されないため、単一のアクティブファイルが予算を単独で超過する場合、切り詰められるのではなく予算超過として報告されます。下限 1 MiB。正でない値または数値でない値は 256 MiB のデフォルトにフォールバックし、設定された `BILI_LOG_BUDGET_BYTES` は時間キーと同様にスイッチを所有します。ファイルは所有者のみアクセス可能：最初のバイトから 0600、アーカイブディレクトリは 0700（win32 には POSIX モードビットがなく、state-dir の ACL が支配します）。 |
 | `diagnostics.renderNone` | boolean | false | ACP_RENDER_NONE | すべての ACP タグレンダリングを無効化します（生ワイヤ研究モード）。 |
@@ -361,6 +363,9 @@
 | `compress.reasoning.threshold` | number | 2048 | — | 完了推論実行を破棄する文字数閾値。 |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。 |
 | `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。 _(非推奨)_ |
+| `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。 |
+| `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。 |
+| `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。 |
 
 **プロバイダールートフィールド**
 
@@ -400,7 +405,6 @@
 | `BILI_STORAGE_ARCHIVE_AFTER_DAYS` | integer | 365 | — | GC 年齢スウィープウィンドウ (日) (#3463): これより長くアイドル状態のセッションはアーカイブされる (単一のアーカイブログ (archive/archive.jsonl) に 1 行の JSON が追記 + トombstone 行 + コンテンツ/メディア参照の解放)。0 で年齢スウィープを無効化; 手動エントリ POST /__bili/storage/gc は常に実行される。設定ファイルキー storage.archiveAfterDays が永続形式である。 |
 | `BILI_STORAGE_QUICK_CHECK` | string | on | — | オープン時のストレージ整合性セルフチェック (#4175): すべての index.db オープン時にマイグレーション前に PRAGMA quick_check を実行; このブートのスキャンによって破損が証明された場合、何も自動的に移動、コピー、再構築されない (自動回復は #4609/#4626 時代に撤回: BILI_STORAGE_JSON_WRITER=off ではインデックスが唯一の永続コピーであり、自動的な移動または再構築では完全なデータ回復を保証できないため)。次に何が起きるかは、JSON エンベロープが実質的な回復ソースかによって決まる: ピュア SQLite 姿勢 (2026-11-13 のデフォルト、または明示的な jsonWriter off — インデックスが唯一の永続コピー) では、ほぼ空の非永続エンベロープビューへのデグレードは永続履歴を静かに失わせるため (破損自体より悪化 — 2026-11-21 オーナーポリシー、#7156 本番インシデント)、手動修正 (バックアップしてから index.db/-wal/-shm を手動で退避し、再起動) を名指しする大きくて実行可能なアラームで bili は起動を拒否する; エンベロープが永続コピーのままのすべての姿勢 (明示的なダブルライト full、shadow、legacy、ネットワークバックエンド、暗号化) では従来の契約が適用され — bili は起動し続けて JSON エンベロープからサーブし、同じ大きくて実行可能なアラームを発する。`BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1` はピュア SQLite 姿勢でデグレードパスを意図的に復元する。成功した PASS はキャッシュされ、後の起動で再スキャンをスキップする; FAIL 判定は決して永続化されない (2026-10-30 オーナーポリシー): ランタイム/バックグラウンドの発見はアラームのみ (大きなログ + ランタイムステータス、プロセスはサーブを継続 — jsonWriter が on の間に書かれた JSON エンベロープが回復ソースのまま) であり、すべてのブートは現在のファイルセットの新しいスキャンから再決定するため、古いバージョンが残した古い FAIL が将来のブートをブロックすることは決してない。自動リネーム/修復もレガシー専用フォールバックもない: レガシー専用で続行すると、JSON エンベロープが死んだインデックスから永遠に分岐する (決して調整不能)。一時的なオープン失敗 (SQLite エンジンなし / CANTOPEN / 読み取り専用 / バックエンド DSN) は、実行可能なエラーで bili が大きく起動を拒否する — 環境問題に対するサイレントレガシーフォールバックもない (2026-10-30 オーナーポリシー; ライブな第二ライターがこの拒否リストを 2026-10-31 に残した — 1 つのローカルディスク index.db を共有することはサポートされるトポロジーであり、情報提供のみ、決してブロックしない); 真に JSON のみでサーブしたいデプロイは明示的に設定する (BILI_STORAGE_UNIFIED=legacy — 未設定はピュア SQLite のデフォルトであり legacy ではない)。チェックのコストが重要なブート時感度の高い巨大デプロイでのみ 0 を設定する。 |
 | `BILI_STORAGE_ALLOW_LEGACY_DEGRADE` | boolean-ish | off | — | ピュア SQLite 姿勢の本破損拒否の脱出ハッチ (2026-11-21, #7156): 1/true/on は、破損したインデックスが唯一の永続コピーであるにもかかわらず、従来のアラーム & デグレード契約 (インデックスなしで起動し、JSON パスでサーブ) を復元する — そのようにサーブされた各ターンは非永続ビューにのみ落ちる。決してデフォルトではなく、いかなる設定値からも暗黙にはされない。 |
-| `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | off | — | テスト専用エスケープハッチ (KDD #25 / #7735): egressPlane 有効インスタンスで 1 を設定すると 7 表 egress ゲートに代えて全 12 表 legacy DDL を強制作成し、テストスイートが eg インスタンス上で legacy 読み取りパスを実行できる。本番では決して設定しない; 設計上設定ファイルキーなし (純テスト面)。 |
 | `BILI_SNAPSHOT_SHADOW` | boolean | true (on) | — | スナップショットレンダリングのシャドウ観測可能性（#3756 のフォローアップ）: アームされたターンごとに送信スナップショットビューを計算するが使用せず、レガシー送信との差分を分類し、セッションごとのカウンターを Web パネルおよびスナップショットシャドウ診断トピックに表示する。0/false/off で無効化、1/true/on で有効化、それ以外の場合は設定ファイルの snapshot.shadow ブール値が適用される（デフォルトは on）。レンダリングレーン自体はロールアウトゲート（BILI_ROLLOUT_SNAPSHOT_RENDER）で制御されるため、シャドウレーンは送信バイト列を変更しない - これは後日のロールアウトを切り替えるためのドライラン証拠である。 |
 | `BILI_CONFIG_FILE` | string | unset (XDG config path) | — | 設定ファイルのパスを上書きする（パスの再配置）。スラッシュ `/` を含まない名前（NAME）のみは命名設定 `<configDir>/NAME.json` を選択します。名前が誤っている場合は利用可能な名前を列挙して即座にエラーとなり、明示的なパスが誤っている場合は従来の空設定の挙動を維持します。 |
 | `BILI_ENCRYPTION_KEY` | string | unset | — | 暗号化された永続化ペイロード用の鍵材料（シークレット）。 |
@@ -452,7 +456,7 @@
 | `BILI_MODEL_INFO_RETRY_MS` | number | (built-in) | — | テストフック: モデル情報の参照におけるリトライ間隔。 |
 | `BILI_DSH_RETRY_INTERVAL_MS` | number | (built-in) | — | テストフック: dsh レーン操作におけるリトライ間隔。 |
 | `BILI_DSH_RECOVERY_INTERVAL_MS` | number | (built-in) | — | テストフック: dsh レーンのリカバリスウィープ間隔。 |
-| `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | unset (egress-plane creation gate applies) | — | テスト専用エスケープハッチ (KDD #25): egressPlane がオンでは、新規データベースは通常コア3点セット (sessions/session_ext/kv_store) + 4 つの egress テーブル (7 テーブル形状) のみを作成し、12 個の legacy テーブルは作成されない。ゲート前の legacy テーブル形状 (l1_world/conversations/messages 行) をアサートするテストスイートは、これを 1 に設定して完全な DDL を強制し、ゲート前の DB をシミュレートする。本番では決して設定しない; 未設定 = egress-plane 作成ゲートが適用される (読み取り点 src/storage/shadow.ts の UnifiedShadow.maybeOpen)。 |
+| `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | unset (egress-plane creation gate applies) | — | テスト専用エスケープハッチ (KDD #25 / #7735): egressPlane がオンでは、新規データベースは通常コア3点セット (sessions/session_ext/kv_store) + 4 つの egress テーブル (7 テーブル形状) のみを作成し、12 個の legacy テーブルは作成されない。ゲート前の legacy テーブル形状 (l1_world/conversations/messages 行) をアサートするテストスイートは、これを 1 に設定して完全な DDL を強制し、ゲート前の DB をシミュレートする。本番では決して設定しない; 未設定 = egress-plane 作成ゲートが適用される (読み取り点 src/storage/shadow.ts の UnifiedShadow.maybeOpen)。 |
 | `ACP_DUMP_DIR` | string | unset | — | ワイヤダンプ出力のベースディレクトリのオーバーライド（パスの再配置）。 |
 | `BILI_STREAM_STALL_MS` | number | (built-in) | — | コミット済みアップストリームストリームのストール検出タイムアウト（中断前の無バイト沈黙）。 |
 | `BILI_CLIENT_BIN` | string | unset (PATH lookup) | — | 起動するクライアントの明示的なバイナリオーバーライド（PATH で解決）。 |
@@ -466,6 +470,7 @@
 | `BILI_IMAGE_RESCALE_MAX_DIM` | integer | 1600 | — | エグレス画像のダウンスケールパスのトリガー閾値（px）（#3400）; 数値でない場合または 128 未満の場合は無視される（デフォルトが適用される）。設計上、環境変数のみ。 |
 | `BILI_PLUGIN_BYPASS` | string | auto (unset = the inbound header decides) | — | x-bili-plugin-bypass パススルー判定のオペレーターオーバーライド（#6220）、リクエストごとに読み取り（再起動不要）。3 状態：未設定（または auto）= 現状 — 受信ヘッダーがリクエストごとに判定（legacy opencode-acp セッションはバイパス、その他はフルパイプライン）；1/on/true = 強制バイパス — すべての受信リクエストをそのまま転送（ツール注入なし、nudge なし、セッションバインドなし）；0/off/false = 常にバイパスしない — 受信 x-bili-plugin-bypass ヘッダーをすべて無視し、legacy opencode-acp セッションもフルパイプラインを通過。識別できない値は auto（= 現状）として扱われます。#6220 の owner 承認デザインにより環境変数のみ（ヘッダーはホストがスタンプするワイヤー契約であり、オーバーライドはプロセス単位のオペレーター姿勢であり、ルート単位の設定フィールドではない）。 |
 | `BILI_SESSION_CONTENT_STORE_PIN` | 1/true | unset (fold after save) | — | 各セッションの CCR コンテンツストア（{byRef}/{byHash} の原文）を、保存完了後に折りたたむ代わりにメモリにレジデントのまま保持します（#4788 フェーズ 2、ディスカッション #3916-E）。ストアは初回アクセス時に統一 ccr ミラーまたは .content-store.json サイドカーから再マテリアライズされます。未設定、0/false、その他の値 = 折りたたみ（デフォルト）。設計上、環境変数のみ。 |
+| `BILI_REGISTRY_SNAPSHOT` | string | shipped dist/registry-snapshot.json | — | バンドル済みモデルレジストリスナップショットのファイルパスのオーバーライド（#8131/KDD#26 以降、スナップショットは起動時にディスクから読み込み、エントリー bundle へのインライン展開は廃止）。未設定時: 読み込む側のエントリーの深さに応じて dist/registry-snapshot.json（dist/agent/* エントリは 1 階層上）を解決。ファイル欠落/読み込み不能時は空のスナップショットにデグレード（zod/jimp と同じ規律）— ライブレジストリソースは引き続き有効。 |
 
 <!-- /bili:gen -->
 
@@ -608,6 +613,8 @@
 - **Default:** *(未設定 — `upstreamProxy` が設定されている場合は `"manual"` に解決、それ以外は `"direct"`)*
 - **Status:** ACTIVE
 - **Description:** プロキシ自身のアウトバウンド接続の選択モード（完全なラダーについては [`proxy`](#proxy) の解決順序を参照）: `"manual"` は Web UI の手動プロキシ（`upstreamProxy`）を使用し、空の場合はトップレベルの `proxy` にフォールバックします；`"auto"` と `"direct"` はトップレベルの `proxy` を使用します；明示的に設定された `"direct"` は、補助エグレス（MITM ブラインドトンネル）のプロキシフォールバックからもオプトアウトします。モードに関係なく、`BILI_UPSTREAM_PROXY` は常に明示的なプロキシとして優先されます。`BILI_UPSTREAM_PROXY_MODE` によってオーバーライドされます。
+
+  **Windows + Clash（fake-ip）ユーザー：** Clash が fake-ip モードで動作している場合、アップストリームホスト（例: `api.deepseek.com`）の DNS 応答は `198.18.0.0/15` のアドレスになり、これらは Clash のミックスドポート**経由でしか**到達できません。`upstreamProxyMode` が未設定のとき、bili は設計どおり**直結**します（#346/#357）— 各リクエストがプロキシ外にルートのないアドレスに対して接続タイムアウトし、3 回の連続失敗でホストのサーキットがオープンしたままになります（ハーフオープンプローブは同じ壊れた直結レーンを再利用します）。`"upstreamProxyMode": "auto"`（または `BILI_UPSTREAM_PROXY_MODE=auto`）を設定して、bili が検出されたプロキシに従うようにしてください；サーキット前の失敗ヒントはスキップされたプロキシを明示的に名指しします（#2809/#8173）。
 
 ### `imageBilling`
 
@@ -1017,7 +1024,7 @@
     "dump4xx": false,                     // capture rejected 4xx bodies
     "dump4xxMaxBytes": 2097152,
     "maxTotalBytes": null,                // cap total dump-dir bytes; null = no cap (#2412)
-    "maxAgeDays": null,                   // delete dump files older than N days; null = off
+    "maxAgeDays": null,                   // delete dump files older than N days; unset/null = 3-day default, 0/negative = off
     "renderNone": false,                  // stop injecting mNNNNN render tags
     "invariantJudge": true,               // L1 advisory outbound-invariant judge (#3938)
     "noInjectTool": false,                // suppress compress tool injection
@@ -1114,9 +1121,9 @@
 ### `diagnostics`
 
 - **Type:** `{ dumpBody?: boolean; dumpReq?: boolean; rawDumpDir?: string; dump4xx?: boolean; dump4xxMaxBytes?: number; maxTotalBytes?: number; maxAgeDays?: number; renderNone?: boolean; invariantJudge?: boolean; noInjectTool?: boolean; noCompressPrompt?: boolean; countTokensPassthrough?: boolean; compressProtocol?: "tools" | "text" }`
-- **Default:** `{ dumpBody: false, dumpReq: true, rawDumpDir: <state dir>/raw, dump4xx: false, dump4xxMaxBytes: 2097152, maxTotalBytes: null, maxAgeDays: null, renderNone: false, invariantJudge: true, noInjectTool: false, noCompressPrompt: false, countTokensPassthrough: false, compressProtocol: "tools" }`
+- **Default:** `{ dumpBody: false, dumpReq: true, rawDumpDir: <state dir>/raw, dump4xx: false, dump4xxMaxBytes: 2097152, maxTotalBytes: null, maxAgeDays: 3, renderNone: false, invariantJudge: true, noInjectTool: false, noCompressPrompt: false, countTokensPassthrough: false, compressProtocol: "tools" }`
 - **Status:** ACTIVE
-- **Description:** 以前は環境変数のみで制御されていたデバッグ/診断用トグル（`ACP_DUMP_BODY`, `ACP_DUMP_REQ`, `ACP_RAW_DUMP_DIR`, `BILI_DUMP_4XX`, `BILI_DUMP_4XX_MAX_BYTES`, `ACP_RENDER_NONE`, `ACP_NO_INJECT_TOOL`, `ACP_NO_COMPRESS_PROMPT`, `ACP_COUNT_TOKENS_PASSTHROUGH`, `ACP_COMPRESS_PROTOCOL`）。`compressProtocol` は起動時に一度だけ解決される（環境変数と同様）が、それ以外はリクエストごとにライブで読み込まれる（再起動不要）。`renderNone` を設定すると、送信履歴への `mNNNNN` レンダリングタグの注入が停止する。リファレンスベースの圧縮を必要としないワークフローの場合のみ無効化すること（#933）。保持期間の上限（#2412）: ダンプディレクトリはデフォルトでは書き込み専用でローテーションなし。アクティブなボディ/SSEキャプチャは約 63 GB/日と測定されており、数日でディスクを埋め尽くす可能性がある。`maxTotalBytes` および/または `maxAgeDays` を設定して上限を設けること（古いものから削除、`err-*`/`summary-err-*` のインシデントダンプは保護対象、削除は warn レベルでログ出力）。両方未設定の場合は無制限の保持となる。詳細は[環境変数テーブル](#config-file-keys-for-environment-knobs-2030)を参照。
+- **Description:** 以前は環境変数のみで制御されていたデバッグ/診断用トグル（`ACP_DUMP_BODY`, `ACP_DUMP_REQ`, `ACP_RAW_DUMP_DIR`, `BILI_DUMP_4XX`, `BILI_DUMP_4XX_MAX_BYTES`, `ACP_RENDER_NONE`, `ACP_NO_INJECT_TOOL`, `ACP_NO_COMPRESS_PROMPT`, `ACP_COUNT_TOKENS_PASSTHROUGH`, `ACP_COMPRESS_PROTOCOL`）。`compressProtocol` は起動時に一度だけ解決される（環境変数と同様）が、それ以外はリクエストごとにライブで読み込まれる（再起動不要）。`renderNone` を設定すると、送信履歴への `mNNNNN` レンダリングタグの注入が停止する。リファレンスベースの圧縮を必要としないワークフローの場合のみ無効化すること（#933）。保持期間の上限（#2412）：ダンプディレクトリは書き込み専用 — アクティブなボディ/SSEキャプチャは約 63 GB/日と測定されており、数日でディスクを埋め尽くし得る。年齢上限は**デフォルトで 3 日に ON**（キャプチャ OFF でも起動時の一括スイープが古いダンプを回収）；バイト上限は任意のまま。どちらの上限も古いものから削除し、`err-*`/`summary-err-*` のインシデントダンプは保護対象、削除は warn レベルでログ出力；`maxAgeDays` を `0`/負にすれば年齢削除を完全に無効化できる。詳細は[環境変数テーブル](#config-file-keys-for-environment-knobs-2030)を参照。
 
 ### `fakeCompletion`
 
@@ -1446,7 +1453,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 - **型:** `number | string`
 - **デフォルト:** `0.25`
 - **ステータス:** ACTIVE
-- **説明:** コンテキストウィンドウに対する出力ヘッドルーム予約の上限（分数）です。予約量 = `min(max_tokens, pct × window)`。**予算ソース:** リクエストに出力予算フィールド（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）が全く含まれていない場合（例: Codex のネイティブ Responses パスは `max_output_tokens` を送信しない #924）、プロキシはモデルの宣言済み最大出力にフォールバックします。まずルート別の `providers[url].models[model].output` 設定、次に models.dev レジストリの出力上限（オフラインフロアとしてのバンドルスナップショット）を参照し、どちらも存在しない場合は予約を行いません。同じ上限がフォールバック値にも適用されます。この予約により、エンジンのナッジ/切り詰めバンドが `window − reserved` 以下に保たれ、長い返信が「入力 + 出力」をウィンドウを超えさせないようにします — これは出力をウィンドウにカウントする API に適用されます（Anthropic Messages は例外です：その入力制限は `max_tokens` に独立して強制されるため、除外されます）。上限がない場合、登録済み最大出力がウィンドウの大きな割合を占めるモデル（例: 262144 ウィンドウで `maxTokens` 131072）は入力予算の大部分を失い、75% の強制圧縮閾値がフルウィンドウの約3分の1で発火してしまいます。デフォルトの `0.25` は、ウィンドウの25%までの単一ターン返信に対して95%の緊急閾値でのオーバーフローがないことを保証しつつ、その損失を制限します。より長い返信は一度オーバーフローしますが、次のターンのオーバーフロー自己修復によって回復します。なお、この上限は過大予約を緩和するだけです：`max_tokens` が既に `pct × window` 以下の場合、予約は完全な `max_tokens` のままです（レガシー動作とバイト単位で同一）。比率（`0.25`）またはパーセンテージ文字列（`"25%"`）を受け入れます。`0` に設定すると予約を完全に無効にし、`>= 1` にするとレガシーな全機能予約（入力 + 全予算の返信が常に収まる — SGLang/vLLM などの厳格なバックエンドが強制するもの）に戻ります。負の値や解析不能な値は `compress` ブロック全体を拒否します。例: 262144 トークンのウィンドウ、`max_tokens = 131072` → デフォルト `0.25` で 65536 を予約 → 有効ウィンドウ 196608（レガシーの完全予約: 131072）; `max_tokens = 65536` → 65536 を予約 → 196608 のまま（65536 ≤ ウィンドウの25%）。billion-context-pi (`#207`) と #896 により整合性が取られています。
+- **説明:** コンテキストウィンドウに対する出力ヘッドルーム予約の上限（分数）です。予約量 = `min(max_tokens, pct × window)`。**予算ソース:** リクエストに出力予算フィールド（`max_tokens` / `max_completion_tokens` / `max_output_tokens`）が全く含まれていない場合（例: Codex のネイティブ Responses パスは `max_output_tokens` を送信しない #924）、プロキシはモデルの宣言済み最大出力にフォールバックします。まずルート別の `providers[url].models[model].output` 設定、次に models.dev レジストリの出力上限（オフラインフロアとしてのバンドルスナップショット）を参照し、どちらも存在しない場合は予約を行いません。同じ上限がフォールバック値にも適用されます。この予約により、エンジンの絶対予算 — preflight 折り畳み壁、ツール出力の切り詰め、95% 緊急閾値 — が `window − reserved` 以下に保たれ、長い返信が「入力 + 出力」をウィンドウを超えさせないようにします — これは出力をウィンドウにカウントする API に適用されます（Anthropic Messages は例外です：その入力制限は `max_tokens` に独立して強制されるため、除外されます）。#8153 以降、パーセンテージのナッジ帯（70%/75% の線）は予約前の宣言済みフルウィンドウに対して判定されます。予約はもはやこれらの線を下げません（実測: 145K のコンテキストが予約済み 212992 ウィンドウの 70% エスカレーション線に抵触 — 宣言済み 262144 に対しては約 55% に過ぎなかった）。オーバーフロー保証も維持されます: `1 − reserved/window` 以下（デフォルト上限では 75% 以下）の線は返信ヘッドルームをそのまま残すためです。上限がない場合、登録済み最大出力がウィンドウの大きな割合を占めるモデル（例: 262144 ウィンドウで `maxTokens` 131072）はこれらの絶対予算で入力予算の大部分を失います。デフォルトの `0.25` は、ウィンドウの25%までの単一ターン返信に対して95%の緊急閾値でのオーバーフローがないことを保証しつつ、その損失を制限します。より長い返信は一度オーバーフローしますが、次のターンのオーバーフロー自己修復によって回復します。なお、この上限は過大予約を緩和するだけです：`max_tokens` が既に `pct × window` 以下の場合、予約は完全な `max_tokens` のままです（レガシー動作とバイト単位で同一）。比率（`0.25`）またはパーセンテージ文字列（`"25%"`）を受け入れます。`0` に設定すると予約を完全に無効にし、`>= 1` にするとレガシーな全機能予約（入力 + 全予算の返信が常に収まる — SGLang/vLLM などの厳格なバックエンドが強制するもの）に戻ります。負の値や解析不能な値は `compress` ブロック全体を拒否します。例: 262144 トークンのウィンドウ、`max_tokens = 131072` → デフォルト `0.25` で 65536 を予約 → 有効ウィンドウ 196608（レガシーの完全予約: 131072）; `max_tokens = 65536` → 65536 を予約 → 196608 のまま（65536 ≤ ウィンドウの25%）。billion-context-pi (`#207`) と #896 により整合性が取られています。
 
 #### `maxContextLimit`
 
@@ -1976,6 +1983,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_CACHE_KEEPALIVE_MAX_DURATION_MS` | `cacheKeepalive.maxDurationMs` | 86400000 |
 | `BILI_CACHE_KEEPALIVE_MAX_PINGS` | `cacheKeepalive.maxConcurrentPings` | 4 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | `cacheKeepalive.ttlFactor` | 0.9 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 0 |
 | `BILI_CA_FILE` | `network.caFile` | unset |
 | `BILI_CCR_RETRIEVAL_TTL_MS` | `ccrRetrievalTtlMs` | 600000 (0 disables retrieval) |
 | `BILI_CHAIN_CONTENT` | `chainContentDetection` | false |
@@ -1991,11 +1999,13 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
-| `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | unset (off) |
+| `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | `diagnostics.maxTotalBytes` | unset (off) |
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | `network.exposureLogIntervalMs` | 3600000 (0 disables the log) |
 | `BILI_FAKE_BUF_CAP` | `fakeCompletion.bufCapBytes` | 16777216 |
 | `BILI_FAKE_COMPLETION_RETRIES` | `fakeCompletion.retries` | 0 (opt-in) |
+| `BILI_FOLD_FAST_RESEND_DELTA` | `compress.foldFastResendDelta` | 512 |
+| `BILI_FOLD_MAX_ORDER` | `compress.foldMaxOrder` | 32768 |
 | `BILI_FOLD_RECONCILE` | `compress.reconcile` | "repair" |
 | `BILI_FORK_ADOPTION` | `forkAdoption` | false |
 | `BILI_GUARDRAIL_BASH_TIMEOUT` | `guardrails.bashTimeout` | 60 |

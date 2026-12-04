@@ -33,6 +33,8 @@
  * — flags are just convenient overrides).
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
+import path from "node:path";
+import { execFile } from "node:child_process";
 import { startServer, restartForceCloseOf } from "./server.js";
 import { serveStartupFailurePage } from "./startup-failure-page.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
@@ -41,8 +43,8 @@ import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js
 import { log as loggerLog } from "./logger.js";
 import { createAutoRestartHandler } from "./restart.js";
 import { checkForUpdate, forceInstallVersion, findInstallDir, readDiskVersion, startAutoUpdate } from "./update.js";
-import { clearPin, formatPinUntil, parsePinDuration, resolvePinState, writePin } from "./update-pin.js";
-import { DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
+import { clearPin, formatPinUntil, parsePinDuration, readPin, resolvePinState, writePin } from "./update-pin.js";
+import { childEnv, DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
 import { registerUpdateActions } from "./server/update-actions.js";
 import { startAdvisoryWatcher, getAdvisoryState, advisoryDeferring, advisoryBlocksVersion, advisoryAwaitingFirstCheck } from "./advisory.js";
 import { startReleaseNotesWatcher } from "./update-notes.js";
@@ -54,7 +56,8 @@ import { hydrateRolloutIdentity } from "./rollout.js";
 import { hydrateAffinityUnified } from "./affinity-persist.js";
 import { resolveProxy } from "./upstream-proxy.js";
 import { runMcpStdio } from "./mcp.js";
-import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type PluginAgent } from "./plugin-install.js";
+import { PLUGIN_AGENTS, isPluginAgent, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, renderPluginList, warnActivePluginSessions, type LaneInstallSpec, type PluginAgent } from "./plugin-install.js";
+import { applyProfileHome, materializeGitCopy, materializeVersionCopy, opencodeSlotDir, parseLaneSpec } from "./plugin-spec.js";
 import { runLaunch, runTestPi, isLaunchClient, type ClientName } from "./launcher.js";
 import { exportSession } from "./export.js";
 import { runSessionsCommand, runStorageGcCommand } from "./storage-maintenance.js";
@@ -63,7 +66,7 @@ import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
-import { VERSION, PACKAGE_NAME, BUILD_COMMIT } from "./version.js";
+import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy
 
@@ -145,12 +148,17 @@ Usage:
                                    1h/12h/1d/7d/forever (default forever); no arg =
                                    show pin status
   bili unpin                       release the pin now (same as: bili pin --clear)
-  bili install [ref] [duration]    install from a git ref (branch/tag/PR number/PR
-                                   URL, e.g. bili install 7738), built from source;
-                                   auto-pins the result (default ${DEFAULT_INSTALL_PIN_DURATION}) so
-                                   auto-upgrade stays check-only; --force rebuilds even
-                                   when that ref is already installed — bili install
-                                   status shows what is installed from where
+  bili install [ref] [duration]    install from GitHub source (NOT the npm
+                                   registry): shallow-clone + build + install.
+                                   ref = branch/tag, PR number, PR URL, or the
+                                   repo URL (https://github.com/ranxianglei/
+                                   billion-context = the default branch); only
+                                   the canonical repo is accepted. Auto-pins
+                                   the result (default ${DEFAULT_INSTALL_PIN_DURATION}) so
+                                   auto-upgrade stays check-only; --force rebuilds
+                                   even when that ref is already installed —
+                                   bili install status shows what is installed
+                                   from where (npm registry installs: bili update)
   bili doctor                      audit every install lane: versions, owners,
                                     freshness vs registry, running proxy processes
                                     (read-only; --json for machine-readable output);
@@ -161,6 +169,13 @@ Usage:
                                     claude/codex/opencode/dsh/kimi; original backed up once)
                                     --with-mcp (opencode only) also adds the mcp.bili
                                     MCP face; default is the native plugin tools only
+                                    [spec] (opencode/pi/dsh only) pins WHICH version
+                                    the lane loads: 0.1.218 (npm) or a git ref like
+                                    \`bili install\` (branch/tag, PR number, pr/N,
+                                    40-hex sha, #branch, or the canonical repo URL
+                                    = default branch); --force rebuilds/re-copies
+                                    even when up to date; --home <dir> targets another
+                                    local host profile (e.g. the opencode2 wrapper dir)
   bili plugin remove <agent>       remove it again
   bili plugin update [agent]      update each lane's bili presence through its
                                     own owner (#991): reference lanes follow the
@@ -171,7 +186,9 @@ Usage:
   bili mcp                         run the bili MCP server standalone (stdio)
   bili plugin-register <id>        pre-bind a conversation to the plugin mode
                                     (--origin URL, --agent name)
-  bili --version                   print version
+  bili --version                   print version, build time, and where this
+                                   install came from (npm registry / git source /
+                                   local build)
   bili --help                      show this help
 
 Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili hermes / bili dsh / bili codebuddy / bili qoder / bili trae / bili jcode / bili kimi / bili gemini / bili iflow / bili qwen / bili antigravity / bili mcode / bili aider / bili copilot / bili amp / bili crush / bili zed / bili goose / bili kiro):
@@ -265,6 +282,12 @@ type Parsed = {
     pluginAction?: "install" | "remove" | "update" | "list";
     pluginAgent?: PluginAgent;
     pluginWithMcp?: boolean;
+    /** Spec for `bili plugin install <agent> [spec]` (raw user string). */
+    pluginSpec?: string;
+    /** --force consumed by `bili plugin install`: force rebuild/re-copy. */
+    pluginForce?: boolean;
+    /** --home <dir>: target an alternate host profile dir (opencode2 wrapper layout). */
+    pluginHome?: string;
     packAction?: "install" | "remove" | "list";
     packSpec?: string;
     packProject?: boolean;
@@ -305,6 +328,9 @@ export function parseArgs(argv: string[]): Parsed {
     let pluginAction: Parsed["pluginAction"];
     let pluginAgent: Parsed["pluginAgent"];
     let pluginWithMcp = false;
+    let pluginSpec: string | undefined;
+    let pluginForce = false;
+    let pluginHome: string | undefined;
     let packAction: Parsed["packAction"];
     let packSpec: string | undefined;
     let packProject = false;
@@ -425,6 +451,15 @@ export function parseArgs(argv: string[]): Parsed {
             case "--with-mcp":
                 pluginWithMcp = true;
                 break;
+            case "--home": {
+                const val = argv[++i];
+                if (val === undefined) {
+                    console.error(`bili: ${a} requires a value`);
+                    process.exit(2);
+                }
+                pluginHome = val;
+                break;
+            }
             case "--project":
                 packProject = true;
                 break;
@@ -621,6 +656,24 @@ export function parseArgs(argv: string[]): Parsed {
                 }
                 pluginAgent = agent;
             }
+            const specArg = positional[3];
+            if (specArg !== undefined) {
+                if (pluginAction !== "install") {
+                    console.error(`bili plugin ${pluginAction}: takes no spec (only "install" does: bili plugin install <agent> [spec])`);
+                    process.exit(2);
+                }
+                try {
+                    parseLaneSpec(specArg);
+                } catch (error) {
+                    console.error(`bili plugin install: ${error instanceof Error ? error.message : String(error)}`);
+                    process.exit(2);
+                }
+                pluginSpec = specArg;
+            }
+            if (pluginHome !== undefined && pluginAction !== "install") {
+                console.error("bili plugin --home: only valid with 'install' (bili plugin install <agent> [spec] --home <dir>)");
+                process.exit(2);
+            }
             if (pluginAction !== "list" && pluginAction !== "update" && pluginAgent === undefined) {
                 console.error(`bili plugin ${pluginAction}: agent is required (try one of: ${PLUGIN_AGENTS.join(", ")})`);
                 process.exit(2);
@@ -723,11 +776,13 @@ export function parseArgs(argv: string[]): Parsed {
         }
     }
 
-    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
+    if (command === "plugin" && commandForce) pluginForce = true;
+
+    return { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce };
 }
 
 export async function main(): Promise<void> {
-    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -746,7 +801,14 @@ export async function main(): Promise<void> {
     if (command === "version") {
         // "0.1.187 (8f9faf9e)" — the commit identifies the exact build for
         // locally-installed test trees whose semver matches a released version.
+        // Lines 2-3 (built / channel) answer "when was this built, and where
+        // did it come from (npm / github / local)?" — the first line stays
+        // machine-parseable for existing consumers.
         process.stdout.write(`${VERSION} (${BUILD_COMMIT})\n`);
+        const built = buildLine(BUILD_INFO);
+        if (built) process.stdout.write(`${built}\n`);
+        const channel = describeChannel(VERSION, BUILD_INFO, await readPin());
+        if (channel) process.stdout.write(`channel ${channel}\n`);
         return;
     }
     if (command === "acp-cache") {
@@ -831,7 +893,27 @@ export async function main(): Promise<void> {
         }
         if (pluginAction === "install") {
             try {
-                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp }));
+                if (pluginHome !== undefined) applyProfileHome(pluginHome, process.env);
+                let spec: LaneInstallSpec | undefined;
+                if (pluginSpec !== undefined) {
+                    const parsed = parseLaneSpec(pluginSpec);
+                    const log = (line: string) => console.log(line);
+                    if (parsed.kind === "git") {
+                        const m = await materializeGitCopy(pluginAgent!, parsed, { force: pluginForce, log });
+                        spec = { kind: "git", root: m.root, ref: m.ref ?? parsed.ref, label: parsed.label };
+                    } else if (parsed.kind === "version") {
+                        // opencode: pre-seed the host cache slot so the pinned
+                        // entry loads with no network hop. pi/dsh fetch the
+                        // pinned npm spec themselves through their own channel.
+                        if (pluginAgent === "opencode") {
+                            const slot = opencodeSlotDir(parsed.value);
+                            const m = await materializeVersionCopy("opencode", parsed.value, path.join(slot, "node_modules", "billion-context"), { force: pluginForce, log });
+                            log(`opencode: host cache slot ${slot} prepared (v${m.version}) — OpenCode loads it without a network hop`);
+                        }
+                        spec = { kind: "version", value: parsed.value };
+                    }
+                }
+                console.log(pluginInstall(pluginAgent!, { withMcp: pluginWithMcp, spec }));
             } catch (error) {
                 console.error(`bili plugin: ${error instanceof Error ? error.message : String(error)}`);
                 process.exit(1);
@@ -1059,7 +1141,7 @@ export async function main(): Promise<void> {
             return;
         }
         if (!installRef) {
-            console.error(`bili install: a ref is required — branch, tag, PR number or PR URL (e.g. bili install 7738), or: bili install status`);
+            console.error(`bili install: a ref is required — branch, tag, PR number, PR URL, or the repo URL (e.g. bili install 7738), or: bili install status`);
             process.exit(2);
         }
         try {
@@ -1075,6 +1157,16 @@ export async function main(): Promise<void> {
             const what = r.spec.kind === "pr" ? `PR ${r.spec.ref.split("/")[1]}` : r.spec.ref;
             console.log(`installed ${r.version} from ${what} (${r.sha.slice(0, 8)}) → ${r.installDir}`);
             console.log(`pinned ${r.pinDescription} — auto-upgrade keeps checking but will not install; \`bili unpin\` (or an explicit \`bili update\`) resumes moving.`);
+            // Post-install proof: run the NEW dist's own `--version` so the
+            // commit/hash the user sees below is the one actually installed
+            // (the install log's short sha used to look "different" from
+            // bili's reported commit — both now show the same 8-char form).
+            try {
+                const probe = await new Promise<{ ok: boolean; out: string }>((resolve) => {
+                    execFile(process.execPath, [path.join(r.installDir, "dist", "index.js"), "--version"], { env: childEnv(), timeout: 30_000 }, (err, stdout) => resolve({ ok: !err, out: stdout }));
+                });
+                if (probe.ok) for (const line of probe.out.trim().split("\n")) if (line.trim()) console.log(`  ${line.trim()}`);
+            } catch { /* best-effort proof — never fail the install on it */ }
             console.log("Restart bili and any running sessions to run the new build.");
         } catch (error) {
             console.error(`bili install: ${error instanceof Error ? error.message : String(error)}`);

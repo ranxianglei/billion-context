@@ -1,4 +1,4 @@
-import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refToIndex } from "./refs.js";
+import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
@@ -49,7 +49,7 @@ import {
   mergeRangesToThreshold,
   screenRecommendedUnits,
   warnScreenDrop,
-  consoleWarnSink,
+  createConsoleWarnSink,
   type WarnSink,
 } from "./recommend.js";
 import {
@@ -359,7 +359,12 @@ export function createCore(ports: Ports = {}): CompressionCore {
   // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
   // interactive agent process inject their durable-log writer here; everything
   // else keeps the byte-identical `console.warn` behavior.
-  const warn: WarnSink = ports.warn ?? consoleWarnSink;
+  // #8016: the default is a FRESH sink per core (not the module-level
+  // consoleWarnSink singleton), so two unwired cores no longer share one
+  // screen-drop budget — the counter is keyed by the sink object, and the
+  // singleton was one object for the whole process, letting a busy core
+  // silence a sibling's diagnostics.
+  const warn: WarnSink = ports.warn ?? createConsoleWarnSink();
   // #4313 toggle: single gate for both pipeline nodes (stamp + render);
   // captured once per core so every lane built from this core agrees.
   const timestampsOn = ports.timestamps === true;
@@ -2011,6 +2016,24 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
+  // #8015: an auto-split stripped the kept higher-tier block's ids from the
+  // coverage but the requested refs still span them — persisting them would
+  // claim ownership the block does not have (two active blocks with overlapping
+  // recorded spans, refold "partially covered" on the real coverage). Record
+  // the covered frontier instead; untouched folds keep the requested refs.
+  const coveredRefs =
+    boundaryKeptBlockIds.length > 0
+      ? [...effectiveMessageIds]
+          .map((id) => refForRaw(input.state.messageRefs, id))
+          .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
+          .sort((a, b) => (refToIndex(a) ?? 0) - (refToIndex(b) ?? 0))
+      : [];
+  const ledgerStartRef =
+    coveredRefs.length > 0 ? coveredRefs[0]! : input.spec.startRef;
+  const ledgerEndRef =
+    coveredRefs.length > 0
+      ? coveredRefs[coveredRefs.length - 1]!
+      : input.spec.endRef;
   const block: CompressionBlock = {
     blockId,
     runId: input.runId,
@@ -2026,8 +2049,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     generation: "young",
     active: true,
     compressCallId: input.spec.compressCallId,
-    startRef: input.spec.startRef,
-    endRef: input.spec.endRef,
+    startRef: ledgerStartRef,
+    endRef: ledgerEndRef,
     ...(interval
       ? { startSeq: interval.start, endSeq: interval.end }
       : {}),
@@ -2274,7 +2297,13 @@ function pendingByTier(
 function decideNudge(input: NudgeInput): NudgeDecision {
   const { config, state, tokenCount, recommendation, countTokens } = input;
   const limit = config.modelContextLimit;
-  const usage = limit > 0 ? tokenCount / limit : 0;
+  // #8153: percentage bands judge against the UNRESERVED window when the host
+  // supplies it — `modelContextLimit` may carry the output-headroom-reserved
+  // judging window, which pulls every % line (70% escalation, 75% pressure)
+  // down by the reservation and fires them far below the real wall.
+  // Absent = legacy behavior (bands judge `modelContextLimit`).
+  const bandBase = config.bandBaseLimit ?? limit;
+  const usage = bandBase > 0 ? tokenCount / bandBase : 0;
 
   const nudgeGrowthTokens = resolveAdaptiveGrowth(limit, config.nudge);
   const minPressureBenefit = resolveMinPressureBenefit(limit, config.nudge);
@@ -2392,6 +2421,18 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const t1HarvestStall =
     config.tiers.enabled && state.nudge.t1HarvestStall === true;
   let stallEscalated = false;
+  // #8153: escalation band = [maxContextLimitPct − 0.05, maxContextLimitPct).
+  // Below the pressure line the kernel is quiet (pending < growth threshold)
+  // while the host's emergency nudge re-injects a GENERIC message with no
+  // tier target — the standing summary mass (T2/T3 pending) is never named,
+  // the model keeps doing small T1 folds, and usage oscillates in the band
+  // forever (measured: 21 consecutive ESC injections, zero distills).
+  const escalationBandActive =
+    !pressure &&
+    config.tiers.enabled &&
+    usage >= config.nudge.maxContextLimitPct - 0.05 &&
+    usage < config.nudge.maxContextLimitPct;
+  let escalationBand = false;
   // First-sight mass bypass (#194): growthReference seeds to tokenCount when
   // no baseline exists, so a session that ARRIVES with a huge ready mass
   // (stateless full-history ingest / restored state) shows growthSinceReference
@@ -2563,12 +2604,39 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     }
   }
 
+  // #8153: in the escalation band, target the heaviest distill tier when it
+  // holds at least HALF the T1 threshold of pending mass (owner spec: the
+  // half-threshold is the sole gate — T1 stays small in this state by
+  // construction, and waiting for the full threshold would starve exactly
+  // the standing-summary mass this band exists to drain). T3 wins ties.
+  // No persistent cadence stamp — like the pressure branch, eligibility is
+  // re-checked every request against the actual pending; a model that
+  // ignores the nudge simply re-receives it next turn (same steady state as
+  // the host ESC it replaces, but now with a named target and block list).
+  if (injectedTier === null && escalationBandActive) {
+    const halfT1 = Math.round(tierThresholds[1] * 0.5);
+    const t2ok = t2Pen >= halfT1;
+    const t3ok = t3Pen >= halfT1;
+    if (t2ok || t3ok) {
+      const best: CompressionTier = t3ok && t3Pen >= t2Pen ? 3 : 2;
+      injectedTier = best;
+      escalationBand = true;
+      injectedReason =
+        best === 3
+          ? `ESCALATION T3 condense: usage ${Math.round(usage * 100)}% in the escalation band (>= ${Math.round((config.nudge.maxContextLimitPct - 0.05) * 100)}%), ${tiers[3]!.targetBlocks.length} tier-2 blocks (${t3Pen} tokens) >= half of T1 threshold ${halfT1} (T1 effective ${t1Eff}, T2 ${t2Pen})`
+          : `ESCALATION T2 distill: usage ${Math.round(usage * 100)}% in the escalation band (>= ${Math.round((config.nudge.maxContextLimitPct - 0.05) * 100)}%), ${tiers[2]!.targetBlocks.length} tier-1 blocks (${t2Pen} tokens) >= half of T1 threshold ${halfT1} (T1 effective ${t1Eff}, T3 ${t3Pen})`;
+    }
+  }
+
   const shouldInject = injectedTier !== null;
   if (shouldInject && firstSightMassReady) {
     injectedReason += " [first-sight mass]";
   }
   if (shouldInject && stallEscalated) {
     injectedReason += " [T1 harvest stall]";
+  }
+  if (shouldInject && escalationBand) {
+    injectedReason += " [escalation band]";
   }
 
   let reason: string;
@@ -2637,6 +2705,10 @@ function decideNudge(input: NudgeInput): NudgeDecision {
             ? `growth ${growthSinceReference} + absorbed ${absorbedDebt} across ${absorbCount} aborts < floor ${growthFloor}`
             : `growth ${growthSinceReference} < floor ${growthFloor}`,
       );
+    if (escalationBandActive)
+      parts.push(
+        `in escalation band (usage >= ${Math.round((config.nudge.maxContextLimitPct - 0.05) * 100)}%) but T2 ${t2Pen} / T3 ${t3Pen} pending < half of T1 threshold ${Math.round(tierThresholds[1] * 0.5)} — no distill target to name`,
+      );
     if (parts.length === 0)
       parts.push(
         `max compressible ${maxPending}, growth ${growthSinceReference}`,
@@ -2672,6 +2744,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       overLimit: overLimit ? 1 : 0,
       emergencyOverride: emergencyOverride ? 1 : 0,
       pressureDeferredNoSample: pressureDeferredNoSample ? 1 : 0,
+      escalationBand: escalationBand ? 1 : 0,
       estimateHoldStreak,
       minPressureBenefit,
       pendingT1: tiers[1]!.pending,
