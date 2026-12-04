@@ -29,7 +29,7 @@
 - `STORAGE_SCHEMA_VERSION = 12`(schema.ts:105,本 PR 从 11 提到 12)。
 - v12 **probe-first**(查表存在与否,不靠版本号门):因为兄弟分支 #5855 已把 pf 平面表当 "v12/v13" 落进过共享库(2026-11-08 现场:user_version 13 + 有 pf 表无 l1_world),版本门会让那些库跳过。
 - 所有新表都是**追加式**:新构建打开旧文件 probe 后补齐;旧构建打开新文件忽略多余表。表还在,但会话那一行回不来原样——旧构建打开过的会话会变成什么样,见 §7.1。
-- 每库打开时 pragma(auto_vacuum=INCREMENTAL 必须第一个):`journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000, foreign_keys=ON, journal_size_limit=8MiB`。
+- 每库打开时 pragma(auto_vacuum 那条必须第一个 —— 最初 `= INCREMENTAL`,#8215 起 `= 0`):`journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000, foreign_keys=ON, journal_size_limit=8MiB`。
 
 ### 1.2 本 PR 新增的 8 张表(DDL 均在 schema.ts)
 

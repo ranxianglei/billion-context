@@ -141,11 +141,15 @@ export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
         // with the offline full VACUUM (#4612 discipline unchanged).
         // The pragma is issued EXPLICITLY rather than dropped even though 0
         // is the fresh-file default: on an EXISTING INCREMENTAL-layout file
-        // the pragma only arms the mode for this connection, and the next
-        // full VACUUM (gc --vacuum full / ?vacuum=full / `bili sessions rm`)
-        // converts the header to 0 in the same atomic rewrite — that is the
-        // one-time migration for existing databases (SOP: README "Storage
-        // maintenance CLI"). Kept FIRST per #6323 (SQLite only honours
+        // the pragma only arms the mode for THIS connection — arming does not
+        // cross connections. The conversion works because every current-build
+        // open re-arms 0 and the full VACUUM (gc --vacuum full / ?vacuum=full /
+        // `bili sessions rm`) runs on that same connection; that rewrite
+        // converts the header to 0 in one atomic pass — the one-time migration
+        // for existing databases (SOP: README "Storage maintenance CLI"). A
+        // full VACUUM run by a PRE-#8215 build (arms INCREMENTAL) converts a
+        // 0-layout file back to 2, so the SOP upgrades every copy first.
+        // Kept FIRST per #6323 (SQLite only honours
         // auto_vacuum while the file is empty; WAL switch writes page 1) —
         // harmless at 0, and it keeps the migration arming in one place.
         "PRAGMA auto_vacuum = 0",
