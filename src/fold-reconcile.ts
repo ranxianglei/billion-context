@@ -203,6 +203,16 @@ const METADATA_TAIL_TRUNC_NOTED = "foldTailTruncationNoted";
  *  partial-loss verdict (cleared with the rest of the drift state on recovery,
  *  like the #3641/#3724 benign latches). */
 const METADATA_MAJORITY_LOSS_NOTED = "foldMajorityLossNoted";
+/** #8219: one-per-episode latches for the de-hedged :2601 drift warn — the
+ *  census (nearDupResidual / absentEverywhere) names the verdict, so the
+ *  per-pass "mutation OR deletion" hedge is replaced by a single named line
+ *  per episode. MUTATION (word evidence on the wire under churned ids) stays
+ *  at warn; DELETION (content off the wire, no replacement evidence) drops to
+ *  info. Both clear with the rest of the drift state on recovery, so a later
+ *  episode reports fresh (and a case FLIP within an episode — deletion →
+ *  mutation — still gets its own line, the two latches are independent). */
+const METADATA_DRIFT_MUTATION_NOTED = "foldDriftMutationNoted";
+const METADATA_DRIFT_DELETION_NOTED = "foldDriftDeletionNoted";
 /** #3641: the wire order frozen at the moment the drift episode began — the
  *  baseline against which truncation-vs-replacement is decided. */
 const METADATA_EPISODE_ORDER = "foldEpisodeOrder";
@@ -343,6 +353,8 @@ function resetFoldDriftState(session: Session): void {
     delete md[METADATA_TRUNC_NOTED];
     delete md[METADATA_TAIL_TRUNC_NOTED];
     delete md[METADATA_MAJORITY_LOSS_NOTED];
+    delete md[METADATA_DRIFT_MUTATION_NOTED];
+    delete md[METADATA_DRIFT_DELETION_NOTED];
     delete md[METADATA_EPISODE_ORDER];
     // #5142: the expected-rebase RECORD itself (METADATA_EXPECTED_REBASE) is
     // id-level truth and survives episodes on purpose; only its one-shot log
@@ -2597,8 +2609,54 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             // identical warn print hundreds of times"). Recovery resets the
             // latch, so a later episode reports fresh; the persisted latch also
             // keeps a restarted process silent mid-episode (#2293 terminal state).
-            opts.log("warn",
-                `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${plan.idRewriteSuspects > 0 ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)` : ""} (#1921)${driftTok}`);
+            // #8219: de-hedge the per-pass warn. The #3641 census
+            // (nearDupResidual / absentEverywhere, built above from the exact
+            // anchors that survived every claim pass) ALREADY names the verdict
+            // — the old text hedged "mutation OR deletion" every pass because
+            // nothing downstream of the census consumed it. Now:
+            //   MUTATION (nearDupResidual > 0 — word evidence rides the wire
+            //     under churned ids: content edited, content-hash ref
+            //     invalidated, the originals ride unfolded and bill as live
+            //     context) → warn, once per episode.
+            //   DELETION (absentEverywhere > 0, no word evidence anywhere —
+            //     the client dropped the span or natively applied a fold, OR a
+            //     genuine loss the matcher failed safe; the census names
+            //     "word evidence present vs. absent", NOT "benign vs. genuine
+            //     loss", so this stays at warn, never demoted to info — a
+            //     mis-gated pair is absentEverywhere too, #3617 negative)
+            //     → warn, once per episode. The opencode native-fold lane
+            //     (#1685) deletes the folded originals from its resend by
+            //     design, so the same missing ids recur every pass forever —
+            //     the per-pass repetition was pure noise; the throttle (one
+            //     line per episode) addresses it without demoting severity.
+            // One line per verdict per episode; the two latches are independent
+            // so a case FLIP within an episode (deletion → mutation) still gets
+            // its own line. Both clear on recovery (resetFoldDriftState), so a
+            // later episode reports fresh. The #2193 destroy streak and the
+            // epoch-confirm escalation are UNCHANGED (totalDrift still accrues
+            // — this only names and throttles the per-pass report).
+            const toolTwinNote = plan.idRewriteSuspects > 0
+                ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)`
+                : "";
+            if (plan.nearDupResidual.length > 0) {
+                if (session.metadata[METADATA_DRIFT_MUTATION_NOTED] !== true) {
+                    session.metadata[METADATA_DRIFT_MUTATION_NOTED] = true;
+                    opts.log("warn",
+                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — MUTATION suspect: ${plan.nearDupResidual.length} carry word evidence on the wire under churned id(s) (content edited, content-hash ref invalidated, fold silently lost — the originals ride unfolded and bill as live context)${toolTwinNote} (#1921)${driftTok}`);
+                }
+            } else if (plan.absentEverywhere.length > 0) {
+                if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
+                    session.metadata[METADATA_DRIFT_DELETION_NOTED] = true;
+                    opts.log("warn",
+                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — client-side deletion/truncation: no word evidence on the wire for any of them (content no longer on the wire — host dropped the span or natively applied a fold, or a genuine loss the matcher failed safe); fold snapshot retained, nothing re-entered (#1921)${driftTok}`);
+                }
+            } else if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
+                // No census evidence either way (textless/image-only residual) —
+                // keep the honest hedge, once per episode.
+                session.metadata[METADATA_DRIFT_DELETION_NOTED] = true;
+                opts.log("warn",
+                    `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${toolTwinNote} (#1921)${driftTok}`);
+            }
         }
     }
     return {
