@@ -525,11 +525,14 @@ export type Session = {
         /** Current effective in-context token count at last processTurn — for usage-grade sources this is the post-fold wire footprint (provenance in contextTokensSource), never the unfolded local history size and never cumulative billing (#2837). */
         contextTokens: number;
         /** #1839: provenance of contextTokens — "usage" = billing-grade
-         *  (upstream input_tokens or an overflow arm bounded by the declared
-         *  window); "estimate" = locally-derived upper bound (PFA forks,
-         *  never-reporting upstreams). Display surfaces mark estimate-grade
-         *  values instead of presenting them as measurements. */
-        contextTokensSource?: "usage" | "estimate";
+         *  upstream input_tokens; "overflow-arm" = the rescue-grade overflow
+         *  arm baseline (bounded by the declared window, #1839) — evidence,
+         *  not a measurement: display surfaces fall through to the
+         *  estimate/upper branch instead of presenting the judging limit as
+         *  usage (#8136); "estimate" = locally-derived upper bound (PFA
+         *  forks, never-reporting upstreams). Display surfaces mark
+         *  estimate-grade values instead of presenting them as measurements. */
+        contextTokensSource?: "usage" | "estimate" | "overflow-arm";
         /** #728: char-count upper bound of the LAST turn's outbound payload
          *  (post-fold processed messages + system/tools overhead + images),
          *  recorded locally in prepare* each turn. Read ONLY while
@@ -1058,8 +1061,11 @@ export function statusInputBaseline(session: Session): number {
  *               but over-counts ASCII-heavy payloads up to ~3.5× — a BOUND,
  *               not a reading; over-window here does NOT mean actually
  *               over-window.
- * Legacy sessions without contextEstimateTokens fall through to upper —
- * exactly today's display. Read-only; decision paths are untouched. */
+ * The overflow-arm provenance (#1839) is never presented as a usage reading:
+ * it is the judging limit (the #3738 clamp), not a measurement — the arm
+ * falls through to estimate (while a usage-grade anchor exists) or upper
+ * (#8136). Legacy sessions without contextEstimateTokens fall through to
+ * upper — exactly today's display. Read-only; decision paths are untouched. */
 export interface ContextBest {
     tokens: number;
     kind: "usage" | "estimate" | "upper";

@@ -3014,6 +3014,15 @@ const CLIPPED_REPORT_MIN_OUTBOUND = 500_000;
 // agy-cli clip's ~40x gap, so it separates the two without a per-host knob.
 const CLIPPED_REPORT_MIN_RATIO = 16;
 
+/** #8136: kernel-boundary mapping — the kernel's pressure gate must see the
+ *  overflow arm as usage-grade (an "estimate" source would trip the
+ *  estimate-hold deferral, kernel/src/compress.ts, and delay the very
+ *  emergency action the arm exists to trigger); display stamps keep the
+ *  arm's own provenance. */
+export function kernelTokenCountSource(source: "usage" | "estimate" | "overflow-arm"): "usage" | "estimate" {
+    return source === "overflow-arm" ? "usage" : source;
+}
+
 // estimator only errs EARLY (char-count upper bound → compress earlier, never
 // later), is active only while lastInputTokens == 0 (a real usage report takes
 // precedence immediately — same invariant as #604's armFailureShrink
@@ -3021,7 +3030,7 @@ const CLIPPED_REPORT_MIN_RATIO = 16;
 // shrinks → the next estimate drops). Turn 1 of a fresh explicit session
 // still feeds 0 (nothing measured yet; nothing pending either), so
 // first-turn behavior is byte-identical to pre-#728.
-export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" } {
+export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inboundImageTokens = 0): { tokens: number; source: "usage" | "estimate" | "overflow-arm" } {
     // #4383: branch 1's usage grade describes the cycle that PRODUCED it — it
     // says nothing about whether reports are still arriving. When the anchor
     // is cycle-stale (the last send's relay estimate outranks the last settle
@@ -3041,6 +3050,12 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // #1839: an overflow arm rides in here too — it is evidence, not billing,
     // but it is bounded by the declared/stated window so it cannot produce
     // the >100% ghost class, and the next real usage report overwrites it.
+    // #8136: the arm keeps its own provenance in the return value — display
+    // stamps must not present the judging limit (the #3738 clamp) as a
+    // measured input; kernel call sites map it back to "usage" via
+    // kernelTokenCountSource (an "estimate" source would trip the kernel's
+    // estimate-hold deferral and delay the very rescue action the arm
+    // exists to trigger).
     // #4383 (both guards): stale-small — a sidecar/side-request sample under
     // the same session id, superseded by later main sends — must not freeze the
     // meter either; fall through to the fresher measurement.
@@ -3098,7 +3113,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // it (loop/core.ts), so this cannot freeze the meter; zero is a valid
     // drained reading (kernel treats 0 as unknown).
     if (session.stats.lastInputTokensSource === "usage" && (session.stats.compressCreditTokens ?? 0) > 0 && session.stats.lastInputTokens >= 0) return { tokens: session.stats.lastInputTokens, source: "usage" };
-    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: "usage" };
+    if (!anchorStale && !anchorImpossible && !reportClipped && session.stats.lastInputTokens > 0 && (session.stats.lastInputTokensSource === "usage" || session.stats.lastInputTokensSource === "overflow-arm") && staleSmallAnchorFallback(session.stats, session.stats.lastInputTokens) === null) return { tokens: session.stats.lastInputTokens, source: session.stats.lastInputTokensSource === "overflow-arm" ? "overflow-arm" : "usage" };
     // #1820: right after a preflight rebuild the usage-grade baseline above is
     // momentarily absent (the rebuild request's own report hasn't landed yet,
     // or the upstream never reports), and every branch below sizes on the
