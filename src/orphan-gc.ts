@@ -27,11 +27,26 @@ import type { Session } from "./session.js";
 
 const ORPHAN_THRESHOLD = 3;
 
-/** Streak counts live in a WeakMap keyed by the block object, so we don't
- *  monkey-patch a foreign type (acp-kernel's Block) with an undocumented
- *  property. If the kernel Block shape changes, TS still type-checks our code
- *  here; and the counts are GC'd when a block object is dropped. */
-const orphanStreaks = new WeakMap<object, number>();
+/** Streak counts live in nested maps keyed by session id, then blockId,
+ *  not by the block object: production replaces session.state every turn and
+ *  the kernel deep-copies block objects, so an object-keyed WeakMap resets
+ *  every streak to 1 and the threshold is never reached. Entries are deleted
+ *  when a block regains a hit, after it is reaped, when it leaves
+ *  session.state, and when the session is dropped or evicted. */
+const orphanStreaks = new Map<string, Map<string, number>>();
+
+export function forgetOrphanStreaks(sessionId: string): void {
+    orphanStreaks.delete(sessionId);
+}
+
+function streaksFor(session: Session): Map<string, number> {
+    let streaks = orphanStreaks.get(session.id);
+    if (!streaks) {
+        streaks = new Map<string, number>();
+        orphanStreaks.set(session.id, streaks);
+    }
+    return streaks;
+}
 
 /**
  * Scan active blocks and deactivate those that have been fully orphaned (no
@@ -45,25 +60,41 @@ export function reapOrphanBlocks(
     visible: CoreMessage[],
     deactivate: (state: CompressionState, blockIds: string[]) => CompressionState,
 ): { reaped: string[] } {
-    if (session.state.blocks.length === 0) return { reaped: [] };
+    if (session.state.blocks.length === 0) {
+        forgetOrphanStreaks(session.id);
+        return { reaped: [] };
+    }
     const presentIds = new Set(visible.map((m) => m.id));
+    const liveIds = new Set(session.state.blocks.map((b) => b.blockId));
+    const streaks = streaksFor(session);
+    for (const id of streaks.keys()) {
+        if (!liveIds.has(id)) streaks.delete(id);
+    }
     const reaped: string[] = [];
     for (const block of session.state.blocks) {
-        if (!block.active) continue;
-        const hasHit = block.effectiveMessageIds.some((id) => presentIds.has(id));
-        if (hasHit) {
-            orphanStreaks.delete(block);
+        if (!block.active) {
+            streaks.delete(block.blockId);
             continue;
         }
-        const streak = (orphanStreaks.get(block) ?? 0) + 1;
-        orphanStreaks.set(block, streak);
+        const hasHit = block.effectiveMessageIds.some((id) => presentIds.has(id));
+        if (hasHit) {
+            streaks.delete(block.blockId);
+            continue;
+        }
+        const streak = (streaks.get(block.blockId) ?? 0) + 1;
+        streaks.set(block.blockId, streak);
         if (streak >= ORPHAN_THRESHOLD) {
             reaped.push(block.blockId);
         }
     }
+    if (streaks.size === 0) orphanStreaks.delete(session.id);
     if (reaped.length === 0) return { reaped: [] };
     session.state = deactivate(session.state, reaped);
-    for (const id of reaped) session.blockContents.delete(id);
+    for (const id of reaped) {
+        streaks.delete(id);
+        session.blockContents.delete(id);
+    }
+    if (streaks.size === 0) orphanStreaks.delete(session.id);
     return { reaped };
 }
 

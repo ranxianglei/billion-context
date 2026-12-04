@@ -12,6 +12,7 @@ import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
+import { forgetOrphanStreaks } from "./orphan-gc.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
@@ -1772,6 +1773,7 @@ export function dropSessionForGc(id: string): boolean {
     const s = sessions.get(id);
     if (!s || s.inFlight > 0) return false;
     sessions.delete(id);
+    forgetOrphanStreaks(id);
     return true;
 }
 
@@ -2265,6 +2267,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
         return false;
     }
     sessions.delete(oldestId);
+    forgetOrphanStreaks(oldestId);
     stampEvictedWeight(oldestId, sessionWeight(s));
     // #3126: eviction is the trigger for the empty-view compress window (the
     // session's message bytes live only here; state reloads from disk but the
@@ -2287,6 +2290,7 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
     initialized = false;
     for (const s of sessions.values()) {
         if (s.inFlight > 0) s.inFlight = 0;
+        forgetOrphanStreaks(s.id);
     }
     sessions.clear();
     evictedWeights.clear();
