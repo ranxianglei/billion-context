@@ -237,7 +237,11 @@ Reference integrations (outbound attach + inbound ack):
   fetch-intercept `beforeSend` chain, AFTER the incremental divert (a
   diverted marker body never re-enters); the envelope attach runs first and
   the legacy `x-bili-msg-ids` stamp happens only when the attach bailed.
-  Ack: `onResponse` feeds `noteResponse`.
+  Ack: `onResponse` feeds `noteResponse`. Declared-purpose (auxiliary)
+  dispatches never attach — they ride the server's SIDE LANE (passthrough,
+  no splice, #6880), where a minimal body would 400 upstream and leak the
+  bili-only fields (egressplane gate finding 2026-12-05); the server strips
+  the field on the side lane as defense in depth.
 - `src/agent/opencode-native.ts` (V1) — `opencodeV1EnvelopeBeforeSend` in
   the fetch-intercept `beforeSend`: anthropic-wire turns whose harvested ids
   align 1:1 with the wire (`alignedMsgIdsForWire`) swap to the minimal body;

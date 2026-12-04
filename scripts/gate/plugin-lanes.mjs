@@ -744,10 +744,15 @@ async function runLane(agent, recipe) {
         record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
           BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
       } else {
-        const seamSeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
+        // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
+        // The two are mutually exclusive per request (attaching the envelope
+        // disables the legacy stamp for that session) — dsh attaches from its
+        // first turn, so its evidence shows up ONLY in the env rows.
+        const envRowsAll = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+        const seamSeen = envRowsAll.length > 0 || rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
         const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
         if (envelopeOn && recipe.type === "native" && seamSeen) {
-          const envRows = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+          const envRows = envRowsAll;
           const good = envRows.filter((r) => {
             let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
             return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
@@ -756,11 +761,11 @@ async function runLane(agent, recipe) {
           record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
             good.length > 0
               ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
-              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (x-bili-msg-ids on the wire) so the envelope lane was expected`);
+              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
         } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
           record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
             identitySeen
-              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids anywhere) — envelope correctly not attached`
+              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
               : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
         } else {
           record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",

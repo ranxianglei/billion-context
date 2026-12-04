@@ -2988,6 +2988,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        // #6880 side dispatches (declared auxiliary purpose — title-gen,
+        // auto-review, single-shot aux) ride the server's SIDE LANE:
+        // passthrough + tag strip only, kernel state untouched — and that
+        // lane has no envelope splice. Attaching there would ship the
+        // minimal body (bili-only fields, NO vendor conversation) verbatim
+        // to the upstream, which 400s it and leaks the internal fields on
+        // the wire (egressplane gate finding, dsh session-title lane). Side
+        // calls were never part of the id-seam population either. Main
+        // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
+        // is applied only at header-stamp time), so this can't false-fire.
+        if (attr.purpose !== undefined) return;
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
