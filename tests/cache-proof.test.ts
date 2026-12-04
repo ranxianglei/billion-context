@@ -1336,7 +1336,7 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
             if (bodyHasZombie(i)) lastDirty = i;
         }
         assert.ok(lastDirty > decimIdx, `${wire}: scenario drifted: expected zombie carriers to ride at least one post-decimation body`);
-        const ZOMBIE_SETTLE_BOUND = 11; // bodies after decimIdx; measured with the reap active.
+        const ZOMBIE_SETTLE_BOUND = 12; // bodies after decimIdx; measured with the reap active.
         // Was 9; the when-not-to-compress gate (~+1.8KB on every outbound
         // body) moved the seed-phase 64KB trigger crossing one turn earlier,
         // shifting the whole re-arm schedule by one body. The bound is a
@@ -1346,6 +1346,12 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         // google wire's post-decimation regrow fold lands one body later
         // (last zombie ride on body #25, reap converged — measured 11,
         // other wires still ≤ 10), so the measured bound is 10 -> 11.
+        // CI re-measure (post-merge, master #8107 in tree): the google wire's
+        // settle lands one body LATER than the author's sandbox measurement —
+        // all four CI platforms (ubuntu/windows × node 22/24) converge at
+        // body #26 = 12 bodies after decim #14 (sandbox measured 11). The
+        // convergence pin is environment-sensitive to per-body token counts,
+        // so the bound tracks the authoritative CI convergence: 11 -> 12.
         assert.ok(lastDirty - decimIdx <= ZOMBIE_SETTLE_BOUND, `${wire}: zombie flap not bounded: zombie carrier last seen on body #${lastDirty}, ${lastDirty - decimIdx} bodies after decimation #${decimIdx} (bound ${ZOMBIE_SETTLE_BOUND}, #2695)`);
 
         let postFold = false;
