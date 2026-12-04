@@ -233,7 +233,7 @@ billion-context/
 │   │   ├── native-ws-intercept.ts #  WebSocket-companion intercept: Codex Responses upgrades → /bili/ lane (#2111)
 │   │   ├── opencode-acp-command.ts #  /acp + /acp-cache command hooks (V1+V2)
 │   │   ├── opencode.ts           #   opencode V1 plugin (attach respawn + test seam)
-│   │   ├── opencode-v2.ts        #   opencode V2 plugin (ModelApi probe, #1569)
+│   │   ├── opencode-v2.ts        #   opencode V2 plugin (ModelApi probe, #1569); /acp synthetic panel visible cap 16 KiB — stable 2.4.x TUI has no host-side ~1 KB cap (dev-build artifact, #877/#880), #8171
 │   │   ├── opencode-native.ts    #   opencode native bootstrap gate
 │   │   ├── opencode-legacy.ts    #   Legacy DCP hooks table
 │   │   ├── pi.ts                 #   pi plugin factory (session derivation, #1333/#1362; routed Anthropic thread compatibility)

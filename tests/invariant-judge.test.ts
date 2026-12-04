@@ -892,3 +892,85 @@ test("#4401/#5866 NEG: exit call quoting a range the inbound call never had stay
   assert.equal(v.ok, false);
   assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"), JSON.stringify(v.violations));
 });
+
+// ── #8153 line-form retirement: sanctioned stub twin ─────────────────────────
+// The kernel retires an AGED successful LINE-FORM fold (args = one `content`
+// string: "m00150–m0220 topic\n<summary>") to a recall pointer naming the
+// block ledger. The first stubbed receipt is the fold carrier, so the stubbed
+// CALL sits in the frozen prefix — the judge must read the original→stub byte
+// change as identity, or every steady request after a retirement goes red.
+const LINEFORM_ORIG_ARGS = JSON.stringify({ content: "m00150–m0220 consumed tool outputs\nfolded the old exchange: ran the build, fixed the flag, verified green." });
+const LINEFORM_ORIG_RECEIPT = "[Compressed m00150–m0220 → 1 block(s), ~1200 tokens saved.]\n· b1 full summary 340ch [2026-12-02 21:00:00 – 21:10:00]";
+const LINEFORM_STUB = JSON.stringify({ content: '[stale compress — summary archived in block(s) b1; restore with decompress({ blockId: "b1" })]' });
+const LINEFORM_STUB_RECEIPT = "[Compressed — stale pair retired to a recall pointer; summary archived in block(s) b1, restore with decompress; see the block ledger above for the full record";
+
+test("#8153 POS: aged line-form pair stubbed in the frozen prefix is sanctioned", () => {
+  const head = mk("user", "text", "preamble");
+  const m1 = mk("assistant", "text", "old-1");
+  const m2 = mk("user", "text", "old-2");
+  const tail = mk("user", "text", "new question");
+  const callId = "call_lf1";
+  const entry = [head, m1, m2, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId }), tail];
+  const exit = [head, m1, m2, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId }), tail];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, true, JSON.stringify(v.violations));
+});
+
+test("#8153 POS: stub naming several blocks / the bare archived form is sanctioned", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf2";
+  for (const stubContent of [
+    '[stale compress — summary archived in block(s) b3, b4; restore with decompress({ blockId: "b3" })]',
+    "[stale compress — summary archived]",
+  ]) {
+    const exit = [head, mk("assistant", "tool-call", JSON.stringify({ content: stubContent }), { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
+    const entry = [head, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId })];
+    const v = judgeInboundOutbound(entry, exit);
+    assert.equal(v.ok, true, `${stubContent}: ${JSON.stringify(v.violations)}`);
+  }
+});
+
+test("#8153 POS: single-m-ref header (one-message fold) is a line-form original", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf3";
+  const singleOrig = JSON.stringify({ content: "m00150 a lone probe\nonly the probe result, nothing else worth keeping." });
+  const entry = [head, mk("assistant", "tool-call", singleOrig, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  assert.equal(judgeInboundOutbound(entry, exit).ok, true);
+});
+
+test("#8153 NEG: exit args outside the stub template stay red (template drift fails closed)", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf4";
+  for (const bogus of [
+    JSON.stringify({ content: '[stale compress — summary archived in block(s) bX; restore with decompress({ blockId: "bX" })]' }), // block id not bN
+    JSON.stringify({ content: "[stale compress — summary archived in block(s) b1 extra]" }), // not the template
+    "m00150–m0220 consumed tool outputs\nfolded the old exchange, as raw non-JSON text", // no JSON wrapper at all
+  ]) {
+    const entry = [head, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId })];
+    const exit = [head, mk("assistant", "tool-call", bogus, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
+    const v = judgeInboundOutbound(entry, exit);
+    assert.equal(v.ok, false, `${bogus} was wrongly sanctioned`);
+    assert.ok(v.violations.some((x) => x.kind === "mid-history-rewrite"), JSON.stringify(v.violations));
+  }
+});
+
+test("#8153 NEG: a b-ref (distill) header is never a sanctioned line-form original", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf5";
+  const distillOrig = JSON.stringify({ content: "b1–b3 merge the three summaries\none denser tier-2 summary covering all three." });
+  const entry = [head, mk("assistant", "tool-call", distillOrig, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false, JSON.stringify(v.violations));
+});
+
+test("#8153 NEG: an ARRAY-form original stubbed is not sanctioned (kernel only retires line form)", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf6";
+  const arrayOrig = JSON.stringify({ content: [{ startId: "m00150", endId: "m00220", summary: "folded the old exchange" }] });
+  const entry = [head, mk("assistant", "tool-call", arrayOrig, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolName: "compress", toolCallId: callId })];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, false, JSON.stringify(v.violations));
+});
