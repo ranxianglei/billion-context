@@ -34,6 +34,7 @@
  */
 import { loadOptions, ensureConfigTemplate } from "./config.js";
 import path from "node:path";
+import { execFile } from "node:child_process";
 import { startServer, restartForceCloseOf } from "./server.js";
 import { serveStartupFailurePage } from "./startup-failure-page.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
@@ -42,8 +43,8 @@ import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js
 import { log as loggerLog } from "./logger.js";
 import { createAutoRestartHandler } from "./restart.js";
 import { checkForUpdate, forceInstallVersion, findInstallDir, readDiskVersion, startAutoUpdate } from "./update.js";
-import { clearPin, formatPinUntil, parsePinDuration, resolvePinState, writePin } from "./update-pin.js";
-import { DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
+import { clearPin, formatPinUntil, parsePinDuration, readPin, resolvePinState, writePin } from "./update-pin.js";
+import { childEnv, DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
 import { registerUpdateActions } from "./server/update-actions.js";
 import { startAdvisoryWatcher, getAdvisoryState, advisoryDeferring, advisoryBlocksVersion, advisoryAwaitingFirstCheck } from "./advisory.js";
 import { startReleaseNotesWatcher } from "./update-notes.js";
@@ -65,7 +66,7 @@ import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
-import { VERSION, PACKAGE_NAME, BUILD_COMMIT } from "./version.js";
+import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
 
 const HELP = `bili ${VERSION} — billion-context proxy
 
@@ -147,12 +148,17 @@ Usage:
                                    1h/12h/1d/7d/forever (default forever); no arg =
                                    show pin status
   bili unpin                       release the pin now (same as: bili pin --clear)
-  bili install [ref] [duration]    install from a git ref (branch/tag/PR number/PR
-                                   URL, e.g. bili install 7738), built from source;
-                                   auto-pins the result (default ${DEFAULT_INSTALL_PIN_DURATION}) so
-                                   auto-upgrade stays check-only; --force rebuilds even
-                                   when that ref is already installed — bili install
-                                   status shows what is installed from where
+  bili install [ref] [duration]    install from GitHub source (NOT the npm
+                                   registry): shallow-clone + build + install.
+                                   ref = branch/tag, PR number, PR URL, or the
+                                   repo URL (https://github.com/ranxianglei/
+                                   billion-context = the default branch); only
+                                   the canonical repo is accepted. Auto-pins
+                                   the result (default ${DEFAULT_INSTALL_PIN_DURATION}) so
+                                   auto-upgrade stays check-only; --force rebuilds
+                                   even when that ref is already installed —
+                                   bili install status shows what is installed
+                                   from where (npm registry installs: bili update)
   bili doctor                      audit every install lane: versions, owners,
                                     freshness vs registry, running proxy processes
                                     (read-only; --json for machine-readable output);
@@ -166,7 +172,8 @@ Usage:
                                     [spec] (opencode/pi/dsh only) pins WHICH version
                                     the lane loads: 0.1.218 (npm) or a git ref like
                                     \`bili install\` (branch/tag, PR number, pr/N,
-                                    40-hex sha, #branch); --force rebuilds/re-copies
+                                    40-hex sha, #branch, or the canonical repo URL
+                                    = default branch); --force rebuilds/re-copies
                                     even when up to date; --home <dir> targets another
                                     local host profile (e.g. the opencode2 wrapper dir)
   bili plugin remove <agent>       remove it again
@@ -179,7 +186,9 @@ Usage:
   bili mcp                         run the bili MCP server standalone (stdio)
   bili plugin-register <id>        pre-bind a conversation to the plugin mode
                                     (--origin URL, --agent name)
-  bili --version                   print version
+  bili --version                   print version, build time, and where this
+                                   install came from (npm registry / git source /
+                                   local build)
   bili --help                      show this help
 
 Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili hermes / bili dsh / bili codebuddy / bili qoder / bili trae / bili jcode / bili kimi / bili gemini / bili iflow / bili qwen / bili antigravity / bili mcode / bili aider / bili copilot / bili amp / bili crush / bili zed / bili goose / bili kiro):
@@ -792,7 +801,14 @@ export async function main(): Promise<void> {
     if (command === "version") {
         // "0.1.187 (8f9faf9e)" — the commit identifies the exact build for
         // locally-installed test trees whose semver matches a released version.
+        // Lines 2-3 (built / channel) answer "when was this built, and where
+        // did it come from (npm / github / local)?" — the first line stays
+        // machine-parseable for existing consumers.
         process.stdout.write(`${VERSION} (${BUILD_COMMIT})\n`);
+        const built = buildLine(BUILD_INFO);
+        if (built) process.stdout.write(`${built}\n`);
+        const channel = describeChannel(VERSION, BUILD_INFO, await readPin());
+        if (channel) process.stdout.write(`channel ${channel}\n`);
         return;
     }
     if (command === "acp-cache") {
@@ -884,7 +900,7 @@ export async function main(): Promise<void> {
                     const log = (line: string) => console.log(line);
                     if (parsed.kind === "git") {
                         const m = await materializeGitCopy(pluginAgent!, parsed, { force: pluginForce, log });
-                        spec = { kind: "git", root: m.root, ref: parsed.ref, label: parsed.label };
+                        spec = { kind: "git", root: m.root, ref: m.ref ?? parsed.ref, label: parsed.label };
                     } else if (parsed.kind === "version") {
                         // opencode: pre-seed the host cache slot so the pinned
                         // entry loads with no network hop. pi/dsh fetch the
@@ -1125,7 +1141,7 @@ export async function main(): Promise<void> {
             return;
         }
         if (!installRef) {
-            console.error(`bili install: a ref is required — branch, tag, PR number or PR URL (e.g. bili install 7738), or: bili install status`);
+            console.error(`bili install: a ref is required — branch, tag, PR number, PR URL, or the repo URL (e.g. bili install 7738), or: bili install status`);
             process.exit(2);
         }
         try {
@@ -1141,6 +1157,16 @@ export async function main(): Promise<void> {
             const what = r.spec.kind === "pr" ? `PR ${r.spec.ref.split("/")[1]}` : r.spec.ref;
             console.log(`installed ${r.version} from ${what} (${r.sha.slice(0, 8)}) → ${r.installDir}`);
             console.log(`pinned ${r.pinDescription} — auto-upgrade keeps checking but will not install; \`bili unpin\` (or an explicit \`bili update\`) resumes moving.`);
+            // Post-install proof: run the NEW dist's own `--version` so the
+            // commit/hash the user sees below is the one actually installed
+            // (the install log's short sha used to look "different" from
+            // bili's reported commit — both now show the same 8-char form).
+            try {
+                const probe = await new Promise<{ ok: boolean; out: string }>((resolve) => {
+                    execFile(process.execPath, [path.join(r.installDir, "dist", "index.js"), "--version"], { env: childEnv(), timeout: 30_000 }, (err, stdout) => resolve({ ok: !err, out: stdout }));
+                });
+                if (probe.ok) for (const line of probe.out.trim().split("\n")) if (line.trim()) console.log(`  ${line.trim()}`);
+            } catch { /* best-effort proof — never fail the install on it */ }
             console.log("Restart bili and any running sessions to run the new build.");
         } catch (error) {
             console.error(`bili install: ${error instanceof Error ? error.message : String(error)}`);
