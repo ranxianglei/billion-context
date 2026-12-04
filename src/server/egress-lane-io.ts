@@ -279,12 +279,12 @@ export function resolveEgressAuthority(args: {
     // its flow rows accumulated). Idempotent upsert = self-healing +
     // updated_at keeps the sessions row fresh. Best-effort: a failure
     // degrades to the existing fallback (isEgressOnSession probes
-    // egress_flow directly) — it never fails the request.
+    // eg_flow directly) — it never fails the request.
     if (armed || session.metadata["egressAuthority"] === true) {
         try {
         st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
         } catch (err) {
-            log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the egress_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
+            log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the eg_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
         }
     }
     if (!armed) {

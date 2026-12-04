@@ -101,7 +101,7 @@ const coldKernel = (st: EgressOpLogStore): KernelSim => {
     // the concrete store (UnifiedStore) carries the raw db handle; the
     // minimal EgressOpLogStore interface does not.
     const db = (st as unknown as { db: import("../src/storage/driver.js").SqliteDatabase }).db;
-    const row = db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(SID) as { mx: number };
+    const row = db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM eg_block_flow WHERE session_id = ?`).get(SID) as { mx: number };
     const max = Number(row.mx) || 0;
     const replay = max > 0
         ? egressBlockReplay(db, SID, max)
@@ -160,7 +160,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
      *  content edit — this test does neither per-turn, so the flow must
      *  stay U-free at every checkpoint. */
     const assertNoU = (label: string) => {
-        const u = (vd().prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(SID) as Array<{ op_seq: number }>).map((r) => r.op_seq);
+        const u = (vd().prepare("SELECT op_seq FROM eg_flow WHERE session_id = ? AND row_type = 'U'").all(SID) as Array<{ op_seq: number }>).map((r) => r.op_seq);
         assert.equal(u.length, 0, `${label}: NO U ops (nothing was edited; folds emit D+I, never U) — got U at op_seq ${u.join(",")}`);
     };
     try {
@@ -188,7 +188,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // "clearly flagged p1 p2"; INT ordinal since 2026-12-02, #8098):
         // the text part's ordinal is stored, the head part
         // (wire id == element id) is NULL.
-        const partRows = vd().prepare("SELECT rid, msgid, part_num FROM egress_state WHERE session_id = ? ORDER BY pos").all(SID) as Array<{ rid: number; msgid: string; part_num: number | null }>;
+        const partRows = vd().prepare("SELECT rid, msgid, part_num FROM eg_state WHERE session_id = ? ORDER BY pos").all(SID) as Array<{ rid: number; msgid: string; part_num: number | null }>;
         assert.deepEqual(
             partRows.map((r) => [r.rid, r.msgid, r.part_num]),
             [[0, "egress-system", null], [1, "u1", null], [2, "a1", null], [3, "a1", 1]],
@@ -325,14 +325,14 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // the state rows point at their producing flow op (the owner's
         // checkpoint-table seam: the pointer may later target historical
         // ops, which is why it is called op_seq and not last_op_seq).
-        const rows = vd().prepare("SELECT rid, op_seq FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID) as Array<{ rid: number; op_seq: number }>;
+        const rows = vd().prepare("SELECT rid, op_seq FROM eg_state WHERE session_id = ? ORDER BY rid").all(SID) as Array<{ rid: number; op_seq: number }>;
         assert.ok(rows.every((r) => Number.isInteger(r.op_seq) && r.op_seq >= 1), `every state row points at its producing op (rows: ${JSON.stringify(rows)})`);
         const sysRow = rows.find((r) => r.rid === 0)!;
         assert.equal(sysRow.op_seq, 1, "the system row's op_seq is its own first op");
 
         // FINAL: across the whole session — 5 turns, 2 server restarts,
         // 1 client restart, 1 fold — the flow contains NO U op at all.
-        const allU = (vd().prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(SID) as { c: number }).c;
+        const allU = (vd().prepare("SELECT COUNT(*) AS c FROM eg_flow WHERE session_id = ? AND row_type = 'U'").get(SID) as { c: number }).c;
         assert.equal(allU, 0, "whole session: zero U ops (owner acceptance: U only via compression/explicit edit — and folds emit D+I)");
     } finally {
         for (const s of openStores) s.closeQuietly();
