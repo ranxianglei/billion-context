@@ -261,8 +261,8 @@
 | `diagnostics.rawDumpDir` | string | <state dir>/raw | ACP_RAW_DUMP_DIR | 生ワイヤダンプのディレクトリ。 |
 | `diagnostics.dump4xx` | boolean | false | BILI_DUMP_4XX | 事後検証のために、アップストリームの 4xx レスポンスをディスクに永続化します。ボディは PLAINTEXT であり、認証情報が含まれる可能性があります — 共有前にスクラブしてください（#4482）。 |
 | `diagnostics.dump4xxMaxBytes` | number | 2097152 (floor 1024) | BILI_DUMP_4XX_MAX_BYTES | 単一の 4xx ダンプファイルのサイズ上限。 |
-| `diagnostics.maxTotalBytes` | number | unset (off) | BILI_DUMP_MAX_TOTAL_BYTES | デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。デフォルトではダンプにローテーションがなく、アクティブなキャプチャ下では 1 日に数十 GB まで増加する可能性があります（#2412）。 |
-| `diagnostics.maxAgeDays` | number | unset (off) | BILI_DUMP_MAX_AGE_DAYS | デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。デフォルトではオフです。 |
+| `diagnostics.maxTotalBytes` | number | unset (off) | BILI_DUMP_MAX_TOTAL_BYTES | デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。バイト上限は任意のまま — 日常増加は下記の 3 日年齢上限がカバーします（アクティブなキャプチャで 1 日約 63 GB を測定、#2412）。 |
+| `diagnostics.maxAgeDays` | number | 3 | BILI_DUMP_MAX_AGE_DAYS | デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。**デフォルトでは 3 日で ON**（#2412 — 書込み専用のディレクトリには他のローテーションがなく、数日でディスクを満たし得る）；キャプチャを OFF にしても、起動時の一括スイープが古いダンプを回収する。設定ファイルまたは環境変数で `0`（または負値）にすれば完全に無効化できる。 |
 | `diagnostics.logRetentionHours` | number | 48 (floor 1) | BILI_LOG_RETENTION_HOURS | PRIVATE 実行ログ（`bili.log`）を保持する時間（時間単位）で、カバーする範囲を指定します。ロガーはアクティブファイルを 10 MiB でシールし、1 つの `bili.log.old` ではなく、不変で一意の名前を持つジェネレーションに変換するため、保持されるすべてのジェネレーションが列挙可能であり、ウィンドウは偶然ではなく実在のものとなります。これは TARGET であり、約束ではありません：`diagnostics.logBudgetBytes` がハードバウンドであり、常に優先されます — より短いウィンドウは報告されますが、完全にカバーされていると黙って主張されることはありません。報告されるカバレッジは、最も古い保持行から現在までの測定されたスパンです。ジェネレーションファイルには系譜のエビデンスがないため、`continuity` は常に `unknown` となり、未断絶のウィンドウを主張するステータスはありません（順序が乱れたタイムスタンプも、履歴の欠落として扱われません）。下限 1 h。正でない値または数値でない値は 48 h のデフォルトにフォールバックし、SET された環境変数がスイッチを所有するため、不正な `BILI_LOG_RETENTION_HOURS` はこのキーではなくそのデフォルトにフォールバックします。 |
 | `diagnostics.logBudgetBytes` | number | 268435456 (256 MiB, floor 1 MiB) | BILI_LOG_BUDGET_BYTES | アクティブログおよびすべてのシール済みジェネレーション全体でのハードな総バイト予算。超過時は最も古いジェネレーションから削除されます — シール済みタイムスタンプ順に最も古いものから（レガシーの `.old` は独自の mtime を採用）ため、移行されたレガシー成果物は新しいタイムスタンプ付きジェネレーションを優先してスキップされるのではなく、実際の年代順の位置で回収されます。デフォルトのウィンドウがこれの何倍にも及ぶ多忙なマシンにおいて、ディスクコストとプライバシーリスクを制限します。`logRetentionHours` に必要なバイト数が予算を超える場合、BUDGET が優先され、不足分が表面化します（開始時の `[warn]`、および `GET /__bili/logs` の `retention` オブジェクト）。ACTIVE ファイルは決して削除されないため、単一のアクティブファイルが予算を単独で超過する場合、切り詰められるのではなく予算超過として報告されます。下限 1 MiB。正でない値または数値でない値は 256 MiB のデフォルトにフォールバックし、設定された `BILI_LOG_BUDGET_BYTES` は時間キーと同様にスイッチを所有します。ファイルは所有者のみアクセス可能：最初のバイトから 0600、アーカイブディレクトリは 0700（win32 には POSIX モードビットがなく、state-dir の ACL が支配します）。 |
 | `diagnostics.renderNone` | boolean | false | ACP_RENDER_NONE | すべての ACP タグレンダリングを無効化します（生ワイヤ研究モード）。 |
@@ -1024,7 +1024,7 @@
     "dump4xx": false,                     // capture rejected 4xx bodies
     "dump4xxMaxBytes": 2097152,
     "maxTotalBytes": null,                // cap total dump-dir bytes; null = no cap (#2412)
-    "maxAgeDays": null,                   // delete dump files older than N days; null = off
+    "maxAgeDays": null,                   // delete dump files older than N days; unset/null = 3-day default, 0/negative = off
     "renderNone": false,                  // stop injecting mNNNNN render tags
     "invariantJudge": true,               // L1 advisory outbound-invariant judge (#3938)
     "noInjectTool": false,                // suppress compress tool injection
@@ -1121,9 +1121,9 @@
 ### `diagnostics`
 
 - **Type:** `{ dumpBody?: boolean; dumpReq?: boolean; rawDumpDir?: string; dump4xx?: boolean; dump4xxMaxBytes?: number; maxTotalBytes?: number; maxAgeDays?: number; renderNone?: boolean; invariantJudge?: boolean; noInjectTool?: boolean; noCompressPrompt?: boolean; countTokensPassthrough?: boolean; compressProtocol?: "tools" | "text" }`
-- **Default:** `{ dumpBody: false, dumpReq: true, rawDumpDir: <state dir>/raw, dump4xx: false, dump4xxMaxBytes: 2097152, maxTotalBytes: null, maxAgeDays: null, renderNone: false, invariantJudge: true, noInjectTool: false, noCompressPrompt: false, countTokensPassthrough: false, compressProtocol: "tools" }`
+- **Default:** `{ dumpBody: false, dumpReq: true, rawDumpDir: <state dir>/raw, dump4xx: false, dump4xxMaxBytes: 2097152, maxTotalBytes: null, maxAgeDays: 3, renderNone: false, invariantJudge: true, noInjectTool: false, noCompressPrompt: false, countTokensPassthrough: false, compressProtocol: "tools" }`
 - **Status:** ACTIVE
-- **Description:** 以前は環境変数のみで制御されていたデバッグ/診断用トグル（`ACP_DUMP_BODY`, `ACP_DUMP_REQ`, `ACP_RAW_DUMP_DIR`, `BILI_DUMP_4XX`, `BILI_DUMP_4XX_MAX_BYTES`, `ACP_RENDER_NONE`, `ACP_NO_INJECT_TOOL`, `ACP_NO_COMPRESS_PROMPT`, `ACP_COUNT_TOKENS_PASSTHROUGH`, `ACP_COMPRESS_PROTOCOL`）。`compressProtocol` は起動時に一度だけ解決される（環境変数と同様）が、それ以外はリクエストごとにライブで読み込まれる（再起動不要）。`renderNone` を設定すると、送信履歴への `mNNNNN` レンダリングタグの注入が停止する。リファレンスベースの圧縮を必要としないワークフローの場合のみ無効化すること（#933）。保持期間の上限（#2412）: ダンプディレクトリはデフォルトでは書き込み専用でローテーションなし。アクティブなボディ/SSEキャプチャは約 63 GB/日と測定されており、数日でディスクを埋め尽くす可能性がある。`maxTotalBytes` および/または `maxAgeDays` を設定して上限を設けること（古いものから削除、`err-*`/`summary-err-*` のインシデントダンプは保護対象、削除は warn レベルでログ出力）。両方未設定の場合は無制限の保持となる。詳細は[環境変数テーブル](#config-file-keys-for-environment-knobs-2030)を参照。
+- **Description:** 以前は環境変数のみで制御されていたデバッグ/診断用トグル（`ACP_DUMP_BODY`, `ACP_DUMP_REQ`, `ACP_RAW_DUMP_DIR`, `BILI_DUMP_4XX`, `BILI_DUMP_4XX_MAX_BYTES`, `ACP_RENDER_NONE`, `ACP_NO_INJECT_TOOL`, `ACP_NO_COMPRESS_PROMPT`, `ACP_COUNT_TOKENS_PASSTHROUGH`, `ACP_COMPRESS_PROTOCOL`）。`compressProtocol` は起動時に一度だけ解決される（環境変数と同様）が、それ以外はリクエストごとにライブで読み込まれる（再起動不要）。`renderNone` を設定すると、送信履歴への `mNNNNN` レンダリングタグの注入が停止する。リファレンスベースの圧縮を必要としないワークフローの場合のみ無効化すること（#933）。保持期間の上限（#2412）：ダンプディレクトリは書き込み専用 — アクティブなボディ/SSEキャプチャは約 63 GB/日と測定されており、数日でディスクを埋め尽くし得る。年齢上限は**デフォルトで 3 日に ON**（キャプチャ OFF でも起動時の一括スイープが古いダンプを回収）；バイト上限は任意のまま。どちらの上限も古いものから削除し、`err-*`/`summary-err-*` のインシデントダンプは保護対象、削除は warn レベルでログ出力；`maxAgeDays` を `0`/負にすれば年齢削除を完全に無効化できる。詳細は[環境変数テーブル](#config-file-keys-for-environment-knobs-2030)を参照。
 
 ### `fakeCompletion`
 
@@ -1999,7 +1999,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
-| `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | unset (off) |
+| `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | `diagnostics.maxTotalBytes` | unset (off) |
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | `network.exposureLogIntervalMs` | 3600000 (0 disables the log) |
 | `BILI_FAKE_BUF_CAP` | `fakeCompletion.bufCapBytes` | 16777216 |

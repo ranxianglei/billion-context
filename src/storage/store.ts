@@ -2361,9 +2361,22 @@ export class UnifiedStore {
             // reaped U (D6), not a DELETE + orphan_blocks copy.
             if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
+                    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
+                    // birth) — twin of the egress-leg carry-forward
+                    // (ledgerEgressBlocks): an existing block CARRIES its
+                    // stored coords forward. The covered rids are one-shot —
+                    // the first turn after a fold they D-retire and leave the
+                    // flow view, so re-resolving every turn collapses the
+                    // coords to 0/0, emits a spurious U per turn, and
+                    // clobbers the stored birth coords. Only a brand-new
+                    // block (I) uses the resolved cascade.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
-                        const coords = blockCoords.get(b.blockId);
+                        const carried = prevBlocks.get(b.blockId);
+                        const coords = carried !== undefined && !carried.reaped
+                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
+                            : blockCoords.get(b.blockId);
                         if (!coords) continue;
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
@@ -2378,7 +2391,6 @@ export class UnifiedStore {
                             full: b.summary,
                         });
                     }
-                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
                         const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);

@@ -79,6 +79,17 @@ const WAIVERS = new Map([
     // class; consumers reference them structurally (envelope-client.test.ts,
     // the spec, the discussion), no nominal import in src/.
     ["src/agent/envelope-client.ts", new Set(["EnvEntry", "EnvPayload"])],
+    // 4-lane envelope (2026-12-04): EnvelopeLane is the union naming the four
+    // host wires and appears in the EXPORTED signatures (parseEnvelopeForLane,
+    // stripEnvelopeField callers type-check against it); dropping the export
+    // would break declaration emit for the public functions. The lanes bind
+    // their lane by literal string, so no nominal import exists in src/.
+    ["src/server/envelope.ts", new Set(["EnvelopeLane"])],
+    // 4-lane envelope (2026-12-04): EnvelopeAttach is the SDK instance shape —
+    // pi.ts and dsh-native.ts consume it structurally through
+    // createEnvelopeAttach()'s return type (attach/shape/lastBail/lastError),
+    // same structural-contract pattern as EnvEntry/EnvPayload above.
+    ["src/agent/envelope-attach.ts", new Set(["EnvelopeAttach"])],
     // #7806: PinSource is the machine-level pin's git provenance shape;
     // consumers read it off PinRecord.source structurally (update-actions.ts
     // status payload, web badge) — no nominal import needed.

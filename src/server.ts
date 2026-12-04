@@ -60,6 +60,7 @@ import { getSession, hasProcessedState, listSessions, peekSession, type PendingR
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
+import { gcDumpDirsAtBoot } from "./state-gc.js";
 import { getAdvisoryState, cannotResolveTarget } from "./advisory.js";
 import { pckNoticeActive } from "./pck-notice.js";
 import { PACKAGE_NAME, VERSION } from "./version.js";
@@ -736,6 +737,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         version: VERSION,
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
+
+    // #2412 default-on age cap: one best-effort sweep of the canonical dump
+    // dirs at boot — hot-path GC only runs when a dump is WRITTEN, so dumps
+    // left by a long-finished capture session need this reaper to free disk
+    // (idempotent; the 30 s per-dir throttle makes a contended-start double
+    // visit a no-op).
+    gcDumpDirsAtBoot();
 
     const instances = listInstances();
     /** Both pre-persistence twin exits below share this tail: createEngineContext
