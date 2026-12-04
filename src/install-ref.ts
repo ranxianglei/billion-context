@@ -200,7 +200,7 @@ interface InstallOptions {
 
 /** The persistent shallow-clone working tree (reused across installs so
  *  re-fetching a ref is one fetch, not a fresh clone). */
-export function installSrcDir(): string {
+function installSrcDir(): string {
     return path.join(cacheDir(), SRC_DIR_NAME);
 }
 

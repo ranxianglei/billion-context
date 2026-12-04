@@ -61,7 +61,7 @@ export function packageRootFrom(fromUrl: string): string {
 //   3. "unknown" when neither exists.
 // Stamps written before this module gained builtAt/source simply lack those
 // fields (older installs) — they stay optional.
-export interface BuildInfo {
+interface BuildInfo {
     /** 8-hex commit of the build (matches the shas `bili install` logs); "unknown" when unstamped. */
     commit: string;
     /** Data channel the build was stamped with: "main" (published CI build), "dev" (local), or a CI-named lane. */
