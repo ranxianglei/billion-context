@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -178,10 +179,43 @@ def state_dir() -> Path:
     return base / "billion-context"
 
 
+_CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _data_dir_name() -> str:
+    """#8167 channel split — mirrors src/paths.ts dataDirName(): the main
+    (published) channel keeps the historical "billion-context" root; every
+    other build writes "billion-context-<channel>". The channel is a build
+    property stamped into dist/build-info.json (scripts/write-build-info.mjs);
+    resolve it from the bili dist this plugin would spawn (load_sidecar), with
+    the same fallbacks as the TS side: absent/corrupt stamp → "dev". An old
+    unstamped dist predates the split and wrote the bare root; mixed-version
+    pairing is out of scope (the plugin and its dist ship as one package)."""
+    ch = "dev"
+    sidecar = load_sidecar()
+    if sidecar and isinstance(sidecar.get("script"), str):
+        entry = Path(sidecar["script"])
+        for dir in (entry.parent, entry.parent.parent):
+            try:
+                raw = json.loads((dir / "build-info.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            c = raw.get("channel")
+            if c == "main":
+                ch = "main"
+                break
+            if isinstance(c, str) and _CHANNEL_RE.match(c):
+                ch = c
+                break
+    return "billion-context" if ch == "main" else f"billion-context-{ch}"
+
+
 def data_dir() -> Path:
     raw = os.environ.get("XDG_DATA_HOME", "").strip()
     base = Path(raw).expanduser() if raw else Path.home() / ".local" / "share"
-    return base / "billion-context"
+    return base / _data_dir_name()
 
 
 def hermes_home() -> Path:

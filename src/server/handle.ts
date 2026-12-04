@@ -1159,8 +1159,20 @@ async function handleRequest(
                 } catch {}
             }
             const peekWindow = capRegistryWindowByStandard(model, peekRegistryContext(model, host), hasTierEvidence);
+            // The operator's explicit per-model declaration (providers.<upstream>
+            // .models.<model>.context) is a hard ceiling on the plugin/host-
+            // declared window: the host knows the model's true window, the
+            // operator knows their deployment's limits — when both are present
+            // take min, so an operator shrink (gate S4: pi declares 262144,
+            // operator sets 16384) fires folds as configured instead of being
+            // outranked by the host declaration. Either alone behaves exactly
+            // as before.
+            const pluginWindowCapped = pluginWindow !== undefined && configuredWindow !== undefined
+                ? Math.min(pluginWindow, configuredWindow)
+                : undefined;
             let native = betaWindow
                 ?? suffixWindow
+                ?? pluginWindowCapped
                 ?? pluginWindow
                 ?? runtimeWindow
                 ?? launcherWindow
@@ -1186,7 +1198,7 @@ async function handleRequest(
         // ratchet is applied / recorded where the session is bound (below).
         if (native === undefined && !operatorWindowTuned) ratchetableWindowModel = model;
             {
-                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
+                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindowCapped ? "plugin+configured-cap" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
                 wsSourceForLog = wsSource;
                 if (noteWindowSource(model)) {
                     // #2096: label what this value IS — the pre-reservation base.
@@ -3673,9 +3685,10 @@ async function handleRequest(
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
                     session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
-                // #2155 self-heal round: one evaluation per request, on the
-                // nudge-carrying prepared result (bypass lanes have nudge
-                // undefined and the hook no-ops inside). Side requests
+                // #2155 self-heal round: one evaluation per request, whenever
+                // prepare produced a nudge decision — every main round (the
+                // kernel emits one whether it injects or not; #4578). Bypass
+                // lanes leave nudge undefined and skip it. Side requests
                 // (title-gen etc.) never carry a nudge, so they cannot burn
                 // zombie credit either. #3004: nudgeActive is the POST-GATE
                 // delivery fact (prepared.nudgeOutcome === "injected") — the

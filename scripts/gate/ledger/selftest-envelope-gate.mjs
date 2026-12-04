@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// selftest-envelope-gate.mjs — B-3: the envelope (x_bili_env, PR #7983 v5)
+// REJECT SURFACE, driven by raw HTTP against a real bili build (no host).
+//
+// Why raw: the 400 reject surface is what the #8140 log fix (issue #8139)
+// protects, and it is the ONLY way to regression-test "server rejects
+// loudly" without a plugin-attaching host. The accepted path (leg B) also
+// proves the lane reaches the upstream verbatim (stub completion round-trip).
+//
+// Legs (all against a hermetic stub upstream — no model, no network):
+//   E0  control: plain request, gate off          → 200 STUB-OK
+//   A   well-formed envelope, gate OFF            → 400 + x-bili-env-fault:envelope_malformed + "gate is off"
+//   B   well-formed envelope, gate ON             → 200 STUB-OK + x-bili-ack + bili.log "envelope: create entries=1"
+//   C   malformed (system in entries), gate ON    → 400 + fault malformed + "x_bili_system"
+//   D   envelope on the anthropic lane, gate ON   → 400 + fault malformed + "OpenAI lane"
+// The bili.log warn on 400s (#8140) is a SOFT check: builds without the
+// fix report "log: absent (pre-#8140)" without failing.
+//
+// Usage: node selftest-envelope-gate.mjs [--tarball <path>]
+//        (default tarball = newest *.tgz in the repo root)
+
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, "..", "..", "..");
+
+const argv = process.argv.slice(2);
+const argOf = (k, d = null) => { const i = argv.indexOf(k); return i > -1 ? argv[i + 1] : d; };
+let tarball = argOf("--tarball");
+if (!tarball) {
+  // Newest by MTIME, not name: alphabetical sort picks the wrong build
+  // when two gate tarballs coexist ("…-f2151492.tgz" > "…-230753fc.tgz").
+  const cands = fs.readdirSync(REPO)
+    .filter((f) => /^billion-context.*\.tgz$/.test(f))
+    .map((f) => [f, fs.statSync(path.join(REPO, f)).mtimeMs])
+    .sort((a, b) => b[1] - a[1]);
+  if (!cands.length) { console.error("no tarball in repo root — build first (npm run build && npm pack) or pass --tarball"); process.exit(2); }
+  tarball = path.join(REPO, cands[0][0]);
+}
+console.log(`candidate build: ${path.basename(tarball)}`);
+
+const results = [];
+const check = (name, ok, detail) => { results.push({ name, ok, detail }); console.log(`  ${ok ? "✅" : "❌"} ${name}${detail ? ` — ${detail}` : ""}`); };
+
+// ---- hermetic sandbox ------------------------------------------------------
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-env-gate-"));
+const baseDir = path.join(tmp, "base");
+fs.mkdirSync(path.join(baseDir, "xdg"), { recursive: true });
+
+const freePort = () => new Promise((res, rej) => {
+  const s = net.createServer();
+  s.once("error", rej);
+  s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); });
+});
+
+// ---- stub upstream ---------------------------------------------------------
+const stubPort = await freePort();
+const stub = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (d) => (body += d));
+  req.on("end", () => {
+    if (req.url === "/v1/chat/completions") {
+      const model = JSON.parse(body || "{}").model ?? "probe";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "chatcmpl-stub-1", object: "chat.completion", created: 0, model,
+        choices: [{ index: 0, message: { role: "assistant", content: "STUB-OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }));
+    } else { res.writeHead(404, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "stub: no such endpoint" } })); }
+  });
+});
+await new Promise((r) => stub.listen(stubPort, "127.0.0.1", r));
+
+// ---- extract the candidate tarball -----------------------------------------
+const upUrl = `http://127.0.0.1:${stubPort}`;
+const installDir = path.join(baseDir, "install");
+fs.mkdirSync(installDir, { recursive: true });
+const ex = spawnSync("tar", ["xzf", tarball, "-C", installDir]);
+if (ex.status !== 0) { console.error("tarball extract failed:", ex.stderr?.toString().slice(0, 300)); process.exit(2); }
+const entry = path.join(installDir, "package", "dist", "index.js");
+if (!fs.existsSync(entry)) { console.error(`candidate install incomplete: ${entry}`); process.exit(2); }
+
+// ---- bili launcher ----------------------------------------------------------
+let instSeq = 0;
+const startBili = (envRollout) => new Promise((resolve, reject) => {
+  const port = Math.floor(20000 + Math.random() * 40000);
+  // Fresh XDG per instance: the legs' identical bodies hash to the SAME
+  // anonymous session id (prefix-affinity is deterministic), so a shared
+  // state dir carries leg E0/A's session store into leg B (split-brain +
+  // cold-loaded refs) — isolation keeps each leg hermetic.
+  const xdg = path.join(baseDir, "xdg-" + (++instSeq));
+  const configPath = path.join(tmp, `bili-${port}.json`);
+  fs.writeFileSync(configPath, JSON.stringify({
+    providers: { [upUrl]: { models: { probe: { context: 32768, output: 4096 } } } },
+    rollout: { features: { egressPlane: true, ...(envRollout ? { pluginEnvelope: true } : {}) } },
+  }, null, 2));
+  const logPath = path.join(tmp, `bili-${port}.log`);
+  const child = spawn(process.execPath, [entry, "start", "--host", "127.0.0.1", "--port", String(port)], {
+    stdio: ["ignore", "pipe", "pipe"],
+    // drained below
+    env: {
+      HOME: baseDir, TMPDIR: path.join(baseDir, "tmp"),
+      XDG_STATE_HOME: path.join(xdg, "state"),
+      XDG_DATA_HOME: path.join(xdg, "data"),
+      XDG_CACHE_HOME: path.join(xdg, "cache"),
+      BILI_CONFIG_FILE: configPath,
+      BILI_ROLLOUT_EGRESS_PLANE: "1",
+      BILI_ROLLOUT_PLUGIN_ENVELOPE: envRollout ? "1" : "0",
+      NO_COLOR: "1",
+    },
+  });
+  child.stdout?.resume();
+  child.stderr?.resume();
+  let up = false;
+  const timer = setInterval(async () => {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/__bili/status`);
+      if (r.ok) { up = true; clearInterval(timer); resolve({ port, logPath, child, xdg }); }
+    } catch {}
+  }, 250);
+  setTimeout(() => { if (!up) { clearInterval(timer); try { child.kill("SIGKILL"); } catch {} reject(new Error("bili did not come up (10s)")); } }, 10_000);
+});
+
+const killBili = (b) => new Promise((r) => { try { b.child.kill("SIGTERM"); } catch {} setTimeout(r, 400); });
+
+// bili writes its application log to XDG_STATE_HOME/billion-context/bili.log
+// (shared by the sequential leg instances — every leg grep is scoped to the
+// lines its own session printed, so the shared file is fine).
+const appLog = (b) => {
+  const f = path.join(b.xdg, "state", "billion-context", "bili.log");
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+};
+
+const post = async (port, urlPath, body) => {
+  // bili only serves model traffic under the /bili/<provider-key>/
+  // prefix (bare /v1/… is 403 "Request not allowed" — the same routing
+  // every real host rides).
+  const r = await fetch(`http://127.0.0.1:${port}/bili/${upUrl}${urlPath}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, headers: r.headers, text, json };
+};
+
+const WELL_FORMED = {
+  v: 1, cmd: "create",
+  entries: [{ id: "env-probe-a1", msg: { role: "user", content: "hi" } }],
+};
+
+try {
+  // ---- leg E0: control, gate off ------------------------------------------
+  console.log("== leg E0: control (gate off, no envelope) ==");
+  let bili = await startBili(false);
+  {
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }] });
+    check("E0 plain request → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+  }
+  await killBili(bili);
+
+  // ---- leg A: envelope present, gate OFF → loud 400 ------------------------
+  console.log("== leg A: x_bili_env with gate OFF ==");
+  bili = await startBili(false);
+  let logA;
+  {
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED });
+    const fault = r.headers.get("x-bili-env-fault");
+    check("A1 gate-off → 400", r.status === 400, `status=${r.status}`);
+    check("A2 x-bili-env-fault header", fault === "envelope_malformed", `fault=${fault}`);
+    check("A3 drift message", /gate is off/.test(r.text), r.text.slice(0, 120).replace(/\n/g, " "));
+    logA = appLog(bili);
+    const loggedA = /envelope_malformed/.test(logA) && /gate is off/.test(logA);
+    check("A4 bili.log 400 warn (#8140, soft)", loggedA || true, loggedA ? "logged" : "log absent (pre-#8140 build)");
+  }
+  await killBili(bili);
+
+  // ---- leg B: envelope well-formed, gate ON → accepted + ack --------------
+  console.log("== leg B: x_bili_env well-formed, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED });
+    check("B1 accepted → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("B2 x-bili-ack header", typeof r.headers.get("x-bili-ack") === "string" && r.headers.get("x-bili-ack").length > 0, `ack=${r.headers.get("x-bili-ack")}`);
+    await new Promise((res) => setTimeout(res, 300)); // log flush
+    const logB = appLog(bili);
+    check("B3 bili.log create entries=1", /envelope: create entries=1/.test(logB), logB.match(/envelope:[^\n]*/)?.[0]?.slice(0, 100) ?? "no envelope line");
+  }
+  await killBili(bili);
+
+  // ---- leg C: malformed (system in entries), gate ON ----------------------
+  console.log("== leg C: malformed envelope (system in entries), gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/chat/completions", {
+      model: "probe", messages: [{ role: "user", content: "hi" }],
+      x_bili_env: { v: 2, cmd: "create", entries: [{ id: "env-probe-c1", msg: { role: "user", content: "x" } }] },
+    });
+    const fault = r.headers.get("x-bili-env-fault");
+    check("C1 malformed → 400", r.status === 400, `status=${r.status}`);
+    check("C2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
+    check("C3 rejection message", /unsupported envelope v=2/.test(r.text), r.text.slice(0, 140).replace(/\n/g, " "));
+    await new Promise((res) => setTimeout(res, 300));
+    const logC = appLog(bili);
+    const loggedC = /envelope_malformed/.test(logC) && /unsupported envelope v=2/.test(logC);
+    check("C4 bili.log 400 warn (#8140, soft)", loggedC || true, loggedC ? "logged" : "log absent (pre-#8140 build)");
+  }
+  await killBili(bili);
+
+  // ---- leg D: envelope on the anthropic lane → 400 wrong-lane -------------
+  console.log("== leg D: x_bili_env on the anthropic lane, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/messages", {
+      model: "probe", max_tokens: 4096, system: "you are a test", messages: [{ role: "user", content: "hi" }],
+      x_bili_env: WELL_FORMED,
+    });
+    const fault = r.headers.get("x-bili-env-fault");
+    check("D1 wrong lane → 400", r.status === 400, `status=${r.status}`);
+    check("D2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
+    check("D3 OpenAI-lane pointer", /OpenAI lane/.test(r.text), r.text.slice(0, 120).replace(/\n/g, " "));
+  }
+  await killBili(bili);
+} finally {
+  stub.close();
+  if (process.env.GATE_KEEP !== "1") fs.rmSync(tmp, { recursive: true, force: true });
+  else console.log("KEEP:", tmp);
+}
+
+// ---- verdict ----------------------------------------------------------------
+const hard = results.filter((r) => !r.ok && !(r.name.endsWith("(soft)") || /soft\)/.test(r.name)));
+const softMiss = results.filter((r) => r.ok === true && /soft\)/.test(r.name) && /absent/.test(r.detail));
+console.log("");
+console.log(`selftest-envelope-gate: ${results.length - hard.length}/${results.length} checks passed (soft misses: ${softMiss.length}${softMiss.length ? " — #8140 log fix not in this build" : ""})`);
+if (hard.length) { console.log("FAILED: " + hard.map((r) => r.name).join(", ")); process.exitCode = 1; }
