@@ -704,9 +704,18 @@ async function runLane(agent, recipe) {
   // stripped before egress so it is recorded from prepare, not the body) and
   // "resp.x-bili-ack" (the ack that went back). The header half of the same
   // proof: inc_headers (client→bili as received) must carry the plugin
-  // identity headers on native lanes. Native lanes have a body seam, so with
-  // pluginEnvelope armed they MUST show the envelope row; prefix lanes ride
-  // the plain relay (no host-side plugin to attach) → row presence only.
+  // identity headers on native lanes.
+  //
+  // The envelope itself is expected on a native lane only when the host's
+  // ID SEAM is observable: the host stamps x-bili-msg-ids when it can prove
+  // per-element ids (dsh: store-derived, always; pi: lane walker, always;
+  // opencode V1: anthropic-wire turns only — this gate's V1 lane is an
+  // openai-compatible provider, so it is stamped on NO turn; opencode V2:
+  // build-dependent — @opencode/cli 2.4.4 carries no ids in the http.request
+  // event OR the wire input, so nothing is stamped). Seam observed → the
+  // envelope rows are REQUIRED (env + ack). Seam absent → rows + the plugin
+  // identity header are the expected evidence; demanding the envelope there
+  // would fail on correct behavior (probed live, 2026-12-05).
   {
     const feats = (gateRolloutCfg().rollout || {}).features || {};
     const egressOn = feats.egressPlane === true;
@@ -726,7 +735,8 @@ async function runLane(agent, recipe) {
         } finally { db.close(); }
       } catch (e) { dbErr = String(e?.message ?? e); }
       if (dbErr) {
-        record(agent, "egress_debug evidence (db)", false, `could not open ${dbFile}: ${dbErr.slice(0, 120)}`);
+        record(agent, "egress_debug evidence (db)", false,
+          `could not open ${dbFile}: ${dbErr.slice(0, 120)}${fs.existsSync(ctx.laneDir) && !fs.existsSync(path.join(ctx.laneDir, "xdg/data")) ? " — lane data dir missing, the lane likely never ran (see the lane driver record)" : ""}`);
       } else if (rows.length === 0) {
         // A client-blocked lane never forwarded anything — no evidence is
         // the CORRECT evidence there; everything else with egressPlane on
@@ -734,8 +744,10 @@ async function runLane(agent, recipe) {
         record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
           BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
       } else {
-        const envRows = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
-        if (envelopeOn && recipe.type === "native") {
+        const seamSeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
+        const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
+        if (envelopeOn && recipe.type === "native" && seamSeen) {
+          const envRows = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
           const good = envRows.filter((r) => {
             let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
             return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
@@ -744,10 +756,15 @@ async function runLane(agent, recipe) {
           record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
             good.length > 0
               ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
-              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — expected the envelope lane on this native host`);
+              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (x-bili-msg-ids on the wire) so the envelope lane was expected`);
+        } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
+          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
+            identitySeen
+              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids anywhere) — envelope correctly not attached`
+              : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
         } else {
-          record(agent, "egress_debug evidence rows (db)", true,
-            `${rows.length} row(s) recorded${envelopeOn ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}`);
+          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+            `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
         }
       }
     }
@@ -835,7 +852,20 @@ async function dshProfileSetup(ctx, { api, baseURL, withBili }) {
   // A per-lane prefix keeps the lane hermetic on any machine.
   const dshPrefix = path.join(ctx.laneDir, "dsh-prefix");
   console.log(`-- lane ${ctx.agent}: installing @deepseek-ai/dsh@${DSH_VERSION}`);
-  must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+  // One retry: the install pulls ~670 packages and the lanes share one local
+  // registry under GATE_P_CONC parallelism — a transient registry hiccup must
+  // not sink the whole dsh protocol matrix (observed 2026-12-05: isolated
+  // installs in the gate image succeed, the in-run failure was load-related).
+  for (let attempt = 1; ; attempt++) {
+    try {
+      must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+      break;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      console.log(`-- lane ${ctx.agent}: install attempt 1 failed, retrying once…`);
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  }
   const dshHome = path.join(ctx.laneDir, "dsh-home");
   const profile = path.join(dshHome, "profiles", "headless");
   fs.mkdirSync(path.join(profile, "node_modules"), { recursive: true });

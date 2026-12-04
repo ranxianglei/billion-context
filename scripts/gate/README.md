@@ -83,12 +83,18 @@ are only half the proof — the evidence table must record them. Every P lane,
 with the egress plane on, additionally opens the lane's SQLite store
 (`XDG_DATA_HOME/<data-dir>/sessions/index.db`, the unified store that also
 holds the sessions) and asserts on the `egress_debug` rows (ONE row per
-forwarded request): native lanes with the envelope armed must have a row whose
-`ids` JSON carries `body.x_bili_env` (cmd/anchorId/entry count — the field is
-stripped before egress, so it is recorded from prepare, never from the body)
-AND `resp.x-bili-ack`, and whose `inc_headers` (client→bili as received) carry
-the `x-bili-plugin-conversation` identity header; prefix lanes assert row
-presence only (no host-side plugin to attach the envelope). The hermetic
+forwarded request): a native lane with the envelope armed must show the
+envelope in the DB whenever the host id seam is observable on the wire
+(any row's `inc_headers` carries `x-bili-msg-ids`) — then some row's
+`ids` JSON must carry `body.x_bili_env` (cmd/anchorId/entry count — the
+field is stripped before egress, so it is recorded from prepare, never from
+the body) AND `resp.x-bili-ack`, and that row's `inc_headers` (client→bili
+as received) must carry the `x-bili-plugin-conversation` identity header.
+Where the seam is absent (opencode V1 on a non-anthropic wire — stamped on
+no turn; opencode V2 builds without per-message ids, e.g. @opencode/cli
+2.4.4) the expected evidence is the rows plus the plugin identity header,
+and demanding the envelope there would fail correct behavior; prefix lanes
+assert row presence only (no host-side plugin to attach the envelope). The hermetic
 reject-surface selftest (`scripts/gate/ledger/selftest-envelope-gate.mjs`)
 carries the same check on all four wire lanes plus the NEGATIVE leg — an
 envelope rejected at prepare must leave no `egress_debug` record. The

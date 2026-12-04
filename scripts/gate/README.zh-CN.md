@@ -55,11 +55,14 @@ git 代理)、`gitProxy`、`npmRegistry`(构建依赖镜像;与容器内车道 r
 一半证明——证据表必须也有记录。egress 平面打开的每条 P 车道,额外打开车道
 自己的 SQLite 库(`XDG_DATA_HOME/<data-dir>/sessions/index.db`,即同时承载
 session 的统一存储),对 `egress_debug` 行(每个转发请求一行)断言:native
-车道且 envelope 打开时,必须存在一行其 `ids` JSON 同时带 `body.x_bili_env`
+车道且 envelope 打开时,**主机 id 缝可观察**(任一行的 `inc_headers` 出现
+`x-bili-msg-ids`)就必须存在一行其 `ids` JSON 同时带 `body.x_bili_env`
 (cmd/anchorId/entry 数——该字段在 egress 前被剥掉,所以是从 prepare 记的,
-不是从 body 正则抓的)与 `resp.x-bili-ack`,且 `inc_headers`(客户端→bili
-原样收到)带 `x-bili-plugin-conversation` 身份头;prefix 车道只断言有行
-(无宿主侧插件可挂 envelope)。hermetic 拒绝面 selftest
+不是从 body 正则抓的)与 `resp.x-bili-ack`,且该行的 `inc_headers`(客户端→bili
+原样收到)带 `x-bili-plugin-conversation` 身份头。id 缝缺席时(opencode V1
+非 anthropic wire 全轮次不打戳;opencode V2 某些构建如 @opencode/cli 2.4.4
+无 per-message id),预期证据是行 + 插件身份头——此时要求 envelope 会误杀
+正确行为;prefix 车道只断言有行(无宿主侧插件可挂 envelope)。hermetic 拒绝面 selftest
 (`scripts/gate/ledger/selftest-envelope-gate.mjs`)在四条 wire 车道上带同样的
 校验,外加**负例**——prepare 阶段被拒的 envelope 不得在 `egress_debug` 留下
 记录。`egress_debug` 表仅在 egress 平面打开时存在(KDD #25 七表创建门),
