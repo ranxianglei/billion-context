@@ -12,7 +12,8 @@ import { resolveDshHome } from "./client-config.js";
 import { dshProfileDirs } from "./dsh-channel.js";
 import { featureOverrideAbsent } from "./rollout.js";
 import { resolveBackendName } from "./storage/backend.js";
-import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { getBlindTunnelStats } from "./mitm.js";
+import { BLIND_TUNNEL_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
 export { SQLITE_DEFAULT_NOTICE_ID };
 
 interface NoticeEntry {
@@ -74,6 +75,17 @@ export const NOTICES: readonly NoticeEntry[] = [
             !dismissedUpgradeNotices(process.env).has(SQLITE_DEFAULT_NOTICE_ID) &&
             sqliteDefaultNoticeActive(process.env),
     },
+    // #8270: blind-tunnel coverage gap — CONNECT traffic to hosts outside the
+    // MITM whitelist is relayed undecrypted, so it never enters any session
+    // (no compression, no metering, no ledger). The per-host warn log landed
+    // in #897; this banner is the web-panel surface. Instance-level: the
+    // counters reset on restart, and dismissal silences it for this install.
+    {
+        id: BLIND_TUNNEL_NOTICE_ID,
+        tone: "warn",
+        keys: { on: "blindtunnel.on", desc: "blindtunnel.desc", hint: "blindtunnel.hint", dismiss: "blindtunnel.dismiss_btn" },
+        active: () => blindTunnelNoticeActive(process.env),
+    },
 ];
 
 /** Is the NEW default posture actually in effect? Pure-sqlite selection
@@ -90,6 +102,17 @@ export function sqliteDefaultNoticeActive(env: NodeJS.ProcessEnv = process.env):
         if (env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== "") return false;
         if (resolveBackendName(env, fileStorageBackend()) !== "sqlite") return false;
         return persistEnabled();
+    } catch {
+        return false;
+    }
+}
+
+/** #8270: any blind tunnel recorded for this instance AND not dismissed.
+ *  Never throws (an advisory must not fail a page). */
+export function blindTunnelNoticeActive(env: NodeJS.ProcessEnv = process.env): boolean {
+    try {
+        if (getBlindTunnelStats().total === 0) return false;
+        return !dismissedUpgradeNotices(env).has(BLIND_TUNNEL_NOTICE_ID);
     } catch {
         return false;
     }
