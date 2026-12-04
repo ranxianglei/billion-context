@@ -758,6 +758,28 @@ test("(P) side lane never relays the envelope field upstream (#6880 x envelope, 
         assert.equal("x_bili_system" in stripped, false, "x_bili_system must never reach upstream");
         assert.equal(stripped["model"], "claude-test", "the model scalar survives the strip");
         assert.equal(stripped["max_tokens"], 256, "the scalar fields survive the strip");
+        // 1b. Miswired shape with the legacy msgid stamp on top: the strip
+        //     re-serializes the POST-SCRUB buffer, so the fields the scrubs
+        //     already removed (biliMsgIds/biliLedgerSeqs, #6539) stay removed
+        //     — spreading the pre-scrub object would resurrect them.
+        const r2 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: sideHeaders,
+            body: JSON.stringify({
+                model: "claude-test",
+                max_tokens: 256,
+                stream: false,
+                x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: [{ type: "text", text: "hello" }] } }] },
+                biliMsgIds: ["m00001"],
+                biliLedgerSeqs: [1],
+            }),
+        });
+        assert.equal(r2.status, 200, await r2.text());
+        assert.equal(h.forwarded.length, hits0 + 2, "the second side request reaches upstream exactly once");
+        const stripped2 = h.forwarded.at(-1)! as Record<string, unknown>;
+        assert.equal("x_bili_env" in stripped2, false, "x_bili_env must never reach upstream");
+        assert.equal("biliMsgIds" in stripped2, false, "the scrubbed msgid stamp must not be resurrected by the strip");
+        assert.equal("biliLedgerSeqs" in stripped2, false, "the scrubbed ledger seqs must not be resurrected by the strip");
         // 2. Control: a full vendor body side request rides through unchanged
         //    (what a correctly-wired client sends).
         await h.dshSend(conv, [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024);
