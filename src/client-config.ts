@@ -122,6 +122,12 @@ export interface OpencodeConfig {
  *  zen traffic instead of blind-tunneling it (#1405). */
 export const OPENCODE_DEFAULT_MODEL_HOSTS = ["opencode.ai"];
 
+/** omp (oh-my-pi) built-in providers whose model baseUrls are hardcoded in
+ *  the OMP source (not in models.yml), so discovery cannot see them — seed
+ *  them like the other stock model gateways so `bili omp` cert-MITMs fallback
+ *  traffic instead of blind-tunneling it (#8258). */
+export const OMP_DEFAULT_MODEL_HOSTS = ["api.kimi.com"];
+
 export interface HermesProvider {
     api?: string;
 }

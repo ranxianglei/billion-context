@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadClientConfig, resolvePiHome, resolveOmpHome, resolveCodebuddyHome, resolveQoderHome, resolveTraeHome, resolveZcodeHome, zcodePersonalConfigFiles, opencodeConfigFiles, aiderConfFiles, nonEmpty, QODER_DEFAULT_MODEL_HOSTS, TRAE_DEFAULT_MODEL_HOSTS, AIDER_DEFAULT_MODEL_HOSTS, OPENCODE_DEFAULT_MODEL_HOSTS, type ClientConfig } from "./client-config.js";
+import { loadClientConfig, resolvePiHome, resolveOmpHome, resolveCodebuddyHome, resolveQoderHome, resolveTraeHome, resolveZcodeHome, zcodePersonalConfigFiles, opencodeConfigFiles, aiderConfFiles, nonEmpty, QODER_DEFAULT_MODEL_HOSTS, TRAE_DEFAULT_MODEL_HOSTS, AIDER_DEFAULT_MODEL_HOSTS, OPENCODE_DEFAULT_MODEL_HOSTS, OMP_DEFAULT_MODEL_HOSTS, type ClientConfig } from "./client-config.js";
 import { vertexHostForLocation } from "./vertex.js";
 
 const TTL_MS = 2000;
@@ -93,6 +93,13 @@ export function extractHttpsHosts(config: ClientConfig): string[] {
         // — and coexists with explicit provider base URLs (a user can mix
         // custom providers with zen models in one setup).
         for (const h of OPENCODE_DEFAULT_MODEL_HOSTS) push(`https://${h}`);
+    }
+    if (config.omp) {
+        // #8258: omp's built-in providers (kimi-code, etc.) hardcode their
+        // model baseUrls in the OMP source — not in models.yml — so discovery
+        // cannot see them. Seed the known stock hosts so `bili omp` cert-MITMs
+        // fallback traffic instead of blind-tunneling it.
+        for (const h of OMP_DEFAULT_MODEL_HOSTS) push(`https://${h}`);
     }
     return out;
 }
