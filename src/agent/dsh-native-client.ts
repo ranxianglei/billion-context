@@ -1129,7 +1129,12 @@ export function apply(ctx: ClientContext): void {
             return () => { cancelled = true; clearInterval(timer); };
         }, [origin]);
         if (rows.length === 0) return null;
-        const key = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}|${r.count}`).join(";");
+        // Dismiss identity is the INCIDENT (host + failure kind + errno), never the
+        // live failure tally: the count grows on every new failure while the same
+        // upstream stays down, so keying on it would resurrect the banner on the next
+        // poll and defeat the close button. A different host/kind/errno is a new
+        // incident and re-arms the banner.
+        const key = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}`).join(";");
         if (dismissedKey === key) return null;
         const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
         return createElement(
