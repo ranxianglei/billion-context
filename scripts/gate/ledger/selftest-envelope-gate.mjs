@@ -12,7 +12,9 @@
 //   A   well-formed envelope, gate OFF            → 400 + x-bili-env-fault:envelope_malformed + "gate is off"
 //   B   well-formed envelope, gate ON             → 200 STUB-OK + x-bili-ack + bili.log "envelope: create entries=1"
 //   C   malformed (system in entries), gate ON    → 400 + fault malformed + "x_bili_system"
-//   D   envelope on the anthropic lane, gate ON   → 400 + fault malformed + "OpenAI lane"
+//   D   envelope on the anthropic lane, gate ON   → 200 STUB-OK + x-bili-ack (4-lane: the lane is a render surface, the ledger is one)
+//   E   envelope on the responses lane, gate ON   → 200 STUB-OK + x-bili-ack
+//   F   malformed on the responses lane           → 400 + fault malformed (malformed is malformed on every lane)
 // The bili.log warn on 400s (#8140) is a SOFT check: builds without the
 // fix report "log: absent (pre-#8140)" without failing.
 //
@@ -66,7 +68,10 @@ const stub = http.createServer((req, res) => {
   let body = "";
   req.on("data", (d) => (body += d));
   req.on("end", () => {
-    if (req.url === "/v1/chat/completions") {
+    // Every host-wire path gets the same pass-through answer: the relay
+    // forwards the upstream bytes verbatim, and the legs assert on status +
+    // the ack header, never on the completion shape.
+    if (req.url === "/v1/chat/completions" || req.url === "/v1/messages" || req.url === "/v1/responses") {
       const model = JSON.parse(body || "{}").model ?? "probe";
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -139,13 +144,18 @@ const appLog = (b) => {
   return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
 };
 
-const post = async (port, urlPath, body) => {
+const post = async (port, urlPath, body, extraHeaders = {}) => {
   // bili only serves model traffic under the /bili/<provider-key>/
   // prefix (bare /v1/… is 403 "Request not allowed" — the same routing
   // every real host rides).
+  // extraHeaders: the minimal-body legs (D/E/F) carry NO vendor conversation
+  // field, so there is no content-prefix-affinity history signal — the
+  // session-resolution gate (#309) needs an explicit stable identity, which
+  // every real host (pi/dsh) sends. Leg B's openai body has `messages`, so it
+  // resolves by affinity and needs none.
   const r = await fetch(`http://127.0.0.1:${port}/bili/${upUrl}${urlPath}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
     body: JSON.stringify(body),
   });
   const text = await r.text();
@@ -216,18 +226,45 @@ try {
   }
   await killBili(bili);
 
-  // ---- leg D: envelope on the anthropic lane → 400 wrong-lane -------------
+  // ---- leg D: envelope on the anthropic lane → accepted (4-lane) ----------
   console.log("== leg D: x_bili_env on the anthropic lane, gate ON ==");
   bili = await startBili(true);
   {
     const r = await post(bili.port, "/v1/messages", {
-      model: "probe", max_tokens: 4096, system: "you are a test", messages: [{ role: "user", content: "hi" }],
-      x_bili_env: WELL_FORMED,
-    });
+      model: "probe", x_bili_env: WELL_FORMED,
+    }, { "x-session-id": "env-gate-d" });
+    const ack = r.headers.get("x-bili-ack");
+    check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("D2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
+    check("D3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
+  }
+  await killBili(bili);
+
+  // ---- leg E: envelope on the responses lane → accepted (4-lane) ----------
+  console.log("== leg E: x_bili_env on the responses lane, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/responses", {
+      model: "probe", x_bili_env: WELL_FORMED,
+    }, { "x-session-id": "env-gate-e" });
+    const ack = r.headers.get("x-bili-ack");
+    check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("E2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
+    check("E3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
+  }
+  await killBili(bili);
+
+  // ---- leg F: malformed on the responses lane → 400 malformed -------------
+  console.log("== leg F: malformed envelope on the responses lane, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/responses", {
+      model: "probe",
+      x_bili_env: { v: 2, cmd: "create", entries: [{ id: "env-probe-f1", msg: { role: "user", content: "x" } }] },
+    }, { "x-session-id": "env-gate-f" });
     const fault = r.headers.get("x-bili-env-fault");
-    check("D1 wrong lane → 400", r.status === 400, `status=${r.status}`);
-    check("D2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
-    check("D3 OpenAI-lane pointer", /OpenAI lane/.test(r.text), r.text.slice(0, 120).replace(/\n/g, " "));
+    check("F1 malformed → 400", r.status === 400, `status=${r.status}`);
+    check("F2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
   }
   await killBili(bili);
 } finally {

@@ -60,13 +60,15 @@
  * lane instead of leaking a message-less body upstream).
  */
 
+import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, wireElementIds } from "../msgid-pin.js";
+import { validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
-export const ENV_BODY_FIELD = "x_bili_env";
+const ENV_BODY_FIELD = "x_bili_env";
 export const ENV_ACK_HEADER = "x-bili-ack";
 export const ENV_FAULT_HEADER = "x-bili-env-fault";
 
@@ -142,24 +144,6 @@ export function envelopeGateOn(sessionId: string): boolean {
 
 function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string): never {
     throw new EnvelopeRejectError(sessionId, fault, detail);
-}
-
-/** Strip the bili key from a NON-openai lane body and fail loud if it was
- *  present. The envelope rides ONLY the openai lane (v1 scope — the three
- *  other lanes render vendor families the envelope has no codec for, and a
- *  message-less minimal body relayed verbatim upstream is a 400 the client
- *  cannot distinguish from a model failure — the gate-e1416 field mode).
- *  The field is deleted UNCONDITIONALLY (upstream must never see the bili
- *  key) and a present field is a 400 in both gate states, mirroring the
- *  openai lane's drift semantics. */
-export function envelopeLaneGuard(parsed: Record<string, unknown>, sessionId: string): void {
-    const envPresent = ENV_BODY_FIELD in parsed;
-    if (envPresent) delete parsed[ENV_BODY_FIELD];
-    if (!envPresent) return;
-    if (!envelopeGateOn(sessionId)) {
-        reject(sessionId, "envelope_malformed", "x_bili_env present while the egress envelope gate is off — client/server rollout config drift");
-    }
-    reject(sessionId, "envelope_malformed", "x_bili_env is only accepted on the OpenAI lane (v1)");
 }
 
 /** Parse + validate the body field. Throws EnvelopeRejectError on any
@@ -263,3 +247,238 @@ export function buildAck(sessionId: string): string | undefined {
     const rows = view.filter((r) => r.msgid !== "egress-system");
     return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4-LANE EXTENSION (2026-12-04, owner ruling: 四个协议都接入 — the envelope is
+// the single id protocol and it rides ALL FOUR wire lanes, not only openai
+// v1; 接入就是接入 — a gate-on session never falls back to the legacy stamp,
+// there is no per-turn protocol mixing).
+//
+// The v5 codec is wire-agnostic by construction: the ledger stores
+// server-canonicalized CORES, ids are client-stable element ids, and each
+// lane re-canonicalizes its own wire elements through ITS converter
+// (openaiToCore / anthropicToCore / googleToCore / responsesToCore). What
+// was lane-specific in v1 is only (a) the entry shape check, (b) the
+// minimal-body splice, and (c) the pin handoff form — all shared here.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type EnvelopeLane = "openai" | "anthropic" | "google" | "responses";
+
+const ENV_LANE_ROLES: Record<"anthropic" | "google" | "responses", ReadonlySet<string>> = {
+    anthropic: new Set(["user", "assistant"]),
+    google: new Set(["user", "model"]),
+    responses: new Set(["user", "assistant", "system", "developer"]),
+};
+
+function isBlockArray(c: unknown): boolean {
+    return Array.isArray(c) && c.every((b) => typeof b === "object" && b !== null);
+}
+
+/** Lane-aware entry shape validation. openai = the v5 rules (assertWireEntry).
+ *  anthropic = the lane's wire message (role user/assistant, content string
+ *  OR content-block array — tool_use/thinking blocks ride inside content).
+ *  google = a contents item (role user/model, parts array). responses = an
+ *  input item — a role message (content string/null/block-array) or a
+ *  type-tagged item (function_call / function_call_output / ...); typed
+ *  items are accepted leniently because the responsesToCore conversion is
+ *  the real screen, and the element-COUNT check (below) is the drop safety
+ *  net — an entry that produces no cores 400s as malformed. System/
+ *  developer blocks ride `x_bili_system` on EVERY lane, never entries
+ *  (entries are conversation rows, owner ruling 2026-11-30). */
+function assertLaneWireEntry(m: Record<string, unknown>, lane: EnvelopeLane, i: number, sessionId: string): void {
+    if (lane === "openai") {
+        assertWireEntry(m, i, sessionId);
+        return;
+    }
+    const role = m.role;
+    if (role === "system" || role === "developer") {
+        reject(sessionId, "envelope_malformed", `entry ${i}: system rides x_bili_system, not entries`);
+    }
+    if (lane === "anthropic") {
+        if (typeof role !== "string" || !ENV_LANE_ROLES.anthropic.has(role)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not an Anthropic wire role (user/assistant)`);
+        }
+        const c = m.content;
+        if (!(typeof c === "string" || typeof c === "object" || isBlockArray(c))) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: msg.content must be a string or a content-block array (Anthropic wire)`);
+        }
+        return;
+    }
+    if (lane === "google") {
+        if (typeof role !== "string" || !ENV_LANE_ROLES.google.has(role)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not a Google contents role (user/model)`);
+        }
+        if (!Array.isArray(m.parts)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: msg.parts must be an array (a Google contents item)`);
+        }
+        return;
+    }
+    // responses
+    const typed = m.type;
+    if (typeof role === "string" && ENV_LANE_ROLES.responses.has(role)) {
+        const c = m.content;
+        if (!(typeof c === "string" || c === null || isBlockArray(c))) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: role ${String(role)} items need string/null/block-array content (Responses wire)`);
+        }
+        return;
+    }
+    if (typeof typed === "string" && typed.length > 0 && typeof role !== "string") {
+        if (typed === "function_call" && typeof m.name !== "string") {
+            reject(sessionId, "envelope_malformed", `entry ${i}: a function_call item needs a string name`);
+        }
+        if (typed === "function_call_output" && typeof m.call_id !== "string") {
+            reject(sessionId, "envelope_malformed", `entry ${i}: a function_call_output item needs a string call_id`);
+        }
+        return; // other typed items pass — the count check is the drop guard
+    }
+    reject(sessionId, "envelope_malformed", `entry ${i} is not a recognizable Responses input item (role=${String(role)} type=${String(typed)})`);
+}
+
+/** Parse + validate on a SPECIFIC lane (the openai overload keeps the v5
+ *  behavior; the other three lanes 400'd "OpenAI lane only" in v1 — that
+ *  guard is gone, each lane now accepts its own wire's entries). */
+export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId: string): Envelope {
+    if (lane === "openai") return parseEnvelope(raw, sessionId);
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) reject(sessionId, "envelope_malformed", "x_bili_env must be an object");
+    const o = raw as Record<string, unknown>;
+    if (o.v !== 1) reject(sessionId, "envelope_malformed", `unsupported envelope v=${String(o.v)}`);
+    if (o.cmd !== "create" && o.cmd !== "append") reject(sessionId, "envelope_malformed", `unsupported cmd=${String(o.cmd)}`);
+    if (!Array.isArray(o.entries)) reject(sessionId, "envelope_malformed", "entries must be an array");
+    const entries = o.entries;
+    if (entries.length === 0) reject(sessionId, "envelope_malformed", "entries must not be empty");
+    if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
+    if (o.cmd === "append" && (typeof o.anchorId !== "string" || o.anchorId.length === 0)) {
+        reject(sessionId, "envelope_malformed", "append requires a non-empty anchorId");
+    }
+    const ids: string[] = [];
+    const kept: EnvelopeEntry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i] as Record<string, unknown> | null;
+        if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
+        const id = e.id;
+        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        const msg = e.msg;
+        if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
+        assertLaneWireEntry(msg as Record<string, unknown>, lane, i, sessionId);
+        ids.push(id);
+        kept.push({ id, msg: msg as Record<string, unknown> });
+    }
+    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
+}
+
+/** Strip BOTH bili keys from ANY lane body (4-lane): `x_bili_env` is
+ *  deleted UNCONDITIONALLY (upstream must never see the bili key — even the
+ *  passthrough lanes forward the body verbatim) and a PRESENT field with
+ *  the gate off is the same 400 drift fault as the openai lane (a gate-off
+ *  install never engages the envelope client, so a present field means
+ *  client/server config skew). `x_bili_system` is stripped unconditionally
+ *  as well — it is a bili-owned key on any lane in any body shape. Returns
+ *  the raw envelope (undefined = absent) + the system text (undefined =
+ *  absent/empty). */
+export function stripEnvelopeField(parsed: Record<string, unknown>, sessionId: string): { envRaw: unknown; sysText: string | undefined } {
+    const present = ENV_BODY_FIELD in parsed;
+    const raw = present ? parsed[ENV_BODY_FIELD] : undefined;
+    delete parsed[ENV_BODY_FIELD];
+    const sysRaw = parsed["x_bili_system"];
+    const sysText = typeof sysRaw === "string" && sysRaw.length > 0 ? sysRaw : undefined;
+    delete parsed["x_bili_system"];
+    if (present && !envelopeGateOn(sessionId)) {
+        reject(sessionId, "envelope_malformed", "x_bili_env present while the egress envelope gate is off for this session — the client must not send the envelope here (client/server rollout config drift); retry next turn without the envelope");
+    }
+    return { envRaw: raw, sysText };
+}
+
+/** Append's ledger prefix (the openai splice logic, extracted verbatim —
+ *  one source of truth for all four lanes): the anchor ELEMENT's rows are
+ *  CONSECUTIVE and share the element msgid (Path A part-rows), so the
+ *  prefix spans to its LAST occurrence; rebuild the cores byte-exact; a
+ *  folded + converged ledger may carry a non-clean wireIndex range
+ *  (converge-inserted summary carrier without index, one-round gap) so
+ *  re-stamp contiguously per element. Anchor missing / prefix not
+ *  byte-exact → 400 envelope_reanchor (one create re-sends the branch). */
+export function rebuildAppendPrefix(sessionId: string, anchorId: string): { prefix: BiliMessage[]; prefixEls: number } {
+    const st = getStore()?.egressOpLogStore();
+    const view = st?.egressStateView(sessionId);
+    let anchorLast = -1;
+    if (view !== undefined) {
+        for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) anchorLast = i;
+    }
+    if (view === undefined || anchorLast < 0) {
+        reject(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
+    }
+    let prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
+    if (prefix === null) {
+        reject(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
+    }
+    if (wirePinGroups(prefix) === null) {
+        const restampedPrefix: BiliMessage[] = [];
+        let idx = 0;
+        let prevKey: string | null = null;
+        let noneSeq = 0;
+        for (const m of prefix) {
+            const key = typeof m.wireIndex === "number" ? `w${m.wireIndex}` : `n${++noneSeq}`;
+            if (key !== prevKey) {
+                idx += 1;
+                prevKey = key;
+            }
+            restampedPrefix.push({ ...m, wireIndex: idx });
+        }
+        prefix = restampedPrefix;
+    }
+    const pg = wirePinGroups(prefix);
+    return { prefix, prefixEls: pg !== null ? pg.size : prefix.length };
+}
+
+/** Re-stamp a tail's wireIndex CONTIGUOUSLY starting at `base`, per ELEMENT
+ *  (the lane converter shares one wireIndex across a split element's
+ *  sibling cores — per-core stamping would fan one agentic entry out into
+ *  separate elements and break the tail count). Mutates + returns. */
+export function restampTailCores(tail: BiliMessage[], base: number): BiliMessage[] {
+    const restamped = new Map<number, number>();
+    for (const m of tail) {
+        const wi = typeof m.wireIndex === "number" ? m.wireIndex : 0;
+        if (!restamped.has(wi)) restamped.set(wi, base + restamped.size);
+        m.wireIndex = restamped.get(wi);
+    }
+    return tail;
+}
+
+/** Element-granular count of a core view (the openai check's rule:
+ *  wirePinGroups when the view has split elements, raw length otherwise). */
+function envelopeElementCount(msgs: readonly BiliMessage[]): number {
+    const g = wirePinGroups(msgs as BiliMessage[]);
+    return g !== null ? g.size : msgs.length;
+}
+
+/** Count checks + the stage-0 pin handoff for the runStage0 lanes (openai /
+ *  responses): create → full list; append → [anchor, ...tail].
+ *  prefixEls defined = minimal-body append (the tail count must match
+ *  EXACTLY — a mismatch is the branch/ledger structural divergence → 400
+ *  reanchor, in-protocol recovery = one create). prefixEls undefined =
+ *  full-body append (compat client, tail-ids align by id → ceiling). */
+export function envelopePinHandoff(
+    env: Envelope,
+    msgs: readonly BiliMessage[],
+    sessionId: string,
+    prefixEls?: number,
+): { incomingMsgIds?: string[]; incomingTailIds?: string[] } {
+    const elCount = envelopeElementCount(msgs);
+    if (env.cmd === "create") {
+        if (env.ids.length !== elCount) {
+            reject(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${elCount} wire element(s) — an entry produced no cores`);
+        }
+        return { incomingMsgIds: env.ids };
+    }
+    if (prefixEls !== undefined) {
+        const tailEls = elCount - prefixEls;
+        if (env.ids.length !== tailEls) {
+            reject(sessionId, "envelope_reanchor", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — branch/ledger element structure diverged; re-create the branch`);
+        }
+    } else if (env.ids.length > elCount) {
+        reject(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
+    }
+    return { incomingTailIds: [env.anchorId!, ...env.ids] };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────

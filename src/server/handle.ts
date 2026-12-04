@@ -996,14 +996,28 @@ async function handleRequest(
     const vertexPathModel = vertexModel !== undefined ? normalizeVertexModelId(vertexModel) : undefined;
     const requestModel = bodyModel ?? googleModel ?? vertexPathModel ?? v1Model;
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
-    if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
+    if (parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        // An envelope conversation (x_bili_env) has NO vendor `messages` —
-        // the conversation rides the envelope itself, and prepare-openai
-        // splices it back into the wire before the kernel runs. Relaying it
-        // verbatim here would skip the whole envelope/egress pipeline.
+        // An envelope conversation (x_bili_env, discussions/7978, 4-lane)
+        // has NO vendor conversation field — the conversation rides the
+        // envelope itself, and the lane's prepare-* splices it back into
+        // the wire before the kernel runs. Relaying it verbatim here would
+        // skip the whole envelope/egress pipeline. Per-lane vendor field:
+        // openai/anthropic = `messages`, responses = `input`, google =
+        // `contents` (a string input is also a valid responses body — the
+        // envelope check precedes the shape check, so only NON-envelope
+        // string bodies hit the verbatim relay as before).
         const envelopeConversation = p !== undefined && "x_bili_env" in p;
-        if (!envelopeConversation && (!p || (p.messages !== null && !Array.isArray(p.messages)))) {
+        const vendorField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
+        const noVendorConversation = !p || (p[vendorField] !== null && typeof p[vendorField] !== "string" && !Array.isArray(p[vendorField]));
+        // Responses-shape exceptions: /responses/compact and chain
+        // continuations (previous_response_id) legitimately carry no input
+        // array — they are not malformed, and the lane owns their handling
+        // (the compact passthrough base with resetAfterSuccess; the #6181 B3
+        // fast path with its egress record + response ingest). Relaying them
+        // verbatim here would skip all of that.
+        const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
+        if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -3685,9 +3699,10 @@ async function handleRequest(
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
                     session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
-                // #2155 self-heal round: one evaluation per request, on the
-                // nudge-carrying prepared result (bypass lanes have nudge
-                // undefined and the hook no-ops inside). Side requests
+                // #2155 self-heal round: one evaluation per request, whenever
+                // prepare produced a nudge decision — every main round (the
+                // kernel emits one whether it injects or not; #4578). Bypass
+                // lanes leave nudge undefined and skip it. Side requests
                 // (title-gen etc.) never carry a nudge, so they cannot burn
                 // zombie credit either. #3004: nudgeActive is the POST-GATE
                 // delivery fact (prepared.nudgeOutcome === "injected") — the

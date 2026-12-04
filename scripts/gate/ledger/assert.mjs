@@ -740,6 +740,76 @@ function h8Eval(roots, cell) {
   return { status: "collect", value, detail: `no Envelope observed — no client msgid in storage, no [msgid]/[2x2] server signals (host ${host} does not send the msgid envelope in this cell)` };
 }
 
+// ------------------------------------- H9: block coord immutability (#8242)
+// 坐标结转门禁 — a block's coords (startMsgid/startSeq/endMsgid/endSeq) are a
+// BIRTH fact: resolved once at the I row, then carried forward from storage on
+// every later turn (#8242 owner ruling). In egress_block_flow that contract is
+// directly observable: ANY U (or terminal D) whose coord fields differ from the
+// block's I row means the derivation ran AGAIN against the (shrinking) view —
+// the covered rids are one-shot, so a re-derivation after a fold collapses the
+// coords (0/0, or a regression when the pinned head survives), emits a spurious
+// U per turn, and clobbers the stored birth value. C-A (legacy) cells: the
+// egress block ledger is not their storage → skip. Plane not armed (no
+// egress_block_flow table) → skip. Block table present but empty (lazy) →
+// collect. Unreadable → collect (never a false red).
+function h9Eval(roots, cell) {
+  const { c } = h6CellInfo(cell);
+  const value = { lane: c === "CB" ? "egress" : "legacy" };
+  if (c === "CA") return { status: "skip", value, detail: "C-A cell — legacy storage plane, egress block ledger out of scope" };
+  const dbPath = h6FindDb(roots);
+  if (!dbPath) return { status: "collect", value, detail: "no index.db under storage roots — block ledger unreadable" };
+  value.db = `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}`;
+  const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
+  if (trows == null) return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
+  if (!trows.some((t) => t.name === "egress_block_flow"))
+    return { status: "skip", value, detail: "no egress_block_flow table — the egress block plane is not armed in this run" };
+  const rows = h6Query(dbPath,
+    "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  if (rows == null) return { status: "collect", value, detail: "egress_block_flow unreadable" };
+  value.rows = rows.length;
+  const byBlock = new Map();
+  for (const r of rows) {
+    if (!r.block_id) continue; // schema allows NULL block_id; coord verdicts need a block
+    const k = `${r.session_id}\u0000${r.block_id}`;
+    let g = byBlock.get(k);
+    if (!g) { g = { session: r.session_id, block: r.block_id, birth: null, later: [] }; byBlock.set(k, g); }
+    if (r.row_type === "I") { if (!g.birth) g.birth = r; }
+    else g.later.push(r);
+  }
+  value.blocks = byBlock.size;
+  if (!byBlock.size)
+    return { status: "collect", value, detail: "egress_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
+  const coordsOf = (row) => {
+    let o = null;
+    try { o = JSON.parse(row.payload); } catch { return null; }
+    return o && typeof o === "object"
+      ? { startMsgid: o.startMsgid ?? null, startSeq: o.startSeq ?? null, endMsgid: o.endMsgid ?? null, endSeq: o.endSeq ?? null }
+      : null;
+  };
+  const same = (a, b) => a.startMsgid === b.startMsgid && a.startSeq === b.startSeq
+    && a.endMsgid === b.endMsgid && a.endSeq === b.endSeq;
+  const violations = [];
+  let uRows = 0, dRows = 0;
+  for (const g of byBlock.values()) {
+    if (!g.birth) continue; // an I-less group cannot exist (append validates) — defensive
+    const birth = coordsOf(g.birth);
+    for (const r of g.later) {
+      if (r.row_type === "U") uRows++;
+      if (r.row_type === "D") dRows++;
+      const now = coordsOf(r);
+      if (!birth || !now) continue; // unparseable payload — not a coord verdict
+      if (!same(birth, now))
+        violations.push({ session: g.session, block: g.block, op: r.row_type, op_seq: r.op_seq, birth, moved: now });
+    }
+  }
+  value.uRows = uRows;
+  value.dRows = dRows;
+  if (violations.length)
+    return { status: "fail", value: { ...value, violations: violations.slice(0, 5) },
+      detail: `${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}` };
+  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable)` };
+}
+
 function evalH(ledger, b, cell, storageDir) {
   const out = {};
   // storageDir is a comma-separated list of bili's storage roots (sessions,
@@ -748,7 +818,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -800,6 +870,9 @@ function evalH(ledger, b, cell, storageDir) {
   // judged, storage + bili.log evidence (#8117, two generations).
   out.H7 = h7Eval(roots, cell);
   out.H8 = h8Eval(roots, cell);
+  // H9 (block coord immutability, #8242) — always judged, storage evidence;
+  // runs before H5's early return like H6/H7/H8.
+  out.H9 = h9Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"
   // via block markers when the run folded. H5 (restart consistency) is S4-only.
