@@ -139,7 +139,7 @@ const expect = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip", A11: "collect" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "skip", H8: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "skip", H8: "collect", H9: "skip" },
 };
 for (const [layer, asserts] of Object.entries(expect))
   for (const [id, status] of Object.entries(asserts))
@@ -587,6 +587,78 @@ ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summar
 const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
 const covMd = renderCoverage(m, cov);
 ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("232"), "coverage.md renders table + legend + 232 valid total");
+
+// ---- case 15: H9 block coord immutability (#8242 carry-forward) --------------
+// Synthetic egress_block_flow: coords are a BIRTH fact — every U/D row must
+// carry the I-row coords unchanged. A U that moves them = the per-turn
+// re-derivation the carry-forward killed (#8242: covered rids are one-shot, a
+// fold D-retires them, re-resolution collapses to 0/0 + spurious U + clobbers
+// the stored birth value). Skipped subcase without a sqlite writer (same env
+// gate as case 7).
+console.log("case 15: H9 block coord immutability (synthetic egress_block_flow):");
+if (!h6Writer) {
+  console.log("  (skipped — no sqlite writer: node:sqlite absent/flag-gated and sqlite3 CLI missing)");
+} else {
+  const mkBlockDb = (dir, defs) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const dbPath = path.join(dir, "index.db");
+    if (h6Writer.kind === "node") {
+      const db = new h6Writer.DatabaseSync(dbPath);
+      for (const [ddl, rows] of defs) { db.exec(ddl); for (const row of rows) db.exec(row); }
+      db.close();
+    } else {
+      const sql = [defs.map(([ddl]) => ddl), ...defs.map(([, rows]) => rows)].flat().join("\n");
+      spawnSync("sqlite3", [dbPath, sql]);
+    }
+    return dbPath;
+  };
+  const coordLedger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
+  const runCoord = (cellId, dir) =>
+    evaluate({ ledger: coordLedger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: dir, scenario: scenBase });
+  const FLOW_DDL = "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, block_id TEXT, payload TEXT);";
+  const P = (sm, ss, em, es, extra) => JSON.stringify({ startMsgid: sm, startSeq: ss, endMsgid: em, endSeq: es, active: true, ...(extra ?? {}) });
+  // (a) healthy plane: b1 I + U (coords identical, active flips), b2 I + U + D
+  // (terminal reaped carries the same coords) → pass.
+  const goodDir = path.join(tmp, "h9-good", "sessions");
+  mkBlockDb(goodDir, [[FLOW_DDL, [
+    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', '${P("a", 1, "c", 3)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', '${P("a", 1, "c", 3, { active: false })}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', '${P("e", 5, "h", 8)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', '${P("e", 5, "h", 8)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', '${P("e", 5, "h", 8, { reaped: true })}');`,
+  ]]]);
+  const h9good = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-good"));
+  ok(h9good.layers.H.H9.status === "pass", "H9 = pass (U/D rows carry the I-row coords)", `${h9good.layers.H.H9.status} ${h9good.layers.H.H9.detail ?? ""}`);
+  ok(h9good.layers.H.H9.value?.blocks === 2 && h9good.layers.H.H9.value?.uRows === 2 && h9good.layers.H.H9.value?.dRows === 1, "H9 value counts blocks/U/D", JSON.stringify(h9good.layers.H.H9.value));
+  // (b) the #8242 shape: a U whose coords collapsed to 0/0 after the fold →
+  // fail, sinks overall.
+  const badDir = path.join(tmp, "h9-bad", "sessions");
+  mkBlockDb(badDir, [[FLOW_DDL, [
+    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', '${P("a", 1, "c", 3)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', '${P(null, 0, null, 0)}');`,
+  ]]]);
+  const h9bad = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-bad"));
+  ok(h9bad.layers.H.H9.status === "fail" && /#8242/.test(h9bad.layers.H.H9.detail ?? ""), "H9 = fail (U moved coords off the I row)", `${h9bad.layers.H.H9.status} ${h9bad.layers.H.H9.detail ?? ""}`);
+  ok(h9bad.overall === "fail", "H9 fail sinks overall", h9bad.overall);
+  // (c) C-A cell: the block ledger is not legacy storage → skip.
+  const h9ca = runCoord("dsh-IC-IC-S0-CA", path.join(tmp, "h9-good"));
+  ok(h9ca.layers.H.H9.status === "skip", "H9 = skip (C-A legacy cell)", h9ca.layers.H.H9.status);
+  // (d) plane not armed (no egress_block_flow table) → skip.
+  const plainDir = path.join(tmp, "h9-plain", "sessions");
+  mkBlockDb(plainDir, [["CREATE TABLE egress_flow (msgid TEXT, part_id TEXT);", ["INSERT INTO egress_flow VALUES ('s3#m1', '');"]]]);
+  const h9plain = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-plain"));
+  ok(h9plain.layers.H.H9.status === "skip" && /not armed/.test(h9plain.layers.H.H9.detail ?? ""), "H9 = skip (egress block plane not armed)", `${h9plain.layers.H.H9.status} ${h9plain.layers.H.H9.detail ?? ""}`);
+  // (e) table present but empty (lazy plane) → collect.
+  const lazyDir = path.join(tmp, "h9-lazy", "sessions");
+  mkBlockDb(lazyDir, [[FLOW_DDL, []]]);
+  const h9lazy = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-lazy"));
+  ok(h9lazy.layers.H.H9.status === "collect", "H9 = collect (table present, no block rows)", `${h9lazy.layers.H.H9.status} ${h9lazy.layers.H.H9.detail ?? ""}`);
+  // (f) no db under the roots → collect.
+  const emptyDir = path.join(tmp, "h9-nodb");
+  fs.mkdirSync(emptyDir, { recursive: true });
+  const h9nodb = runCoord("dsh-IC-IC-S0-CB", emptyDir);
+  ok(h9nodb.layers.H.H9.status === "collect", "H9 = collect (no index.db)", `${h9nodb.layers.H.H9.status} ${h9nodb.layers.H.H9.detail ?? ""}`);
+}
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(failures ? `\nselftest: ${failures} FAILURE(S)` : "\nselftest: all green");

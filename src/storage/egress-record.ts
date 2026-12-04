@@ -43,7 +43,7 @@
  */
 
 import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, freezeBlockCoords, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 
@@ -843,14 +843,14 @@ function ledgerEgressBlocks(
 ): void {
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
-        const current = buildEgressBlockSnapshots(ledger, view, prevView);
+        // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
+        // an existing block CARRIES its stored startSeq/endSeq forward; only
+        // a fresh block (I) resolves against the flow views. Re-resolving
+        // every turn collapses the coords to 0/0 once the covered rids are
+        // D-retired (they are one-shot), emitting a spurious U per turn and
+        // clobbering the birth coords in the materialized state.
         const prev = store.egressBlockView(sessionId);
-        // 2026-12-04 (owner ruling: coords frozen at birth) — an existing
-        // block keeps its stored startSeq/endSeq; re-resolving against the
-        // shrinking live view collapses them to 0/0 once the covered rids are
-        // D-retired, emitting a spurious U per turn and clobbering the birth
-        // coords. Only a fresh block (I) carries resolved coords.
-        freezeBlockCoords(prev, current);
+        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);

@@ -145,30 +145,57 @@ export type EgressBlockLedgerInput = {
  *  an id retired from the live view against the same tables built over the
  *  pre-turn view. Before this fix only the element id was keyed, so every
  *  #pN id fell through and startSeq/endSeq stayed 0/0 for every block —
- *  the block plane lost its join to the flow clock. */
-export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: readonly EgressViewRow[], retiredView?: readonly EgressViewRow[]): Map<string, EgressBlockSnapshot> {
-    // #8098 (owner ruling: part ids are INT part numbers, not loose
-    // strings): rows are keyed by the (element, part ordinal) pair — the
-    // same INT pair the schema stores (part_num column). A covered id
-    // decodes into that space through elementOfCore; neither side is
-    // parsed with a "#" scan (the loose-parse shape the original #pN
-    // boundary bug matched against).
-    const numByKey = new Map<string, number>(); // `${element}\u0000${ordinal}` → rid (exact row)
-    const rangeByElement = new Map<string, { lo: number; hi: number }>(); // element → rid span of every row of it
-    // #8098: ids D-retired by THIS turn (the fold shape) still resolve — the
-    // pre-turn live view (`retiredView`) carries their rids, and rids are
-    // one-shot and immutable, so the two views can never disagree on a rid.
-    for (const r of [...(retiredView ?? []), ...view]) {
-        if (typeof r.rid !== "number" || r.rid < 1) continue;
-        numByKey.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r.rid);
-        const agg = rangeByElement.get(r.msgid);
-        if (agg === undefined) rangeByElement.set(r.msgid, { lo: r.rid, hi: r.rid });
-        else {
-            if (r.rid < agg.lo) agg.lo = r.rid;
-            if (r.rid > agg.hi) agg.hi = r.rid;
-        }
-    }
+ *  the block plane lost its join to the flow clock.
+ *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
+ *  `prev` (the materialized block table) holds the block and it is not
+ *  reaped, its four coord fields are CARRIED FORWARD from storage — the
+ *  resolution loop does not run for it (and when every block is carried,
+ *  the view index is never built at all). A block's covered rids are
+ *  one-shot: the first turn after a fold they D-retire and leave BOTH
+ *  views, so re-resolving every turn collapses the coords to 0/0 (or
+ *  regresses them when the pinned head survives), emits a spurious U per
+ *  turn, and writes the collapsed value back — permanently losing the
+ *  birth coords. Only a brand-new block (absent from `prev`) resolves
+ *  against the views; the kernel-owned fields (active, one/full, …)
+ *  always flow through. */
+export function buildEgressBlockSnapshots(
+    ledger: EgressBlockLedgerInput,
+    view: readonly EgressViewRow[],
+    retiredView?: readonly EgressViewRow[],
+    /** #8242: the materialized block table (the stored live view) — the
+     *  carry-forward source. Blocks already in it are never re-resolved. */
+    prev?: Map<string, EgressBlockSnapshot>,
+): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
+    // #8242: the view index exists ONLY to resolve coordinates — build it
+    // lazily, and only when a block actually needs resolving. The steady
+    // state carries every block forward: scanning the view there is pure
+    // overhead (the 1.4k-block / 100k-row shape).
+    let index: { numByKey: Map<string, number>; rangeByElement: Map<string, { lo: number; hi: number }> } | null = null;
+    if (ledger.state.blocks.some((b) => { const p = prev?.get(b.blockId); return p === undefined || p.reaped; })) {
+        // #8098 (owner ruling: part ids are INT part numbers, not loose
+        // strings): rows are keyed by the (element, part ordinal) pair — the
+        // same INT pair the schema stores (part_num column). A covered id
+        // decodes into that space through elementOfCore; neither side is
+        // parsed with a "#" scan (the loose-parse shape the original #pN
+        // boundary bug matched against).
+        const numByKey = new Map<string, number>(); // `${element}\u0000${ordinal}` → rid (exact row)
+        const rangeByElement = new Map<string, { lo: number; hi: number }>(); // element → rid span of every row of it
+        // #8098: ids D-retired by THIS turn (the fold shape) still resolve — the
+        // pre-turn live view (`retiredView`) carries their rids, and rids are
+        // one-shot and immutable, so the two views can never disagree on a rid.
+        for (const r of [...(retiredView ?? []), ...view]) {
+            if (typeof r.rid !== "number" || r.rid < 1) continue;
+            numByKey.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r.rid);
+            const agg = rangeByElement.get(r.msgid);
+            if (agg === undefined) rangeByElement.set(r.msgid, { lo: r.rid, hi: r.rid });
+            else {
+                if (r.rid < agg.lo) agg.lo = r.rid;
+                if (r.rid > agg.hi) agg.hi = r.rid;
+            }
+        }
+        index = { numByKey, rangeByElement };
+    }
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
         const full = c?.full ?? (b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
@@ -177,25 +204,35 @@ export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: 
         let endMsgid: string | null = null;
         let startSeq = 0;
         let endSeq = 0;
-        for (const id of b.effectiveMessageIds) {
-            // A part-level wire id (elem#pN) decodes to (element, ordinal)
-            // and resolves EXACTLY against its part row; a bare element id
-            // spans the element's whole rid range (the head part's rid is
-            // the element's floor, the last part's its ceiling); an id
-            // absent from BOTH views keeps the 0/0 unknown-bounds shape
-            // (the msgids remain the self-contained keys — ruling 7439-2).
-            const { element, ordinal } = elementOfCore(id);
-            const exact = ordinal > 0 ? numByKey.get(`${element}\u0000${ordinal}`) : undefined;
-            const range = rangeByElement.get(element);
-            let lo: number | undefined;
-            let hi: number | undefined;
-            if (exact !== undefined) { lo = exact; hi = exact; }
-            else if (range !== undefined) { lo = range.lo; hi = range.hi; }
-            if (startMsgid === null) startMsgid = id;
-            endMsgid = id;
-            if (lo === undefined || lo < 1) continue;
-            if (startSeq === 0 || lo < startSeq) startSeq = lo;
-            if (hi !== undefined && hi > endSeq) endSeq = hi;
+        const carried = prev?.get(b.blockId);
+        if (carried !== undefined && !carried.reaped) {
+            // #8242: coords are a birth fact — carry the stored ones forward,
+            // never re-resolve against the (shrinking) views.
+            startMsgid = carried.startMsgid;
+            startSeq = carried.startSeq;
+            endMsgid = carried.endMsgid;
+            endSeq = carried.endSeq;
+        } else if (index !== null) {
+            for (const id of b.effectiveMessageIds) {
+                // A part-level wire id (elem#pN) decodes to (element, ordinal)
+                // and resolves EXACTLY against its part row; a bare element id
+                // spans the element's whole rid range (the head part's rid is
+                // the element's floor, the last part's its ceiling); an id
+                // absent from BOTH views keeps the 0/0 unknown-bounds shape
+                // (the msgids remain the self-contained keys — ruling 7439-2).
+                const { element, ordinal } = elementOfCore(id);
+                const exact = ordinal > 0 ? index.numByKey.get(`${element}\u0000${ordinal}`) : undefined;
+                const range = index.rangeByElement.get(element);
+                let lo: number | undefined;
+                let hi: number | undefined;
+                if (exact !== undefined) { lo = exact; hi = exact; }
+                else if (range !== undefined) { lo = range.lo; hi = range.hi; }
+                if (startMsgid === null) startMsgid = id;
+                endMsgid = id;
+                if (lo === undefined || lo < 1) continue;
+                if (startSeq === 0 || lo < startSeq) startSeq = lo;
+                if (hi !== undefined && hi > endSeq) endSeq = hi;
+            }
         }
         out.set(b.blockId, {
             tier: b.tier,
@@ -465,33 +502,6 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         generation: typeof p.generation === "number" ? p.generation : null,
         expanded: typeof p.expanded === "boolean" ? p.expanded : null,
     };
-}
-
-/** 2026-12-04 (owner ruling: a folded block's coords are frozen at birth).
- *  A block's covered rids are one-shot and immutable, so its startSeq/endSeq
- *  (the join to the flow clock) never legitimately change after the I row.
- *  Re-resolving them every turn against the live view collapses them to 0/0
- *  the first turn the covered rids are D-retired (the fold shape — they leave
- *  BOTH the current live view and this turn's pre-turn view), emitting a
- *  spurious U per turn; and the collapsed value is then written back to the
- *  materialized state, permanently losing the birth coords. For any block
- *  already in `prev` (the materialized table, not reaped) keep its stored
- *  coord fields; only a brand-new block (I) carries freshly resolved coords.
- *  The kernel-owned fields (one/full/active/…) still flow through `current` —
- *  this freezes ONLY the four coord fields, so a legitimate state change
- *  (active, generation/full) still diffs. */
-export function freezeBlockCoords(
-    prev: Map<string, EgressBlockSnapshot>,
-    current: Map<string, EgressBlockSnapshot>,
-): void {
-    for (const [blockId, snap] of current) {
-        const old = prev.get(blockId);
-        if (old === undefined || old.reaped) continue;
-        snap.startMsgid = old.startMsgid;
-        snap.startSeq = old.startSeq;
-        snap.endMsgid = old.endMsgid;
-        snap.endSeq = old.endSeq;
-    }
 }
 
 /** Deterministic diff between the previous LIVE set (the materialized state
