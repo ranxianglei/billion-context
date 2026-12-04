@@ -568,7 +568,24 @@ export function egressBlockAppend(
  *  physically deleted by its D op. Throws EgressBlockCorruptError on a shape
  *  violation (a gap or negative in the pos sequence, a malformed snapshot,
  *  or a state row with no I twin in the flow). */
+/** The view is a PURE function of the state table's
+ *  (row count, max op_seq) pair — op_seq is monotonic per session, so any
+ *  append changes the pair. Parsing it costs one JSON.parse per live block
+ *  (118 MB of summary text on a 1.4k-block session ≈ 700 ms per save, and
+ *  the save path asks for it every turn even when nothing changed).
+ *  Memoize per session and revalidate with the cheap pair read. The Map is
+ *  shared: callers must treat it as READ-ONLY. */
+const blockViewCache = new Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>();
+const BLOCK_VIEW_CACHE_MAX = 64;
+
 export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
+    const stamp = db
+        .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM egress_block_state WHERE session_id = ?")
+        .get(sessionId) as { c: number; m: number };
+    const stampCount = Number(stamp.c);
+    const stampOpSeq = Number(stamp.m);
+    const hit = blockViewCache.get(sessionId);
+    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) return hit.view;
     const rows = db
         .prepare("SELECT pos, op_seq, flow_op_seq, block_id, payload FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC")
         .all(sessionId) as unknown as EgressBlockStateRow[];
@@ -588,6 +605,11 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
             .get(sessionId) as { c: number };
         if (Number(stray.c) > 0) throw new EgressBlockCorruptError(sessionId, `${Number(stray.c)} state row(s) have no I twin in the block flow`);
     }
+    if (blockViewCache.size >= BLOCK_VIEW_CACHE_MAX) {
+        const oldest = blockViewCache.keys().next();
+        if (!oldest.done) blockViewCache.delete(oldest.value);
+    }
+    blockViewCache.set(sessionId, { count: stampCount, opSeq: stampOpSeq, view: blocks });
     return blocks;
 }
 
