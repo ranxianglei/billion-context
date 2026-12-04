@@ -250,6 +250,25 @@ export function zipWireEntries(
     return wire_.map((msg, i) => ({ id: ids[i] as string, msg }));
 }
 
+/** The wire-agnostic zip every host's `entriesOf` closure boils down to:
+ *  detect the wire, pick the conversation key (openai/anthropic `messages`,
+ *  google `contents`, responses `input`), zip the wire ELEMENTS against the
+ *  host's proven id list. Any step failing (undetectable wire, no ids,
+ *  length/role mismatch) = undefined = whole-turn bail (the original body
+ *  goes out unchanged). Hosts that need a custom proof walker keep their own
+ *  ids source and call this with the result; hosts with a count-aligned id
+ *  seam (e.g. opencode V2's `opencodeV2MsgIdList`) pass it straight in. */
+export function envelopeWireEntries(
+    payload: Record<string, unknown>,
+    ids: readonly string[] | undefined,
+): EnvelopeEntry[] | undefined {
+    if (ids === undefined) return undefined;
+    const wire = detectWireFormat(payload);
+    if (wire === undefined) return undefined;
+    const convKey = wire === "google" ? "contents" : wire === "responses" ? "input" : "messages";
+    return zipWireEntries(payload[convKey], ids, wire);
+}
+
 export interface EnvelopeAttach {
     /** The OUTBOUND body for one turn, or undefined = legacy path (the
      *  original body goes out unchanged). The gate checks run first and
