@@ -34,15 +34,13 @@ const ALLOWED_RED = {
   "dsh-IC-IC-S0-CA": ["H6"],
   "dsh-IR-IR-S0-CA": ["H6"],
   "dsh-AM-AM-S0-CA": ["H6"],
-  // #4578: self-heal false positive — a well-behaved stub (folds on every
-  // emergency nudge) still gets the nudge channel suppressed after the 5th
-  // injection, because post-fold low-usage rounds consume the compression
-  // fingerprint without resetting the idle streak. Fix PR #6194 open;
-  // red until it merges. The suppressed-nudge timing also puts this cell's
-  // B-layer steady window on a knife edge (observed: B2 flips pass/fail on a
-  // single 49%-hit call between otherwise identical runs), so the whole
-  // B layer is tolerated here too.
-  "dsh-IC-IC-S0-CB": ["A2", "A3", "B1", "B2", "B3", "B4", "B5", "B6", "B7"],
+  // A-layer is NOT tolerated anymore: folds are deterministic under the
+  // read cadence (two local batteries + first CI run: all six cells folds=2,
+  // this cell overall=pass) — any future A red here is a real regression.
+  // B layer only: steady-window knife edge (one ~50%-hit call flips B2,
+  // observed pre-cadence; post-cadence CI steadyHit 62.5% clean) — revisit
+  // after two clean CI rounds.
+  "dsh-IC-IC-S0-CB": ["B1", "B2", "B3", "B4", "B5", "B6", "B7"],
 };
 
 function fail(msg) {
