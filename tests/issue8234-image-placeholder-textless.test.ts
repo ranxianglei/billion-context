@@ -2,19 +2,28 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
     reconcileFoldCoverage,
+    METADATA_ANCHORS,
     METADATA_EXPECTED_REBASE,
 } from "../src/fold-reconcile.ts";
+import type { FoldAnchor } from "../src/fold-reconcile.ts";
 import type { CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 
 // #8234 — image-carrying messages must NOT mint word channels (sh/wh) in
 // anchorFrom. The codec's "[image]" placeholder is contentType:"text" with
 // identical canonicalText for every image, so the word bag says "same words"
-// for any two different images. Before the fix, an image residual was
-// classified as nearDupResidual (MUTATION) — the word channel matched a
-// different image on the wire — instead of proof-less absence
-// (absentEverywhere). The fix makes image anchors textless so the
-// classification is accurate.
+// for any two different images — fake evidence that could corroborate a
+// cross-image claim (gap simhash, shape prose, near-dup census). The fix
+// mints the word channel only for real text, keeping image anchors textless
+// (consistent with the #3588 textless discipline).
+//
+// Note on the replacement scenario below: the old image id is claimed by the
+// normalized-identity channel (every "[image]" placeholder normalizes to the
+// same n), so no residual is produced at all and the census never runs — the
+// classification the issue described (nearDupResidual) is not the observable
+// behavior of this scenario. What this suite pins is the anchor state the
+// fix actually changes: image anchors carry no sh/wh, neither at mint time
+// nor after a re-anchor.
 const FILLER = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor ";
 
 let seq = 0;
@@ -46,12 +55,39 @@ function harness(lane?: string): Harness {
     return { session, block, logs, opts };
 }
 
+function anchorsOf(session: Session): Record<string, FoldAnchor> {
+    return (session.metadata as Record<string, unknown>)[METADATA_ANCHORS] as Record<string, FoldAnchor>;
+}
+
 function recordOf(session: Session): Record<string, string> | undefined {
     return (session.metadata as Record<string, unknown>)[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined;
 }
 
 describe("issue8234 image placeholder textless anchor", () => {
-    test("image residual (removed image, different image elsewhere on wire) classifies as absentEverywhere, not nearDupResidual", () => {
+    test("image-carrying message mints a textless anchor (no sh/wh)", () => {
+        const { session, block, opts } = harness("dsh");
+        const img = makeMsg("user", "[image]");
+        const rest = baseHistory(20);
+        const history = [img, ...rest];
+        block.effectiveMessageIds.push(...history.map((m) => m.id!));
+        const storeRows: Record<string, Array<{ seq: number; msgId: string; content: string }>> = {};
+        storeRows[img.id!] = [{
+            seq: 1,
+            msgId: img.id!,
+            content: JSON.stringify({
+                id: img.id!, role: "user", contentType: "text", text: "[image]",
+                rawAnthropicBlock: { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJDREVG" } },
+            }),
+        }];
+        const storedRowLookup = (ids: readonly string[]) => ids.flatMap((id) => storeRows[id] ?? []);
+        reconcileFoldCoverage(session, history, { ...opts, storedRowLookup });
+        const anchor = anchorsOf(session)[img.id!];
+        assert.ok(anchor, "image id must be anchored");
+        assert.equal(anchor.sh, undefined, "image anchor must not carry a simhash channel");
+        assert.equal(anchor.wh, undefined, "image anchor must not carry a word-bag digest");
+    });
+
+    test("image replacement (removed image, different image elsewhere) keeps anchors textless and offload-free", () => {
         const { session, block, logs, opts } = harness("dsh");
         const img = makeMsg("user", "[image]");
         const rest = baseHistory(20);
@@ -78,15 +114,19 @@ describe("issue8234 image placeholder textless anchor", () => {
             ...rest.slice(5),
         ];
         reconcileFoldCoverage(session, wire2, fullOpts);
-        // The image anchor is textless (no sh/wh), so the classification is
-        // absentEverywhere (proof-less absence), not nearDupResidual (MUTATION).
-        // The verdict should NOT be "churned shape" (which would indicate
-        // nearDupResidual).
+        const anchors = anchorsOf(session);
+        assert.equal(anchors[img.id!]?.sh, undefined, "original image anchor must stay textless");
+        assert.equal(anchors[img.id!]?.wh, undefined, "original image anchor must stay textless");
+        const reanchored = anchors["rep-img2"];
+        assert.ok(reanchored, "the replacement image cell must be re-anchored");
+        assert.equal(reanchored.sh, undefined, "re-anchored image anchor must not carry a simhash channel");
+        assert.equal(reanchored.wh, undefined, "re-anchored image anchor must not carry a word-bag digest");
+        // No word-evidence verdict for the image churn, and the image id must
+        // not be classified as offload (it's a genuine image change).
         assert.ok(
             !logs.some(([, m]) => m.includes("churned shape")),
-            "image residual should NOT classify as nearDupResidual (churned shape)",
+            "image churn should NOT classify as nearDupResidual (churned shape)",
         );
-        // The image id must not be classified as offload (it's a genuine image change).
         assert.equal(recordOf(session)?.[img.id!], undefined, "image residual must not classify as offload");
     });
 });
