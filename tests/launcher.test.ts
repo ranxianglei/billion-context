@@ -21,6 +21,7 @@ import {
     type ProxyInstanceFile as InstanceFile,
 } from "../src/instance.ts";
 import { resolveNonHttpProviders } from "../src/config.js";
+import { dataDirName } from "../src/paths.js";
 import {
     LAUNCHER_DEFAULT_HOST,
     findLiveAttachableInstance,
@@ -373,14 +374,14 @@ test("discoverDomains: empty config → [] for pi/codex", () => {
 test("resolveCaCertPath: honors XDG_DATA_HOME", () => {
     assert.equal(
         resolveCaCertPath({ XDG_DATA_HOME: "/custom/data" }),
-        path.join("/custom/data", "billion-context", "ca", "root-ca.pem"),
+        path.join("/custom/data", dataDirName(), "ca", "root-ca.pem"),
     );
 });
 
 test("resolveCaCertPath: falls back to ~/.local/share", () => {
     assert.equal(
         resolveCaCertPath({}),
-        path.join(os.homedir(), ".local", "share", "billion-context", "ca", "root-ca.pem"),
+        path.join(os.homedir(), ".local", "share", dataDirName(), "ca", "root-ca.pem"),
     );
 });
 
@@ -877,7 +878,7 @@ test("runLaunch hermes #535: proxy env routing, no HERMES_HOME overlay, real con
         assert.match(childEnv!.HTTPS_PROXY ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
         assert.ok(childEnv!.HERMES_CA_BUNDLE, "CA bundle exported");
         assert.ok(
-            String(childEnv!.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")),
+            String(childEnv!.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")),
             "combined CA bundle exported (#1375)",
         );
         // #6862: hermes' own toolchain children (git/uv/npm update runners, shell tasks) inherit
@@ -4885,10 +4886,10 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
         // vars are fully stripped (same contract as hermes): dsh's loopback
         // exclusion comes from its built-in policy, not from NO_PROXY.
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")));
         // #710: Windows official Node ignores SSL_CERT_FILE and reads only
         // NODE_EXTRA_CA_CERTS — both must carry the combined bundle.
-        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "combined-ca.pem")));
+        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")));
         assert.equal(seenEnv.HTTP_PROXY, undefined);
         assert.equal(seenEnv.NO_PROXY, undefined);
         // Loopback sglang stays on the /bili/ rewrite path via the persistent
@@ -6610,7 +6611,7 @@ test("runLaunch qoder: cert-MITM envs, transport forced, budget aligned, default
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
         assert.equal(seenEnv.HTTP_PROXY, undefined, "inherited HTTP_PROXY stripped");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
         assert.equal(seenEnv.QODER_MODEL_TRANSPORT, "http");
@@ -7124,7 +7125,7 @@ test("runLaunch trae: cert-MITM envs (SSL_CERT_FILE combined bundle), no budget/
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined, "trae uses SSL_CERT_FILE, not NODE_EXTRA_CA_CERTS");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "inherited HTTP_PROXY stripped");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7246,7 +7247,7 @@ test("runLaunch opencode: inherited proxy vars stripped so traffic cannot bypass
     const seenEnv = await captureLaunchedClientEnv("opencode");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7254,7 +7255,7 @@ test("runLaunch pi: inherited proxy vars stripped so traffic cannot bypass bili 
     const seenEnv = await captureLaunchedClientEnv("pi");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7262,7 +7263,7 @@ test("runLaunch omp: inherited proxy vars stripped so traffic cannot bypass bili
     const seenEnv = await captureLaunchedClientEnv("omp");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7278,7 +7279,7 @@ test("runLaunch codex: inherited proxy vars stripped so traffic cannot bypass bi
     }
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined, "codex uses SSL_CERT_FILE, not NODE_EXTRA_CA_CERTS");
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7287,7 +7288,7 @@ test("runLaunch codebuddy: inherited proxy vars stripped so loopback traffic can
     const seenEnv = await captureLaunchedClientEnv("codebuddy");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CERTS));
     // #3446: codebuddy's base URL is bili's own /bili/ loopback form, so the launcher
     // injects the loopback NO_PROXY triple; the inherited ".corp" entries stay stripped.
     assertInheritedProxyStripped(seenEnv, String(origin), {
@@ -7373,7 +7374,7 @@ test("runLaunch aider: nothing declared → default hosts whitelisted for cert-M
     const origin = String(client.BILLION_CONTEXT_PROXY);
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin), `origin: ${origin}`);
     assert.equal(client.HTTPS_PROXY, origin);
-    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
+    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
     assert.equal(client.REQUESTS_CA_BUNDLE, client.SSL_CERT_FILE, "requests reads REQUESTS_CA_BUNDLE");
     assert.equal(client.HTTP_PROXY, undefined, "no plaintext-http route → HTTP_PROXY unset");
     assert.equal(client.NO_PROXY, "localhost,127.0.0.1,::1");
@@ -7393,7 +7394,7 @@ test("runLaunch aider: env endpoints discovered — https MITM-whitelisted, http
     const origin = String(client.BILLION_CONTEXT_PROXY);
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin), `origin: ${origin}`);
     assert.equal(client.HTTPS_PROXY, origin);
-    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
+    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
     assert.equal(client.REQUESTS_CA_BUNDLE, client.SSL_CERT_FILE);
     assert.equal(client.HTTP_PROXY, origin, "plaintext-http route present → HTTP_PROXY set");
     assert.equal(client.http_proxy, undefined, "inherited http_proxy stripped");
@@ -7588,7 +7589,7 @@ test("runLaunch kimi: cert-MITM envs (combined CA on SSL_CERT_FILE + NODE_EXTRA_
         const seenEnv = clientEnvs[0]!;
         const origin = seenEnv.HTTPS_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, seenEnv.SSL_CERT_FILE, "combined bundle on both CA vars");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "no plain-http routes → no HTTP_PROXY");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7856,7 +7857,7 @@ test("runLaunch mcode: cert-MITM envs (combined CA on SSL_CERT_FILE + NODE_EXTRA
         const seenEnv = clientEnvs[0]!;
         const origin = seenEnv.HTTPS_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, seenEnv.SSL_CERT_FILE, "combined bundle on both CA vars");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "no plain-http routes → no HTTP_PROXY");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7990,7 +7991,7 @@ test("runLaunch copilot: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), i
     const seenEnv = await captureLaunchedClientEnv("copilot");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7999,7 +8000,7 @@ test("runLaunch kiro: cert-MITM env (HTTPS_PROXY + combined CA on SSL_CERT_FILE 
     const seenEnv = await captureLaunchedClientEnv("kiro");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    const combined = path.join("billion-context", "ca", "combined-ca.pem");
+    const combined = path.join(dataDirName(), "ca", "combined-ca.pem");
     assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(combined), String(seenEnv.SSL_CERT_FILE));
     assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(combined), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin), { NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1" });
@@ -8009,7 +8010,7 @@ test("runLaunch amp: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), inher
     const seenEnv = await captureLaunchedClientEnv("amp");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -8018,7 +8019,7 @@ test("runLaunch crush: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), inh
     const seenEnv = await captureLaunchedClientEnv("crush");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -8027,7 +8028,7 @@ test("runLaunch zed: cert-MITM env + NO_PROXY loopback bypass, inherited proxy s
     const seenEnv = await captureLaunchedClientEnv("zed");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     // loopback providers (ollama/lmstudio) stay direct
     assert.equal(seenEnv.NO_PROXY, "localhost,127.0.0.1,::1");

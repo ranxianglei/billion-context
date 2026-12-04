@@ -18,7 +18,7 @@ import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOut
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
-import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
+import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
@@ -60,6 +60,7 @@ import { getSession, hasProcessedState, listSessions, peekSession, type PendingR
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
+import { gcDumpDirsAtBoot } from "./state-gc.js";
 import { getAdvisoryState, cannotResolveTarget } from "./advisory.js";
 import { pckNoticeActive } from "./pck-notice.js";
 import { PACKAGE_NAME, VERSION } from "./version.js";
@@ -736,6 +737,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         version: VERSION,
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
+
+    // #2412 default-on age cap: one best-effort sweep of the canonical dump
+    // dirs at boot — hot-path GC only runs when a dump is WRITTEN, so dumps
+    // left by a long-finished capture session need this reaper to free disk
+    // (idempotent; the 30 s per-dir throttle makes a contended-start double
+    // visit a no-op).
+    gcDumpDirsAtBoot();
 
     const instances = listInstances();
     /** Both pre-persistence twin exits below share this tail: createEngineContext
@@ -3315,7 +3323,12 @@ function logUpstreamProxyDecision(opts: ProxyOptions, upstreamUrl: string | unde
     const key = `${host}|${decision.proxy ?? ""}|${decision.source}`;
     if (loggedUpstreamProxyDecisions.has(key)) return;
     loggedUpstreamProxyDecisions.add(key);
-    const via = decision.proxy ? `via ${maskUrlForLog(decision.proxy)}` : "direct";
+    // #8173: the PROXY half of this line uses the diagnostics masker, which
+    // keeps loopback addresses verbatim — the skipped-proxy hint (#2809) names
+    // the same loopback proxy, and the operator must be able to match the two
+    // lines to see "auto-detected 127.0.0.1:7897 but direct was chosen".
+    // Non-loopback proxies stay masked exactly as before.
+    const via = decision.proxy ? `via ${maskUrlForDiagnostics(decision.proxy)}` : "direct";
     logMsg(opts, "info", `[upstream-proxy] ${maskHostPortForLog(host)} ${via} (source=${decision.source})`);
 }
 
