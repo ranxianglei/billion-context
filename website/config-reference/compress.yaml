@@ -293,15 +293,15 @@ entries:
     site_zh: "只保护累积快照类工具的「最新一次」实例（新结果覆盖旧结果的工具，如 todo 列表）。"
   - key: compress.neverPreserveRecentTools
     type: "string[] ([] valid)"
-    default: "[\"decompress\", \"search_context\", \"read\", \"bash\"] (kernel)"
+    default: "[\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"] (kernel)"
     group: compress
     id: ct.nprt
     render: compress-row
     desc_en: "Excluded from the recent protection zone (immediately compressible); an empty array excludes nothing (maximum protection)."
     desc_zh: "从近期保护区排除（立即可压）；空数组合法＝不排除任何工具（最大保护）。"
     desc_ja: "最近保護ゾーンから除外（即時圧縮可能）。空の配列は何も除外しない（最大保護）。"
-    site_en: "Excluded from the recent protection zone (immediately compressible); default [\"decompress\", \"search_context\", \"read\", \"bash\"]. An empty array is valid — it excludes nothing (maximum protection)."
-    site_zh: "从近期保护区排除（立即可压）；默认 [\"decompress\", \"search_context\", \"read\", \"bash\"]。空数组合法＝不排除任何工具（最大保护）。"
+    site_en: "Excluded from the recent protection zone (immediately compressible); default [\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"]. An empty array is valid — it excludes nothing (maximum protection)."
+    site_zh: "从近期保护区排除（立即可压）；默认 [\"decompress\", \"search_context\", \"read\", \"read_file\", \"bash\"]。空数组合法＝不排除任何工具（最大保护）。"
   - key: compress.preserveRecentTools
     type: "string[]"
     default: "n/a (subtraction form)"
