@@ -1691,6 +1691,36 @@ const emergencyTruncateNode: PipelineNode = {
         },
       };
     }
+    // #7771: protected tools are hard-excluded from folding, so ordinary
+    // output must be spent first here too; protected text is the fallback.
+    // Pairing mirrors the fold gate (filterProtectedToolMessages): a result
+    // the host projects without a toolName is protected through its call's
+    // toolCallId, so both paths agree on what "protected" means.
+    const protectedCallIds = collectProtectedToolCallIds(messages, ctx.config);
+    const failedCompressCallIds = collectFailedCompressCallIds(messages, ctx.config);
+    // protectedLatestTools is a SEPARATE judgement: isMessageProtected does
+    // not consult it (the fold path calls isMessageLatestProtected on its
+    // own). Without this, the newest result of a cumulative-snapshot tool —
+    // the current working set the switch exists to keep visible — would be
+    // clipped by plain size order before any ordinary output.
+    const latest =
+      (ctx.config.protectedLatestTools?.length ?? 0) > 0
+        ? collectLatestProtected(messages, ctx.config)
+        : null;
+    const protectedIds = new Set<string>();
+    for (const message of messages) {
+      if (
+        isMessageProtectedWithPairing(
+          message,
+          ctx.config,
+          protectedCallIds,
+          failedCompressCallIds,
+        ) ||
+        (latest !== null && isMessageLatestProtected(message, latest))
+      ) {
+        protectedIds.add(message.id);
+      }
+    }
     const trunc = truncateLargeToolOutputs(
       messages,
       // Account for replayed clips: they already shrank the real request;
@@ -1701,6 +1731,7 @@ const emergencyTruncateNode: PipelineNode = {
       {
         protectRecentMessages: ctx.config.preserveRecentMessages,
         includeTextMessages: true,
+        protectedIds,
       },
     );
 
