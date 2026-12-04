@@ -1434,6 +1434,32 @@ export function memoryReport(): MemoryReport {
     };
 }
 
+/** #8269: the resident pool budget should stay at most this fraction of the
+ *  proxy's V8 heap, leaving the rest for request state, buffers, and the kernel.
+ *  1/3 is the conservative default (the DSH desktop incident: 4 GiB budget on a
+ *  4 GiB heap, #8257). */
+const RESIDENT_HEAP_BUDGET_FRACTION = 1 / 3;
+
+/** #8269: boot-time guard for the resident pool budget vs the proxy's own V8
+ *  heap. The pool (MAX_RESIDENT_BYTES, sessions.residentMaxBytes) is a soft byte
+ *  target for resident session state; a budget at or above the heap ceiling leaves
+ *  no headroom for request state, buffers, and the kernel, so the proxy OOMs under
+ *  load (the DSH desktop incident: 4 GiB budget on a 4 GiB heap, #8257). Fires only
+ *  when the budget exceeds the fraction of the heap limit, leaving the rest for the
+ *  rest of the process. Returns the warning line or undefined when the budget is
+ *  safe. Takes both values as parameters (not read here) so the threshold is
+ *  testable without a real heap. */
+export function residentPoolHeapWarning(residentMaxBytes: number, heapSizeLimit: number): string | undefined {
+    if (!Number.isFinite(heapSizeLimit) || heapSizeLimit <= 0) return undefined;
+    const headroomLimit = Math.floor(heapSizeLimit * RESIDENT_HEAP_BUDGET_FRACTION);
+    if (residentMaxBytes <= headroomLimit) return undefined;
+    const fmt = (n: number): string => {
+        const gib = n / (1024 * 1024 * 1024);
+        return gib >= 1 ? `${gib.toFixed(1)}GiB` : `${Math.round(n / (1024 * 1024))}MiB`;
+    };
+    return `[heap] sessions.residentMaxBytes (${fmt(residentMaxBytes)}) exceeds 1/3 of this proxy's V8 heap limit (${fmt(headroomLimit)} of ${fmt(heapSizeLimit)}) — the resident session pool can grow to the whole heap and OOM the proxy, leaving no headroom for request state, buffers, and the kernel (#8257). Lower it to at most ~${fmt(headroomLimit)} (sessions.residentMaxBytes / BILI_SESSION_RESIDENT_MAX_BYTES) or raise the heap (--max-old-space-size). Live headroom: /__bili/memory.`;
+}
+
 function residentBytes(): number {
     let bytes = 0;
     for (const session of sessions.values()) bytes += sessionWeight(session);
