@@ -843,6 +843,19 @@ export type WarnSink = (message: string) => void;
  *  environment read; the sink itself is an injected, uninterpreted port). */
 export const consoleWarnSink: WarnSink = (message: string) => console.warn(message);
 
+/** #8016: a FRESH console sink per call. `createCore` without a `warn` port
+ *  used to fall back to the module-level `consoleWarnSink` singleton, so every
+ *  such core shared ONE screen-drop budget — the counter in `warnScreenDrop`
+ *  is keyed by the sink OBJECT, and the singleton is one object for the whole
+ *  process. A busy core exhausted the 40 and silently dropped a sibling core's
+ *  diagnostics (shadow core, parallel tests, multi-session host). Each core now
+ *  gets its own sink, so budgets are per-core. The singleton `consoleWarnSink`
+ *  stays for direct callers of `screenRecommendedUnits` that pass no sink (the
+ *  documented legacy leg, which keeps its historical shared budget). */
+export function createConsoleWarnSink(): WarnSink {
+  return (message: string) => console.warn(message);
+}
+
 // Budgeted warn channel for screen-stage drops: the first SCREEN_DROP_WARN_BUDGET
 // drops are logged verbatim, afterwards only every Nth (a run of doomed units
 // over a long session must stay observable without flooding the host log — the
