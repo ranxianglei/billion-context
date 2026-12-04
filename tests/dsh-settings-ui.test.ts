@@ -2123,6 +2123,19 @@ test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, re
     assert.ok(txt.includes("×9"), "row shows the consecutive-failure tally");
     assert.ok(txt.includes("约 60s 后重试"), "open circuit surfaces the retry ETA (zh)");
     assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
+    const tree = m.component() as ElementNode;
+    const style = tree.props?.style as Record<string, unknown>;
+    const dismiss = findButton(tree);
+    assert.deepEqual(
+        { position: style.position, top: style.top, right: style.right, hasDismiss: dismiss !== undefined },
+        { position: "absolute", top: "var(--dsh-frame-overlay-top, 20px)", right: 16, hasDismiss: true },
+    );
+    assert.equal(dismiss?.props?.["aria-label"], "关闭上游告警");
+    (dismiss?.props?.onClick as () => void)();
+    assert.equal(m.component(), null, "the close button dismisses the current report");
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "an unchanged poll does not resurrect a dismissed report");
     assert.equal(intervals.length, 1, "one poll loop while mounted");
     assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
     m.runCleanups();
