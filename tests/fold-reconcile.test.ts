@@ -408,8 +408,14 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
         assert.match(errs[0].msg, /host-native compaction/);
         assert.match(errs[0].msg, /#2193/);
         // #2297: the per-pass warn now STOPS once the episode escalated —
-        // passes 1-2 warn, pass 3's error supersedes its own warn, 4-5 silent.
-        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 2, "per-pass warns stop after the single escalation error");
+        // pass 3's error supersedes its own warn, 4-5 silent.
+        // #8219: the pre-escalation passes no longer print the per-pass hedge
+        // warn — the #3641 census names the verdict (here: deletion, content
+        // off the wire) and the note is throttled to ONE warn line per episode
+        // (absentEverywhere stays at warn, never demoted to info — a mis-gated
+        // pair is absentEverywhere too, #3617 negative).
+        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 1, "one deletion warn per episode, not per pass (throttled, #8219)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
     });
 
     test("a clean pass resets the streak; a later episode escalates again", () => {
@@ -878,20 +884,34 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
         reconcileFoldCoverage(session, originals, opts);
         reconcileFoldCoverage(session, freshTail("p1"), opts);
         reconcileFoldCoverage(session, freshTail("p2"), opts);
-        assert.equal(driftWarns(logs), 2, "pre-escalation total-loss passes still warn");
+        // #8219: the pre-escalation passes no longer print the per-pass hedge
+        // warn — the census names the verdict (here: deletion) and the note is
+        // throttled to ONE warn line per episode (absentEverywhere stays at
+        // warn, never demoted to info — a mis-gated pair is absentEverywhere
+        // too, #3617 negative).
+        assert.equal(driftWarns(logs), 1, "one deletion warn for the episode so far (throttled, #8219)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
         reconcileFoldCoverage(session, freshTail("p3"), opts);
         assert.equal(errorLines(logs).length, 1, "third total-loss pass escalates once");
-        assert.equal(driftWarns(logs), 2, "the escalation pass's error supersedes its own warn");
+        assert.equal(driftWarns(logs), 1, "the escalation pass's error supersedes its own warn (the p1 deletion warn remains, one-per-episode)");
         reconcileFoldCoverage(session, freshTail("p4"), opts);
         reconcileFoldCoverage(session, freshTail("p5"), opts);
-        assert.equal(driftWarns(logs), 2, "escalated episode stays silent after the error line");
+        assert.equal(driftWarns(logs), 1, "escalated episode stays silent after the error line (deletion warn stays one-per-episode)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
         assert.equal(session.metadata.foldDriftEscalated, true);
         // Recovery resets the latch so a later episode reports fresh.
         reconcileFoldCoverage(session, originals, opts);
         assert.equal(session.metadata.foldDriftEscalated, undefined, "recovery clears the latch");
     });
 
-    test("total-loss warn names both mutation and benign client-side deletion", () => {
+    test("total-loss note names the deletion verdict (no word evidence) — warn, once per episode", () => {
+        // #8219: the old per-pass warn hedged "mutation OR deletion" every pass
+        // because nothing downstream of the #3641 census consumed it. Now the
+        // census names the verdict: absentEverywhere (no word evidence on the
+        // wire) → deletion, warn level, once per episode. The census names
+        // "word evidence present vs. absent", NOT "benign vs. genuine loss"
+        // (a mis-gated pair is absentEverywhere too, #3617 negative), so
+        // absentEverywhere stays at warn, never demoted to info.
         const n = 12;
         const session = coveredSession(n);
         const originals = Array.from({ length: n }, (_, i) => msg(`c${i}`, "user", `covered text ${i} with enough words`));
@@ -899,11 +919,15 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
         const opts = makeOpts(logs);
         reconcileFoldCoverage(session, originals, opts);
         reconcileFoldCoverage(session, freshTail("p1"), opts);
-        const warn = logs.find((l) => l.level === "warn" && /no anchor match/.test(l.msg));
-        assert.ok(warn, "pre-escalation drift pass warns");
-        assert.match(warn!.msg, /client-side deletion\/truncation/);
-        assert.match(warn!.msg, /benign/);
-        assert.doesNotMatch(warn!.msg, /originals re-enter the wire unfolded/, "deletion-misleading wording removed");
+        const note = logs.find((l) => l.level === "warn" && /no anchor match/.test(l.msg));
+        assert.ok(note, "pre-escalation drift pass notes the verdict");
+        assert.match(note!.msg, /client-side deletion\/truncation/);
+        assert.match(note!.msg, /no word evidence on the wire/);
+        assert.match(note!.msg, /genuine loss the matcher failed safe/, "names the genuine-loss possibility (no masking, #3617 negative)");
+        assert.doesNotMatch(note!.msg, /MUTATION suspect/, "deletion verdict does not name mutation");
+        assert.doesNotMatch(note!.msg, /originals re-enter the wire unfolded/, "deletion-misleading wording removed");
+        // the per-pass hedge warn is throttled to one line per episode
+        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 1, "one deletion warn per episode (#8219)");
     });
 
     test("a persisted escalation latch stays silent across a process restart (#2293 terminal state)", () => {
