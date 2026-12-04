@@ -151,11 +151,11 @@ RC_GATE=${PIPESTATUS[0]}
 # pristine cache isolation for measurement-sensitive assertions.
 log "5.5 plugin + 5.7 restart lanes (concurrent)"
 CONCURRENT=${GATE_CONCURRENT:-1}
-P_PID=""; R_PID=""
+P_PID=""; R_PID=""; C_PID=""
 # Fresh per-run rc files: a stale copy left in a persistent outDir by an
 # earlier run must never be read back if the subshell dies before its final
 # echo (that failure direction HIDES a red in release verification).
-rm -f "$WORK/.rc-plugins" "$WORK/.rc-restart" "$WORK/.rc-wire"
+rm -f "$WORK/.rc-plugins" "$WORK/.rc-restart" "$WORK/.rc-wire" "$WORK/.rc-cache"
 if echo ",${SKIP}," | grep -q ",p,"; then
   sub "GATE_SKIP contains p — plugin lanes skipped"
   RC_PLUGINS=0
@@ -228,6 +228,33 @@ else
   fi
 fi
 
+# ---- 5.9 compressed-cache (C) lane: post-fold steady state, daemon proxy --
+# The #7366 collapse lived on the daemon topology (bili start --host) that no
+# other lane runs. Lane C is its regression gate: append-heavy pi session,
+# fold fires, N steady tool-call turns with no kills, post-fold AGGREGATE
+# upstream cache hit must stay ≥ GATE_CC_CACHE_RATIO or the gate is red.
+if echo ",${SKIP}," | grep -q ",c,"; then
+  sub "GATE_SKIP contains c — compressed-cache lane skipped"
+  RC_CACHE=0
+else
+  C_ENV=(TGZ="$TGZ" REPO="$REPO" WORKDIR="$WORK"
+    MODEL1_BASE_URL="$MODEL1_BASE_URL" MODEL1_MODEL="$MODEL1_MODEL" MODEL1_API_KEY="$MODEL1_API_KEY"
+    GATE_TURN_TIMEOUT_MS="${GATE_TURN_TIMEOUT_MS:-300000}"
+    GATE_CC_CORPUS_TOKENS="${GATE_CC_CORPUS_TOKENS:-80000}"
+    GATE_CC_WINDOW="${GATE_CC_WINDOW:-16384}"
+    GATE_CC_STEADY_TURNS="${GATE_CC_STEADY_TURNS:-4}"
+    GATE_CC_CACHE_RATIO="${GATE_CC_CACHE_RATIO:-0.5}")
+  if [ "$CONCURRENT" = "1" ]; then
+    ( env "${C_ENV[@]}" node /gate-tools/cache-lanes.mjs 2>&1 | tee "$WORK/cache-lanes.log"
+      echo "${PIPESTATUS[0]}" > "$WORK/.rc-cache" ) &
+    C_PID=$!
+  else
+    env "${C_ENV[@]}" node /gate-tools/cache-lanes.mjs 2>&1 | tee "$WORK/cache-lanes.log"
+    RC_CACHE=${PIPESTATUS[0]}
+  fi
+fi
+
+
 # Wait for whichever lane group(s) were launched in the background and pick up
 # their exit codes from the rc files (the subshell itself always exits 0).
 if [ -n "$P_PID" ]; then
@@ -241,6 +268,10 @@ fi
 if [ -n "$W_PID" ]; then
   wait "$W_PID"
   if [ -f "$WORK/.rc-wire" ]; then RC_WIRE=$(cat "$WORK/.rc-wire"); else RC_WIRE=2; fi
+fi
+if [ -n "$C_PID" ]; then
+  wait "$C_PID"
+  if [ -f "$WORK/.rc-cache" ]; then RC_CACHE=$(cat "$WORK/.rc-cache"); else RC_CACHE=2; fi
 fi
 
 # ---- 6. container-only lanes ---------------------------------------------------
@@ -266,9 +297,9 @@ fi
 # ---- summary --------------------------------------------------------------------
 log "SUMMARY"
 echo "repo $GATE_REPO_URL @ $GATE_REV ($REV_SHA) — candidate $V"
-echo "gate-local exit=$RC_GATE | plugin-lanes exit=$RC_PLUGINS | restart-lanes exit=$RC_RESTART | wire-lanes exit=$RC_WIRE | docker-lanes exit=$RC_LANES"
-echo "evidence: $WORK (gate-local.log, plugin-lanes.log, restart-lanes.log, wire-lanes.log, docker-lanes.log, verdaccio.log, gate-scratch/, plugin-lanes/, restart-lanes/, wire-lanes/)"
-if [ "$RC_GATE" = "0" ] && [ "$RC_LANES" = "0" ] && [ "$RC_PLUGINS" = "0" ] && [ "$RC_RESTART" = "0" ] && [ "$RC_WIRE" = "0" ]; then
+echo "gate-local exit=$RC_GATE | plugin-lanes exit=$RC_PLUGINS | restart-lanes exit=$RC_RESTART | wire-lanes exit=$RC_WIRE | cache-lanes exit=$RC_CACHE | docker-lanes exit=$RC_LANES"
+echo "evidence: $WORK (gate-local.log, plugin-lanes.log, restart-lanes.log, wire-lanes.log, cache-lanes.log, docker-lanes.log, verdaccio.log, gate-scratch/, plugin-lanes/, restart-lanes/, wire-lanes/, cache-lanes/)"
+if [ "$RC_GATE" = "0" ] && [ "$RC_LANES" = "0" ] && [ "$RC_PLUGINS" = "0" ] && [ "$RC_RESTART" = "0" ] && [ "$RC_WIRE" = "0" ] && [ "$RC_CACHE" = "0" ]; then
   echo "OVERALL: GREEN"
   exit 0
 else

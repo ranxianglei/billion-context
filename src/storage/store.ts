@@ -1324,35 +1324,41 @@ export class UnifiedStore {
      *  with no incoming rows keep their column copy (the read path falls
      *  back to it); rows always win over the column on read. */
     private applyStateFields(sessionId: string, fields: Record<string, string>): void {
-        const existing = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
+        const existing = this.stateFieldCache.get(sessionId) ?? this.readStateFieldRows(sessionId);
         const upsert = this.db.prepare(
             "INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
             "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
         );
-        for (const r of existing) {
-            if (fields[r.field] === undefined) {
-                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, r.field);
+        for (const field of Object.keys(existing)) {
+            if (fields[field] === undefined) {
+                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, field);
             }
         }
         for (const [field, valueJson] of Object.entries(fields)) {
-            const row = existing.find((r) => r.field === field);
-            if (row && row.value_json === valueJson) continue;
+            if (existing[field] === valueJson) continue;
             upsert.run(sessionId, field, valueJson);
         }
+        this.stateFieldCache.set(sessionId, { ...fields });
+    }
+
+    private readStateFieldRows(sessionId: string): Record<string, string> {
+        if (!this.legacyTablesPresent) return {}; // KDD #25: missing legacy group = no data
+        const rows = this.db
+            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
+            .all(sessionId) as { field: string; value_json: string }[];
+        const out: Record<string, string> = {};
+        for (const r of rows) out[r.field] = r.value_json;
+        return out;
     }
 
     /** #6785 step 8: the unbounded CompressionState field rows (null when
      *  the session has none — legacy sessions read from the column). */
     getStateFields(sessionId: string): Record<string, string> | null {
         if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
-        const rows = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
-        if (rows.length === 0) return null;
-        const out: Record<string, string> = {};
-        for (const r of rows) out[r.field] = r.value_json;
+        const out = this.readStateFieldRows(sessionId);
+        const keys = Object.keys(out);
+        if (keys.length === 0) return null;
+        this.stateFieldCache.set(sessionId, { ...out });
         return out;
     }
 
@@ -1571,6 +1577,29 @@ export class UnifiedStore {
      *  keep the authoritative-set discipline.
      */
 
+    /** Steady-state saves re-send the SAME ref array. Reading it back
+     *  (103k rows on a long session) and diffing it in JS was the last
+     *  per-save stall (~600 ms). The applied state is memoized as
+     *  (digest of the incoming set, stamp = count:max(ord) of the table);
+     *  when the DB still shows the memoized stamp and the incoming digest
+     *  matches, the reconcile is provably a no-op and is skipped whole. */
+    private refsSyncMemo = new Map<string, { digest: string; stamp: string }>();
+
+    /** The last state_fields map this process wrote or observed for a
+     *  session. The change check in applyStateFields otherwise re-reads every
+     *  field row on each save — a long session carries multi-megabyte
+     *  tsStamps/lastPassIds rows there, so the read alone cost ~150 ms per
+     *  save to discover that nothing had changed. Invalidated wherever the
+     *  rows are deleted, and dropped after a rolled-back ingest so the next
+     *  save re-reads instead of diffing against a snapshot that never
+     *  committed. */
+    private stateFieldCache = new Map<string, Record<string, string>>();
+
+    /** Retired-row count per session, recorded by the last ingest —
+     *  a change means a covered id's live span may have moved, so the
+     *  steady-state shortcut must not apply. */
+    private retiredCountMemo = new Map<string, number>();
+
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
@@ -1596,7 +1625,7 @@ export class UnifiedStore {
             // non-armed sessions have no egress op log either).
             return this.ingestCoreSessionOnly(s, input, opts);
         }
-        const ok = this.db.transaction((): boolean => {
+        const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
             if (reanchor) {
@@ -2000,8 +2029,57 @@ export class UnifiedStore {
             // sentinel — a [0,0] would read back as a REAL claim over seq 0
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
+            let egressOn = false;
+            try {
+                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
+            } catch { /* metadataJson parse failure → not egress-on */ }
+            // Steady-state detection — every incoming block is the
+            // stored row, byte for byte. Then nothing below can produce a
+            // write: the coverage span queries (40-50k covered ids on a long
+            // session, 400-600 ms) and the per-block re-stamp loop are both
+            // pure overhead. Compared here (one memcmp per block) instead of
+            // after the fact, because the span work runs BEFORE the loop.
+            let blocksUnchanged = !skipIncomingBlocks && storedBlocks.size === input.blocks.length;
+            if (blocksUnchanged) {
+                for (const b of input.blocks) {
+                    const ex = storedBlocks.get(b.blockId);
+                    if (
+                        !ex ||
+                        ex.ord !== b.ord ||
+                        ex.tier !== b.tier ||
+                        ex.summary_hash !== b.summaryHash ||
+                        (ex.one_hash ?? null) !== (b.oneHash ?? null) ||
+                        ex.active !== (b.active ? 1 : 0) ||
+                        ex.created_at !== b.createdAt ||
+                        ex.covered_hash !== b.coveredHash ||
+                        ex.payload_json !== b.payloadJson ||
+                        (ex.supersedes_block_id ?? null) !== (b.supersedesBlockId ?? null) ||
+                        (ex.start_ref ?? null) !== (b.startRef ?? null) ||
+                        (ex.end_ref ?? null) !== (b.endRef ?? null)
+                    ) {
+                        blocksUnchanged = false;
+                        break;
+                    }
+                }
+            }
+            // #4801 guard: a retirement re-demotes covered ids (the stored
+            // bound may no longer be the live one), so any change in the
+            // retired-row count since the last ingest forces the exact path.
+            if (blocksUnchanged) {
+                const retiredRow = this.db
+                    .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
+                    .get(s.sessionId) as { c: number };
+                const retiredCount = Number(retiredRow.c);
+                if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
+                this.retiredCountMemo.set(s.sessionId, retiredCount);
+            }
+            // The span map is read ONLY by boundsForCovered — the
+            // non-egress path. An egress-on session binds its bounds to the
+            // flow view instead, so resolving every covered id through
+            // point queries on the 100k-row transcript was dead work on
+            // every save (the single largest per-save cost, 400-600 ms).
             const seqSpanById = new Map<string, [number, number]>();
-            if (!skipIncomingBlocks && input.blocks.length > 0) {
+            if (!egressOn && !blocksUnchanged && !skipIncomingBlocks && input.blocks.length > 0) {
                 // point query over the covered ids only (PR #4725 N3): a
                 // full-session scan per save taxed every session with blocks.
                 const wanted = new Set<string>();
@@ -2110,10 +2188,6 @@ export class UnifiedStore {
             // table, so bounds bind to the flow's canonical 1-based message
             // numbers (the kernel's ledgerSeq/ref space; stamps come from
             // stampEgressSeqs, the same numbering). Parsed ONCE per save.
-            let egressOn = false;
-            try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
-            } catch { /* metadataJson parse failure → not egress-on */ }
             let egressNum: Map<string, number> | null = null;
             const flowBoundsForCovered = (payloadJson: string): [number, number] => {
                 if (egressNum === null) {
@@ -2143,6 +2217,18 @@ export class UnifiedStore {
             const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
+                const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
+                if (unchangedRow) {
+                    // Nothing to re-stamp (see blocksUnchanged): the stored
+                    // coordinates ARE the resolved ones.
+                    blockCoords.set(b.blockId, {
+                        startSeq: unchangedRow.start_seq,
+                        endSeq: unchangedRow.end_seq,
+                        startMsgid: unchangedRow.start_msgid,
+                        endMsgid: unchangedRow.end_msgid,
+                    });
+                    continue;
+                }
                 let bStartSeq: number;
                 let bEndSeq: number;
                 if (egressOn) {
@@ -2186,7 +2272,11 @@ export class UnifiedStore {
                     [bStartMsgid, bEndMsgid] = msgidBoundsForCovered(b.payloadJson);
                 }
                 blockCoords.set(b.blockId, { startSeq: bStartSeq, endSeq: bEndSeq, startMsgid: bStartMsgid, endMsgid: bEndMsgid });
-                const incomingSummaryBytes = b.summaryBytes ?? b.summary;
+                // b.summary is a LAZY getter (LazyBlockContents) —
+                // materializing 118 MB of summaries just to compare them was
+                // the block loop's cost. Nothing below compares the text any
+                // more (summary_hash is its content address), so the bytes are
+                // only materialized on the write path.
                 if (ex &&
                     ex.ord === b.ord &&
                     (bStartSeq < 0 || bStartSeq === ex.start_seq) &&
@@ -2201,11 +2291,15 @@ export class UnifiedStore {
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
                     ex.payload_json === b.payloadJson &&
-                    (ex.summary_bytes === null ? null : Buffer.from(ex.summary_bytes).toString("utf8")) === incomingSummaryBytes &&
+                    // summary_hash is the content address of these bytes (putContent
+                    // hashes them), so a matching hash already proves equality — decoding
+                    // 118 MB of stored summary text per save was the block phase's cost.
+                    ex.summary_bytes !== null &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
                     (ex.end_msgid ?? null) === bEndMsgid) {
                     continue;
                 }
+                const incomingSummaryBytes = b.summaryBytes ?? b.summary;
                 const summaryHash = this.putContent(b.summary, b.summaryHash);
                 const oneHash = b.one === null ? null : this.putContent(b.one, b.oneHash ?? undefined);
                 // Re-ingest of the same block id replaces the row (dry-run
@@ -2265,11 +2359,24 @@ export class UnifiedStore {
             // imports preserve the stored lineage — the block flow is not
             // updated for them). A live block leaving the set emits a terminal
             // reaped U (D6), not a DELETE + orphan_blocks copy.
-            if (!skipIncomingBlocks) {
+            if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
+                    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
+                    // birth) — twin of the egress-leg carry-forward
+                    // (ledgerEgressBlocks): an existing block CARRIES its
+                    // stored coords forward. The covered rids are one-shot —
+                    // the first turn after a fold they D-retire and leave the
+                    // flow view, so re-resolving every turn collapses the
+                    // coords to 0/0, emits a spurious U per turn, and
+                    // clobbers the stored birth coords. Only a brand-new
+                    // block (I) uses the resolved cascade.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
-                        const coords = blockCoords.get(b.blockId);
+                        const carried = prevBlocks.get(b.blockId);
+                        const coords = carried !== undefined && !carried.reaped
+                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
+                            : blockCoords.get(b.blockId);
                         if (!coords) continue;
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
@@ -2284,7 +2391,6 @@ export class UnifiedStore {
                             full: b.summary,
                         });
                     }
-                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
                         const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
@@ -2335,6 +2441,22 @@ export class UnifiedStore {
             // mid-batch and rolls the whole ingest back. If a future producer
             // can reorder survivors upward, add a delete-all fallback around
             // the write phase below.
+            const refsParts: string[] = new Array(input.refs.length);
+            let refsMaxOrd = -1;
+            for (let i = 0; i < input.refs.length; i++) {
+                const r = input.refs[i];
+                if (r.ord > refsMaxOrd) refsMaxOrd = r.ord;
+                refsParts[i] = r.ord + "\u0000" + r.rawId + "\u0000" + r.ref + "\u0000" + (r.refNum ?? "");
+            }
+            const refsDigest = sha256Hex(refsParts.join("\u0001"));
+            const refsStampRow = this.db
+                .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(ord), -1) AS m FROM refs WHERE session_id = ?")
+                .get(s.sessionId) as { c: number; m: number };
+            const refsStamp = Number(refsStampRow.c) + ":" + Number(refsStampRow.m);
+            const refsMemo = this.refsSyncMemo.get(s.sessionId);
+            const refsUnchanged =
+                refsMemo !== undefined && refsMemo.digest === refsDigest && refsMemo.stamp === refsStamp;
+            if (!refsUnchanged) {
             const oldRefs = new Map<string, { ord: number; ref: string; refNum: number | null }>();
             for (const row of this.db
                 .prepare("SELECT raw_id, ord, ref, ref_num FROM refs WHERE session_id = ?")
@@ -2378,6 +2500,15 @@ export class UnifiedStore {
                         )
                         .run(...params);
                 }
+            }
+            this.refsSyncMemo.set(s.sessionId, {
+                digest: refsDigest,
+                stamp: input.refs.length + ":" + refsMaxOrd,
+            });
+            if (this.refsSyncMemo.size > 128) {
+                const oldest = this.refsSyncMemo.keys().next();
+                if (!oldest.done) this.refsSyncMemo.delete(oldest.value);
+            }
             }
 
             // ccr_entries: the content store is a map whose keys can be
@@ -2437,6 +2568,16 @@ export class UnifiedStore {
             }
             return true;
         });
+        let ok = false;
+        try {
+            ok = runIngest();
+        } finally {
+            // A throw rolls the transaction back but skips the explicit
+            // `ok === false` cleanup, leaving the cache holding values the
+            // database no longer has; the next successful save would then
+            // skip writing them.
+            if (!ok) this.stateFieldCache.delete(s.sessionId);
+        }
         if (ok) this.maybeCheckpointWal();
         return ok;
     }
@@ -3596,6 +3737,7 @@ export class UnifiedStore {
                 this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.stateFieldCache.delete(sessionId);
                 this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
@@ -3885,6 +4027,7 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+            this.stateFieldCache.delete(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);

@@ -25,12 +25,20 @@
  *       the corrupt file into a freshly-migrated schema, bisecting broken
  *       page ranges down to single rows and re-reading row columns
  *       individually (a corrupt overflow cell kills only its own column,
- *       the rest of the row survives). WITHOUT ROWID tables have no rowid
- *       to walk, so they are copied whole — the read on the read-only src
- *       handle throws if the table's pages are corrupt, and the write is
- *       one transaction on the fresh db (all rows land or none do). Any
- *       table the salvager cannot read is reported as skipped and counts
- *       as loss (exit 1). Same quarantine+swap+verify choreography.
+ *       the rest of the row survives). A corrupt b-tree can also surface
+ *       the SAME row twice (duplicate cell pointer, the "2nd reference to
+ *       page" class): rowid tables de-duplicate by rowid across the whole
+ *       walk, and a batch insert that still fails falls back to per-row
+ *       inserts, so one poison row costs at most itself instead of the
+ *       whole run (the 2026-12-03 incident aborted the entire salvage on
+ *       exactly this: UNIQUE constraint failed mid-batch). WITHOUT ROWID
+ *       tables have no rowid to walk, so they are copied whole — but a
+ *       duplicate primary key no longer loses the table: rows land one by
+ *       one (first occurrence wins), and if the scan itself keeps failing
+ *       the salvager falls back to a primary-key-only scan plus per-key
+ *       point reads (a corrupt overflow cell kills only its own column).
+ *       Any table the salvager cannot read is reported as skipped and
+ *       counts as loss (exit 1). Same quarantine+swap+verify choreography.
  *       Read-only opens only; the corrupt file is never written to.
  *
  * Both refuse to run the swap while another live process holds
@@ -329,6 +337,9 @@ interface SalvageTableReport {
     rowsTotal: number | null;
     rowsSalvaged: number;
     rowsLost: number;
+    /** Rows the corrupt b-tree surfaced more than once (duplicate cell
+     *  pointer). Kept once, not loss — but marks the file corrupt. */
+    dups: number;
     nulls: number;
     note?: string;
 }
@@ -395,6 +406,36 @@ function isWithoutRowid(src: RoDb, table: string): boolean {
     }
 }
 
+/** Primary-key columns of a WITHOUT ROWID table (table_info pk>0, in index
+ *  order). Null only if table_info itself is unreadable. */
+function withoutRowidPkColumns(src: RoDb, table: string): string[] | null {
+    try {
+        return (src.prepare(`PRAGMA table_info(${quoteId(table)})`).all() as Array<Record<string, unknown>>)
+            .filter((c) => typeof c.pk === "number" && c.pk > 0)
+            .sort((a, b) => Number(a.pk) - Number(b.pk))
+            .map((c) => String(c.name ?? ""))
+            .filter(Boolean);
+    } catch {
+        return null;
+    }
+}
+
+/** A scan retried on failure — corrupt-page faults can be cache-position
+ *  dependent (a fresh statement often gets through), and a scan that fails
+ *  every time still costs only `attempts` page walks. */
+function tryScan<T>(fn: () => T, attempts: number): T | null {
+    for (let i = 0; i < attempts; i++) {
+        try {
+            return fn();
+        } catch {
+            /* retry fresh */
+        }
+    }
+    return null;
+}
+
+const SALVAGE_SCAN_ATTEMPTS = 3;
+
 function insertRows(fresh: ReturnType<typeof openSqliteDatabase>["db"], table: string, cols: string[], rows: Array<Record<string, unknown>>): void {
     if (rows.length === 0) return;
     const colList = cols.map(quoteId).join(", ");
@@ -403,6 +444,30 @@ function insertRows(fresh: ReturnType<typeof openSqliteDatabase>["db"], table: s
     fresh.transaction(() => {
         for (const r of rows) stmt.run(r.__rid, ...cols.map((c) => r[c]));
     });
+}
+
+/** insertRows with a per-row fallback: a batch that still fails (a key the
+ *  caller's de-dup could not see) rolls back and is retried row by row in
+ *  its own transaction, so the poison row costs itself — and only itself —
+ *  instead of aborting the whole salvage. Returns how many rows landed;
+ *  the rest are the caller's to count lost. */
+function insertRowsRobust(fresh: ReturnType<typeof openSqliteDatabase>["db"], table: string, cols: string[], rows: Array<Record<string, unknown>>): number {
+    if (rows.length === 0) return 0;
+    try {
+        insertRows(fresh, table, cols, rows);
+        return rows.length;
+    } catch {
+        let landed = 0;
+        for (const r of rows) {
+            try {
+                insertRows(fresh, table, cols, [r]);
+                landed++;
+            } catch {
+                /* the row is the loss; the run goes on */
+            }
+        }
+        return landed;
+    }
 }
 
 /** One row: every column re-read individually; a corrupt overflow cell
@@ -431,46 +496,120 @@ function salvageOneRow(src: RoDb, table: string, cols: string[], rid: number): R
 }
 
 function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["db"], table: string): SalvageTableReport {
-    const report: SalvageTableReport = { table, rowsTotal: null, rowsSalvaged: 0, rowsLost: 0, nulls: 0 };
+    const report: SalvageTableReport = { table, rowsTotal: null, rowsSalvaged: 0, rowsLost: 0, dups: 0, nulls: 0 };
     const cols = readColumns(src, table);
     if (cols === null) {
         report.note = "column list unreadable (table header corrupt) — skipped";
         return report;
     }
+    let max: number | null = null;
     try {
         const r = src.prepare(`SELECT max(rowid) AS m FROM ${quoteId(table)}`).get() as { m?: number | null };
-        if (typeof r?.m === "number") report.rowsTotal = r.m;
+        if (typeof r?.m === "number") max = r.m;
     } catch {
-        report.rowsTotal = null;
+        /* unreadable — fall through to the empty/corrupt distinction */
     }
-    const max = report.rowsTotal;
     if (max === null) {
         if (isWithoutRowid(src, table)) {
-            // No rowid to bisect over: copy the whole table. The read runs
-            // on the read-only src handle (a corrupt page throws mid-scan)
-            // and the write is one transaction on the fresh db — a fault
-            // rolls back with zero partial rows, so either every row lands
-            // or none do. (A cross-connection INSERT...SELECT is not an
-            // option: without ATTACH the SELECT side resolves to the fresh
-            // db's own empty table and "succeeds" with 0 rows.)
-            try {
-                const colList = cols.map(quoteId).join(", ");
-                const ph = cols.map(() => "?").join(", ");
-                const rows = src.prepare(`SELECT ${colList} FROM ${quoteId(table)}`).all() as Array<Record<string, unknown>>;
-                const stmt = fresh.prepare(`INSERT INTO ${quoteId(table)} (${colList}) VALUES (${ph})`);
-                fresh.transaction(() => {
-                    for (const row of rows) stmt.run(...cols.map((c) => row[c]));
-                });
-                report.rowsTotal = rows.length;
-                report.rowsSalvaged = rows.length;
-            } catch {
-                report.note = "WITHOUT ROWID table unreadable (corrupt) — skipped";
+            // No rowid to bisect over: copy the whole table. A duplicate
+            // primary key in the scan (a corrupt leaf page re-listing a
+            // cell) must not lose the table — rows land one by one, first
+            // occurrence wins. If the full scan itself keeps failing, fall
+            // back to a primary-key-only scan plus per-key point reads:
+            // a corrupt overflow cell kills only its own column, the key
+            // (and the other columns) survive. (A cross-connection
+            // INSERT...SELECT is not an option: without ATTACH the SELECT
+            // side resolves to the fresh db's own empty table and
+            // "succeeds" with 0 rows.)
+            const colList = cols.map(quoteId).join(", ");
+            const ph = cols.map(() => "?").join(", ");
+            const pkCols = withoutRowidPkColumns(src, table) ?? [];
+            const seenPk = new Set<string>();
+            const stmt = fresh.prepare(`INSERT INTO ${quoteId(table)} (${colList}) VALUES (${ph})`);
+            // Returns 1 landed / 0 insert-failed / -1 duplicate key.
+            const landRow = (row: Record<string, unknown>): number => {
+                const k = pkCols.map((c) => JSON.stringify(row[c])).join("\u0000");
+                if (seenPk.has(k)) return -1;
+                seenPk.add(k);
+                try {
+                    fresh.transaction(() => stmt.run(...cols.map((c) => row[c])));
+                    return 1;
+                } catch {
+                    return 0;
+                }
+            };
+            const tally = (r: number) => {
+                if (r === 1) report.rowsSalvaged++;
+                else if (r === 0) report.rowsLost++;
+                else report.dups++;
+            };
+            const full = tryScan(
+                () => src.prepare(`SELECT ${colList} FROM ${quoteId(table)}`).all() as Array<Record<string, unknown>>,
+                SALVAGE_SCAN_ATTEMPTS,
+            );
+            if (full !== null) {
+                for (const row of full) tally(landRow(row));
+                report.rowsTotal = full.length;
+            } else {
+                const pks = pkCols.length > 0
+                    ? tryScan(
+                        () => src.prepare(`SELECT ${pkCols.map(quoteId).join(", ")} FROM ${quoteId(table)}`).all() as Array<Record<string, unknown>>,
+                        SALVAGE_SCAN_ATTEMPTS,
+                    )
+                    : null;
+                if (pks === null) {
+                    report.note = "WITHOUT ROWID table unreadable (corrupt) — skipped";
+                } else {
+                    const where = pkCols.map((k) => `${quoteId(k)} = ?`).join(" AND ");
+                    for (const p of pks) {
+                        const row: Record<string, unknown> = { ...p };
+                        let anyRead = false;
+                        for (const c of cols) {
+                            if (pkCols.includes(c)) continue;
+                            let got = false;
+                            for (let attempt = 0; attempt < 2 && !got; attempt++) {
+                                try {
+                                    const r = src.prepare(`SELECT ${quoteId(c)} FROM ${quoteId(table)} WHERE ${where}`).get(...pkCols.map((k) => p[k])) as Record<string, unknown> | undefined;
+                                    row[c] = r ? (r[c] ?? null) : null;
+                                    if (row[c] !== null) anyRead = true;
+                                    got = true;
+                                } catch {
+                                    /* cache-position fault: retry, then null the column */
+                                }
+                            }
+                            if (!got) row[c] = null;
+                        }
+                        if (!anyRead) {
+                            report.rowsLost++;
+                            continue;
+                        }
+                        for (const c of cols) if (!pkCols.includes(c) && row[c] === null) report.nulls++;
+                        tally(landRow(row));
+                    }
+                    report.rowsTotal = pks.length;
+                }
             }
             return report;
+        }
+        // max(rowid) NULL means "no readable row" — but an EMPTY table is
+        // not a fault: a cheap count probe distinguishes it, so healthy
+        // empty tables stop showing up as skipped/unreadable.
+        try {
+            const c = src.prepare(`SELECT count(*) AS n FROM ${quoteId(table)}`).get() as { n?: number };
+            if (typeof c?.n === "number" && c.n === 0) {
+                report.rowsTotal = 0;
+                return report;
+            }
+        } catch {
+            /* count unreadable too — report it below */
         }
         report.note = "max(rowid) unreadable — table skipped";
         return report;
     }
+    report.rowsTotal = max;
+    // A corrupt b-tree can surface the same rowid more than once (duplicate
+    // cell pointer); the walk is the de-dup — first occurrence wins.
+    const seen = new Set<number>();
     const stack: Array<[number, number]> = [[0, Math.min(max, SALVAGE_CHUNK)]];
     while (stack.length > 0) {
         const [lo, hi] = stack.pop()!;
@@ -488,22 +627,33 @@ function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["d
             const row = salvageOneRow(src, table, cols, hi);
             if (row === null) {
                 report.rowsLost++;
+            } else if (seen.has(hi)) {
+                report.dups++;
             } else {
+                seen.add(hi);
                 for (const c of cols) if (row[c] === null) report.nulls++;
-                try {
-                    insertRows(fresh, table, cols, [row]);
-                    report.rowsSalvaged++;
-                } catch {
-                    report.rowsLost++;
-                }
+                const landed = insertRowsRobust(fresh, table, cols, [row]);
+                report.rowsSalvaged += landed;
+                report.rowsLost += 1 - landed;
             }
             continue;
         }
         // Rows came back as a batch: every value in them is known-good.
         // Rowids are dense per insert but deletions leave gaps; the walk
         // uses (lo, hi] BOUNDS, not counts, so gaps are skipped for free.
-        insertRows(fresh, table, cols, rows);
-        report.rowsSalvaged += rows.length;
+        const freshRows: Array<Record<string, unknown>> = [];
+        for (const row of rows) {
+            const rid = Number(row.__rid);
+            if (seen.has(rid)) {
+                report.dups++;
+            } else {
+                seen.add(rid);
+                freshRows.push(row);
+            }
+        }
+        const landed = insertRowsRobust(fresh, table, cols, freshRows);
+        report.rowsSalvaged += landed;
+        report.rowsLost += freshRows.length - landed;
         if (hi >= max) break;
         stack.push([hi, Math.min(max, hi + SALVAGE_CHUNK)]);
     }
@@ -567,36 +717,45 @@ function salvageNoBackup(dir: string, dbPath: string, json: boolean, ts: string)
         return fail(`the salvaged database FAILED its own quick_check (${verdict.detail}) — swap aborted, the corrupt file is untouched`);
     }
     const lost = reports.reduce((a, r) => a + r.rowsLost, 0);
+    const dups = reports.reduce((a, r) => a + r.dups, 0);
     const nulls = reports.reduce((a, r) => a + r.nulls, 0);
     // A table the salvager could not read at all (note set) is loss too:
     // its rows are absent from the result, and the contract is "exit 1 and
     // report per table when anything is lost" — a silently-emptied table
     // is the worst kind of loss.
     const skipped = reports.filter((r) => r.note !== undefined);
-    const complete = lost === 0 && skipped.length === 0;
+    // Duplicate rows (a corrupt b-tree listing one row twice) are NOT loss
+    // — the row landed once — but they prove the file was corrupt, so the
+    // run is "complete" only when nothing was lost AND nothing had to be
+    // de-duplicated.
+    const complete = lost === 0 && dups === 0 && skipped.length === 0;
     const moved = quarantine(dbPath, ts);
     renameSync(tmpPath, dbPath);
     const data = {
         ok: complete,
         mode: "salvage",
-        tables: reports.map((r) => ({ table: r.table, total: r.rowsTotal, salvaged: r.rowsSalvaged, lost: r.rowsLost, nulls: r.nulls, note: r.note })),
+        tables: reports.map((r) => ({ table: r.table, total: r.rowsTotal, salvaged: r.rowsSalvaged, lost: r.rowsLost, dups: r.dups, nulls: r.nulls, note: r.note })),
         rowsLost: lost,
+        rowsDups: dups,
         skippedTables: skipped.map((r) => r.table),
         columnsNullified: nulls,
         schemaVersion: STORAGE_SCHEMA_VERSION,
         quarantined: moved,
-        note: complete ? "restart bili to pick up the salvaged index" : "partial salvage — lost rows and skipped tables are unrecoverable from this file; restart bili, then verify the sessions you care about",
+        note: complete
+            ? "restart bili to pick up the salvaged index"
+            : "partial salvage — lost rows and skipped tables are unrecoverable from this file (duplicate rows were kept once, not lost); restart bili, then verify the sessions you care about",
     };
     if (json) return { code: complete ? 0 : 1, text: `${JSON.stringify(data, null, 2)}\n` };
     const lines = [`salvaged ${dbPath} from the corrupt file (no backup used)`];
     lines.push("");
     lines.push(renderTable(
-        ["TABLE", "TOTAL", "SALVAGED", "LOST", "NULLED COLS"],
-        reports.map((r) => [r.table, String(r.rowsTotal ?? "?"), String(r.rowsSalvaged), String(r.rowsLost), String(r.nulls)]),
+        ["TABLE", "TOTAL", "SALVAGED", "LOST", "DUPS", "NULLED COLS"],
+        reports.map((r) => [r.table, String(r.rowsTotal ?? "?"), String(r.rowsSalvaged), String(r.rowsLost), String(r.dups), String(r.nulls)]),
     ));
     for (const r of reports) if (r.note) lines.push(`  ${r.table}: ${r.note}`);
     lines.push("");
     lines.push(`  rows lost:          ${lost}${nulls > 0 ? ` (plus ${nulls} column(s) nullified on surviving rows)` : ""}`);
+    lines.push(`  duplicate rows:     ${dups} (corrupt b-tree listed them twice; the first occurrence was kept)`);
     if (skipped.length > 0) lines.push(`  skipped tables:     ${skipped.map((r) => r.table).join(", ")}`);
     lines.push(`  quick_check:        ok (verified before the swap)`);
     lines.push(`  quarantined:        ${moved.join(", ")}`);
