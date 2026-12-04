@@ -284,5 +284,198 @@ describe("#4484 merge preserves existing block coverage", () => {
     assert.equal(res.result.errors.length, 0, JSON.stringify(res.result.errors));
     assert.equal(res.result.blocksCreated, 1);
     assert.deepEqual(lostCoverage(before, res.state), []);
+
+    seeded.state.nudge.lastPerMessageNudgeTokens = 1;
+    const turn = core.processTurn({
+      messages,
+      state: seeded.state,
+      config: {
+        ...config,
+        tiers: { ...config.tiers, enabled: true, tier2Trigger: 2 },
+        nudge: { ...config.nudge, tierGrowthTokens: { t1: 1_000_000 } },
+      },
+      tokenCount: 100_000,
+    });
+    assert.equal(turn.nudge.tier, 2);
+    assert.deepEqual(turn.nudge.tierTargetBlocks.map((block) => block.blockId), ["b1", "b2"]);
+  });
+
+  /** Build a doomed tier-1 block whose turn-integrity partner is a live
+   *  protected tool-result outside the block (apply-side skips as no-op). */
+  function buildProtectedStrandedFixture() {
+    const core = createCore();
+    const messages: CoreMessage[] = [
+      { id: "r", role: "assistant", contentType: "reasoning", text: LONG },
+      { id: "t", role: "assistant", contentType: "text", text: LONG },
+      { id: "k", role: "assistant", contentType: "tool-call", toolName: "Read", toolCallId: "c1", text: '{"path":"/tmp/a.txt"}' },
+      { id: "l", role: "tool", contentType: "tool-result", toolName: "mcp__bili__acp_rule", toolCallId: "c1", text: LONG },
+      { id: "new-user", role: "user", contentType: "text", text: "Continue." },
+    ];
+    const state = createInitialState();
+    let nextRef = 1;
+    for (const m of messages) {
+      const ref = `m${String(nextRef++).padStart(5, "0")}`;
+      state.messageRefs.byRaw[m.id] = ref;
+      state.messageRefs.byRef[ref] = m.id;
+    }
+    state.blocks.push({
+      blockId: "b1",
+      runId: "r1",
+      tier: 1,
+      summary: SUMMARY,
+      directMessageIds: ["r", "t", "k"],
+      effectiveMessageIds: ["r", "t", "k"],
+      directBlockIds: [],
+      compressedTokens: 300,
+      createdAt: Date.now(),
+      survivedCount: 0,
+      generation: "young",
+      active: true,
+      startRef: "m00001",
+      endRef: "m00003",
+    });
+    state.nextBlockId = 2;
+    state.nextRunId = 2;
+    state.stats.compressionCount = 1;
+    return { core, messages, state };
+  }
+
+  it("doomed block merge (protected stranded partner): nudge does not advertise tier-2 merge", () => {
+    const { core, messages, state } = buildProtectedStrandedFixture();
+    const applyCheck = core.applyCompression({
+      messages,
+      state: structuredClone(state),
+      config,
+      ranges: [{ startRef: "b1", endRef: "b1", summary: SUMMARY }],
+    });
+    assert.equal(applyCheck.result.errors.length, 0, JSON.stringify(applyCheck.result.errors));
+    assert.equal(applyCheck.result.blocksCreated, 0);
+    assert.ok(
+      applyCheck.result.warnings.some((w) => w.startsWith("Merge of b1 skipped") && w.includes("Do not retry")),
+      JSON.stringify(applyCheck.result.warnings),
+    );
+
+    state.nudge.lastPerMessageNudgeTokens = 1;
+    const turn = core.processTurn({
+      messages,
+      state,
+      config: {
+        ...config,
+        tiers: { ...config.tiers, enabled: true, tier2Trigger: 1 },
+        nudge: { ...config.nudge, tierGrowthTokens: { t1: 1_000_000 } },
+      },
+      tokenCount: 100_000,
+    });
+    assert.notEqual(turn.nudge.tier, 2);
+    assert.deepEqual(turn.nudge.tierTargetBlocks, []);
+    assert.equal(turn.nudge.breakdown?.pendingT2, 0);
+  });
+
+  it("whole tier span doomed but one block valid: nudge falls back to the eligible block", () => {
+    const core = createCore();
+    const messages: CoreMessage[] = [
+      { id: "old-user", role: "user", contentType: "text", text: LONG },
+      { id: "old-assistant", role: "assistant", contentType: "text", text: "Previous work finished." },
+      { id: "r", role: "assistant", contentType: "reasoning", text: LONG },
+      { id: "t", role: "assistant", contentType: "text", text: LONG },
+      { id: "k", role: "assistant", contentType: "tool-call", toolName: "Read", toolCallId: "c1", text: '{"path":"/tmp/a.txt"}' },
+      { id: "l", role: "tool", contentType: "tool-result", toolName: "mcp__bili__acp_rule", toolCallId: "c1", text: LONG },
+      { id: "new-user", role: "user", contentType: "text", text: "Continue." },
+    ];
+    const state = createInitialState();
+    let nextRef = 1;
+    for (const m of messages) {
+      const ref = `m${String(nextRef++).padStart(5, "0")}`;
+      state.messageRefs.byRaw[m.id] = ref;
+      state.messageRefs.byRef[ref] = m.id;
+    }
+    const seeded = core.applyCompression({
+      messages,
+      state,
+      config,
+      ranges: [{ startRef: "m00001", endRef: "m00002", summary: SUMMARY }],
+    });
+    assert.equal(seeded.result.errors.length, 0, JSON.stringify(seeded.result.errors));
+    assert.equal(seeded.result.blocksCreated, 1);
+
+    seeded.state.blocks.push({
+      ...seeded.state.blocks[0]!,
+      blockId: "b2",
+      runId: "r2",
+      directMessageIds: ["r", "t", "k"],
+      effectiveMessageIds: ["r", "t", "k"],
+      compressedTokens: 300,
+      startRef: "m00003",
+      endRef: "m00005",
+    });
+    seeded.state.nextBlockId = 3;
+    seeded.state.nextRunId = 3;
+    seeded.state.stats.compressionCount = 2;
+
+    const wholeCheck = core.applyCompression({
+      messages,
+      state: structuredClone(seeded.state),
+      config,
+      ranges: [{ startRef: "b1", endRef: "b2", summary: SUMMARY }],
+    });
+    assert.equal(wholeCheck.result.blocksCreated, 0);
+
+    const singleCheck = core.applyCompression({
+      messages,
+      state: structuredClone(seeded.state),
+      config,
+      ranges: [{ startRef: "b1", endRef: "b1", summary: SUMMARY }],
+    });
+    assert.equal(singleCheck.result.errors.length, 0, JSON.stringify(singleCheck.result.errors));
+    assert.equal(singleCheck.result.blocksCreated, 1);
+
+    const turnState = structuredClone(seeded.state);
+    turnState.nudge.lastPerMessageNudgeTokens = 1;
+    const turn = core.processTurn({
+      messages,
+      state: turnState,
+      config: {
+        ...config,
+        tiers: { ...config.tiers, enabled: true, tier2Trigger: 1 },
+        nudge: { ...config.nudge, tierGrowthTokens: { t1: 1_000_000 } },
+      },
+      tokenCount: 100_000,
+    });
+    assert.equal(turn.nudge.tier, 2);
+    assert.deepEqual(turn.nudge.tierTargetBlocks.map((block) => block.blockId), ["b1"]);
+  });
+
+  it("tier nudge screens against applyView when render view omits a stranded protected partner", () => {
+    const { core, messages: fullMessages, state } = buildProtectedStrandedFixture();
+    const renderMessages = fullMessages.filter((m) => m.id !== "l");
+    const nudgeConfig = {
+      ...config,
+      tiers: { ...config.tiers, enabled: true, tier2Trigger: 1 },
+      nudge: { ...config.nudge, tierGrowthTokens: { t1: 1_000_000 } },
+    };
+
+    const withApplyViewState = structuredClone(state);
+    withApplyViewState.nudge.lastPerMessageNudgeTokens = 1;
+    const screened = core.processTurn({
+      messages: renderMessages,
+      applyView: fullMessages,
+      state: withApplyViewState,
+      config: nudgeConfig,
+      tokenCount: 100_000,
+    });
+    assert.notEqual(screened.nudge.tier, 2);
+    assert.deepEqual(screened.nudge.tierTargetBlocks, []);
+    assert.equal(screened.nudge.breakdown?.pendingT2, 0);
+
+    const controlState = structuredClone(state);
+    controlState.nudge.lastPerMessageNudgeTokens = 1;
+    const control = core.processTurn({
+      messages: renderMessages,
+      state: controlState,
+      config: nudgeConfig,
+      tokenCount: 100_000,
+    });
+    assert.equal(control.nudge.tier, 2);
+    assert.deepEqual(control.nudge.tierTargetBlocks.map((block) => block.blockId), ["b1"]);
   });
 });
