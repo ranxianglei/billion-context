@@ -33,8 +33,12 @@ export const IOT_INCOMPAT_NOTICE_ID = "iot-incompat";
 // OFF by default (the SQLite index becomes the sole persistent copy). Own id
 // so dismissal stays independent of the others.
 export const SQLITE_DEFAULT_NOTICE_ID = "storage-sqlite-default";
+// #8270: blind-tunnel coverage gap — CONNECT traffic to hosts outside the MITM
+// whitelist is relayed undecrypted (no compression, no metering, no ledger).
+// Own id so dismissal stays independent of the others.
+export const BLIND_TUNNEL_NOTICE_ID = "blind-tunnel";
 
-const UPGRADE_NOTICE_IDS: ReadonlySet<string> = new Set([PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, IOT_INCOMPAT_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID]);
+const UPGRADE_NOTICE_IDS: ReadonlySet<string> = new Set([PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, IOT_INCOMPAT_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, BLIND_TUNNEL_NOTICE_ID]);
 // #5548 P2: local announcements dismiss as `<id>@<content-hash16>` so edited
 // content re-nags exactly once; the hash shape is the only dynamic form the
 // store accepts (raw local ids never enter it — those use instance/always).
