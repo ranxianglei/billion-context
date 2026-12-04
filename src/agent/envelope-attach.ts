@@ -284,6 +284,11 @@ export function createEnvelopeAttach(): EnvelopeAttach {
         get lastBail() { return lastBail; },
         client,
         attach(payload, sid, entriesOf) {
+            // Per-call truth: a non-empty lastBail means THIS call bailed.
+            // The gate-off / no-sid returns below leave it empty, so a caller
+            // can use `lastBail !== ""` to tell "should have stamped" bails
+            // (log once per (session, reason)) from steady-state ones (silent).
+            lastBail = "";
             // No session identity: silent (the host is deciding, not failing).
             if (sid === undefined || sid.length === 0) return undefined;
             // Envelope plane gate — exact mirror of the server's
