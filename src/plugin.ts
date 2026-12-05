@@ -77,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -87,13 +87,17 @@ import { isExternalSummaryBlock } from "./external-summary-marker.js";
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
 // billion-context-pi's `billion-context-pi@<version>` format.
 const PROXY_VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 // Cooperative plugin protocol ("内外呼应", issue #1): an agent-side plugin
@@ -178,6 +182,21 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+// #7497: line-format compress args header — "m00150–m0220 optional topic" per
+// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
+// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
+// normalizeLineRef): anchored at line start, m/b refs, the separator set the
+// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
+// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
+// makes `^` match the start of EACH line (the kernel applies it to one entry's
+// head at a time; here we scan the whole content string for all range blocks).
+const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+function normalizeLineRef(raw: string): string {
+    const lower = raw.toLowerCase();
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
 /** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
 export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
     const blocks = new Map<string, typeof session.state.blocks>();
@@ -191,11 +210,30 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const calls = new Map<string, Set<string>>();
     const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
     for (const message of messages) {
-        if (message.contentType !== "tool-call" || message.toolName !== "compress" || !message.toolCallId) continue;
+        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
         try {
             const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            for (const range of Array.isArray(args?.content) ? args.content : [args]) {
-                if (!range || typeof range.startId !== "string" || typeof range.endId !== "string") continue;
+            const ranges: Array<{ startId: string; endId: string }> = [];
+            if (Array.isArray(args?.content)) {
+                for (const range of args.content) {
+                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
+                        ranges.push({ startId: range.startId, endId: range.endId });
+                    }
+                }
+            } else if (typeof args?.content === "string") {
+                // #7497: line format — content is a plain string of line blocks
+                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
+                // header line (aligned with the kernel's parseLineEntry surface).
+                // Previously this fell through to the flat {startId,endId} branch
+                // and matched nothing, so line-format plugin_ blocks were never
+                // reconciled and the kernel judged their re-sent carriers orphans.
+                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
+                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
+                }
+            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
+                ranges.push({ startId: args.startId, endId: args.endId });
+            }
+            for (const range of ranges) {
                 const key = JSON.stringify([range.startId, range.endId]);
                 if (!blocks.has(key)) continue;
                 const ids = calls.get(key) ?? new Set<string>();
@@ -220,13 +258,16 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
 }
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe, same depth ladder as PROXY_VERSION above.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {

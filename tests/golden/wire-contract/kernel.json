@@ -1191,10 +1191,6 @@
         "contextThresholdPct": 0,
         "excludeTools": []
       },
-      "crush": {
-        "enabled": false,
-        "minReduction": 0.1
-      },
       "ccr": {
         "enabled": false,
         "toolName": "acp_retrieve",
