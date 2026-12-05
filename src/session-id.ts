@@ -29,9 +29,11 @@ export type ConversationIdentity = {
  * CoreMessage snapshots) and the client re-sends the full history every turn,
  * where the current protocol's adapter re-normalizes it.
  *
- * Requests WITHOUT a client-provided identity are rejected with 400 by the
- * server: the content-fingerprint fallback has a real collision surface and
- * would silently orphan state, so anonymous requests fail explicitly instead.
+ * Requests WITHOUT a client-provided identity fall back to prefix affinity
+ * (#309): the request chain is matched against — or minted into — a `pfa-*`
+ * session. Only a degenerate request with no history anchor at all is refused
+ * with 400 (#286) rather than allowed to create a content-fingerprint session
+ * (the single-shot server-tool exception in #6548 forwards verbatim).
  *
  * The id is used ONLY inside the proxy (compression-state store, persistence,
  * UI label). It is NEVER sent upstream — if a per-conversation signal is
@@ -566,13 +568,15 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  */
 const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
 
-/** #7439: claude-code ≥2.1.247 sends a per-task class header
+/** #7439: claude-code ≥2.1.330 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
  *  auxiliary / side_reply) — but ONLY when not on a 3rd-party base URL unless
  *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (bili's launcher sets it, see
- *  the `extras` on the claude preset in src/launcher.ts). Validated against the
- *  observed set; undefined when absent or unknown so callers keep the legacy
- *  agent-id/system-prefix path byte-for-byte. */
+ *  the `extras` on the claude preset in src/launcher.ts). Version floor
+ *  corrected 2026-12-05 by capture: 2.1.247 sends no such header even with
+ *  that env on; `docs/client-session-ids.md` pins 2.1.330. Validated against
+ *  the observed set; undefined when absent or unknown so callers keep the
+ *  legacy agent-id/system-prefix path byte-for-byte. */
 const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
 export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {

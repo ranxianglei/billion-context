@@ -59,14 +59,14 @@
 | **qwen-code**(可选) | 用户自定义头,支持 `${session_id}` 插值,如 `x-opencode-session` | `config.getSessionId()` 会话内稳定;纯 opt-in | 内建无区分——用户自定义头表达什么就是什么 |
 | **crush**(可选) | `extra_headers` 配置(任意头,支持 `$VAR` 展开) | 内部会话 uuid(`session.go`),会话内稳定 | 内建无区分;`extra_headers` 是落地缝 |
 | **jcode** | 体 `prompt_cache_key`(仅 Responses wire) | **进程级** `jcode-<pid>-<µs>-<n>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY` | 线上刻意无会话身份(#962:无插件缝) |
-| **copilot**(闭源,1.0.114) | 模型线上头 `X-Agent-Task-Id` + `X-Parent-Agent-Id`(bili 实测);运行时内部 | 每 task 一个 | task/parent 线上显式,但 bili 尚未消费(roster 缺口,见 `client-session-ids.md`) |
+| **copilot**(闭源,1.0.114) | 模型线上头 `X-Agent-Task-Id` + `X-Parent-Agent-Id`(bili 实测);运行时内部 | 每 task 一个 | bili 已接线:roster 消费 `x-agent-task-id`(`src/session-id.ts`,567a54f47),主任务与每个子任务各自成会话;`X-Parent-Agent-Id` 未消费(task id 已足够拆分) |
 | **codebuddy**(闭源,2.181.0) | 头 `X-Conversation-ID` | 持久,跨重启稳定(transcript 文件名即 id) | 子代理独立会话(`setupSubAgentSession`) |
 | **workbuddy**(闭源,内嵌 CodeBuddy Code fork) | 头 `X-Conversation-ID`(与 codebuddy 同一 CLI fork)+ `X-User-Id`(SSO 用户 id)+ SSO bearer | 持久,跨重启稳定(按 codebuddy 2.181.0 实测) | 子代理独立会话(codebuddy `setupSubAgentSession`);bili 已接线(`src/identity-codebuddy.ts`,#7456) |
 | **iflow**(闭源 bundle,0.5.19,实测) | 头 `session-id`(`session-<uuidv4>`)+ `conversation-id` + `x-iflow-signature`(对 `UA:session-id:timestamp` 的 HMAC-SHA256,key=apiKey)+ `x-iflow-timestamp` + `traceparent`;UA `iFlow-Cli`;内部 whale-wave 主机上体带 `extend_fields.sessionId` | session-id 经 `--continue`/`--resume <id>` 跨进程复用(实测);conversation-id 非交互模式下 per-process 随机 | 共享同一 session-id 的多路流量线上无区分信号;签名把 session-id 绑到 apiKey+timestamp |
 | **mcode**(闭源,0.7.9) | 头 `X-Mavis-Session-Id`(`mvs_` 前缀) | 每会话一个 | 子代理骑**全新**子会话 id(修正了早前「共享」的假设) |
 | **qoder**(闭源,1.1.95) | 仅侧任务带体 `metadata.task_id` / `business_type` / `sub_task`;普通子代理只新铸 `X-Request-Set-Id` | 每会话一个 | 侧任务靠 task_id 区分;普通子代理线上**不可区分** |
-| **kiro**(闭源,3.5.0) | 体 `metadata`(`kiro:agent_continuation_id`、`root_conversation_id`、`agent_mode`) | 每会话一个 | 有 continuation/root id;接线前需一次 live capture(见 `client-session-ids.md`) |
-| **zed**(文档结论,本轮未复验) | 体 `thread_id`(cloud completions);OpenAI 订阅路径发 `session-id` + `thread-id` 头 | 每 thread 一个 | bili 尚未消费(见 `client-session-ids.md`) |
+| **kiro**(闭源,3.5.0) | 体 `metadata`(`kiro:conversation_id`、`kiro:agent_continuation_id`、`root_conversation_id`、`agent_mode`) | 每会话一个 | 会话半已接线:`preferKiroConversationIdentity`(`src/kiro.ts:84`,42ca54f54)把 `metadata.kiro.conversation_id` 提升为 `kiro-<id>`;子代理/角色拆分仍待一次 live capture |
+| **zed**(文档结论,本轮未复验) | 体 `thread_id`(cloud completions 信封);OpenAI 订阅路径发 `session-id` + `thread-id` 头 | 每 thread 一个 | 已接线:`src/zed-wire.ts` 拆 cloud 信封,`preferZedThreadIdIdentity`(`src/session-id.ts:445`,241aa17fc)消费 `thread_id`;订阅路径的头直接走 roster |
 
 ### 2.2 线上没有会话级身份的 agent
 
@@ -97,7 +97,12 @@ crush `5303294`、jcode `ea0dc3f`、ZCode `a4b44451`、kimi-code `de1460e`、her
 aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二进制 2.1.247(strings)+
 `client-session-ids.md` 里的 2.1.330 实测。Live capture(2026-12-05):gemini-cli **0.72.0** 与
 iflow **0.5.19** 的 npm bundle 用假 API key + 隔离 `HOME` 对回环抓取服务器 headless 运行——
-线上实际发送的头下文原样引用。
+线上实际发送的头下文原样引用。同日, codex **0.147.0**、claude-code **2.1.247**、opencode
+**1.14.47** 与 iflow 的抓包再经 bili 真实解析器(`conversationHeaderSource` /
+`preferPromptCacheKeyIdentity` / `preferZedThreadIdIdentity` / `codexTurnIdentity` /
+`claudeSubagentSplit`)回放:所有客户端自带身份都按预期解析;dsh **0.2.0-rc.2** 与 omp
+**17.3.8** 用已安装 bundle 核对(`x-deepseek-harness-session-id` 在发但是进程内序号;omp 的
+`prompt_cache_key ?? sessionId` 与源码一致)。
 
 ### pi(native tool lane + launcher)
 
@@ -285,14 +290,14 @@ conversation-id 层——#7456)。配置缝:`bili plugin install workbuddy` 写
 
 ### 闭源组(引自 `client-session-ids.md`,版本以该文档为准)
 
-- **copilot 1.0.114:** 模型线上 `X-Agent-Task-Id` / `X-Parent-Agent-Id`——显式 task/parent 区分
-  存在,但 bili 尚未消费。
+- **copilot 1.0.114:** 模型线上 `X-Agent-Task-Id` / `X-Parent-Agent-Id`——bili 消费
+  `x-agent-task-id`(roster,567a54f47),每个 task 各自成会话;拆分不需要 parent id。
 - **codebuddy 2.181.0:** `X-Conversation-ID` = transcript 文件名;跨重启持久;子代理独立会话。
 - **mcode 0.7.9:** `X-Mavis-Session-Id`(`mvs_`);子代理骑全新子 id。
 - **qoder 1.1.95:** 侧任务带 `metadata.task_id`/`business_type`/`sub_task`;普通子代理线上不可
   区分(只有新 `X-Request-Set-Id`)。
-- **kiro 3.5.0:** `metadata.kiro.{agent_continuation_id, root_conversation_id, agent_mode}`;
-  接线前需一次 live capture。
+- **kiro 3.5.0:** `metadata.kiro.conversation_id` 已接线(`src/kiro.ts:84`,42ca54f54);
+  `agent_continuation_id`/`root_conversation_id`/`agent_mode` 的子代理拆分仍待一次 live capture。
 - **trae / amp / antigravity:** 无可用线上身份记录(`identity-channels.md` closure memo;
   amp: 外部无可得产物;trae 按匿名 prefix-affinity 客户处理,#309)。iflow 与 workbuddy——
   此前被一并归入此条——实际发送会话级身份(各自单独小节)。
@@ -326,7 +331,7 @@ conversation-id 层——#7456)。配置缝:`bili plugin install workbuddy` 写
 
 1. **线上显式类别信号**(接收方无需猜就能拆):claude agent-id 对 + request-class;zcode
    session-type/query-source;codex 线程树 + `x-openai-subagent`;qoder 侧任务 `task_id`;grok
-   turn-idx;copilot task/parent id(未消费);dsh `x-deepseek-harness-compact`。
+   turn-idx;copilot task/parent id(`x-agent-task-id` 已消费);dsh `x-deepseek-harness-compact`。
 2. **每路流量独立 id**:opencode 子代理(自身 id + 父头);mcode 子会话;codebuddy 子代理会话。
 3. **什么都没有——必须服务端派生**:claude <2.1.330(或 gateway-hint 关闭)的子代理、omp fork
    兄弟、zcode memory worker、qoder 普通子代理。bili 用 `src/session-resolve.ts` 的内容/人格路径
@@ -343,8 +348,11 @@ conversation-id 层——#7456)。配置缝:`bili plugin install workbuddy` 写
 
 - `src/session-id.ts` 的 roster 已经消费了本调研发现的信号;本文没有推翻 2026-11-22 owner 裁定
   (identity 逐字信任,purpose 服务端派生)的任何结论。
-- 本调研确认的已知缺口:copilot task/parent 头未消费;zed thread id 未消费;kiro 需 live
-  capture;omp fork 兄弟与 claude <2.1.330 子代理属于服务端派生场景,是设计使然而非 bug。
+- 本调研确认的已知缺口(2026-12-05 对照 master 修正状态):copilot `x-agent-task-id`、zed
+  `thread_id`、kiro `conversation_id` 均已接线(567a54f47、241aa17fc、42ca54f54——本文早前一版
+  沿用了 `client-session-ids.md` 里未随这些提交更新的过时行,说不未消费)。仍开放的:kiro 子代理
+  拆分(需一次 live capture)与 `identity-channels.md` 的 closure-memo 客户端;omp fork 兄弟与
+  claude <2.1.330 子代理属于服务端派生场景,是设计使然而非 bug。
 - 审计新 host 或版本升级时,用同一方法:按 AGENTS.md 表克隆官方源,grep
   header-set/prompt-cache/metadata 缝,把 file:line + 版本记在这里或 `client-session-ids.md`——
   永远不许猜。对仓库缺失或过时的闭源 bundle(gemini-cli、iflow),用假 key + 隔离 `HOME` 把
