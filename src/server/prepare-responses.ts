@@ -408,15 +408,18 @@ export async function prepareResponses(
         if (!egressSide && egressPlaneGateOn()) {
             egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
                 || (pluginMode && session.metadata["egressAuthority"] === true);
-            if (egressArmed) {
-                const st = getStore().egressOpLogStore();
-                if (st) {
-                    egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: true });
-                    if (egressAuth.swappedCore !== null) {
-                        msgs = egressAuth.swappedCore;
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
-                    }
+            // #7574: resolve runs on EVERY egress-on turn, armed or not — a
+            // damaged mirror log must log "turn not recorded" (record-only,
+            // write skipped) exactly as it refuses to run on client bytes
+            // (armed, hard fail). The record gate below keys off the outcome
+            // (recordCore === null → skip).
+            const st = getStore().egressOpLogStore();
+            if (st) {
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                if (egressArmed && egressAuth.swappedCore !== null) {
+                    msgs = egressAuth.swappedCore;
+                    originalMessages = msgs;
+                    egressSwapApplied = true;
                 }
             }
         }
@@ -666,7 +669,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // churn the system row).
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
-            if (st) {
+            // #7574: recordCore === null = resolve refused to hand this turn a
+            // recordable view (damaged log — "turn not recorded" already
+            // logged — or armed probe failure: the ruling keeps the flow
+            // unadvanced). Skip the write; the turn keeps its default
+            // outbound and the retry self-heals.
+            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
