@@ -1,9 +1,9 @@
-// A DSH replacement is a new ledger. Only the first full request can seed it.
-// Wire witnesses are made before prepare: CoreMessage.id omits e.g. tool ids,
-// signatures and media. Never infer that an older, unwitnessed fold is safe.
 import { createHash } from "node:crypto";
 import {
     BLOCKED_REF,
+    createCore,
+    assignRefs,
+    highestUsedIndex,
     collectBlockContent,
     createContentStore,
     collectLatestProtected,
@@ -15,6 +15,7 @@ import {
     type CompressionBlock,
 } from "acp-kernel";
 import { openaiToCore, anthropicToCore } from "acp-kernel/wire";
+import { collectAgedCompressCallIds, collectFailedCompressCallIds } from "../kernel/src/protected.js";
 import { markDirty, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./store.js";
@@ -25,6 +26,7 @@ type Witness = {
     generation: number;
     wire: string;
     order: string[];
+    prefix?: string[];
     hashes: Record<string, string>;
     ccr: Record<string, string>;
 };
@@ -78,6 +80,100 @@ function simple(row: Record<string, unknown>) {
     );
 }
 
+// Text projections lose image bytes. Only a complete inline sidecar
+// can prove those bytes; a URL or provider-owned pointer cannot.
+function inlineResult(value: unknown) {
+    if (!value || typeof value !== "object") return false;
+    const p = value as { type?: string; content?: unknown };
+    return (
+        p.type === "tool_result" &&
+        Array.isArray(p.content) &&
+        p.content.some((c) => c?.type === "image") &&
+        p.content.every((c) =>
+            c?.type === "text"
+                ? typeof c.text === "string" &&
+                  Object.keys(c).every((k) => ["type", "text", "cache_control"].includes(k))
+                : c?.type === "image" &&
+                  Object.keys(c).every((k) => ["type", "source", "cache_control"].includes(k)) &&
+                  c.source?.type === "base64" &&
+                  typeof c.source.media_type === "string" &&
+                  typeof c.source.data === "string" &&
+                  !!c.source.data &&
+                  Object.keys(c.source).every((k) => ["type", "media_type", "data"].includes(k)),
+        )
+    );
+}
+
+// Offline callers may seed witness.prefix from verified raw rows in witness.order.
+// A folded snapshot or a new request cannot attest an unwitnessed historical fold.
+export function coreProof(m: Row & { toolIsError?: boolean; rawAnthropicBlock?: unknown }) {
+    if (m.rawAnthropicBlock && (m.contentType !== "tool-result" || !inlineResult(m.rawAnthropicBlock))) return "";
+    const keys = [
+        "id",
+        "wireIndex",
+        "role",
+        "contentType",
+        "text",
+        "toolName",
+        "toolCallId",
+        "toolIsError",
+        "ledgerSeq",
+        "ts",
+        "seq",
+        "ref",
+        "rawAnthropicBlock",
+    ];
+    if (
+        !["text", "tool-call", "tool-result"].includes(m.contentType) ||
+        typeof m.text !== "string" ||
+        !Number.isSafeInteger(m.wireIndex) ||
+        Object.keys(m).some((k) => !keys.includes(k))
+    )
+        return "";
+    return (
+        "core:" +
+        hash(
+            JSON.stringify([
+                m.id,
+                m.wireIndex,
+                m.role,
+                m.contentType,
+                m.text,
+                m.toolName,
+                m.toolCallId,
+                m.toolIsError,
+                m.rawAnthropicBlock,
+            ]),
+        )
+    );
+}
+
+function coreRepresentable(row: Record<string, unknown>) {
+    if (Object.keys(row).some((k) => k !== "role" && k !== "content")) return false;
+    if (typeof row.content === "string") return true;
+    return (
+        Array.isArray(row.content) &&
+        row.content.every((p) => {
+            if (!p || !["text", "tool_use", "tool_result"].includes(p.type)) return false;
+            const keys =
+                p.type === "text"
+                    ? ["type", "text", "cache_control"]
+                    : p.type === "tool_use"
+                      ? ["type", "name", "id", "input", "cache_control"]
+                      : ["type", "tool_use_id", "content", "is_error", "cache_control"];
+            return (
+                Object.keys(p).every((k) => keys.includes(k)) &&
+                (!Array.isArray(p.content) ||
+                    inlineResult(p) ||
+                    p.content.every(
+                        (c: { type?: string }) =>
+                            c?.type === "text" && Object.keys(c).every((k) => k === "text" || k === "type"),
+                    ))
+            );
+        })
+    );
+}
+
 function frame(wire: string, parsed: unknown) {
     const body = parsed as { messages?: Record<string, unknown>[] };
     if (!Array.isArray(body?.messages)) return;
@@ -107,7 +203,48 @@ function frame(wire: string, parsed: unknown) {
             hashes[m.id] = "";
         }
     }
-    return { rows, hashes, grouped };
+    // Unlike sparse hashes, positional witnesses may include duplicates:
+    // every preceding occurrence and its complete wire unit must match.
+    const positional = rows.map((m) => {
+        const i = m.wireIndex!,
+            unit = body.messages![i];
+        if (
+            !units.get(i) &&
+            wire === "anthropic" &&
+            unit &&
+            coreRepresentable(unit) &&
+            Array.isArray(unit.content) &&
+            unit.content.some(inlineResult)
+        )
+            units.set(i, hash(JSON.stringify(unit)));
+        return units.get(i) || "";
+    });
+    function shared(w?: Witness) {
+        if (w?.wire !== wire || !w.prefix) return 0;
+        let i = 0;
+        for (; i < rows.length && i < w.prefix.length; i++) {
+            const m = rows[i]!,
+                digest = w.prefix[i]!;
+            if (!positional[i] || m.id !== w.order[i]) break;
+            if (
+                digest !== positional[i] &&
+                !(
+                    digest.startsWith("core:") &&
+                    coreRepresentable(body.messages![m.wireIndex!]!) &&
+                    digest === coreProof(m)
+                )
+            )
+                break;
+        }
+        return i;
+    }
+    const proofs = new Map<number, string>();
+    function coreAt(i: number) {
+        const m = rows[i]!;
+        if (!proofs.has(i)) proofs.set(i, coreRepresentable(body.messages![m.wireIndex!]!) ? coreProof(m) : "");
+        return proofs.get(i)!;
+    }
+    return { rows, hashes, grouped, positional, shared, coreAt };
 }
 
 function fresh(s: Session) {
@@ -123,6 +260,275 @@ function fresh(s: Session) {
         !s.metadata.dshGenerationWitness &&
         !s.pluginSnapshot?.length
     );
+}
+
+type Frame = NonNullable<ReturnType<typeof frame>>;
+
+function emptyLedger(s: Session) {
+    return (
+        !s.state.blocks.length &&
+        !s.blockContents.size &&
+        !s.metadata.dshGenerationParent &&
+        !s.metadata.derivedFromSessionId &&
+        !s.metadata.publicForkReceipt
+    );
+}
+
+function snapshot(m: Row) {
+    return m.role === "user" && m.contentType === "text" && /^MNEMON RUNTIME MEMORY SNAPSHOT\b/.test(m.text ?? "");
+}
+
+// The unified log can repeat a row after re-ingest. All incarnations must
+// agree. Only the position of the wire unit can shift when DSH drops thinking.
+function storedProof(s: Session, view: Frame) {
+    const stored = getStore().unifiedRawMessages(s.id);
+    if (!stored?.length) return;
+    const current = new Map(view.rows.map((m, i) => [m.id, i]));
+    const omitted = new Set<string>();
+    const matched = new Set<string>();
+    const conflicts = new Set<string>();
+    let last = -1;
+    let high = -1;
+    let lastUnit: number | undefined;
+    for (const row of stored) {
+        let m: Row;
+        try {
+            m = JSON.parse(row.content);
+        } catch {
+            return;
+        }
+        if (typeof m?.id !== "string" || !m.id) return;
+        const pos = current.get(m.id);
+        if (pos === undefined) {
+            if (m.contentType === "reasoning" || snapshot(m)) omitted.add(m.id);
+            else conflicts.add(m.id);
+            continue;
+        }
+        const now = view.rows[pos]!;
+        const proof = view.coreAt(pos);
+        if (!proof || !Number.isSafeInteger(m.wireIndex) || proof !== coreProof({ ...m, wireIndex: now.wireIndex }))
+            conflicts.add(m.id);
+        if (!matched.has(m.id)) {
+            if (pos < high) conflicts.add(m.id);
+            high = Math.max(high, pos);
+            if (last >= 0 && (lastUnit === m.wireIndex) !== (view.rows[last]!.wireIndex === now.wireIndex)) {
+                conflicts.add(view.rows[last]!.id);
+                conflicts.add(m.id);
+            }
+            last = pos;
+            lastUnit = m.wireIndex;
+            matched.add(m.id);
+        }
+    }
+    // Flag both sides of every inversion, even across separate roots.
+    let low = Infinity;
+    for (const id of [...matched].reverse()) {
+        const i = current.get(id)!;
+        if (i > low) conflicts.add(id);
+        low = Math.min(low, i);
+    }
+    return { matched, omitted, conflicts };
+}
+
+// Re-author ranges, never copy a legacy dependency graph or install a proof
+// on its source. The kernel still owns protection, pair expansion and IDs.
+function repairRanges(
+    target: Session,
+    parent: Session,
+    intermediates: Session[],
+    view: Frame,
+    config: Config,
+    rejected: Record<string, string>,
+) {
+    const rows = view.rows;
+    const to = new Map(rows.map((m, i) => [m.id, i]));
+    if (to.size !== rows.length) return;
+    const source = storedProof(parent, view);
+    if (!source) return;
+    const checks = intermediates.map((s) => storedProof(s, view));
+    const verified = (id: string) =>
+        source.matched.has(id) &&
+        !source.conflicts.has(id) &&
+        checks.every((p) => p?.matched.has(id) && !p.conflicts.has(id));
+    const latest = collectLatestProtected(rows, config);
+    const calls = collectProtectedToolCallIds(rows, config);
+    const lastUser = rows.findLast((m) => m.role === "user" && m.contentType === "text");
+    const protectedRow = (m: CoreMessage) =>
+        isMessageProtectedWithPairing(m, config, calls) || isMessageLatestProtected(m, latest);
+    const existing = target.state.messageRefs;
+    const refs = assignRefs(rows, {
+        existing,
+        nextIndex: highestUsedIndex(existing) + 1,
+        isProtected: (m) => existing.byRaw[m.id] === BLOCKED_REF || protectedRow(m),
+    }).map;
+    const ref = (i: number) => refs.byRaw[rows[i]!.id]!;
+    const pairs = new Map<string, number[]>();
+    rows.forEach((m, i) => {
+        if (m.toolCallId) {
+            const pair = pairs.get(m.toolCallId) ?? [];
+            pair.push(i);
+            pairs.set(m.toolCallId, pair);
+        }
+    });
+    type Span = { a: number; z: number; roots: CompressionBlock[]; ids: Set<string> };
+    const spans: Span[] = [];
+    const consumed = new Set(parent.state.blocks.flatMap((b) => b.directBlockIds));
+    for (const b of parent.state.blocks) {
+        if (!b.active || b.expanded || b.retired || b.restoredInline || consumed.has(b.blockId)) continue;
+        const ids = new Set(b.effectiveMessageIds);
+        const bad = [...ids].find((id) => !verified(id) && !(source.omitted.has(id) && !source.conflicts.has(id)));
+        if (bad) {
+            rejected[b.blockId] = "unverified-row:" + (to.get(bad) ?? "absent");
+            continue;
+        }
+        const positions = [...ids]
+            .flatMap((id) => {
+                const i = to.get(id);
+                return i === undefined || ref(i) === BLOCKED_REF ? [] : [i];
+            })
+            .sort((a, b) => a - b);
+        if (!positions.length) continue;
+        // Nested legacy folds sometimes carry isolated earlier anchors.
+        // Leave those visible rather than engulfing the intervening history.
+        let first = 0,
+            best = 0,
+            size = 0;
+        for (let k = 0; k < positions.length; k++) {
+            if (k)
+                for (let i = positions[k - 1]! + 1; i < positions[k]!; i++) {
+                    if (ref(i) !== BLOCKED_REF) {
+                        first = k;
+                        break;
+                    }
+                }
+            if (k - first + 1 > size) {
+                best = first;
+                size = k - first + 1;
+            }
+        }
+        let a = positions[best]!,
+            z = positions[best + size - 1]!;
+        // Join adjacent summaries when a pair straddles their boundary.
+        for (const i of positions.slice(best, best + size)) {
+            const pair = pairs.get(rows[i]!.toolCallId ?? "");
+            if (pair?.length === 2) {
+                a = Math.min(a, pair[0]!);
+                z = Math.max(z, pair[1]!);
+            }
+        }
+        spans.push({ a, z, roots: [b], ids });
+    }
+    const groups: Span[] = [];
+    for (const span of spans.sort((x, y) => x.a - y.a)) {
+        const prev = groups.at(-1);
+        if (prev && prev.z >= span.a) {
+            prev.z = Math.max(prev.z, span.z);
+            prev.roots.push(...span.roots);
+            for (const id of span.ids) prev.ids.add(id);
+        } else groups.push(span);
+    }
+    const qualify = (s: string) =>
+        s.replace(/```[\s\S]*?```|`[^`\n]+`|\b(?:m\d{4,}|b\d+)\b/g, (token) => {
+            const ref = token.replace(/^`(m\d{4,}|b\d+)`$/, "$1");
+            if (ref.startsWith("`")) return token;
+            return "历史" + (ref[0] === "m" ? "消息" : "块") + "#" + ref.slice(1);
+        });
+    const safe = groups.filter((g) => {
+        // A numeric endpoint may share a unit with a BLOCKED call outside
+        // the range. Keep the whole connected exchange visible, including
+        // parallel calls and all their results.
+        function edge(i: number) {
+            const component = new Set([i]);
+            let a = i,
+                z = i;
+            for (const k of component) {
+                a = Math.min(a, k);
+                z = Math.max(z, k);
+                const row = rows[k]!;
+                for (const id of view.grouped.get(row.wireIndex!) ?? []) component.add(to.get(id)!);
+                for (const j of pairs.get(row.toolCallId ?? "") ?? []) component.add(j);
+            }
+            return { a, z };
+        }
+        while (g.a <= g.z) {
+            const left = edge(g.a);
+            if (ref(g.a) === BLOCKED_REF || left.a < g.a || left.z > g.z) {
+                g.a = left.z + 1;
+                continue;
+            }
+            const right = edge(g.z);
+            if (ref(g.z) === BLOCKED_REF || right.a < g.a || right.z > g.z) {
+                g.z = right.a - 1;
+                continue;
+            }
+            break;
+        }
+        if (g.a > g.z) return false;
+        for (let i = g.a; i <= g.z; i++) {
+            const m = rows[i]!;
+            if (
+                !verified(m.id) ||
+                m === lastUser ||
+                i === rows.length - 1 ||
+                (ref(i) !== BLOCKED_REF && (!g.ids.has(m.id) || refs.byRef[ref(i)] !== m.id))
+            ) {
+                for (const b of g.roots) rejected[b.blockId] = "unsafe-range:" + i;
+                return false;
+            }
+        }
+        return true;
+    });
+    if (!safe.length) return;
+    const ranges = safe.map((g) => ({
+        startRef: ref(g.a),
+        endRef: ref(g.z),
+        topic: qualify(g.roots[0]!.topic ?? ""),
+        summary: g.roots.map((b) => qualify(b.summary)).join("\n\n"),
+        summaryMaxChars: 0,
+    }));
+    const result = createCore().applyCompression({
+        messages: rows,
+        state: { ...target.state, messageRefs: refs },
+        config,
+        ranges,
+    });
+    if (result.result.errors.length || result.state.blocks.length !== safe.length) {
+        rejected.repair = result.result.errors[0] ?? "incomplete-ranges";
+        return;
+    }
+    // Verify effective coverage AFTER kernel projection, including expansions.
+    const aged = collectAgedCompressCallIds(rows, config);
+    const failed = collectFailedCompressCallIds(rows, config);
+    const adopted: string[] = [];
+    result.state.blocks = result.state.blocks.filter((b, j) => {
+        const g = safe[j]!;
+        const folded = new Set(b.effectiveMessageIds);
+        for (const id of folded) {
+            const i = to.get(id)!;
+            const m = rows[i];
+            const pair = pairs.get(m?.toolCallId ?? "");
+            const receipt =
+                m?.toolName === "compress" && !!m.toolCallId && (aged.has(m.toolCallId) || failed.has(m.toolCallId));
+            if (
+                !m ||
+                i < g.a ||
+                i > g.z ||
+                (!g.ids.has(id) && !receipt) ||
+                !view.grouped.get(m.wireIndex!)!.every((k) => folded.has(k)) ||
+                (pair &&
+                    (pair.length !== 2 ||
+                        rows[pair[0]!]!.contentType !== "tool-call" ||
+                        rows[pair[1]!]!.contentType !== "tool-result" ||
+                        !pair.every((k) => folded.has(rows[k]!.id))))
+            ) {
+                for (const root of g.roots) rejected[root.blockId] = "unsafe-projection:" + i;
+                return false;
+            }
+        }
+        adopted.push(...g.roots.map((root) => root.blockId));
+        return true;
+    });
+    return { state: result.state, adopted };
 }
 
 // Called under the target lock, without yielding between source lookup,
@@ -160,7 +566,14 @@ export function visitGeneration(
         hashes[id] =
             id in known ? (known[id] === digest ? digest : "") : target.state.messageRefs.byRaw[id] ? "" : digest;
     }
+    const shared = view.shared(previous);
+    const prefix: string[] = [];
+    for (const [i, digest] of view.positional.entries()) {
+        if (!digest || (i >= shared && target.state.messageRefs.byRaw[view.rows[i]!.id])) break;
+        prefix.push(i < shared ? previous!.prefix![i]! : digest);
+    }
     const witness: Witness = {
+        prefix,
         sid: scope.sid,
         generation: scope.generation,
         wire,
@@ -175,24 +588,68 @@ export function visitGeneration(
               getStore().loadContentStore(s) ??
               createContentStore())
             : contentStoreOf(s);
-    const emptyTarget = !!scope.parentId && fresh(target) && !Object.keys(storeOf(target).byRef).length;
-    const p = scope.parentId && emptyTarget ? parentOf(scope.parentId) : undefined;
+    const virgin = fresh(target) && !Object.keys(storeOf(target).byRef).length;
+    const repairable = wire === "anthropic" && getStore().unifiedReads();
+    const emptyTarget =
+        !!scope.parentId && emptyLedger(target) && (virgin || (repairable && target.stats.requests > 0));
+    let parentId = scope.parentId;
+    let parentGeneration = scope.generation - 1;
+    let parent: Session | undefined;
+    const intermediates: Session[] = virgin ? [] : [target];
+    const compatible = (s: Session) => {
+        const w = witnessOf(s);
+        return (
+            s.id === parentId &&
+            !s.inFlight &&
+            s.metadata.pluginAgent === "dsh" &&
+            s.meta.upstreamOrigin === target.meta.upstreamOrigin &&
+            (!s.meta.protocol || s.meta.protocol === wire) &&
+            (w
+                ? w.sid === scope.sid && w.generation === parentGeneration && w.wire === wire
+                : !s.metadata.dshGenerationWitness && s.meta.protocol === wire)
+        );
+    };
+    for (let n = 0; emptyTarget && parentId && n < 8; n++) {
+        parent = parentOf(parentId);
+        if (parent) {
+            if (!repairable || !compatible(parent) || !emptyLedger(parent) || !parent.stats.requests) break;
+            intermediates.push(parent);
+            parent = undefined;
+        }
+        parentId = generationScope(scope.sid, parentId)?.parentId;
+        parentGeneration--;
+    }
+    const p = parent;
     const old = witnessOf(p);
     const rejected: Record<string, string> = {},
         adopted: string[] = [];
-    if (
-        p &&
-        p.inFlight === 0 &&
-        p.id === scope.parentId &&
-        p.metadata.pluginAgent === "dsh" &&
-        old?.sid === scope.sid &&
-        old.generation === scope.generation - 1 &&
-        old.wire === wire &&
-        p.meta.upstreamOrigin === target.meta.upstreamOrigin
-    ) {
+    const repair = () => {
+        if (!repairable || !p || !compatible(p)) return false;
+        const rebuilt = repairRanges(target, p, intermediates, view!, config, rejected);
+        if (!rebuilt || rebuilt.adopted.length <= adopted.length) return false;
+        adopted.splice(0, adopted.length, ...rebuilt.adopted);
+        for (const id of adopted) delete rejected[id];
+        if (!preview) {
+            target.state = rebuilt.state;
+            for (const b of rebuilt.state.blocks)
+                target.blockContents.set(b.blockId, {
+                    full: collectBlockContent(target.state, b, view!.rows, { full: true }),
+                    one: null,
+                });
+            target.metadata.dshGenerationParent = p.id;
+            // These blocks were authored NOW, against the complete current frame.
+            witness.prefix = view!.positional;
+            witness.hashes = view!.hashes;
+        }
+        return true;
+    };
+    if (p && compatible(p) && old && !intermediates.length) {
         const refs = p.state.messageRefs;
         const from = new Map(old.order.map((id, i) => [id, i])),
             to = new Map(view.rows.map((m, i) => [m.id, i]));
+        const prefixEnd = view.shared(old);
+        const stable = (id: string) => from.get(id) === to.get(id) && (to.get(id) ?? Infinity) < prefixEnd;
+        const proven = (id: string) => stable(id) || (!!old.hashes[id] && old.hashes[id] === view!.hashes[id]);
         const calls = collectProtectedToolCallIds(view.rows, config),
             latest = collectLatestProtected(view.rows, config);
         // A truncate can move a formerly old row to the current question.
@@ -210,8 +667,61 @@ export function visitGeneration(
         const roots = p.state.blocks.filter(
             (b) => b.active && !b.expanded && !b.retired && !b.restoredInline && !consumed.has(b.blockId),
         );
-        const counts = new Map<string, number>();
-        for (const b of roots) for (const id of b.effectiveMessageIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+        const owner = new Map<string, CompressionBlock | null>();
+        for (const b of roots) for (const id of b.effectiveMessageIds) owner.set(id, owner.has(id) ? null : b);
+        const reverse = new Set(Object.values(refs.byRef));
+        const blocked = (id: string) => refs.byRaw[id] === BLOCKED_REF;
+        // Native range projection permits aged (#4348) and failed (#4289)
+        // compress receipts even when their original ref was BLOCKED. Never
+        // add coverage: the entire pair and both units must already belong
+        // to one root inside the exact prefix.
+        const aged = collectAgedCompressCallIds(view.rows, config);
+        const failed = collectFailedCompressCallIds(view.rows, config);
+        const carriers = new Set<string>();
+        for (const [callId, pair] of pairs) {
+            if (!aged.has(callId) && !failed.has(callId)) continue;
+            if (pair.length !== 2 || pair[0]?.contentType !== "tool-call" || pair[1]?.contentType !== "tool-result")
+                continue;
+            const root = owner.get(pair[0].id);
+            if (
+                !root ||
+                !pair.every(
+                    (m) =>
+                        m.toolName === "compress" &&
+                        !config.isMessageProtected?.(m) &&
+                        !isMessageLatestProtected(m, latest) &&
+                        view!.grouped.get(m.wireIndex!)?.every((k) => owner.get(k) === root && stable(k)),
+                )
+            )
+                continue;
+            for (const m of pair) carriers.add(m.id);
+        }
+        // Keep the whole wire unit and both sides of a protected pair
+        // visible together, including assistant text alongside a tool_use.
+        const visible = new Set(
+            view.rows
+                .filter(
+                    (m) => !carriers.has(m.id) && (blocked(m.id) || isMessageProtectedWithPairing(m, config, calls)),
+                )
+                .map((m) => m.id),
+        );
+        const seenUnits = new Set<number>();
+        for (const id of visible) {
+            const row = view.rows[to.get(id)!]!;
+            if (!seenUnits.has(row.wireIndex!)) {
+                seenUnits.add(row.wireIndex!);
+                for (const k of view.grouped.get(row.wireIndex!) ?? []) visible.add(k);
+            }
+            if (row.toolCallId) for (const m of pairs.get(row.toolCallId)!) visible.add(m.id);
+        }
+        const rebuild = new Set<string>();
+        function validOriginal(id: string, ref: string) {
+            const entry = store.byRef[ref];
+            if (old!.ccr?.[id] && old!.ccr[id] !== entry?.hash) return false;
+            if (!entry) return true;
+            const text = view!.rows[to.get(id)!]!.text ?? "";
+            return entry.rawId === id && store.byHash[entry.hash] === text && hash(text) === entry.hash;
+        }
         const selected = new Set<string>(),
             selectedRefs = new Set<string>();
         for (const root of roots) {
@@ -235,7 +745,8 @@ export function visitGeneration(
                 ]);
                 if (union.size !== b.effectiveMessageIds.length || !b.effectiveMessageIds.every((id) => union.has(id)))
                     return "dependency-conflict";
-                if (!b.directMessageIds.every((id) => b.effectiveMessageIds.includes(id))) return "dependency-conflict";
+                if (new Set(b.effectiveMessageIds).size !== union.size) return "dependency-conflict";
+                if (b.effectiveMessageIds.every((id) => visible.has(id))) return "protected";
                 let oldPos = -1,
                     newPos = -1;
                 const ordered = [...b.effectiveMessageIds].sort((a, c) => (from.get(a) ?? -1) - (from.get(c) ?? -1));
@@ -244,44 +755,35 @@ export function visitGeneration(
                     const a = from.get(id),
                         z = to.get(id);
                     if (a === undefined || z === undefined) return "missing-source";
-                    if (!ids.has(id) || counts.get(id)! > 1) return "overlap";
+                    if (owner.get(id) !== root) return "overlap";
                     if (a <= oldPos || z <= newPos) return "order-conflict";
                     oldPos = a;
                     newPos = z;
-                    if (!old!.hashes[id] || old!.hashes[id] !== view!.hashes[id]) return "unproven-content";
+                    if (!proven(id)) return "unproven-content";
                     const m = view!.rows[z]!,
                         ref = refs.byRaw[id];
-                    if (id === lastUser || z === view!.rows.length - 1) return "protected";
-                    if (
-                        !ref ||
-                        ref === BLOCKED_REF ||
-                        refs.byRef[ref] !== id ||
-                        isMessageProtectedWithPairing(m, config, calls) ||
-                        isMessageLatestProtected(m, latest)
-                    )
+                    if (id === lastUser || z === view!.rows.length - 1 || isMessageLatestProtected(m, latest))
                         return "protected";
-                    if (!view!.grouped.get(m.wireIndex!)?.every((k) => ids.has(k))) return "split-wire-unit";
+                    if (!ref || (blocked(id) ? reverse.has(id) : refs.byRef[ref] !== id)) return "protected";
+                    // Numeric refs can predate current protection rules.
+                    // Preserve the binding but exclude the complete unit.
+                    if (visible.has(id)) {
+                        if (!stable(id)) return "protected";
+                        rebuild.add(b.blockId);
+                    }
+                    const sameUnit = (k: string) => ids.has(k) || visible.has(id);
+                    if (!view!.grouped.get(m.wireIndex!)?.every(sameUnit)) return "split-wire-unit";
                     if (m.toolCallId) {
                         const pair = pairs.get(m.toolCallId)!;
                         if (
                             pair.length !== 2 ||
                             pair[0]?.contentType !== "tool-call" ||
                             pair[1]?.contentType !== "tool-result" ||
-                            !pair.every((x) => ids.has(x.id))
+                            !pair.every((x) => sameUnit(x.id))
                         )
                             return "tool-pair";
                     }
-                    const entry = store.byRef[ref];
-                    // CCR is optional. Distinguish "never stored" (full
-                    // block archive below is authoritative) from a lost payload.
-                    if (old!.ccr?.[id] && old!.ccr[id] !== entry?.hash) return "missing-original";
-                    if (
-                        entry &&
-                        (entry.rawId !== id ||
-                            store.byHash[entry.hash] !== (m.text ?? "") ||
-                            hash(store.byHash[entry.hash]!) !== entry.hash)
-                    )
-                        return "missing-original";
+                    if (!blocked(id) && !validOriginal(id, ref!)) return "missing-original";
                 }
                 let pos = 0;
                 for (const id of ordered) {
@@ -292,13 +794,37 @@ export function visitGeneration(
                     const header = plain.slice(0, plain.indexOf("\n") + 1);
                     if (!originals.full.text.startsWith(header, pos)) return "missing-original";
                     pos += header.length;
-                    const marker = /\x3cacp(?: [a-z_]+="[^"\x3c\x3e\n]{0,128}")\x3e(m\d+)\x3c\/acp\x3e\n/y;
+                    const marker = /\x3cacp(?: [a-z_]+="[^"\x3c\x3e\n]{0,128}")*\x3e(m\d+)\x3c\/acp\x3e\n/y;
                     marker.lastIndex = pos;
                     const match = marker.exec(originals.full.text);
                     if (match && match[1] === refs.byRaw[id]) pos = marker.lastIndex;
                     const text = m.text ?? "";
-                    if (!originals.full.text.startsWith(text, pos)) return "missing-original";
-                    pos += text.length;
+                    if (originals.full.text.startsWith(text, pos)) pos += text.length;
+                    else {
+                        // Kernel truncate-tools clips a symmetric head/tail.
+                        // Only an independently proven raw prefix can restore
+                        // the missing middle; arbitrary cache damage still fails.
+                        if (!stable(id)) return "missing-original";
+                        const clip = /\n\n\.\.\.\[truncated for context space\] — original ~\d+ tokens\]\.\.\.\n\n/g;
+                        clip.lastIndex = pos;
+                        const cut = clip.exec(originals.full.text);
+                        if (!cut) return "missing-original";
+                        const head = cut.index - pos;
+                        if (!head || !text.startsWith(originals.full.text.slice(pos, cut.index)))
+                            return "missing-original";
+                        const tail = [head, head + 1, head - 1, head + 2].find(
+                            (n) =>
+                                n > 0 &&
+                                head + cut[0].length + n < text.length &&
+                                originals.full.text.startsWith(text.slice(-n), clip.lastIndex) &&
+                                (id === ordered.at(-1)
+                                    ? clip.lastIndex + n === originals.full.text.length
+                                    : originals.full.text.startsWith("\n\n", clip.lastIndex + n)),
+                        );
+                        if (!tail) return "missing-original";
+                        pos = clip.lastIndex + tail;
+                        rebuild.add(b.blockId);
+                    }
                     if (id !== ordered.at(-1)) {
                         if (!originals.full.text.startsWith("\n\n", pos)) return "missing-original";
                         pos += 2;
@@ -314,13 +840,17 @@ export function visitGeneration(
                 }
             }
             let issue = check(root, new Set());
+            const citations = new Set<string>();
             for (const bid of closure) {
                 const b = byId.get(bid)!;
                 // Do not rewrite free text. A dangling citation disqualifies
                 // the block; all inherited references retain their old names.
                 for (const [ref] of (b.summary + " " + (b.previousSummary ?? "")).matchAll(/\b(?:m\d{4,}|b\d+)\b/g)) {
-                    if (!(ref.startsWith("m") ? ids.has(refs.byRef[ref]!) : closure.has(ref)))
-                        issue ??= "unresolved-citation";
+                    if (closure.has(ref)) continue;
+                    const id = refs.byRef[ref];
+                    if (!id || refs.byRaw[id] !== ref || (!ids.has(id) && !stable(id))) issue ??= "unresolved-citation";
+                    else if (!ids.has(id) && !validOriginal(id, ref)) issue ??= "missing-original";
+                    else citations.add(ref);
                 }
             }
             if (issue) {
@@ -329,15 +859,23 @@ export function visitGeneration(
             }
             adopted.push(root.blockId);
             for (const id of closure) selected.add(id);
-            for (const id of ids) selectedRefs.add(refs.byRaw[id]!);
+            for (const id of ids) if (!blocked(id)) selectedRefs.add(refs.byRaw[id]!);
+            for (const ref of citations) selectedRefs.add(ref);
         }
-        if (selected.size && !preview) {
+        if (!(adopted.length < roots.length && repair()) && selected.size && !preview) {
+            for (let i = 0; i < prefixEnd; i++) prefix[i] = old.prefix![i]!;
             const entries = [...selected].map((id) => {
                 const b = structuredClone(byId.get(id)!);
                 // Seq intervals refer to the OLD unified transcript. Only
                 // exact raw-id membership is valid in the child.
                 delete b.startSeq;
                 delete b.endSeq;
+                if (rebuild.has(id)) {
+                    b.effectiveMessageIds = b.effectiveMessageIds.filter((k) => !visible.has(k));
+                    b.directMessageIds = b.directMessageIds.filter((k) => !visible.has(k));
+                    const full = collectBlockContent(p.state, b, view!.rows, { full: true });
+                    return { b, original: { full, one: null } };
+                }
                 return { b, original: structuredClone(p.blockContents.get(id)!) };
             });
             const slice = cloneStoreForRefs(store, selectedRefs);
@@ -345,7 +883,7 @@ export function visitGeneration(
             // may choose a hole below the ordinary high-water mark.
             const refMap = structuredClone(refs);
             for (const [id, ref] of Object.entries(refMap.byRaw)) {
-                if (ref !== BLOCKED_REF && (!old.hashes[id] || old.hashes[id] !== view.hashes[id])) {
+                if (!proven(id)) {
                     delete refMap.byRaw[id];
                     if (refMap.byRef[ref] === id) {
                         const seat = "dsh-reserved:" + ref;
@@ -367,24 +905,30 @@ export function visitGeneration(
             }
             target.metadata.dshGenerationParent = p.id;
         }
-    }
+    } else repair();
     if (!preview) {
+        const boundary = target.metadata.nativeCompactionBoundary as Record<string, unknown> | undefined;
+        if (adopted.length && boundary?.pendingRebase) {
+            target.metadata.nativeCompactionBoundary = { ...boundary, pendingRebase: false, rebasedAt: Date.now() };
+        }
         target.metadata.dshGenerationWitness = witness;
         markDirty(target);
     }
     return {
         adopted,
         rejected,
-        skipped: !scope.parentId
-            ? "base-generation"
-            : !emptyTarget
-              ? "existing-target"
-              : !p
-                ? "missing-parent"
-                : !old
-                  ? "unwitnessed-parent"
-                  : p.inFlight
-                    ? "parent-busy"
-                    : undefined,
+        skipped: adopted.length
+            ? undefined
+            : !scope.parentId
+              ? "base-generation"
+              : !emptyTarget
+                ? "existing-target"
+                : !p
+                  ? "missing-parent"
+                  : !old
+                    ? "unwitnessed-parent"
+                    : p.inFlight
+                      ? "parent-busy"
+                      : undefined,
     };
 }
