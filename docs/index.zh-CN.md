@@ -22,6 +22,8 @@
 | [session-identity](session-identity.zh-CN.md) / [English](session-identity.md) / [日本語](session-identity.ja.md) | 匿名请求归属哪个会话 |
 | [session-identity-resolution](session-identity-resolution.zh-CN.md) / [English](session-identity-resolution.md) / [日本語](session-identity-resolution.ja.md) | 已知客户端 session id 归属哪个会话（同 id 不同会话的裁决） |
 | [identity-channels](identity-channels.zh-CN.md) / [English](identity-channels.md) / [日本語](identity-channels.ja.md) | 跨客户端稳定会话/消息 id 接线（#5825）：谁带身份进来、在哪里消费 |
+| [client-session-ids](client-session-ids.md) | 运行期 roster：谁带 session id、子代理如何表现、bili 信任/派生/盖什么戳（owner 裁定 2026-11-22；无中文版） |
+| [client-session-id-survey](client-session-id-survey.zh-CN.md) / [English](client-session-id-survey.md) | 上游 agent 行为源码调研：谁往线上发 session id、复用语义、共享 id 各路流量如何区分（矩阵 + file:line 证据） |
 | [msgid-infrastructure](msgid-infrastructure.zh-CN.md) / [English](msgid-infrastructure.md) / [日本語](msgid-infrastructure.ja.md) | sessionid+msgid 的生产、校验（六份副本）、钉住与消费 |
 | [opencode-responses-websocket](opencode-responses-websocket.zh-CN.md) / [English](opencode-responses-websocket.md) / [日本語](opencode-responses-websocket.ja.md) | OpenCode V2 Responses-over-WebSocket 集成（#1844） |
 | [plugin-protocol](plugin-protocol.md) | 协作插件协议 v2（实验性，无中文版） |
@@ -36,3 +38,6 @@
 | [auto-merge-guardrails](auto-merge-guardrails.md) | `AGENTS.md` §7 背后的证据附录（AI 自动开发评审史） |
 | [unified-loop-spec](unified-loop-spec.md) | 历史设计：统一压缩循环规格（已落地，以代码为准） |
 | [PR #6785 详尽梳理](pr-6785-unified-storage-and-flows.zh-CN.md) / [EN](pr-6785-unified-storage-and-flows.md) | PR #6785 审查级梳理：统一存储表结构（schema v12）/ 实现逻辑 / 逐轮数据流转 / 开关总账 + 实测验证（#5874/#7064/#7398/#4491）+ 第 2 轮：op log 正史编号、惰性投影、窗口 re-anchor、常驻性能门（KDD #23） |
+| [egress 块流/状态](egress-block-flow.zh-CN.md) / [EN](egress-block-flow.md) | 块正史 + checkpoint 退役（#7577）：`egress_block_flow`/`egress_block_state` 表、kstate 边车、点位 fork、kstate 裁剪 |
+| [egress 平面（一站式）](egress-plane.zh-CN.md) / [EN](egress-plane.md) | egress 平面唯一入口：设计脉络（#7439→#7581→#7617）、双时钟、身份收拢、开关依赖与 on/off 解析序、操作手册 |
+| [退役登记表](deprecations.zh-CN.md) / [EN](deprecations.md) | l1 占位行、conversations 表、D-lane 退役触发条件、msgid 开关删除、物理 DROP 批次 |

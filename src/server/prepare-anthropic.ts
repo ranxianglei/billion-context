@@ -7,8 +7,9 @@ import { rewriteInboundThreadContinue } from "./thread-tracking.js";
 import { captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforgeEnabled } from "./threads-lane.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
-import { pluginAgentHeader } from "../plugin.js";
+import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { applyReasoningDrop, dedupeAdjacentOutputConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, runNudgeDecision, stripKernelSummaries, warnAnthropicThinkingPairs, type Prepared } from "../server.js";
+import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
@@ -17,7 +18,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
-import { compressBreakerArmed } from "../stream.js";
+import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -37,22 +38,25 @@ import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnt
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
+import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
 import { SessionStore } from "../persist.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { isAutoModeClassifier } from "../auto-mode-forge.js";
-import { countSystemAndToolsTokens, emergencyNudge, emergencyNudgeArmed, projectThinkingMass } from "./budget.js";
+import { countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig, projectThinkingMass } from "./budget.js";
 import { effectiveAbsorbBlock } from "./prepare-responses.js";
 import { effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectSystem, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, validateMsgIds, validateMsgSeqs } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
+import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, recordAuthorityTurn, resolveEgressAuthority } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -80,10 +84,18 @@ export async function prepareAnthropic(
     // #4491: bili-namespaced msgid channel. Stripped UNCONDITIONALLY — the real
     // upstream must never see a field it doesn't know (same discipline as
     // prompt_cache_key below); pinning happens after core conversion, gated.
-    const incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    let incomingMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingMsgSeqs = (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
+    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
+    // UNCONDITIONALLY (upstream must never see them — the auto-mode/threads
+    // passthroughs below forward the body verbatim) + the same gate-off
+    // drift 400 as every other lane. This lane ACCEPTS the envelope (its
+    // entries are Anthropic wire messages) — the v1 "OpenAI lane only"
+    // guard is gone (2026-12-04 owner ruling: all four protocols ride the
+    // single id protocol).
+    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
@@ -235,11 +247,63 @@ export async function prepareAnthropic(
     // #7064 §8 phase 2: pin-mode signal (set in the pin block below).
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
+        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
+        // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
+        // envelope session's body carries ONLY x_bili_env + model + scalars
+        // (+ x_bili_system) — NO vendor `messages`. Entries are ANTHROPIC
+        // wire messages (content strings or content-block arrays — tool_use
+        // rides inside content). The conversation is spliced at the WIRE
+        // level and flows through the normal anthropicToCore below:
+        // create = the entries themselves; append = the ledger's OWN rows
+        // up to and including the anchor (rebuilt byte-exact — coreToAnthropic
+        // renders each core's rawAnthropicMessage back, client bytes intact)
+        // + the new tail. x_bili_system becomes parsed.system so EVERY
+        // downstream reader (projectThinkingMass / extractSystem / the
+        // returned anthropicSystem) sees it. Legacy bodies (messages
+        // present) flow through untouched.
+        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "anthropic", sessionId) : undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        let envSpliced: { prefixEls: number } | undefined;
+        // Append-only override for the RECORD form (see the openai lane):
+        // ledger prefix cores (element structure + client ids intact) + the
+        // tail cores canonicalized alone — never the re-canonicalized
+        // spliced wire (it would collapse the prefix's separate elements
+        // and re-mint their client ids on every append).
+        let envRecordMsgs: BiliMessage[] | undefined;
+        if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
+            parsed.system = envSysText ?? parsed.system;
+            const entries = env.entries.map((e) => e.msg as unknown as AnthropicWireMessage);
+            if (env.cmd === "create") {
+                parsed.messages = entries;
+            } else {
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                envSpliced = { prefixEls };
+                const pg = wirePinGroups(prefix);
+                if (pg !== null) {
+                    const tailConv = anthropicToCore({ ...parsed, messages: entries });
+                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
+                }
+                parsed.messages = [...coreToAnthropic(prefix), ...entries];
+            }
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
         const converted = anthropicToCore(parsed);
-        let msgs = converted.msgs;
+        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;
+        // Envelope checks + pin handoff (same contract as the openai lane):
+        // create → full list (the pin block's dual-mode full form); append
+        // → [anchor, ...tail] — a SHORT list that routes to this lane's
+        // tryIncrementalPin (anchor + width, the width = the tail elements).
+        if (env !== undefined) {
+            checkAppendAnchor(env, sessionId);
+            checkAppendReplay(env, sessionId);
+            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
+            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+        }
         // #4491: pin identity to client-supplied ids (plugin lanes only — pure
         // proxy traffic has no msgid channel and stays on snapshot render D).
         // Everything downstream keys off these ids: kernel ref assignment,
@@ -254,10 +318,15 @@ export async function prepareAnthropic(
                 // screen; any mismatch degrades to the full signal, never
                 // rejects — opencode V1's anthropic-wire header is the
                 // steady-state consumer).
-                const idsFullForm = Array.isArray(incomingMsgIds) && incomingMsgIds.length === msgs.length ? (incomingMsgIds as string[]) : undefined;
-                const v = idsFullForm === undefined ? undefined : validateMsgIds(idsFullForm, msgs.length);
+                // #7439 follow-up: the full list is per-CORE or per-WIRE-
+                // ELEMENT (dual-mode, same rule as stage0 — a split group
+                // guarantees element count < core count, no ambiguity).
+                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
+                const idsFullForm = Array.isArray(incomingMsgIds) && (incomingMsgIds.length === msgs.length || (wireG !== null && incomingMsgIds.length === wireG.size)) ? (incomingMsgIds as string[]) : undefined;
+                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size && incomingMsgIds.length !== msgs.length;
+                const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!) : validateMsgIds(idsFullForm, msgs.length));
                 if (v !== undefined && v.ok) {
-                    msgs = applyMsgIdPin(msgs, v.ids);
+                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
                     originalMessages = msgs;
                     noteMsgIdObservation(session, v.ids, msgs, log, sessionId);
                     msgidPinMode = "incremental";
@@ -301,7 +370,12 @@ export async function prepareAnthropic(
         // (fold-time ids, immune to identity re-mints); live tail keeps the
         // client's bytes. No-op when the lane is inactive/degraded; the
         // reconcile call below still observes the CLIENT view.
-        const renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP — the
+        // outbound messages carry the exact numbers the egress log will give
+        // their rows (system row = sentinel rid 0; live and cold rebuild are
+        // one number space, no restart re-tagging). Same reference when off.
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -317,6 +391,9 @@ export async function prepareAnthropic(
             tools: parsed.tools,
             imageTokens: inboundImageTokens,
             storedOverhead: typeof session.metadata.systemPromptTokens === "number" ? session.metadata.systemPromptTokens : undefined,
+            calibrationFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel),
+            calibrationOrigin: session.stats.calibratedEstimateOrigin,
+            currentOrigin: upstreamOrigin,
         });
         // #1001: pre-turn snapshot — processTurn below assigns fresh refs to every
         // previously-unknown id, which would make rewrite detection read 1.0.
@@ -402,6 +479,9 @@ export async function prepareAnthropic(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
+        // #8082: repair legacy plugin fold carriers on this lane too — same
+        // placement and conditions as the Responses lane (#3587).
+        if (pluginMode && !anthropicTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
@@ -463,7 +543,7 @@ export async function prepareAnthropic(
         nudge = turn.nudge;
         session.stats.contextTokens = tokenCount;
         session.stats.contextTokensSource = tokenCountSource;
-        if (!session.meta.title || isAutoInjectedNotification(session.meta.title)) {
+        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
@@ -483,10 +563,24 @@ export async function prepareAnthropic(
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudge(turn.nudge, undefined, loopConfig.compress.minCompressRange);
+        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
         // #3482 Step 2.5: the ONE nudge gate. This lane has no compaction
         // trigger and no intercept health window — those differences are
         // explicit inputs on the responses lane.
+        // #8193: hoist the emergency-bar check so the rescue permission and
+        // modelWantsIt share ONE call — emergencyNudgeArmed ARMS its gate on
+        // first sight (metadata side effect), so it must not run twice in one
+        // turn. The ternary mirrors the old `shouldInject ||
+        // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
+        // same first-seen arm).
+        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
+            ? false
+            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+        // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
+        // the SAME value — the grant must cover kernel-driven decisions
+        // (shouldInject), not only the host emergency arm (see
+        // breakerRescueGrant).
+        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
@@ -494,9 +588,10 @@ export async function prepareAnthropic(
             compactionTrigger: false,
             suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
             breakerArmed: compressBreakerArmed(session),
+            breakerRescue: breakerRescueGrant(session, modelWantsIt),
             autoFoldEngaged: autoFoldEngaged(loopConfig, session),
             growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
-            modelWantsIt: turn.nudge !== undefined && (turn.nudge.shouldInject || emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor)),
+            modelWantsIt,
         });
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
@@ -592,12 +687,21 @@ export async function prepareAnthropic(
         // pinned, not a title request). Every other main turn is only
         // recorded, and an unreadable log then means "not recorded", not a
         // failed request.
-        if (featureEnabled("egressPlane") && !anthropicTitleGen) {
+        if (egressPlaneGateOn() && !anthropicTitleGen) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen });
+                // #8098: session-latch arming (KDD#25) — once latched, degraded
+                // turns stay gated (see the identical note in prepare-openai).
+                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen })
+                    || (pluginMode && session.metadata["egressAuthority"] === true);
+                // The reject check sits AFTER processTurn here (the openai
+                // lane has it pre-kernel, prepare-openai.ts:384): the decision
+                // does not depend on the turn content, but the record needs
+                // the transformed lane shape. A rejected turn leaves only
+                // in-memory kernel state — nothing is recorded and the retry
+                // self-heals (single-txn, idempotent).
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log);
+                const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log, egressBlockLedgerFor(session), armed);
                 if (served !== null) {
                     rebuiltMessages = coreToAnthropic(served, anthropicCacheMarks ?? clientCacheControls);
                 }
@@ -637,7 +741,7 @@ export async function prepareAnthropic(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -662,7 +766,7 @@ export async function prepareAnthropic(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -680,7 +784,7 @@ export async function prepareAnthropic(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "anthropic");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        const wireText = withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
                         rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, [{ role: "user", content: wireText }]);
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "anthropic", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
@@ -706,6 +810,16 @@ export async function prepareAnthropic(
             attachedRetrievalNoteIds = retrNotes.map((n) => n.id);
         }
     } catch (err) {
+        // Envelope fault (malformed / re-anchor): hard 400 with the
+        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // the generic forward (the envelope turn has no usable legacy
+        // fallback: its authority IS the envelope).
+        if (err instanceof EnvelopeRejectError) throw err;
+        // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
+        // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
+        // forward below would send the CLIENT'S bytes, which the ruling
+        // forbids (the openai lane already rethrows this exact error).
+        if (err instanceof EgressAuthorityRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
@@ -788,7 +902,14 @@ export async function prepareAnthropic(
     probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: msgidModeHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
+    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    let ackHeaders = msgidModeHeaders;
+    if (envRaw !== undefined) {
+        const ack = buildAck(sessionId);
+        if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
+    }
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";
