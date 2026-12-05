@@ -905,8 +905,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`
-    // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
-    // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
+    // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
+    // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
+    // / x-bili-branch-
     // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
     // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
     // count) plus its x-bili-ack reply header. Never folded into the header
@@ -920,10 +921,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const incHdrs = maskHeadersForLog(req.headers as Record<string, string>);
             const outHdrs = maskHeadersForLog(headers);
             const idsObj: Record<string, unknown> = {};
-            const bodyStr = typeof wireBody === "string" ? wireBody : "";
-            const m = bodyStr.match(/"x-bili-msg-ids"\s*:\s*\[([^\]]*)\]/);
-            if (m) idsObj["body.x-bili-msg-ids"] = m[1].split(",").filter((s) => s.trim() !== "").length;
-            else if (bodyStr.includes("\"x-bili-msg-ids\"")) idsObj["body.x-bili-msg-ids"] = "present-unparsed";
+            // Body msgid channel (`biliMsgIds`, MSG_IDS_BODY_FIELD): the field
+            // is stripped from the outbound body during prepare (never
+            // forwarded upstream), so it can NEVER be regexed out of the wire
+            // — handle.ts hands the inbound count over via
+            // Prepared.inboundBodyMsgIdsCount (the client's original value,
+            // before any header/harvest stamping). A header-only client leaves
+            // it undefined and is observed on its header channel instead.
+            // (#8100: the old regex sampled the HEADER name `x-bili-msg-ids`
+            // as if it were a body field and could never match — the body
+            // field is `biliMsgIds`.)
+            if (prepared?.inboundBodyMsgIdsCount !== undefined) idsObj["body.biliMsgIds"] = prepared.inboundBodyMsgIdsCount;
             const tail = req.headers["x-bili-pf-tail-ids"];
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
@@ -2741,7 +2749,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // Usage-grade baselines pass through; estimate-grade reads
                         // as 0 ("unknown") and leaves the bands dark.
                         tokenCount: usageGradeInputBaseline(prepared.session),
-                        renderTags: prepared.renderTags ?? "text-only",
+                        renderTags: prepared.renderTags ?? "text-plus-tool-result",
                         contentStore: contentStoreOf(prepared.session),
                     });
                     prepared.session.state = turn.state;
