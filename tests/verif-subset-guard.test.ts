@@ -46,3 +46,53 @@ test("guard actually detects a violation (negative control)", async () => {
   assert.ok(codes.has("NODE_BUILTIN_IMPORT"), `expected NODE_BUILTIN_IMPORT, got ${[...codes]}`);
   assert.ok(codes.has("ASYNC"), `expected ASYNC, got ${[...codes]}`);
 });
+
+test("guard tracks local bound identifier and exported origin for aliased named imports", async () => {
+  const { checkGuardedFile } = await import("../verif/subset-guard.js");
+
+  const aliasedCall = [
+    `import { helper as localHelper } from "./helper.js";`,
+    `export function f(): number { return localHelper(1); }`,
+  ].join("\n");
+  assert.deepEqual(
+    checkGuardedFile({ file: "kernel/src/refs.ts", source: aliasedCall, excludedFunctions: new Set() }),
+    [],
+  );
+
+  const unboundOriginal = [
+    `import { helper as localHelper } from "./helper.js";`,
+    `export function f(): number { return helper(1); }`,
+  ].join("\n");
+  const unboundOut = checkGuardedFile({
+    file: "kernel/src/refs.ts",
+    source: unboundOriginal,
+    excludedFunctions: new Set(),
+  });
+  assert.ok(
+    unboundOut.some((v) => v.code === "UNKNOWN_GLOBAL" && v.detail === "helper"),
+    `expected UNKNOWN_GLOBAL for unbound original name, got ${JSON.stringify(unboundOut)}`,
+  );
+
+  const aliasedNewable = [
+    `import { ClusterCounter as Counter } from "./cluster.js";`,
+    `export function f() { return new Counter(); }`,
+  ].join("\n");
+  assert.deepEqual(
+    checkGuardedFile({ file: "kernel/src/refs.ts", source: aliasedNewable, excludedFunctions: new Set() }),
+    [],
+  );
+
+  const spoofedNewable = [
+    `import { helper as ClusterCounter } from "./helper.js";`,
+    `export function f() { return new ClusterCounter(); }`,
+  ].join("\n");
+  const spoofedOut = checkGuardedFile({
+    file: "kernel/src/refs.ts",
+    source: spoofedNewable,
+    excludedFunctions: new Set(),
+  });
+  assert.ok(
+    spoofedOut.some((v) => v.code === "UNKNOWN_GLOBAL" && v.detail === "new ClusterCounter"),
+    `expected UNKNOWN_GLOBAL for non-newable aliased as ClusterCounter, got ${JSON.stringify(spoofedOut)}`,
+  );
+});
