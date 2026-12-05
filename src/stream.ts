@@ -2108,29 +2108,33 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
 
 export type JsonToolCall = { name: string; args: unknown; id?: string };
 
-export function runJsonRewrite(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => string): unknown {
+export function isFailedProxyToolResult(result: ProxyToolResult): boolean {
+    return result.outcome === "refused" || result.outcome === "failure";
+}
+
+export function runJsonRewrite(steps: Generator<JsonToolCall, unknown, ProxyToolResult>, execute: (call: JsonToolCall) => ProxyToolResult): unknown {
     let step = steps.next();
     while (!step.done) step = steps.next(execute(step.value));
     return step.value;
 }
 
-export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown, string>, execute: (call: JsonToolCall) => Promise<string>): Promise<unknown> {
+export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown, ProxyToolResult>, execute: (call: JsonToolCall) => Promise<ProxyToolResult>): Promise<unknown> {
     let step = steps.next();
     while (!step.done) step = steps.next(await execute(step.value));
     return step.value;
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx));
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+        ? await applyConfiguredCompression(call.args, ctx, call.id, signal)
+        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx));
 }
 
-function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, ProxyToolResult> {
     if (!body || typeof body !== "object") return body;
     const b = body as { content?: unknown[]; stop_reason?: string };
     if (!Array.isArray(b.content)) return body;
@@ -2142,12 +2146,21 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
         if (blk.type === "tool_use" && typeof blk.name === "string" && isProxyToolFor(blk.name, ctx.session, ctx.config)) {
             converted = true;
             const args = (blk.input && typeof blk.input === "object" ? blk.input : {}) as Record<string, unknown>;
-            const text = yield { name: blk.name, args, id: blk.id };
-            newContent.push({ type: "text", text });
+            const result = yield { name: blk.name, args, id: blk.id };
+            // Control-plane refusal/failure receipts are suppressed from client-visible assistant text;
+            // server-side failure tracking (recordCompressFailure / loop breaker) has already run.
+            if (isFailedProxyToolResult(result)) {
+                ctx.log(`[warn: proxy tool suppressed] non-stream anthropic proxy tool ${blk.name} failed (outcome=${result.outcome}${result.reason ? ` reason=${result.reason}` : ""}): ${result.text.slice(0, 120).replace(/\n/g, " ")}`);
+            } else if (typeof result.text === "string" && result.text.trim().length > 0) {
+                newContent.push({ type: "text", text: result.text });
+            }
         } else {
             if (blk.type === "tool_use") sawRealToolUse = true;
             newContent.push(block);
         }
+    }
+    if (converted && newContent.length === 0) {
+        newContent.push({ type: "text", text: "" });
     }
     b.content = newContent;
     if (converted && !sawRealToolUse) b.stop_reason = "end_turn";
