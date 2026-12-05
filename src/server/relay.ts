@@ -32,7 +32,7 @@ import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
-import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
+import { fetchWithTimeout, fetchWithTransportRetry, UpstreamHttpError } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { currentFetchTransport } from "../fetch-transport.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
@@ -55,7 +55,7 @@ import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
 import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrievals, contentStoreOf, dropRetrievals } from "../store.js";
 import { emitStreamError } from "../stream-error.js";
-import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
+import { compressLoopGoogleJson } from "../compress-loop-google.js";
 import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
@@ -143,7 +143,7 @@ function installV1ResponseFramer(res: http.ServerResponse): void {
     // SSE frame (has a data: line) or a whole non-streaming JSON body — wrap
     // accordingly so neither leaks to the client un-enveloped.
     const wrapChunk = (s: string): string =>
-        /(^|\n)\s*data:/.test(s) ? wrapV1SseFrame(s) : wrapV1ResponseJson(s);
+        res.statusCode >= 400 ? s : /(^|\n)\s*data:/.test(s) ? wrapV1SseFrame(s) : wrapV1ResponseJson(s);
     res.write = ((chunk?: unknown, a?: unknown, b?: unknown): boolean => {
         const cb = pickCb(a, b);
         if (chunk == null) {
@@ -2153,7 +2153,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (prepared !== null) respHeaders["x-bili-session"] = prepared.session.id;
         // #5418: the prepare lane's own success-response headers (watermark seq stamp).
         if (prepared !== null && prepared.responseExtraHeaders !== undefined) Object.assign(respHeaders, prepared.responseExtraHeaders);
-        res.writeHead(upstream.status, respHeaders);
+        if (prepared?.protocol === "google" && !prepared.stream && !prepared.pluginMode && prepared.compressInjected && prepared.processedMessages.length > 0) {
+            // A generateContent continuation can still return a provider error.
+            res.statusCode = upstream.status;
+            for (const [name, value] of Object.entries(respHeaders)) res.setHeader(name, value);
+        } else {
+            res.writeHead(upstream.status, respHeaders);
+        }
     }
     // #4204: a resolved response preserves the existing account-hold recovery
     // signal and clears only the matching model hold.
@@ -2891,45 +2897,68 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 //     candidatesTokenCount + thoughtsTokenCount
                 // usageTotals() normalizes the per-protocol semantics so
                 // `total` is always the true context size (see util.ts).
-                const rawUsage = prepared.protocol === "google" ? json.usageMetadata ?? json.usage : json.usage;
-                const u = (rawUsage ?? {}) as Record<string, unknown>;
-                const { total, cached, creation, context } = usageTotals(prepared.protocol, u);
-                const out = usageOutputTotal(prepared.protocol, u);
-                // #1547: settle through the shared path — stats AND the cache
-                // ledger. Before this, this branch updated stats only, so
-                // stream:false sessions produced zero ledger lines and were
-                // invisible to /acp-cache, __bili/cache-report and the
-                // invalidation attribution built on them (#1536).
-                const reportedCached: number | null = typeof cached === "number" ? cached : null;
-                const billed = typeof total === "number" ? total : 0;
-                if (billed > 0 || reportedCached !== null) {
-                    // Use the send-time capture; settlement is not another send.
-                    // Model stamp (identity fast path): prepared.model is only
-                    // populated on some lanes — fall back to the same
-                    // body-derived derivation the throttle uses.
-                    const settleModel = typeof prepared.model === "string" && prepared.model !== "" ? prepared.model
-                        : typeof prepared.google?.model === "string" && prepared.google.model !== "" ? prepared.google.model
-                        : typeof requestModelFromBody(wireBody, req) === "string" && requestModelFromBody(wireBody, req) !== "" ? requestModelFromBody(wireBody, req)
-                        : undefined;
-                    settleUsageReport(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
-                    if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached);
-                    const hitPct = reportedCached !== null && billed > 0 ? Math.round((100 * reportedCached) / billed) : undefined;
-                    loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
-                } else {
-                    diagnoseSuccessWithoutUsage(prepared.session, "proxy-json");
-                    releaseNudgeHold(prepared.session);
-                }
-                if (typeof out === "number") {
-                    prepared.session.stats.outputTokens += out;
-                    // #4899: output USD billed at the stamped price, in lockstep with the token counter.
-                    billOutputUsage(prepared.session, out);
-                }
+                const settleJsonUsage = (json: Record<string, unknown>) => {
+                    const rawUsage = prepared.protocol === "google" ? json.usageMetadata ?? json.usage : json.usage;
+                    const u = (rawUsage ?? {}) as Record<string, unknown>;
+                    const { total, cached, creation, context } = usageTotals(prepared.protocol, u);
+                    const out = usageOutputTotal(prepared.protocol, u);
+                    // #1547: settle through the shared path — stats AND the cache
+                    // ledger. Before this, this branch updated stats only, so
+                    // stream:false sessions produced zero ledger lines and were
+                    // invisible to /acp-cache, __bili/cache-report and the
+                    // invalidation attribution built on them (#1536).
+                    const reportedCached: number | null = typeof cached === "number" ? cached : null;
+                    const billed = typeof total === "number" ? total : 0;
+                    if (billed > 0 || reportedCached !== null) {
+                        // Use the send-time capture; settlement is not another send.
+                        // Model stamp (identity fast path): prepared.model is only
+                        // populated on some lanes — fall back to the same
+                        // body-derived derivation the throttle uses.
+                        const settleModel = typeof prepared.model === "string" && prepared.model !== "" ? prepared.model
+                            : typeof prepared.google?.model === "string" && prepared.google.model !== "" ? prepared.google.model
+                            : typeof requestModelFromBody(wireBody, req) === "string" && requestModelFromBody(wireBody, req) !== "" ? requestModelFromBody(wireBody, req)
+                            : undefined;
+                        settleUsageReport(prepared.session, { total: billed, reportedCached, output: out, protocol: prepared.protocol, upstream: targetOrigin, creation, model: settleModel, context });
+                        if (reportedCached !== null) warnCacheCollapse(prepared.session, billed, reportedCached);
+                        const hitPct = reportedCached !== null && billed > 0 ? Math.round((100 * reportedCached) / billed) : undefined;
+                        loggerLog("info", `[${prepared.session.id}] [acp-usage] input=${billed} ${hitPct === undefined ? "(no cache report)" : `cached=${reportedCached} (cache hit ${hitPct}%)`}${billed <= 0 ? " (zero-total: lastInputTokens kept)" : ""}`);
+                    } else {
+                        diagnoseSuccessWithoutUsage(prepared.session, "proxy-json");
+                        releaseNudgeHold(prepared.session);
+                    }
+                    if (typeof out === "number") {
+                        prepared.session.stats.outputTokens += out;
+                        // #4899: output USD billed at the stamped price, in lockstep with the token counter.
+                        billOutputUsage(prepared.session, out);
+                    }
+                };
+                if (prepared.protocol !== "google") settleJsonUsage(json);
                 if (prepared.protocol === "openai") {
                     await withSessionLock(prepared.session, () => rewriteOpenaiJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else if (prepared.protocol === "responses") {
                     await withSessionLock(prepared.session, () => rewriteResponsesJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else if (prepared.protocol === "google") {
-                    await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal));
+                    const requestHeaders = buildForwardHeaders(headers);
+                    try {
+                        json = await compressLoopGoogleJson(json, ctx, body, {
+                            url: upstreamUrl, headers: requestHeaders, model: prepared.google?.model,
+                            proxyUrl, signal: clientAbort.signal, settleUsage: settleJsonUsage,
+                            wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", requestHeaders),
+                            responseStreamTransform: v1Active ? v1UnwrapStream : undefined,
+                        });
+                    } catch (err) {
+                        // Round one's call was consumed. Never replay it to the
+                        // client or save it as an assistant reply on failure.
+                        reply?.discard();
+                        if (res.writableEnded || res.destroyed) return;
+                        const cancelled = clientAbort.signal.aborted;
+                        const status = cancelled ? 499 : err instanceof UpstreamHttpError ? err.status : 502;
+                        if (!res.headersSent) res.statusCode = status;
+                        const message = err instanceof Error ? err.message : String(err);
+                        res.end(!cancelled && err instanceof UpstreamHttpError && err.body ? err.body
+                            : JSON.stringify({ error: { code: status, status: cancelled ? "CANCELLED" : "INTERNAL", message } }));
+                        return;
+                    }
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }

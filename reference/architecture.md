@@ -81,7 +81,7 @@ billion-context/
 │   ├── stream.ts                 # SSE stream utilities + tag patching
 │   ├── stream-openai.ts          # OpenAI-format stream processing
 │   ├── stream-responses.ts       # Responses-API stream + non-stream JSON rewriting
-│   ├── stream-google.ts          # Google native stream processing
+│   ├── stream-google.ts          # Terminal Google JSON response rewriting
 │   ├── stream-error.ts           # Minimal SSE error+finish sequence for failed streams
 │   ├── stream-terminal.ts        # Terminal-state observer for native-compaction responses (#321)
 │   ├── exit-matrix.ts            # Wire-exit × cross-cutting-concern enumeration matrix (#588)
@@ -99,6 +99,7 @@ billion-context/
 │   ├── image-restore.ts          # Recovery channel for folded images by mNNNNN ref, file-first (#1995)
 │   ├── absorb.ts                 # absorb tool (kernel ACP_TOOL_NAMES extension)
 │   ├── compress-loop-anthropic.ts # Non-stream Anthropic proxy-tool loop (#5957)
+│   ├── compress-loop-google.ts   # Non-stream generateContent proxy-tool loop (#4019)
 │   ├── compress-loop-responses.ts # Compress loop for Responses API format
 │   ├── compress-settings.ts      # Three-level compress config merge (global→provider→model)
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
