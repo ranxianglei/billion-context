@@ -819,14 +819,19 @@ function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: Co
  *  summary-only search, never fail the tool call. */
 type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
 
-// Strip rendered acp ref tags from folded originals before indexing: the
-// wrapper (`tokens="506" type="text"`) is protocol chrome, not content —
-// left in, every query containing "token" or "type" would false-positive
-// against every block. The inner message ref (mNNNNN) is kept: it is the
-// anchor the model needs to plan a range decompress.
-const ACP_TAG_RE = /\x3cacp\s[^\x3e]*\x3e([^\x3c]*)\x3c\/acp\x3e/g;
+// Strip ONLY bili's generated ref headers from folded originals before
+// indexing: the wrapper (`tokens="506" type="text"`, optional `time=`) is
+// protocol chrome, not content — left in, every query containing "token" or
+// "type" would false-positive against every block. The match is shape-strict:
+// the tokens value must be a formatTokens output (raw <1K, X.YK, or XK) and
+// the inner must be an m-ref, so ACP markup a USER quoted in their own message
+// (e.g. `<acp unit="...">` or a pasted trace carrying a raw token count) is
+// content, not chrome, and stays searchable (#7971). The inner message ref
+// (mNNNNN) of a genuine header is kept: it is the anchor the model needs to
+// plan a range decompress.
+const GENERATED_ACP_RE = /\x3cacp tokens="(?:\d{1,3}|\d{1,2}\.\dK|\d+K)" type="[^"]*"(?:\s+time="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")?\x3e(m\d+)\x3c\/acp\x3e/g;
 function stripAcpTags(text: string): string {
-    return text.replace(ACP_TAG_RE, "$1");
+    return text.replace(GENERATED_ACP_RE, "$1");
 }
 
 function originalTextsOf(session: Session): OriginalTextProvider {
