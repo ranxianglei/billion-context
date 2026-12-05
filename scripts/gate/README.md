@@ -59,7 +59,16 @@ the in-container lane registry), `turnTimeoutMs`, `agents` (Lane P set),
 gate's bili.json — writes `rollout.features.egressPlane=true`; `storage.snapBase`
 was retired in bc51c9445 and the plane has no per-protocol cohort, so any
 on-value turns the whole plane on; absent/`"off"` = off, byte-identical gate;
-for candidate-branch verification, e.g. #6785), `laneScript` (P lanes only: force a
+for candidate-branch verification, e.g. #6785). With `snapBase` ON the
+**x_bili_env lane rides along by default** (owner ruling 2026-12-05): the P
+lanes' bili.json also gets `rollout.features.pluginEnvelope=true`, so the
+egressplane gate exercises the full egress surface — native-lane hosts with a
+body seam (dsh/pi/omp/opencode/opencode2) send the minimal envelope body and
+the server splices the ledger back to a full wire body at the model hop.
+`GATE_ENVELOPE=0` keeps a snapbase run on the pre-envelope egress behavior for
+contrast; `GATE_ENVELOPE=1` turns the envelope lane on even without snapbase
+(it forces `egressPlane=true` too — the envelope pins ids into the egress
+op-log ledger, so it requires the plane). `laneScript` (P lanes only: force a
 specific harness-script copy, e.g. the bundled `/gate-tools/plugin-lanes.mjs` —
 needed when the candidate checkout predates a harness fix; default is the
 candidate's OWN `scripts/gate/plugin-lanes.mjs`, bundled copy as fallback),
@@ -68,6 +77,29 @@ P/R lane bili.json — config tier, beats the 0% rollout default; plugin-mode
 lanes stay client-authoritative by design), `r.{corpusTokens,window,capRatio,
 cacheRatio}`, `network` (`host` | `bridge`; bridge is the Docker-Desktop
 shape — point the config URLs at `host.docker.internal`), `outDir`, `keep`.
+
+**egress_debug database check (owner ruling 2026-12-05).** The wire headers
+are only half the proof — the evidence table must record them. Every P lane,
+with the egress plane on, additionally opens the lane's SQLite store
+(`XDG_DATA_HOME/<data-dir>/sessions/index.db`, the unified store that also
+holds the sessions) and asserts on the `egress_debug` rows (ONE row per
+forwarded request): a native lane with the envelope armed must show the
+envelope in the DB whenever the host id seam is observable on the wire
+(any row's `inc_headers` carries `x-bili-msg-ids`) — then some row's
+`ids` JSON must carry `body.x_bili_env` (cmd/anchorId/entry count — the
+field is stripped before egress, so it is recorded from prepare, never from
+the body) AND `resp.x-bili-ack`, and that row's `inc_headers` (client→bili
+as received) must carry the `x-bili-plugin-conversation` identity header.
+Where the seam is absent (opencode V1 on a non-anthropic wire — stamped on
+no turn; opencode V2 builds without per-message ids, e.g. @opencode/cli
+2.4.4) the expected evidence is the rows plus the plugin identity header,
+and demanding the envelope there would fail correct behavior; prefix lanes
+assert row presence only (no host-side plugin to attach the envelope). The hermetic
+reject-surface selftest (`scripts/gate/ledger/selftest-envelope-gate.mjs`)
+carries the same check on all four wire lanes plus the NEGATIVE leg — an
+envelope rejected at prepare must leave no `egress_debug` record. The
+`egress_debug` table exists only with the egress plane on (KDD #25 7-table
+creation gate), so a missing table in a snapbase run is a real failure.
 
 Concurrency: the P (plugin) and R (restart) lanes run SIDE BY SIDE by default
 (their agents are fully isolated — per-lane recorder ports, XDG dirs, port
