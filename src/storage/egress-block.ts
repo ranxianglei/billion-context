@@ -68,7 +68,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState } from "acp-kernel";
+import type { CompressionState, CompressionBlock } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -198,13 +198,29 @@ export function buildEgressBlockSnapshots(
     }
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
-        const full = c?.full ?? (b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
-        const one = c?.one ?? null;
+        const carried = prev?.get(b.blockId);
+        // #8312 (phenomenon 1, owner-approved fix): when the live blockContents
+        // map is EMPTY for this block — a restart, where blockContents is not
+        // persisted for egress sessions — CARRY the stored content (the I/U
+        // row's one/full) forward instead of degrading `full` to
+        // {text: summary}. The degradation made every block differ from its
+        // I row and emit a spurious U after every restart.
+        let full: unknown;
+        let one: unknown;
+        if (c !== undefined) {
+            full = c.full;
+            one = c.one;
+        } else if (carried !== undefined && !carried.reaped) {
+            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
+            one = carried.one === null ? null : parseStoredJson(carried.one, null);
+        } else {
+            full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
+            one = null;
+        }
         let startMsgid: string | null = null;
         let endMsgid: string | null = null;
         let startSeq = 0;
         let endSeq = 0;
-        const carried = prev?.get(b.blockId);
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
@@ -256,6 +272,11 @@ export function buildEgressBlockSnapshots(
             survivedCount: typeof b.survivedCount === "number" ? b.survivedCount : null,
             generation: typeof b.generation === "number" ? b.generation : null,
             expanded: b.expanded === true ? true : null,
+            // #8312 (B2, owner-approved): the kernel CompressionBlock VERBATIM —
+            // the identity source for the load rebuild. compressCallId /
+            // topic / retired / generation ("young"|"old") ride through a
+            // restart untouched (the curated-field class dropped all of them).
+            block: b,
         });
     }
     return out;
@@ -295,22 +316,36 @@ export function rebuildEgressKstateOverlay(
         }
     }
     if (blockReplay.blocks.size > 0) {
-        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => ({
-            blockId,
-            runId: s.runId ?? "",
-            tier: s.tier,
-            topic: undefined,
-            summary: s.summaryText ?? "",
-            directMessageIds: s.directMessageIds ?? [],
-            effectiveMessageIds: s.effectiveMessageIds ?? [],
-            directBlockIds: s.directBlockIds ?? [],
-            compressedTokens: s.compressedTokens ?? 0,
-            createdAt: s.createdAt ?? 0,
-            survivedCount: s.survivedCount ?? 0,
-            generation: (s.generation ?? 1) as 1,
-            active: s.active,
-            ...(s.expanded === true ? { expanded: true } : {}),
-        }));
+        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
+            // #8312 (B2, owner-approved): new rows carry the kernel
+            // CompressionBlock VERBATIM — the rebuild is the identity map, so
+            // no behavioral field drifts across a restart. compressCallId
+            // keeps the #4311 carrier-duplicate skip (prune.ts) working;
+            // topic / retired / generation ("young"|"old") survive intact (the
+            // legacy curated path hardcoded topic:undefined and fabricated
+            // generation:1 — both bugs gone for new rows).
+            if (s.block !== null && s.block !== undefined) {
+                return { ...s.block, blockId: s.block.blockId || blockId };
+            }
+            // Pre-#8312 rows (no verbatim block): the legacy curated rebuild.
+            // Pre-GA tables are drop-rebuilt, so this is read-tolerance only.
+            return {
+                blockId,
+                runId: s.runId ?? "",
+                tier: s.tier,
+                topic: undefined,
+                summary: s.summaryText ?? "",
+                directMessageIds: s.directMessageIds ?? [],
+                effectiveMessageIds: s.effectiveMessageIds ?? [],
+                directBlockIds: s.directBlockIds ?? [],
+                compressedTokens: s.compressedTokens ?? 0,
+                createdAt: s.createdAt ?? 0,
+                survivedCount: s.survivedCount ?? 0,
+                generation: (s.generation ?? 1) as 1,
+                active: s.active,
+                ...(s.expanded === true ? { expanded: true } : {}),
+            };
+        });
     }
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
@@ -390,6 +425,15 @@ export interface EgressBlockSnapshot {
     /** Host-set decompress flag (CompressionBlock.expanded) — the ledger is
      *  its only durable home (it is not in the kstate residual sidecar). */
     expanded?: boolean | null | undefined;
+    /** #8312 (B2, owner-approved): the kernel CompressionBlock VERBATIM. New
+     *  rows persist this; the load rebuild ({@link rebuildEgressKstateOverlay})
+     *  is then an identity map, so no behavioral field (compressCallId /
+     *  topic / retired / generation) can silently drop out of the snapshot
+     *  again — the curated-field bug class that broke the #4311 carrier-
+     *  duplicate skip and corrupted generation across a restart. The curated
+     *  fields above stay for pre-#8312 rows only (probe-first read tolerance;
+     *  pre-GA tables are drop-rebuilt, so no migration is owed). */
+    block?: CompressionBlock | null | undefined;
 }
 
 interface EgressBlockInsertOp {
@@ -469,6 +513,19 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.full === b.full;
 }
 
+/** #8312: parse a stored JSON-string payload. The carry-forward path reads
+ *  strings back out of the materialized block table; the live path reads
+ *  objects off the blockContents map. Falls back on absent/corrupt content —
+ *  never throws inside a fold. */
+function parseStoredJson(s: string | null | undefined, fallback: unknown): unknown {
+    if (s === null || s === undefined) return fallback;
+    try {
+        return JSON.parse(s);
+    } catch {
+        return fallback;
+    }
+}
+
 function parseSnapshot(sessionId: string, opSeq: number, payload: string): EgressBlockSnapshot {
     let p: Record<string, unknown>;
     try {
@@ -501,6 +558,11 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         survivedCount: typeof p.survivedCount === "number" ? p.survivedCount : null,
         generation: typeof p.generation === "number" ? p.generation : null,
         expanded: typeof p.expanded === "boolean" ? p.expanded : null,
+        // #8312 (B2): the verbatim kernel block (new rows). Probe-first:
+        // pre-#8312 rows lack it (null → the legacy curated rebuild).
+        block: typeof p.block === "object" && p.block !== null && !Array.isArray(p.block)
+            ? (p.block as CompressionBlock)
+            : null,
     };
 }
 
