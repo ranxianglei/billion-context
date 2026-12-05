@@ -45,6 +45,24 @@ test("zero-config /bili/ ignores malformed embedded URL", () => {
     assert.equal(resolveUpstream(BASE_OPTS, "/bili/not-a-url"), undefined);
 });
 
+// Antigravity CLI collapses the double slash of GOOGLE_GEMINI_BASE_URL before
+// sending (`/bili/http://host` arrives as `/bili/http:/host`); without this the
+// request fell through to an opaque 403 "Request not allowed".
+test("zero-config /bili/ restores a collapsed scheme slash", () => {
+    const r = resolveUpstream(BASE_OPTS, "/bili/http:/127.0.0.1:3425/v1beta/models/m:streamGenerateContent?alt=sse");
+    assert.ok(r, "should resolve");
+    assert.equal(r!.upstream, "http://127.0.0.1:3425");
+    assert.equal(r!.rewrittenUrl, "http://127.0.0.1:3425/v1beta/models/m:streamGenerateContent?alt=sse");
+    assert.equal(r!.tunnel, true);
+});
+
+test("zero-config /bili/ restores a collapsed scheme slash after a protocol prefix", () => {
+    const r = resolveUpstream(BASE_OPTS, "/bili/google/https:/generativelanguage.googleapis.com/v1beta/models/m:generateContent");
+    assert.ok(r, "should resolve");
+    assert.equal(r!.upstream, "https://generativelanguage.googleapis.com");
+    assert.equal(r!.explicitProtocol, "google");
+});
+
 test("non-/bili/ requests return undefined (no named routing anymore)", () => {
     // The old /<name>/... named-routing is gone. Anything without /bili/ is
     // either a control endpoint (__bili) handled elsewhere, or unrouteable.
