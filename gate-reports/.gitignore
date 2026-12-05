@@ -1,0 +1,18 @@
+# Routine runs stay local; only --commit-report (baseline) archives are tracked.
+runs/*
+!runs/baseline-*
+# Defense in depth: host/install bulk must never be committed, even inside a
+# baseline run archive (report.mjs --commit-report prunes these; this is the
+# backstop if a run dir is copied in by hand).
+runs/*/dsh-home/
+runs/*/profiles/
+runs/*/npm-cache/
+runs/*/xdg/data/pnpm/
+runs/*/xdg/cache/
+runs/*/xdg/state/pnpm/
+# Hermetic MITM CA private key: throwaway per run, must never be committed
+# (the public certs root-ca.pem / combined-ca.pem stay for TLS verification).
+runs/*/xdg/data/billion-context/ca/root-ca-key.pem
+# nightly gate: 小 TSV 报告留档, 大日志不入库
+nightly/*.log
+nightly/cron.log

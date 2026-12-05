@@ -358,11 +358,15 @@ test("e2e F2: a route switch demotes the stale usage-baseline — the small post
     try {
         // Turn 1 on route A: the relay bills 1.4x the local estimate, so its
         // usage report lands ABOVE the 20k window target even though the local
-        // estimate (~16k incl. overhead) stayed under it — no trigger, forward.
+        // estimate stayed under the trigger bar — no trigger, forward.
+        // #8218 re-pin: the standing compress prompt grew ~769B (cache-pricing
+        // bullet), moving the estimate-trigger crossing one message earlier;
+        // the fixture drops one 4000-char message to restore the sub-bar margin
+        // (the usage-above-target premise holds: 14 msgs bill ~25k per run).
         const r1 = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${portA}/chat/completions`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": "i1933-f2" },
-            body: JSON.stringify({ model: "gpt-test", stream: true, messages: longMessages(15, 4000) }),
+            body: JSON.stringify({ model: "gpt-test", stream: true, messages: longMessages(14, 4000) }),
         });
         assert.equal(r1.status, 200, `turn 1 must forward: HTTP ${r1.status}`);
         await r1.text();
