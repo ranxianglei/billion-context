@@ -91,7 +91,39 @@ export function countAnthropicSystemCacheControls(system: unknown): number {
     return n;
 }
 
+/** #7988: count the client cache_control breakpoints on message block types
+ *  that anthropicToCore re-emits VERBATIM via rawAnthropicBlock (image /
+ *  redacted_thinking / unknown) but does NOT harvest into its cacheControls
+ *  map. Such a mark rides the outbound bytes yet is invisible to the
+ *  harvested-map client-managed detection, so bili's own 5m stamps can
+ *  precede a client 1h mark in tools→system→messages order and 400 the
+ *  whole session (sticky: the client resends its mark every turn).
+ *  thinking is excluded: its mark is DROPPED on rebuild (never re-emitted),
+ *  so it can never conflict with a proxy stamp. */
+export function countAnthropicUnharvestedMessageCacheControls(messages: unknown): number {
+    if (!Array.isArray(messages)) return 0;
+    let n = 0;
+    for (const m of messages) {
+        if (!m || typeof m !== "object" || (m as { role?: unknown }).role === "system") continue;
+        const content = (m as { content?: unknown }).content;
+        if (!Array.isArray(content)) continue;
+        for (const b of content) {
+            if (!b || typeof b !== "object") continue;
+            const t = (b as { type?: unknown }).type;
+            if (t === "text" || t === "tool_use" || t === "tool_result" || t === "thinking") continue;
+            if ((b as { cache_control?: unknown }).cache_control !== undefined) n++;
+        }
+    }
+    return n;
+}
+
 const CLIENT_MARK_IDS_KEY = "anthropicClientCacheMarks";
+
+/** Anthropic's long cache tier: an explicit ttl:'1h' (a bare
+ *  {type:"ephemeral"} is the 5m tier). */
+function isHourTtl(control: unknown): boolean {
+    return !!control && typeof control === "object" && (control as { ttl?: unknown }).ttl === "1h";
+}
 
 /** #6861: pin CLIENT-managed message breakpoints cumulatively — the same
  *  discipline as computeAnthropicMessageMarks, applied to the client's own
@@ -111,14 +143,24 @@ const CLIENT_MARK_IDS_KEY = "anthropicClientCacheMarks";
  *  ones back, within Anthropic's 4-breakpoint budget (system + tools + message
  *  marks combined, WC-010). If the merged set would exceed the budget, the
  *  NEWEST pinned-only marks are evicted until it fits, so any seam lands next
- *  to the tail, never on an early element. Returns the merged map for
- *  coreToAnthropic (and for the round-2 adapter via anthropicClientCacheControls,
- *  #2499). */
+ *  to the tail, never on an early element. When wireOrder (the live ids in
+ *  outbound wire order) is given, the merged set is also made legal against
+ *  Anthropic's ttl ordering (#7988): no 1h breakpoint may FOLLOW a 5m one in
+ *  tools→system→messages order, and pinning resurrects the client's old marks
+ *  with their old ttl — a client that moved 5m→1h mid-session leaves a pinned
+ *  5m on an earlier message ahead of the current 1h, a violation no single
+ *  client request ever sent, sticky until the earlier message folds. Every 5m
+ *  mark preceding a 1h mark is upgraded to 1h (in the emitted map AND the pin
+ *  ledger, so the one-time byte rewrite stays stable after): the checkpoint
+ *  survives; dropping it would lose the caching intent. Returns the merged
+ *  map for coreToAnthropic (and for the round-2 adapter via
+ *  anthropicClientCacheControls, #2499). */
 export function pinClientMessageMarks(
     clientControls: Map<string, unknown>,
     liveIds: Set<string>,
     session: { metadata: Record<string, unknown> },
     messageCap: number,
+    wireOrder?: string[],
 ): Map<string, unknown> {
     const merged = new Map<string, unknown>(clientControls);
     if (knobNoCacheControl()) {
@@ -144,6 +186,27 @@ export function pinClientMessageMarks(
     }
     for (const p of kept) {
         if (!merged.has(p.id)) merged.set(p.id, p.control);
+    }
+    // #7988: ttl-ordering repair (see the function doc) — find the LAST 1h
+    // mark in wire order and upgrade every 5m mark ahead of it.
+    if (wireOrder) {
+        let last1h = -1;
+        for (let i = wireOrder.length - 1; i >= 0; i--) {
+            if (isHourTtl(merged.get(wireOrder[i]!))) {
+                last1h = i;
+                break;
+            }
+        }
+        for (let i = 0; last1h > 0 && i < last1h; i++) {
+            const id = wireOrder[i]!;
+            const c = merged.get(id);
+            if (c && typeof c === "object" && !isHourTtl(c)) {
+                const up = { ...(c as Record<string, unknown>), ttl: "1h" };
+                merged.set(id, up);
+                const p = kept.find((k) => k.id === id);
+                if (p) p.control = up;
+            }
+        }
     }
     // WC-010 safety valve: the emitted set (pinned + current) must fit
     // Anthropic's 4-breakpoint budget. The client's current marks are never
