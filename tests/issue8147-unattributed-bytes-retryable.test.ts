@@ -1,5 +1,6 @@
-// #8147: the unattributed byte-cap refusal (bili_gate_oversize_refusal_unattributed_bytes)
-// was hardcoded retryable:true even in the media-only-oversize case, where the remedy
+// #8147: the unattributed byte-cap refusal (code bili_gate_oversize_refusal_unattributed_bytes
+// at the time; unified to context_too_large by #7244) was hardcoded retryable:true even
+// in the media-only-oversize case, where the remedy
 // text already says the conversation cannot fit under the ceiling as-is ("the media
 // alone already exceeds the ceiling ... Routing through a bili session will not remove
 // the media"). The flag contradicted its own message, so a host that honors retryable
@@ -27,7 +28,7 @@ test("#8147: media-only-oversize (media >= cap) is retryable:false — openai sh
     assert.equal(res.status, 422);
     assert.equal(res.headers.get("x-bili-gate"), "oversize-refusal-unattributed-bytes");
     const j = (await res.json()) as { error: { code: string; retryable: boolean; message: string } };
-    assert.equal(j.error.code, "bili_gate_oversize_refusal_unattributed_bytes");
+    assert.equal(j.error.code, "context_too_large");
     assert.equal(j.error.retryable, false);
     assert.match(j.error.message, /media alone already exceeds the ceiling/);
 });
