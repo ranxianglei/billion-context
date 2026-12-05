@@ -109,6 +109,7 @@ billion-context/
 │   ├── orphan-gc.ts              # Orphan block garbage collection
 │   ├── foreign-block-sweep.ts    # Legacy cross-session fold-block sweep: covered-ids with zero transcript intersection → reversible archive (#5312)
 │   ├── fork-adoption.ts          # Fork block adoption on mid-history divergence (#629)
+│   ├── legacy-fork-adopt.ts      # Cold-load adoption of orphaned pre-#7525 |sub:<fp16>[:<fp16>] fork lanes (#8206)
 │   ├── prefix-affinity.ts        # Anonymous prefix-affinity session resolution (#309)
 │   ├── affinity-persist.ts       # Prefix-affinity persistence across proxy restarts (#499)
 │   ├── affinity-neutral.ts       # Wire-neutral affinity turn projection across protocol switches (#2791)

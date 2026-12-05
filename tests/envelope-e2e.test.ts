@@ -398,3 +398,4 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         if (upstream) await closeQuiet(upstream);
     }
 });
+

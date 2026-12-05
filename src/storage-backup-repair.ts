@@ -19,8 +19,18 @@
  *       With --from: the backup is verified (quick_check + sessions table),
  *       the broken index.db is quarantined IN PLACE (index.db.corrupt-<ts>,
  *       alongside its -wal/-shm and .chk verdict cache — evidence kept,
- *       nothing deleted) and the backup is COPIED in (the backup itself
- *       stays untouched).
+ *       nothing deleted) and the backup is restored in its place (the
+ *       backup's files stay untouched). HOW is gated on the source (#7979):
+ *       a source with a non-empty -wal sidecar carries committed rows that
+ *       are not yet in its main file — a plain byte copy of the main file
+ *       would drop them while still reporting the source's logical session
+ *       count. Such a source is restored as a consistent VACUUM INTO
+ *       snapshot taken on a throwaway copy of the db+WAL pair (the -shm is
+ *       not copied: a cold open rebuilds the wal-index), and the snapshot is
+ *       re-verified BEFORE the swap — quick_check plus a re-counted
+ *       sessions table that must match the source's logical count, else the
+ *       swap is refused loudly with the corrupt index.db left in place. A
+ *       sidecar-less source keeps the plain byte copy.
  *       Without --from (no backup): salvage — row-by-row extraction from
  *       the corrupt file into a freshly-migrated schema, bisecting broken
  *       page ranges down to single rows and re-reading row columns
@@ -49,9 +59,9 @@
  * copy of itself) would silently discard newer sessions — the honest
  * rollback move stays a deliberate manual rename.
  */
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { sessionsDir } from "./paths.js";
 import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
@@ -291,39 +301,141 @@ function renderTable(headers: string[], rows: string[][]): string {
     return [line(headers), line(widths.map((w) => "-".repeat(w))), ...rows.map(line)].join("\n");
 }
 
+/** Logical sessions-table count of a db file (WAL frames included), or
+ *  null when the table cannot be read. */
+function countSessions(path: string): number | null {
+    const ro = openReadOnly(path);
+    try {
+        const row = ro.prepare("SELECT count(*) AS n FROM sessions").get() as { n?: number };
+        return typeof row?.n === "number" ? row.n : null;
+    } catch {
+        return null;
+    } finally {
+        ro.close();
+    }
+}
+
+// #7979 staging pair for the WAL snapshot path: a staging subdir in the
+// repair dir (holds the copies of the source db + its -wal) and a pending
+// file in the SAME dir as index.db, so the final rename is an atomic
+// same-directory swap (the pending->published idiom of reserveBackupPath).
+function reserveStagingPair(dir: string, ts: string): { staging: string; pending: string } {
+    for (let n = 1; ; n++) {
+        const suffix = n === 1 ? "" : `-${n}`;
+        const staging = join(dir, `index.db.repair-${ts}${suffix}-staging`);
+        const pending = join(dir, `index.db.repair-${ts}${suffix}.pending`);
+        try {
+            mkdirSync(staging);
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+            throw err;
+        }
+        try {
+            closeSync(openSync(pending, "wx"));
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+                try { rmSync(staging, { recursive: true, force: true }); } catch { /* best effort */ }
+                continue;
+            }
+            throw err;
+        }
+        return { staging, pending };
+    }
+}
+
 function repairWithBackup(dir: string, dbPath: string, from: string, json: boolean, ts: string): CmdResult {
     if (!existsSync(from)) return fail(`no such backup file: ${from}`);
     const v = quickCheckVerdict(from);
     if (!v.ok) return fail(`refused: the backup itself failed quick_check${v.corrupt ? " (proven corrupt)" : ""} — ${v.detail}; try a different backup`);
-    let sessionCount: number | null = null;
-    {
-        const ro = openReadOnly(from);
+    const sessionCount = countSessions(from);
+    if (sessionCount === null || sessionCount === 0) return fail(`refused: the backup has no readable sessions table (${sessionCount ?? "unreadable"}) — a valid index.db always has one; try a different backup`);
+
+    // #7979 gate: a source with a non-empty -wal sidecar has committed rows
+    // outside its main file — a byte copy of the main file would drop them.
+    const walPath = join(dirname(from), basename(from) + "-wal");
+    const hasWal = existsSync(walPath) && statSync(walPath).size > 0;
+
+    let staging: string | null = null;
+    let pending: string | null = null;
+    const discard = (): void => {
+        if (pending !== null) {
+            try { unlinkSync(pending); } catch { /* best effort */ }
+            pending = null;
+        }
+        if (staging !== null) {
+            try { rmSync(staging, { recursive: true, force: true }); } catch { /* best effort */ }
+            staging = null;
+        }
+    };
+
+    if (hasWal) {
+        const pair = reserveStagingPair(dir, ts);
+        staging = pair.staging;
+        pending = pair.pending;
+        const stagingDb = join(staging, "index.db");
         try {
-            const row = ro.prepare("SELECT count(*) AS n FROM sessions").get() as { n?: number };
-            sessionCount = typeof row?.n === "number" ? row.n : null;
-        } catch {
-            sessionCount = null;
-        } finally {
-            ro.close();
+            copyFileSync(from, stagingDb);
+            copyFileSync(walPath, `${stagingDb}-wal`);
+            // The -shm sidecar is deliberately NOT copied: a cold open of the
+            // copy rebuilds the wal-index from the -wal (standard crash
+            // recovery), and copying a possibly-stale shm could pin an
+            // inconsistent one. The copy is opened thin RW — repair is NOT a
+            // migration point (no migrateSchema on source or staging).
+            const { db } = openSqliteDatabase(stagingDb);
+            try {
+                db.prepare("VACUUM INTO ?").run(pending);
+            } finally {
+                db.close();
+            }
+        } catch (err) {
+            discard();
+            return fail(`snapshotting the WAL source at ${from} failed (${String((err as Error)?.message ?? err)}) — nothing was touched: the source and the corrupt index.db are both still in place; re-run`);
+        }
+        const snapshot = quickCheckVerdict(pending);
+        if (!snapshot.ok) {
+            discard();
+            return fail(`refused: the WAL snapshot of ${from} FAILED quick_check (${snapshot.detail}) — the corrupt index.db is untouched and nothing was quarantined; the source at ${from} is intact; try a different backup`);
+        }
+        const verified = countSessions(pending);
+        if (verified !== sessionCount) {
+            discard();
+            return fail(`refused: the WAL snapshot of ${from} holds ${verified ?? "an unreadable sessions table"} session(s) but the source's logical view has ${sessionCount} — the snapshot does not match the source's logical view, so the swap is refused (a mismatched snapshot risks losing rows); the corrupt index.db is untouched and nothing was quarantined; try a different backup`);
         }
     }
-    if (sessionCount === null || sessionCount === 0) return fail(`refused: the backup has no readable sessions table (${sessionCount ?? "unreadable"}) — a valid index.db always has one; try a different backup`);
+
     const moved = quarantine(dbPath, ts);
-    copyFileSync(from, dbPath); // copy, never move — the backup stays intact
+    let sessionsVerified: number | null;
+    try {
+        if (hasWal) {
+            renameSync(pending!, dbPath); // same directory as index.db: atomic
+            pending = null;
+            sessionsVerified = countSessions(dbPath);
+        } else {
+            copyFileSync(from, dbPath); // copy, never move — the backup stays intact
+            sessionsVerified = countSessions(dbPath);
+        }
+    } catch (err) {
+        discard(); // a mid-swap failure must not leave staging/pending debris
+        throw err;
+    }
+    discard(); // staging is surplus once the swap is done
     const after = quickCheckVerdict(dbPath);
     if (!after.ok) {
-        // A verified source that fails after a plain copy is a filesystem
-        // problem, not a data problem — surface it loudly, leave the state.
-        return fail(`the restored index.db FAILED quick_check after the copy (${after.detail}) while the backup verified clean — the backup at ${from} is still intact; investigate the filesystem, then re-run`);
+        // A verified source that fails after restore is a filesystem problem,
+        // not a data problem — surface it loudly, leave the state (the
+        // quarantined original stays in place as evidence).
+        return fail(`the restored index.db FAILED quick_check after the ${hasWal ? "snapshot swap" : "copy"} (${after.detail}) while the source verified clean — the source at ${from} is still intact; investigate the filesystem, then re-run`);
     }
-    const data = { ok: true, mode: "from-backup", source: from, sessionsRestored: sessionCount, quarantined: moved, note: "restart bili to pick up the restored index" };
+    const restorePath = hasWal ? "VACUUM INTO snapshot (source had uncheckpointed WAL)" : "byte copy";
+    const data = { ok: true, mode: "from-backup", source: from, restorePath, sessionsRestored: sessionCount, sessionsVerified, quarantined: moved, note: "restart bili to pick up the restored index" };
     if (json) return { code: 0, text: `${JSON.stringify(data, null, 2)}\n` };
     const lines = [
-        `restored ${dbPath} from backup ${from}`,
+        `restored ${dbPath} from backup ${from} (${restorePath})`,
         `  sessions in backup: ${sessionCount}`,
+        `  sessions verified:  ${sessionsVerified ?? "unreadable"}`,
         `  quick_check:        ok`,
         `  quarantined:        ${moved.join(", ")}`,
-        `  backup untouched:   yes (copied, not moved)`,
+        `  source untouched:   yes (${hasWal ? "snapshotted via VACUUM INTO on a copy of db+WAL" : "copied, not moved"})`,
         "",
         "restart bili (stop the proxy first) to pick up the restored index.",
     ];

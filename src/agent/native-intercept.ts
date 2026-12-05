@@ -944,12 +944,23 @@ function emptySlotOversizeRefusal(
 
 /** #5405: same byte ceiling for an unattributed gate verdict. This is not a
  *  window-doom verdict (the 1M floor may still allow the body), so it needs
- *  its own marker and wording; retryable:true because attribution can return.
+ *  its own marker and wording; retryable:true because attribution can return —
+ *  EXCEPT the media-only-oversize case (#8147): when the inline media alone
+ *  already exceeds the ceiling, no retry or re-attribution can bring it under
+ *  (folding acts on text, not media), so the flag is false to stop the host
+ *  from treating a terminal refusal as a transient upstream error.
  *  #7450: the ceiling is on TOTAL bytes but compression only acts on text —
  *  when the media split is known, name it in the message so the user can tell
  *  at a glance whether any folding could ever bring this body under the cap. */
-function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
+export function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
     const basis = `its body (${detail.bytes.toLocaleString("en-US")} B) is larger than the silent-direct byte ceiling (${detail.cap.toLocaleString("en-US")} B)`;
+    // #8147: the media-only-oversize case is unrecoverable — the media alone
+    // exceeds the ceiling, so no retry (or re-attribution, which would not
+    // remove the media) can bring it under. The remedy text already says so;
+    // the retryable flag must agree, or the host treats a terminal refusal as
+    // a transient upstream error and burns a futile retry loop.
+    const mediaOnly = detail.mediaBytes !== undefined && detail.mediaBytes >= detail.cap;
+    const retryable = !mediaOnly;
     const remedy = detail.mediaBytes !== undefined && detail.mediaBytes > 0
         ? detail.mediaBytes >= detail.cap
             ? `Of those bytes, ${detail.mediaBytes.toLocaleString("en-US")} B is inline media (images/audio) that no compression can shrink — the media alone already exceeds the ceiling, so this conversation cannot fit under it as-is: start a fresh session or attach smaller images. Routing through a bili session will not remove the media.`
@@ -960,9 +971,9 @@ function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; c
         remedy;
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal-unattributed-bytes" };
     if (url.endsWith("/messages")) {
-        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable: true } }), { status: 422, headers });
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable } }), { status: 422, headers });
     }
-    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable: true } }), { status: 422, headers });
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable } }), { status: 422, headers });
 }
 
 // ———— Oversized doom math (#2924/#4068, media-aware since #4111) ——————

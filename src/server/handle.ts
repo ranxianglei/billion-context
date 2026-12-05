@@ -50,6 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { generationScope, visitGeneration } from "../dsh-generation-reuse.js";
+import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -2063,6 +2064,13 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+            try {
+                await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
+            } catch (err) {
+                log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
+            }
+        }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         const isolatedGeneration = pluginAgent === "dsh" && pluginConversation?.includes("|dsh-generation:");
         const dshScope = generationOwner !== undefined && pluginAgent === "dsh" && pluginConversation === sessionId &&
@@ -3054,6 +3062,31 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
+            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
+            // request that still carries the envelope fields (clients must
+            // not attach them on declared-purpose dispatches — dsh-native
+            // skips them) has no splice on this lane: the side lane is
+            // passthrough. Strip both bili-only carriers before the relay so
+            // the upstream never sees them; the minimal body then carries no
+            // vendor conversation and the upstream rejects it loudly, by
+            // design (loud failure beats a silent leak of internal fields).
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
+                // Re-serialize from the post-scrub buffer, not the pre-scrub
+                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
+                // from their own copies, and spreading the original object
+                // would resurrect them (the #6539/#1757 contract — bili-internal
+                // fields never reach the upstream).
+                let cur: unknown = parsed;
+                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
+                    const stripped = { ...(cur as Record<string, unknown>) };
+                    delete stripped["x_bili_env"];
+                    delete stripped["x_bili_system"];
+                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
+                }
+            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3989,6 +4022,16 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                // #8100: hand the inbound body-msgid count to the egress_debug
+                // ids plane. `stampedInboundMsgIds` is the CLIENT's original
+                // `biliMsgIds` body field (read at the top of the handler,
+                // BEFORE any header/harvest stamping) — the prepare lane strips
+                // it from the outbound body, so the relay can never regex it
+                // out of the wire. A header-only client leaves this undefined
+                // and is observed on its header channel instead.
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()

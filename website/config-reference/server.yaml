@@ -562,11 +562,11 @@ entries:
     group: behavior
     id: tt.nat
     site_group: adv
-    desc_en: "Let launcher-less native plugins attach to an external (lane'd, unarmed) daemon instead of spawning their own."
-    desc_zh: "允许无启动器的原生插件挂到外部（车道化、未武装看门狗）守护进程，而不是自行派生。"
-    desc_ja: "ランチャーなしのネイティブプラグインが、自分自身のデーモンを生成する代わりに、外部（レーン付き、未アーム）のデーモンにアタッチできるようにする。"
-    site_en: "<code>native.attachExternal</code> — let launcher-less native plugins attach to an external daemon (off by default)."
-    site_zh: "<code>native.attachExternal</code> —— 允许无启动器的原生插件挂到外部守护进程（默认关）。"
+    desc_en: "Let launcher-less native plugins attach to an external (lane'd, unarmed) daemon instead of spawning their own. Attach-only (#8002): with no attachable instance, the lane degrades to direct (uncompressed) traffic and keeps retrying the attach — it never spawns a session-owned proxy (on hosts without real child processes, e.g. the iOS dsh runtime, a spawn can crash the host itself). Default (unset) behavior is unchanged."
+    desc_zh: "允许无启动器的原生插件挂到外部（车道化、未武装看门狗）守护进程，而不是自行派生。仅附着（#8002）：找不到可附着实例时，车道降级为直连（不压缩）流量并持续重试附着 —— 绝不自行派生会话代理（在没有真实子进程的宿主上，例如 iOS dsh 运行时，派生可能直接崩溃宿主进程本身）。默认（未设置）行为不变。"
+    desc_ja: "ランチャーなしのネイティブプラグインが、自分自身のデーモンを生成する代わりに、外部（レーン付き、未アーム）のデーモンにアタッチできるようにする。アタッチ専用（#8002）: アタッチ可能なインスタンスがない場合、レーンは直接通信（非圧縮）にフォールバックしてアタッチのリトライを続け、セッション所有のプロキシを決して生成しない（実在の子プロセスを持たないホスト、例：iOS dsh ランタイムでは、spawn はホスト自体をクラッシュさせる可能性がある）。デフォルト（未設定）の動作は不変。"
+    site_en: "<code>native.attachExternal</code> — let launcher-less native plugins attach to an external daemon (off by default). Attach-only: with no attachable instance the lane goes direct (uncompressed) and retries — it never spawns its own (#8002)."
+    site_zh: "<code>native.attachExternal</code> —— 允许无启动器的原生插件挂到外部守护进程（默认关）。仅附着：找不到可附着实例时降级为直连（不压缩）并持续重试，绝不自行派生（#8002）。"
   - key: native.attachLanePriority
     type: "string[]"
     default: "[] (own lane → user zone → spawn)"
