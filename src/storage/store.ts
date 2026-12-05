@@ -4310,10 +4310,13 @@ export class UnifiedStore {
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
      *  the retention cutoff are archived (export + sweep); zero-ref content
      *  rows left by any path are collected. `vacuum: 'full'` additionally
-     *  rebuilds the database file. `vacuum: 'incremental'` hands the
-     *  freelist back without the rewrite, but only on a file whose header
-     *  says auto_vacuum=INCREMENTAL (see storagePragmas); on a file created
-     *  with auto_vacuum=0 it is a no-op until one full VACUUM converts it. */
+     *  rebuilds the database file — and since #8215 every opener arms
+     *  auto_vacuum=0, so the full rewrite is also the one-time migration
+     *  that converts a legacy INCREMENTAL-layout header to 0. `vacuum:
+     *  'incremental'` hands the freelist back without the rewrite, but only
+     *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
+     *  default 0-layout it is a no-op — reclamation there is the offline
+     *  full rewrite only. */
     gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
