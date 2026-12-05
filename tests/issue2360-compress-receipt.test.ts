@@ -105,12 +105,26 @@ test("#2360: escalated fold-drift sharpens the cause into substrate destruction"
     assert.match(out, /\[cause: substrate-destruction/, "escalated drift flags host-native compaction as the owner");
 });
 
+test("#7918: a published kernel's unknown-range receipt still gets the stale-ref label", () => {
+    const ctx = makeDanglingCtx();
+    const apply = ctx.core.applyCompression;
+    ctx.core.applyCompression = (input) => {
+        const res = apply(input);
+        assert.equal(res.result.blocksCreated, 0);
+        res.result.errors[0] = "None of the 1 requested range(s) resolved — every ref is unknown to this session, failing endpoints: startId=m00099.";
+        return res;
+    };
+    const receipt = applyRanges(args("m00099", "m00100"), ctx).text;
+    assert.match(receipt, /every ref is unknown to this session/);
+    assert.match(receipt, /\[cause: stale-ref — the failing endpoints do not exist in this session's ref space/);
+});
+
 test("#2360: unknown-ref failures label stale-ref; covered ranges label covered-by-block", () => {
     const ctx = makeDanglingCtx();
     const stale = applyRanges(args("m00099", "m00100"), ctx).text;
     assert.ok(stale.startsWith("[Compression FAILED:"));
-    assert.match(stale, /every ref is unknown to this session/);
-    assert.match(stale, /\[cause: stale-ref/);
+    assert.match(stale, /at least one endpoint is unknown to this session, failing endpoints: startId=/);
+    assert.match(stale, /\[cause: stale-ref — the failing endpoints do not exist in this session's ref space/);
 
     // Full-view context: compress a big range successfully, then re-request it.
     const all = [
