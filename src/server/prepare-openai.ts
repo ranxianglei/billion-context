@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, EnvelopeRejectError, ENV_ACK_HEADER, ENV_BODY_FIELD, envelopeGateOn, parseEnvelope } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -135,31 +135,21 @@ export async function prepareOpenai(
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete parsed[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
-    // Plugin envelope (discussions/7978): the single id protocol. The field
-    // is stripped UNCONDITIONALLY (the real upstream never sees a
-    // bili-owned key); it is ACTED on only under the egress-plane gate
-    // (envelopeGateOn) — a gate-off server runs the legacy path and the
-    // client simply never receives an ack (stays in create mode). The
-    // envelope carries the canonical history, so a deferred-parse turn
-    // materializes the body now (the wire messages are ignored downstream,
-    // but the converter below must not run on the null marker).
-    const envGateOn = envelopeGateOn(sessionId);
-    const envPresent = (parsed as Record<string, unknown>)[ENV_BODY_FIELD] !== undefined;
-    const envRaw: unknown = envGateOn ? (parsed as Record<string, unknown>)[ENV_BODY_FIELD] : undefined;
-    delete (parsed as Record<string, unknown>)[ENV_BODY_FIELD];
-    // Defense in depth (2026-11-30 field report): gate OFF + envelope
-    // PRESENT is a client/server config drift. The old fall-through ran
-    // the legacy path on the envelope-only minimal body (no messages) and
-    // died upstream as a 502 "acp-proxy failure" with zero trace here.
-    // Fail loudly instead: the 400 resets the client to full-branch
-    // create (plain legacy body) on the next turn, which converges.
-    if (!envGateOn && envPresent) {
-        throw new EnvelopeRejectError(
-            sessionId,
-            "envelope_malformed",
-            "x_bili_env present while the egress envelope gate is off for this session — the client must not send the envelope here (client/server rollout config drift); retry next turn with a plain full-resend body",
-        );
-    }
+    // Plugin envelope (discussions/7978, 4-lane): the single id protocol.
+    // Both bili fields (x_bili_env + x_bili_system) are stripped
+    // UNCONDITIONALLY (the real upstream never sees a bili-owned key — the
+    // openai v1 lane used to leak x_bili_system into the forward body; the
+    // shared stripEnvelopeField fixes it); they are ACTED on only under the
+    // egress-plane gate (envelopeGateOn) — a gate-off server runs the
+    // legacy path and the client simply never receives an ack (stays in
+    // create mode). Gate OFF + envelope PRESENT is client/server config
+    // drift — fail loudly instead of the old silent 502 (2026-11-30 field
+    // report): the 400 resets the client to full-branch create (plain
+    // legacy body) on the next turn, which converges. The envelope carries
+    // the canonical history, so a deferred-parse turn materializes the body
+    // now (the wire messages are ignored downstream, but the converter
+    // below must not run on the null marker).
+    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     // #7064 §8: the INCREMENTAL pin reuses the watermark's bounded tail-ids
     // header — the same bytes that ride the wire for the hit verdict pin the
     // prefix when the full list is absent. Three-state handoff to stage 0
@@ -218,7 +208,7 @@ export async function prepareOpenai(
     // #2483: single source for the effective render strategy — processTurn, the
     // diag log and Prepared must all report what was actually rendered (the
     // log label used to hardcode "text-only" and lie under renderNone).
-    const renderStrategy = knobRenderNone() ? "none" : "text-only";
+    const renderStrategy = knobRenderNone() ? "none" : "text-plus-tool-result";
 
     const maxTokens = typeof parsed.max_tokens === "number" ? parsed.max_tokens : 8192;
     // Title-generation requests (tiny max_tokens) get no compress tooling so
@@ -322,7 +312,7 @@ export async function prepareOpenai(
         // the ledger's OWN rows up to and including the anchor (rebuilt
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
-        const env = envRaw !== undefined ? parseEnvelope(envRaw, sessionId) : undefined; // P1: malformed -> 400
+        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
         if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
         // Set when the minimal-body splice runs (element counts for the
         // pin block below; a full-body append keeps the legacy loose check).
@@ -337,58 +327,24 @@ export async function prepareOpenai(
         if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
             // The system block is host runtime state the ledger never
             // stores (egress-serve.ts:40) — the minimal body rides it in
-            // x_bili_system, not in entries (entries are conversation rows).
-            const sysRaw = (parsed as Record<string, unknown>)["x_bili_system"];
-            const sysWire: unknown[] = typeof sysRaw === "string" && sysRaw.length > 0 ? [{ role: "system", content: sysRaw }] : [];
-            delete (parsed as Record<string, unknown>)["x_bili_system"];
+            // x_bili_system (stripped above into envSysText), not in
+            // entries (entries are conversation rows). OpenAI wire carries
+            // system as a message, so it is prepended to the wire.
+            const sysWire: unknown[] = typeof envSysText === "string" && envSysText.length > 0 ? [{ role: "system", content: envSysText }] : [];
             let wire: unknown[];
             if (env.cmd === "create") {
                 wire = [...sysWire, ...env.entries.map((e) => e.msg)];
             } else {
-                const st = getStore()?.egressOpLogStore();
-                const view = st?.egressStateView(sessionId);
-                // The anchor ELEMENT's rows are CONSECUTIVE and share the
-                // element msgid (Path A part-rows) — the prefix must span
-                // ALL of them: last occurrence, not first.
-                let anchorLast = -1;
-                if (view !== undefined) {
-                    for (let i = 0; i < view.length; i++) if (view[i]!.msgid === env.anchorId) anchorLast = i;
-                }
-                if (view === undefined || anchorLast < 0) {
-                    throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
-                }
-                let prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
-                if (prefix === null) {
-                    throw new EnvelopeRejectError(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
-                }
-                // A folded + converged ledger may carry a prefix whose STORED
-                // wireIndex is not a clean range: a converge-inserted summary
-                // carrier row can lack an index entirely, and a one-round id
-                // convergence can drop a middle element (leaving a gap).
-                // Element boundaries stay unambiguous in row order — siblings
-                // are CONSECUTIVE cores sharing one index — so re-stamp
-                // contiguously per element. Without this the null fallback
-                // compared a CORE count (prefix.length) against an ELEMENT
-                // count (elCount) and mis-faulted a healthy append as
-                // malformed — a permanent client disable for a recoverable
-                // state (P4 field failure 2026-12-01: summary carrier wi=None
-                // + gap at the dropped ids). The re-stamped record also heals
-                // the ledger so the NEXT append sees a clean range.
-                if (wirePinGroups(prefix) === null) {
-                    const restampedPrefix: BiliMessage[] = [];
-                    let idx = 0;
-                    let prevKey: string | null = null;
-                    let noneSeq = 0;
-                    for (const m of prefix) {
-                        const key = typeof m.wireIndex === "number" ? `w${m.wireIndex}` : `n${++noneSeq}`;
-                        if (key !== prevKey) {
-                            idx += 1;
-                            prevKey = key;
-                        }
-                        restampedPrefix.push({ ...m, wireIndex: idx });
-                    }
-                    prefix = restampedPrefix;
-                }
+                // Shared helper (4-lane): anchor last-occurrence (the anchor
+                // ELEMENT's part-rows are consecutive and share the element
+                // msgid), rebuildCoreFromLog byte-exact or 400 reanchor, and
+                // the contiguous per-element re-stamp for a folded +
+                // converged prefix whose stored wireIndex is not a clean
+                // range (P4 field failure 2026-12-01: summary carrier
+                // wi=None + gap at the dropped ids — without it a healthy
+                // append mis-faulted malformed = permanent client disable).
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                envSpliced = { prefixEls };
                 // The spliced wire is the MODEL-facing payload: coreToOpenai
                 // merges a consecutive assistant run (the model's text reply
                 // followed by a scripted tool-call assistant) into ONE wire
@@ -402,24 +358,12 @@ export async function prepareOpenai(
                 // boundaries (the record form), which the pin block's tail
                 // check measures against.
                 const pg = wirePinGroups(prefix);
-                envSpliced = { prefixEls: pg !== null ? pg.size : prefix.length };
                 if (pg !== null) {
                     const tailConv = openaiToCore({
                         model: String((parsed as Record<string, unknown>)["model"] ?? "env"),
                         messages: env.entries.map((e) => e.msg as OpenAIMessage),
                     } as OpenAIRequestBody);
-                    // Re-stamp per ELEMENT (openaiToCore shares one wireIndex
-                    // across a split element's sibling cores) — per-core
-                    // stamping would fan a single agentic entry out into
-                    // separate elements and break the tail count.
-                    const base = pg.min + pg.size;
-                    const restamped = new Map<number, number>();
-                    for (const m of tailConv.msgs) {
-                        const wi = typeof m.wireIndex === "number" ? m.wireIndex : 0;
-                        if (!restamped.has(wi)) restamped.set(wi, base + restamped.size);
-                        m.wireIndex = restamped.get(wi);
-                    }
-                    envRecordMsgs = [...prefix, ...tailConv.msgs];
+                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 const prefixWire = hardenOpenaiAssistantContent(coreToOpenai(prefix));
                 wire = [...sysWire, ...prefixWire, ...env.entries.map((e) => e.msg)];
@@ -453,47 +397,21 @@ export async function prepareOpenai(
         //     ledger → 400 envelope_reanchor → the client re-creates.
         // Either way: P1 (malformed is a 400 fault, never a degrade) and
         // the replay fence (a fully-replayed append re-anchors).
+        // Shared helper (4-lane): the count checks (create → full list
+        // exact; minimal append → tail exact, mismatch = 400 reanchor —
+        // faulting it malformed would permanently disable the sid for a
+        // recoverable state, P4 field failure 2026-12-01; full-body compat
+        // append → ceiling) + the stage-0 handoff (create → full list;
+        // append → [anchor, ...new tail], the 2×2 algebra pins the anchor
+        // id at its ledger position — the anchor's BYTES are not re-sent,
+        // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
-            const g = wirePinGroups(msgs);
-            const elCount = g !== null ? g.size : msgs.length;
-            if (env.cmd === "create") {
-                if (env.ids.length !== elCount) {
-                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${elCount} wire element(s) — an entry produced no cores`);
-                }
-                incomingMsgIds = env.ids;
-                log("info", `[${sessionId}] envelope: create entries=${env.ids.length} element(s) — ids pinned positionally`);
-            } else {
-                if (envSpliced !== undefined) {
-                    // Minimal body: the spliced view is ledger-prefix +
-                    // tail, so the entry count must EXACTLY cover the tail
-                    // (a dropped entry would mis-pin the tail ids).
-                    const tailEls = elCount - envSpliced.prefixEls;
-                    if (env.ids.length !== tailEls) {
-                        // A LIVE anchor plus a tail-count mismatch means the
-                        // ledger's element structure diverged from the client's
-                        // branch (fold/converge re-minted or dropped rows under
-                        // the anchor). The in-protocol recovery is the one
-                        // create: the client forgets its ack on any non-200 and
-                        // re-creates the full branch (one-round convergence).
-                        // Faulting this as malformed would PERMANENTLY disable
-                        // the sid — a livelock for a recoverable state (P4
-                        // field failure 2026-12-01).
-                        throw new EnvelopeRejectError(sessionId, "envelope_reanchor", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — branch/ledger element structure diverged; re-create the branch`);
-                    }
-                } else if (env.ids.length > elCount) {
-                    // Full-body append (compat client): the tail-ids
-                    // declaration aligns by id, so the count is a ceiling.
-                    throw new EnvelopeRejectError(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
-                }
-                // The tail-ids declaration is [anchor, ...new tail]: the 2×2
-                // algebra pins the anchor id at its ledger position (the
-                // prefix proof — the anchor's BYTES are not re-sent, only
-                // its id) and the new tail takes the envelope ids.
-                incomingTailIds = [env.anchorId!, ...env.ids];
-                log("info", `[${sessionId}] envelope: append anchor=${env.anchorId} tail=${env.ids.length} element(s) — ids anchored at the tail`);
-            }
+            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
+            incomingMsgIds = handoff.incomingMsgIds;
+            incomingTailIds = handoff.incomingTailIds;
+            log("info", `[${sessionId}] envelope: ${env.cmd === "create" ? "create" : "append"} ${env.cmd === "create" ? `entries=${env.ids.length}` : `anchor=${env.anchorId} tail=${env.ids.length}`} element(s) — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
         }
         // #5874 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to messages; malformed/absent → null → M2 fast path
@@ -1222,10 +1140,15 @@ export async function prepareOpenai(
             + imageReserve;
         const openaiPairOrigin = billingUpstream ?? upstreamOrigin;
         if (openaiPairOrigin) session.stats.lastLocalTextEstimateOrigin = openaiPairOrigin;
-        // #4805: id-membership evidence for the settle gate (see the
-        // anthropic-lane counterpart) — chat wire has no msgid envelope, so
-        // evidence is the tool-call ids resent in the history.
-        probeRequestMembership(session, collectRequestIds(undefined, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
+        // #4805/#8163: id-membership evidence for the settle gate (see the
+        // anthropic-lane counterpart) — the envelope ids when the lane sends
+        // them (any rollout state), else the tool-call ids resent in the
+        // history. The chat wire CAN carry the biliMsgIds envelope (DSH
+        // incremental lane, #5825 handle-seam re-stamp), so use it when
+        // available. Tail-only envelopes (incremental lane) are handled by
+        // collectRequestIds (it returns the tail ids if the envelope is
+        // non-empty).
+        probeRequestMembership(session, collectRequestIds(incomingMsgIds, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
     }
     // #5403/#5418: on a watermark hit pin only this turn's window — the
     // stashed prefix lives OUTSIDE the Session by design; the fold machinery

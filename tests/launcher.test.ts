@@ -1805,6 +1805,49 @@ test("ensureProxyRunning: attachExternal escape hatch restores attaching to an u
     assert.equal(handle.attached, true, "deliberate setups keep the old behavior via the opt-in");
 });
 
+test("ensureProxyRunning: attachExternal=true with no attachable instance refuses the spawn instead of crashing spawn-broken hosts (#8002)", async () => {
+    let spawnCalls = 0;
+    await assert.rejects(
+        ensureProxyRunning(
+            { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "dsh" },
+            {
+                spawnImpl: () => {
+                    spawnCalls++;
+                    return makeFakeChild(42601);
+                },
+                fetchImpl: async () => ({ ok: false }),
+                readInstanceFile: () => undefined,
+                resolveAttachExternal: () => true,
+                sleep: () => Promise.resolve(),
+                scriptPath: FP_SCRIPT,
+            },
+        ),
+        /attach-only mode refuses to spawn/,
+    );
+    assert.equal(spawnCalls, 0, "no spawn attempt on a host where the shim's stdin write would kill the engine");
+});
+
+test("ensureProxyRunning: attachExternal=false with no attachable instance still spawns (gate negative direction, #8002)", async () => {
+    let spawnCalls = 0;
+    const handle = await ensureProxyRunning(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "dsh" },
+        {
+            spawnImpl: () => {
+                spawnCalls++;
+                return makeFakeChild(42602);
+            },
+            fetchImpl: async () => ({ ok: false }),
+            fetchHealthInfo: async () => ({ ok: true, pid: 42602 }),
+            readInstanceFile: () => undefined,
+            resolveAttachExternal: () => false,
+            sleep: () => Promise.resolve(),
+            scriptPath: FP_SCRIPT,
+        },
+    );
+    assert.equal(spawnCalls, 1, "default behavior is untouched — the gate only fires behind the explicit opt-in");
+    assert.ok(handle.child);
+});
+
 test("ensureProxyRunning: strictPort launch fails fast when its pinned port is held by an unarmed LANE'D proxy (#1335/#964/#1660)", async () => {
     let spawnCalls = 0;
     await assert.rejects(
@@ -4877,7 +4920,7 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
         const seenEnv = envSeen[0];
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)));
-        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com`);
+        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com/anthropic`);
         // Session identity for the proxy: forces dsh's pi-ai stack to stamp
         // prompt_cache_key (the dsh session id) on every request.
         assert.equal(seenEnv.PI_CACHE_RETENTION, "long");
