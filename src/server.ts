@@ -18,7 +18,7 @@ import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOut
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
-import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
+import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
 // Protocol codecs + the historical-image strip primitive live in the kernel now
 // (single source of truth shared with the omp/pi adapters): import from
@@ -60,6 +60,7 @@ import { getSession, hasProcessedState, listSessions, peekSession, type PendingR
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
+import { gcDumpDirsAtBoot } from "./state-gc.js";
 import { getAdvisoryState, cannotResolveTarget } from "./advisory.js";
 import { pckNoticeActive } from "./pck-notice.js";
 import { PACKAGE_NAME, VERSION } from "./version.js";
@@ -170,7 +171,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -737,6 +738,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         onSpawnFailure: (err) => logMsg(opts, "warn", `[event-loop-watchdog] could not arm (${String(err)}) — continuing unwatched (#4762)`),
     });
 
+    // #2412 default-on age cap: one best-effort sweep of the canonical dump
+    // dirs at boot — hot-path GC only runs when a dump is WRITTEN, so dumps
+    // left by a long-finished capture session need this reaper to free disk
+    // (idempotent; the 30 s per-dir throttle makes a contended-start double
+    // visit a no-op).
+    gcDumpDirsAtBoot();
+
     const instances = listInstances();
     /** Both pre-persistence twin exits below share this tail: createEngineContext
      *  has not run yet, so its configureLogger call has not happened either —
@@ -837,6 +845,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
             // client's recovery is to re-send cmd=create (full branch).
             if (err instanceof EnvelopeRejectError) {
+                // The 400 body goes to the client only — without this line a
+                // drifting client (malformed / gate-off / wrong-lane) leaves
+                // zero trace in the server log, which is unobservable from
+                // the upstream recorder (the field is stripped before the
+                // model). reanchor/replay already warn in envelope.ts; this
+                // is the single funnel for the rest (gate 2026-12-02, #8117).
+                loggerLog("warn", `[envelope][${err.sessionId}] 400 ${err.message}`);
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", [ENV_FAULT_HEADER]: err.fault });
                     res.end(JSON.stringify({ error: { message: err.message, type: err.fault } }));
@@ -854,6 +869,18 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8098: a server-side egress hard-assertion fired (unauthorized U,
+            // a D outside fold/reanchor) — a loud 500, never the generic
+            // forward-on-client-bytes degrade.
+            if (err instanceof EgressInvariantFaultError) {
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
                 } else {
                     res.end();
                 }
@@ -3296,7 +3323,12 @@ function logUpstreamProxyDecision(opts: ProxyOptions, upstreamUrl: string | unde
     const key = `${host}|${decision.proxy ?? ""}|${decision.source}`;
     if (loggedUpstreamProxyDecisions.has(key)) return;
     loggedUpstreamProxyDecisions.add(key);
-    const via = decision.proxy ? `via ${maskUrlForLog(decision.proxy)}` : "direct";
+    // #8173: the PROXY half of this line uses the diagnostics masker, which
+    // keeps loopback addresses verbatim — the skipped-proxy hint (#2809) names
+    // the same loopback proxy, and the operator must be able to match the two
+    // lines to see "auto-detected 127.0.0.1:7897 but direct was chosen".
+    // Non-loopback proxies stay masked exactly as before.
+    const via = decision.proxy ? `via ${maskUrlForDiagnostics(decision.proxy)}` : "direct";
     logMsg(opts, "info", `[upstream-proxy] ${maskHostPortForLog(host)} ${via} (source=${decision.source})`);
 }
 
