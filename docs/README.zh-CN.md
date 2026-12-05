@@ -10,7 +10,7 @@
 |---|---|---|
 | **从这里开始** | [configuration](configuration.zh-CN.md) · [clients](clients.zh-CN.md) · [how-it-works](how-it-works.zh-CN.svg) | 全量配置参考（生成式，有漂移守卫）· 各客户端接入深潜 · 一张全流程图 |
 | **系统架构** | [architecture](architecture.zh-CN.md) / [English](architecture.md) | **实时枢纽**：整体图 + 每模块一页（pipeline / lanes / kernel / identity / fastpaths / storage / webui / update），每页配自己的图 —— 新鲜度由 CI 车道 `architecture-docs` 强制 |
-| **身份与协议** | [message-identity](message-identity.zh-CN.md) · [session-identity](session-identity.zh-CN.md) · [session-identity-resolution](session-identity-resolution.zh-CN.md) · [identity-channels](identity-channels.zh-CN.md) · [msgid-infrastructure](msgid-infrastructure.zh-CN.md) · [opencode-responses-websocket](opencode-responses-websocket.zh-CN.md) · [plugin-protocol](plugin-protocol.md) | 身份教义（消息 id、会话 id、persona 分叉、#5825 信道接线）与各客户端协议说明 |
+| **身份与协议** | [message-identity](message-identity.zh-CN.md) · [session-identity](session-identity.zh-CN.md) · [session-identity-resolution](session-identity-resolution.zh-CN.md) · [identity-channels](identity-channels.zh-CN.md) · [client-session-ids](client-session-ids.md) · [client-session-id-survey](client-session-id-survey.zh-CN.md) · [msgid-infrastructure](msgid-infrastructure.zh-CN.md) · [opencode-responses-websocket](opencode-responses-websocket.zh-CN.md) · [plugin-protocol](plugin-protocol.md) | 身份教义（消息 id、会话 id、persona 分叉、#5825 信道接线）与各客户端协议说明 |
 | **工程与运维** | [technical-notes](technical-notes.zh-CN.md) · [lifecycle](lifecycle.md) · [auto-merge-guardrails](auto-merge-guardrails.md) · [unified-loop-spec](unified-loop-spec.md) | 机制深潜 · 过渡/退役台账（CI 强制）· `AGENTS.md` §7 的证据附录 · 历史设计（以代码为准） |
 
 ## 目录规约（这个目录为什么不会再次变乱）
