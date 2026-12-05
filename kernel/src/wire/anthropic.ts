@@ -525,6 +525,46 @@ export function healAnthropicSystemPositions(
   return out;
 }
 
+/** #4570 egress companion: relocate content-bearing mid-conversation systems
+ *  forward instead of letting {@link healAnthropicSystemPositions} DEMOTE
+ *  them. The heal is right for host notes appended after coreToAnthropic, but
+ *  a mid-conversation system coreToAnthropic itself emits carries Pi's
+ *  tool_addition/tool_removal deltas — the Anthropic contract keeps those on
+ *  the system role, so demoting one silently changes the tool set the
+ *  provider offers (WC-022 strip). Anthropic's rule ("role 'system' must
+ *  precede an 'assistant' message or end the array") is satisfiable by
+ *  movement alone: each content-bearing system run jumps to just before the
+ *  NEXT assistant, and any run left over lands at the array end. Systems that
+ *  are directive-only (`content: []` + `output_config`) are control plane and
+ *  never move. Array order is otherwise preserved; a legal array returns the
+ *  SAME reference (zero allocation, zero prefix-cache churn).
+ *
+ *  Hosts that append after coreToAnthropic run this on the array they actually
+ *  send, BEFORE dedupeAdjacentOutputConfig so the #5688 collapse sees the
+ *  hoisted order. */
+export function hoistAnthropicMidSystems(
+  messages: readonly AnthropicWireMessage[],
+): AnthropicWireMessage[] {
+  let pending: AnthropicWireMessage[] | undefined;
+  let out: AnthropicWireMessage[] | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === "system" && !isDirectiveOnlySystem(m)) {
+      if (out === undefined) out = messages.slice(0, i);
+      (pending ??= []).push(m);
+      continue;
+    }
+    if (pending !== undefined && m.role === "assistant") {
+      out!.push(...pending);
+      pending = undefined;
+    }
+    if (out !== undefined) out.push(m);
+  }
+  if (out === undefined) return messages as AnthropicWireMessage[];
+  if (pending !== undefined) out.push(...pending);
+  return out;
+}
+
 /** Server-tool pairing backstop. Server-side tools (advisor, web_search,
  *  code_execution, …) put BOTH halves of an exchange inside one assistant
  *  message: a `server_tool_use` block and its `<name>_tool_result` block
