@@ -32,6 +32,12 @@ interface WireRule {
 
 export const WIRE_RULES: readonly WireRule[] = [
     {
+        id: "WC-027",
+        wire: "responses",
+        summary: "A function_call_output call_id, when present, must be a non-empty string; Codex named standalone notifications omit it",
+        provenance: "#8003: Codex Responses rejected Bili-truncated shell_completion notifications with invalid_request_error / code=empty_string at input[103].call_id. The client supplied no call_id; patchOriginalItem manufactured an empty string only after rewriting output. Codex's protocol test named_unpaired_function_call_output_round_trips_without_call_id preserves named outputs as external context. This rule rejects an explicit empty ID without inventing a requirement for an intentionally absent one.",
+    },
+    {
         id: "WC-026",
         wire: "responses",
         lane: "responses-sse",
@@ -571,6 +577,11 @@ export function validateResponsesBody(body: unknown): string[] {
     // WC-011 (#1733): runs before the tools early-return — the adjacency ban
     // applies to any array input, tools or not.
     if (Array.isArray(body.input)) {
+        body.input.forEach((item, i) => {
+            if (!isPlainObject(item) || item.type !== "function_call_output" || !("call_id" in item)) return;
+            if (typeof item.call_id !== "string" || item.call_id.length === 0)
+                out.push(`WC-027 input[${i}].call_id: expected a non-empty string when present`);
+        });
         for (let i = 1; i < body.input.length; i++) {
             const prev = body.input[i - 1];
             const cur = body.input[i];

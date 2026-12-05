@@ -44,8 +44,8 @@ ok(ompMeta.id === "s0-omp" && ompMeta.host === "omp" && ompMeta.scenario === "S0
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 672 && c.main.na === 504, "matrix v3: main 672 raw / 504 N-A (dsh GA ingress door removed)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 218, "total valid cells = 218 (4x4 line-holding; v3 drops the dsh GA ingress door)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const claudeHits = cells.filter(claudeMatch).map((x) => x.id).sort();
@@ -193,7 +193,7 @@ const GREEN_BITS = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "skip", H7: "skip", H8: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "skip", H7: "skip", H8: "collect", H9: "skip" },
 };
 
 // ---- case 1: claude S0 green on the AM wire --------------------------------
@@ -211,7 +211,7 @@ console.log("case 2: omp S0 baseline-dialogue on IC wire → expect overall pass
 const icScen = S0_SCEN("omp-IC-IC-S0-CB", true);
 const icf = mkFiles("omp-ic", S0_CALLS_IC, S0_BILILOG, icScen);
 const ic = run(icScen, "omp-IC-IC-S0-CB", icf);
-check(ic.verdict, "omp-IC-IC-S0-CB", { ...GREEN_BITS, H: { ...GREEN_BITS.H, H7: "collect" } }, "case 2");
+check(ic.verdict, "omp-IC-IC-S0-CB", { ...GREEN_BITS, H: { ...GREEN_BITS.H, H7: "collect", H9: "collect" } }, "case 2");
 ok(ic.verdict.overall === "pass", "omp S0 overall = pass (green by design)", ic.verdict.overall);
 ok(ic.ledger.filter((r) => r.kind === "call").every((r) => r.wire === "IC"),
   "every ledger call is classified IC (openai-completions egress)");
@@ -227,6 +227,7 @@ const red = run(redScen, "claude-AM-AM-S0-CB", redf);
 check(red.verdict, "claude-AM-AM-S0-CB", {
   ...GREEN_BITS,
   D: { ...GREEN_BITS.D, D6: "fail" },
+  H: { ...GREEN_BITS.H, H9: "collect" },
 }, "case 3");
 ok(red.verdict.layers.D.D6.status === "fail", "D6 = fail (codeword recall broken — the baseline contract is red)", red.verdict.layers.D.D6?.status);
 ok(red.verdict.overall === "fail", "overall = fail (red by design)", red.verdict.overall);

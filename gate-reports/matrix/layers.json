@@ -75,7 +75,8 @@
         "H4",
         "H6",
         "H7",
-        "H8"
+        "H8",
+        "H9"
       ],
       "perScenario": {
         "S0": [
@@ -293,6 +294,11 @@
     "H8": {
       "desc": "旧 Envelope 覆盖（#8117 旧协议, 信封前的 msgid 外挂通道）：body biliMsgIds / header x-bili-msg-ids / loopback harvest。证据同 H7=服务端：① 存储中客户端自铸 id 落库（egress_flow/egress_state.msgid ∪ messages.msg_id）=被接受→pass；② bili.log [msgid]/[2x2] 信号：R3 identity fault（声明双通道但身份错）→fail；rollout is off（发了但安装开关关）→fail；pin rejected/stage-0 failed 且零落库=发了没接住→fail；stage-0 anchor=接受正证据；tail form on empty ledger 单独不判错（#7574 首轮无锚）。无任何观察=collect「该宿主不发旧 msgid 通道」（插件宿主=缺件检测, 非插件宿主=预期状态）。GA wire 按设计内容派生 skip（#6525 v1）。与 H6 不同：不设宿主预期, collect 本身是覆盖结论。",
       "source": "storage+bililog",
+      "status": "enforced"
+    },
+    "H9": {
+      "desc": "块坐标出生即定格(#8242 坐标结转, owner ruling「coords computed ONCE at birth」)：egress_block_flow 里每个块的四个坐标字段(startMsgid/startSeq/endMsgid/endSeq)是出生事实——I 行对 flow 视图解析一次, 之后逐轮从物化状态结转。covered rid 是一次性的: fold 后首轮即 D-retire、离开活视图, 若逐轮重推坐标会塌缩 0/0(或钉存头部幸存时回归), 每轮发假 U 并把塌缩值写回存储、永久丢失出生坐标。判决: 任一 U/D 行坐标 ≠ 该块 I 行坐标 = 重推发生了 → fail; C-A(legacy)格 skip; 无 egress_block_flow 表(egress 平面未武装)skip; 表在但无块行(lazy)collect; 读不动 collect(不误红)。",
+      "source": "storage",
       "status": "enforced"
     },
     "A11": {
