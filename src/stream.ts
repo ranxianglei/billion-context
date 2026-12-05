@@ -1255,7 +1255,7 @@ function mergeIntervals(intervals: Array<[number, number]>): Array<[number, numb
 
 /** The recommended intervals for THIS call: this request's prepare-time offer
  *  when present (the exact list the nudge text / acp_status showed), else a
- *  live recompute (plugin-lane ctxs carry no prepare snapshot). Same filters as
+ *  live recompute (ctxs without a remembered offer fall back to it). Same filters as
  *  the advertised surfaces: viable + dead-ref exclusion + minCompressRange. */
 function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
     let ranges: CompressibleRange[] | undefined;
