@@ -238,23 +238,38 @@ const PRESET_REGISTER_WRAP_MARK = Symbol.for("bili.dshPresetRegisterWrapped");
 type PresetRegistry = { register?: (definition: unknown) => Promise<unknown> } & Record<string, unknown>;
 
 function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefined {
-    // A strict fiber host (cordis) THROWS on a property no service
-    // resolution can back — `cannot get property "agentPresets" without
-    // inject` (gate evidence, dsh 0.2.2-rc.5 / cordis 4.1.0) — instead of
-    // returning undefined. An uncaught throw here kills the WHOLE entry at
-    // apply time, so even the load-time overlay is lost. Catch it and fall
-    // back to the generic accessor (the documented non-throwing path); a
-    // host without the service then degrades to no runtime coverage, which
-    // is exactly the pre-#7190 behavior.
-    let direct: unknown;
-    try {
-        direct = ctx.agentPresets;
-    } catch {
-        direct = undefined;
+    // A cordis context is a proxy whose READ of an uninjected service property
+    // throws ("cannot get property ... without inject"). This gate entry
+    // declares `inject: []`, so a direct property read took the whole entry's
+    // apply() down on hosts that ship the registry, which aborted the preset
+    // rows and surfaced as "Unknown agent preset: standard". The generic
+    // accessor is the supported probe; the property read stays as a fallback
+    // for host stubs that expose the service without one. Every read below
+    // goes through readOrUndefined: on a real cordis context `ctx.get`
+    // resolves through the reflect service's mixin accessor, but a host stub
+    // (or a future cordis revision) may still refuse the read.
+    const accessor = readOrUndefined(() => ctx.get);
+    if (typeof accessor === "function") {
+        // strict=false: a provider whose fiber is still activating is exactly
+        // the case this wrap wants (it must be in place before plugins register).
+        const viaAccessor = asPresetRegistry(readOrUndefined(() => accessor.call(ctx, "agentPresets", false)));
+        if (viaAccessor !== undefined) return viaAccessor;
     }
-    if (direct !== undefined) return direct as PresetRegistry;
-    if (typeof ctx.get !== "function") return undefined;
-    const candidate = ctx.get("agentPresets");
+    return asPresetRegistry(readOrUndefined(() => ctx.agentPresets));
+}
+
+/** Read a host surface that may be a throwing proxy, treating any rejection as
+ *  absence. The gate entry's contract is best-effort coverage, so a refused
+ *  probe degrades to "no registry" instead of failing apply(). */
+function readOrUndefined(read: () => unknown): unknown {
+    try {
+        return read();
+    } catch {
+        return undefined;
+    }
+}
+
+function asPresetRegistry(candidate: unknown): PresetRegistry | undefined {
     return candidate === null || typeof candidate !== "object" ? undefined : candidate as PresetRegistry;
 }
 
@@ -287,9 +302,16 @@ export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
     const registry = presetRegistryOf(ctx);
     if (registry === undefined || typeof registry.register !== "function") return;
     if ((registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] === true) return;
-    const original = registry.register;
-    registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition));
-    (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
+    // A host-owned registry may be frozen or a proxy that rejects writes; the
+    // coverage is best-effort by contract, so a refused patch degrades to the
+    // load-time overlay instead of failing this entry's apply().
+    try {
+        const original = registry.register;
+        registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition));
+        (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
+    } catch {
+        return;
+    }
     noteRuntimeWrapped();
 }
 
@@ -300,8 +322,10 @@ export type CompactionDisableHost = {
     // profiles that ship it; optional like every other host surface here.
     agentPresets?: PresetRegistry | undefined;
     // #7190: cordis' generic service accessor (returns undefined for a
-    // non-provided service, per dsh's own tool-subagent usage).
-    get?: (name: string) => unknown;
+    // non-provided service; cordis' ReflectService.get takes the optional
+    // strict flag). `strict=false` also reports a service whose provider
+    // fiber is still activating.
+    get?: (name: string, strict?: boolean) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 
