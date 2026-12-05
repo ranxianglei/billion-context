@@ -257,13 +257,13 @@ test("A4: the 256-char cap is eg-plane discipline — on with the flag, off with
         try {
             // no 256-char cap in legacy mode: pre-existing large values stay
             // writable (owner ruling 2026-11-26 — non-eg must not break);
-            // the historical 4 MB byte budget still applies.
+            // #7378: values over the 4 MB byte budget no longer throw — they
+            // route to the content CAS (the kv row holds a small ref).
             store.setKv("notices", "legacy-big", "x".repeat(KV_VALUE_MAX_CHARS + 1));
             assert.equal((store.getKv("notices", "legacy-big") as string).length, KV_VALUE_MAX_CHARS + 1);
-            assert.throws(
-                () => store.setKv("notices", "huge", "x".repeat(5 * 1024 * 1024)),
-                /4194304 bytes/,
-            );
+            const huge = "x".repeat(5 * 1024 * 1024);
+            store.setKv("notices", "huge", huge); // no throw — routes to the CAS
+            assert.equal(store.getKv("notices", "huge"), huge, "over-4MB value round-trips via the CAS");
         } finally {
             try { store.close(); } catch { /* already closed */ }
         }
