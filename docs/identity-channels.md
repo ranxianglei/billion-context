@@ -74,7 +74,7 @@ a hit view is a shorter window and would mismatch by construction).
 | zcode | `x-zcode-*` attribution set (recognized for the memory aux-lane today) | no proven per-message wire half yet | — | needs one logged-in measurement run before adapting |
 | grok-shell / kiro | recognized | no usable per-msg entity on the model wire (source-proven) | n/a | session half only — closed with closure note |
 | aider / jcode / kimi | none stable | none usable | n/a | content-hash fallback IS the optimum — closed |
-| codex | session known | item.id is provider-namespace; self-minted ids rejected twice in prod (#242/#1474) | n/a | deferred pending #5643 ruling |
+| codex | thread-id / x-codex-turn-metadata (0.147.0) | responses wire `input[].id`: `msg_`/`fco_` codex-self-minted (uuidv7, stable across turns AND resume — measured), `rs_`/`fc_` provider-issued — all stable per-element; bili's historic id rewrites (#242/#1474) are FIXED (provider/client ids now pass through byte-verbatim) | `src/identity-codex.ts` (mode 2 wire-native: all-or-nothing lift aligned to the projection, gate `responsesWireIds`) | WIRED (responses wire: lift stable host ids → stage0 pin; #8279) |
 | trae / amp | — | — | n/a | blocked: no artifact obtainable externally |
 
 ## 3. Trust boundaries

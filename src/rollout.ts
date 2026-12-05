@@ -122,10 +122,12 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // Plugin envelope (discussions/7978): the single id protocol — the
     // client sends its canonical branch (core entries + stable ids) in the
     // body; the server aligns against the egress ledger and acks the tail.
-    // Gated under the egress plane (envelopeGateOn): plane off, the field is
-    // stripped and the legacy path runs. Default 0 — the e2e/gate tests
-    // force it per install.
-    pluginEnvelope: { percent: 0 },
+    // Gated under the egress plane: envelopeGateOn = egressPlaneGateOn() &&
+    // this feature. The egress plane STAYS opt-in (owner ruling 2026-12-05,
+    // #8279): eg-on off → the field is stripped and the legacy path runs
+    // byte-identically; eg-on on → the envelope is THE id protocol. GA:
+    // percent 100, so the gate reduces to eg-on (no second cohort to ramp).
+    pluginEnvelope: { percent: 100 },
     // #5403 family, delta arm: the client sends body.messages as the NEW
     // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
     // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
@@ -166,14 +168,30 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // #5825 identity-channel harvest seam (registry in identity-harvest.ts):
     // loopback clients without an explicit body channel get stable session+
     // message identity aligned from their OWN local transcript/sqlite
-    // (claude-code / codebuddy / mcode adapters). The per-install env switch
-    // BILI_IDENTITY_HARVEST alone already enables it; this key exists for a
+    // (claude-code / codebuddy / mcode / goose / qwen adapters). The per-install
+    // env switch BILI_IDENTITY_HARVEST alone already enables it; this key is the
     // COHORT-WIDE ramp that never touches anyone's env. Decoupled from
     // pluginLaneServerHistory on purpose (owner ruling 2026-11-07): that flag
     // governs whether stamped ids get PINNED to rows, this one governs where
-    // the seam may even read local files — coupling them made opting one's
-    // own install in require bumping an unrelated rollout. Default 0%.
-    identityChannelHarvest: { percent: 0 },
+    // the seam may even read local files. GA (#8279, owner ruling 2026-12-05):
+    // percent 100 — the seam is loopback-only, source-matched, and
+    // whole-turn-degrade (validateMsgIds + id-continuity guard), so a miss only
+    // costs that turn's pinning, never cross-session leakage. This is what
+    // gives claude-code (and the other harvested agents) exact per-message ids.
+    identityChannelHarvest: { percent: 100 },
+    // Mode 2 — responses-lane WIRE-NATIVE identity (#8276, proposal
+    // msgid-protocol-convergence §6.2). codex (and any native responses client)
+    // mints a stable id on every wire element it sends (`input[].id` —
+    // `msg_`/`fco_`/`rs_`/`fc_`…), byte-stable across turns AND process resumes
+    // (probe-verified). The server lifts those ids straight off the wire — zero
+    // client change — instead of falling back to content-derived h_ ids (content
+    // change ⇒ identity change ⇒ every prefix cache invalidated). GA (#8279,
+    // owner ruling 2026-12-05): percent 100. All-or-nothing + strict validation
+    // (validateWireMsgIds) — any element without a usable id degrades the whole
+    // turn to h_, never a partial pin, never an upstream-id rewrite (#242/#1474).
+    // This is what gives codex exact per-message ids (mode 3 harvest reads local
+    // files and is NOT done for codex — owner ruling 2026-12-05).
+    responsesWireIds: { percent: 100 },
     // #7168/#7439 DSH client-extension intercept: DSH (deepseek-harness) rides
     // top-level `dsh_*` fields on every request — `dsh_session_log` (the 8 MiB
     // lossless session-log upload for the official DeepSeek API; the model never
