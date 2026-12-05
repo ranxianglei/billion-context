@@ -67,7 +67,7 @@ share it.
 | **goose** | header `agent-session-id` (per-provider overridable, e.g. `x-opencode-session` for opencode_go); Responses body `prompt_cache_key` = session id | sqlite `sessions.id`, stable per session | subagent session id is ACP tool-meta only, **not** on the wire |
 | **qwen-code** (opt-in) | user-configurable headers via `${session_id}` interpolation, e.g. `x-opencode-session` | `config.getSessionId()` stable per session; opt-in only | nothing built-in — whatever the user's custom header expresses |
 | **crush** (opt-in) | `extra_headers` config (any header, `$VAR` expansion) | internal session uuid (`session.go`), stable | nothing built-in; `extra_headers` is the landing seam |
-| **jcode** | body `prompt_cache_key` (Responses wire only) | **process-scoped** `jcode-<pid>-<µs>-<n>`, or env `JCODE_OPENAI_PROMPT_CACHE_KEY` | no conversation identity on the wire by design (#962: no plugin seam) |
+| **jcode** | body `prompt_cache_key` (Responses wire only) | **process-scoped** `jcode-<pid>-<µs>-<n>`, or env `JCODE_OPENAI_PROMPT_CACHE_KEY` | no conversation identity on the wire by design (#962: no plugin seam); **pck is process-scoped — one process serving multiple sessions merges them** |
 | **copilot** (closed, 1.0.114) | headers `X-Agent-Task-Id` + `X-Parent-Agent-Id` on the model wire (verified by bili); runtime-internal | per task | bili WIRED: the roster consumes `x-agent-task-id` (`src/session-id.ts`, 567a54f47) so every task — main and each subagent — keys itself apart; `X-Parent-Agent-Id` is not consumed (the task id already separates) |
 | **codebuddy** (closed, 2.181.0) | header `X-Conversation-ID` | persistent, survives restart (transcript filename = id) | subagents get independent conversations (`setupSubAgentSession`) |
 | **workbuddy** (closed, embedded CodeBuddy Code fork) | headers `X-Conversation-ID` (same CLI fork as codebuddy) + `X-User-Id` (SSO user id) + SSO bearer | persistent, survives restart (per codebuddy 2.181.0 measurement) | subagents get independent conversations (codebuddy `setupSubAgentSession`); bili WIRED via `src/identity-codebuddy.ts` (#7456) |
@@ -261,7 +261,10 @@ matches source).
 - Body `prompt_cache_key` (Responses wire only) = **process-scoped**
   `jcode-<pid>-<timestamp µs>-<counter>` or env `JCODE_OPENAI_PROMPT_CACHE_KEY`
   (`crates/jcode-provider-openai-runtime/src/lib.rs:720-737,805`). No conversation identity by
-  design (#962).
+  design (#962). Known limitation (promoted via pck, audit #8310): the key is process-scoped, so
+  one jcode process that switches sessions sends the same key for every conversation → bili merges
+  them into one conversation. No server-side fix (#962: no plugin seam); run one process per
+  conversation, or set a per-session `JCODE_OPENAI_PROMPT_CACHE_KEY`.
 
 ### gemini-cli, kimi, hermes, aider — no session-scoped wire identity
 

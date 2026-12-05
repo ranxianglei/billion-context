@@ -101,6 +101,17 @@ export function conversationHeaderSource(headers: Record<string, string | string
     // subagent) carries its own agent-task id; placed before the bare
     // `x-session-id` so a subagent task keys itself apart from its parent
     // conversation (#7439 worklist). Client-specific name, low collision risk.
+    // Deliberately ABSENT from the roster (anti-regression, audit #8310):
+    // - x-deepseek-harness-session-id (dsh): the value is a per-process counter
+    //   (`session-<n>` from the session store's prepare()), so restarting dsh
+    //   mints `session-1` again — in the roster it would collide across
+    //   processes and merge unrelated conversations. dsh's native lane stamps
+    //   x-bili-plugin-conversation instead; anonymous dsh falls through to
+    //   prefix affinity.
+    // - x-gemini-api-privileged-user-id (gemini-cli): install-scoped — one
+    //   UUID per ~/.gemini, every session sends the same value — consuming it
+    //   would merge every gemini-cli session on a machine into one
+    //   conversation.
     const pluginMarker = typeof headers["x-bili-plugin"] === "string";
     const names = ["x-bili-plugin-conversation", "x-claude-code-session-id", "x-grok-session-id", "x-grok-conv-id", "x-mavis-session-id", "agent-session-id", "x-opencode-session-id", "x-session-affinity", "x-acp-session", "x-conversation-id", "x-agent-task-id", "x-session-id", "x-opencode-session", "session-id", "session_id"];
     for (const name of names) {
@@ -423,6 +434,13 @@ export function resolveRelayAffinityPck(
  * It only replaces the fingerprint — real conversation headers, body
  * session_ids, and previous_response_id all stay stronger, so this can never
  * override an identity the client stated more explicitly.
+ *
+ * Known limitation (jcode): jcode's key is PROCESS-scoped
+ * (`jcode-<pid>-<µs>-<counter>`), so one jcode process serving multiple
+ * conversations (TUI session switching) promotes the same key for all of
+ * them → one merged conversation. There is no server-side fix (jcode has no
+ * plugin seam, #962); mitigations are one process per conversation or a
+ * per-session JCODE_OPENAI_PROMPT_CACHE_KEY.
  */
 export function preferPromptCacheKeyIdentity<T extends ConversationIdentity>(
     identity: T | undefined,

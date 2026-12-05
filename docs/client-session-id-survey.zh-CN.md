@@ -58,7 +58,7 @@
 | **goose** | 头 `agent-session-id`(按 provider 可覆写,如 opencode_go → `x-opencode-session`);Responses 体 `prompt_cache_key` = session id | sqlite `sessions.id`,会话内稳定 | subagent session id 只走 ACP tool-meta,**不上线** |
 | **qwen-code**(可选) | 用户自定义头,支持 `${session_id}` 插值,如 `x-opencode-session` | `config.getSessionId()` 会话内稳定;纯 opt-in | 内建无区分——用户自定义头表达什么就是什么 |
 | **crush**(可选) | `extra_headers` 配置(任意头,支持 `$VAR` 展开) | 内部会话 uuid(`session.go`),会话内稳定 | 内建无区分;`extra_headers` 是落地缝 |
-| **jcode** | 体 `prompt_cache_key`(仅 Responses wire) | **进程级** `jcode-<pid>-<µs>-<n>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY` | 线上刻意无会话身份(#962:无插件缝) |
+| **jcode** | 体 `prompt_cache_key`(仅 Responses wire) | **进程级** `jcode-<pid>-<µs>-<n>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY` | 线上刻意无会话身份(#962:无插件缝);**pck 是进程级——一个进程服务多个会话会被并成一个** |
 | **copilot**(闭源,1.0.114) | 模型线上头 `X-Agent-Task-Id` + `X-Parent-Agent-Id`(bili 实测);运行时内部 | 每 task 一个 | bili 已接线:roster 消费 `x-agent-task-id`(`src/session-id.ts`,567a54f47),主任务与每个子任务各自成会话;`X-Parent-Agent-Id` 未消费(task id 已足够拆分) |
 | **codebuddy**(闭源,2.181.0) | 头 `X-Conversation-ID` | 持久,跨重启稳定(transcript 文件名即 id) | 子代理独立会话(`setupSubAgentSession`) |
 | **workbuddy**(闭源,内嵌 CodeBuddy Code fork) | 头 `X-Conversation-ID`(与 codebuddy 同一 CLI fork)+ `X-User-Id`(SSO 用户 id)+ SSO bearer | 持久,跨重启稳定(按 codebuddy 2.181.0 实测) | 子代理独立会话(codebuddy `setupSubAgentSession`);bili 已接线(`src/identity-codebuddy.ts`,#7456) |
@@ -239,6 +239,9 @@ iflow **0.5.19** 的 npm bundle 用假 API key + 隔离 `HOME` 对回环抓取�
 - 体 `prompt_cache_key`(仅 Responses wire)= **进程级**
   `jcode-<pid>-<timestamp µs>-<counter>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY`
   (`crates/jcode-provider-openai-runtime/src/lib.rs:720-737,805`)。设计上无会话身份(#962)。
+  已知限制(经 pck 提升接线,核查 #8310):key 是进程级的,jcode 切换会话时所有会话发同一个
+  key → bili 会并成一个会话。无服务端修法(#962 无插件缝);缓解=一会话一进程,或按会话设
+  `JCODE_OPENAI_PROMPT_CACHE_KEY`。
 
 ### gemini-cli、kimi、hermes、aider——线上无会话级身份
 
