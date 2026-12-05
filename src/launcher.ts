@@ -5951,6 +5951,28 @@ export async function ensureProxyRunning(
         sleepImpl,
     );
 
+    // #8002: the last gate before the spawn ladder — hosts without real child
+    // processes (e.g. the iOS dsh runtime's child_process simulation layer)
+    // make a spawn FATAL TO THE HOST: the shim's simulated stdin pipe throws
+    // ENXIO asynchronously inside its own stream internals, an
+    // uncaughtException no try/catch around spawn() can reach, which kills
+    // the engine and trips the host's safe mode. A spawn is never the right
+    // answer on such a host: when the user declared "my proxies are
+    // external" (attachExternal), every attach alternative above is
+    // exhausted — refuse the spawn with an actionable error instead. Every
+    // native lane's bootstrap catch degrades to passthrough + warn + a
+    // periodic recovery retry, which re-probes and attaches the moment an
+    // external proxy appears. Default (unset) behavior is untouched: the
+    // gate only fires behind the explicit opt-in.
+    if (attachExternal) {
+        throw new Error(
+            `bili: native.attachExternal=true (or BILI_NATIVE_ATTACH_EXTERNAL=1) but no attachable bili proxy instance exists — ` +
+                `attach-only mode refuses to spawn a session-owned proxy (on hosts without real child processes a spawn can crash the host itself). ` +
+                `Start an external proxy (e.g. bili start) and this lane will attach to it on its next retry; until then model traffic goes direct (uncompressed). ` +
+                `Remove the setting to allow a session-owned spawn again.`,
+        );
+    }
+
     // #407: no probe-release-rebind. The child binds the preferred port
     // itself and retries on EADDRINUSE, reporting the real origin through
     // the instance file via this launchToken.
