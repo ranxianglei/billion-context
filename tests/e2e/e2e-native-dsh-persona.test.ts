@@ -59,6 +59,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import os from "node:os";
+import { dataDirName } from "../../src/paths.js";
 
 const DSH_BIN = process.env.E2E_DSH_BIN ?? "dsh";
 const GATE = process.env.ACP_TEST_E2E_DSH_NATIVE === "1";
@@ -81,6 +82,16 @@ function cleanEnv(): NodeJS.ProcessEnv {
     // off) — this suite asserts the legacy JSON persistence surface (raw
     // conversation keys persisting sessions), so pin the dual-write writer.
     env.BILI_STORAGE_JSON_WRITER = "on";
+    // The egress plane (default ON on this ci:full evidence branch) arms
+    // these real dsh lanes and freezes the legacy JSON persistence surface
+    // (index-only), and egress-serve replays the recorded transcript across
+    // the mid-session model/protocol switches this suite exercises — both
+    // effects are pinned by the egress suites (egress-fork-host-e2e,
+    // storage-engine-proofs). This suite's contract is the LEGACY
+    // persistence + no-fork-on-switch behavior, so run it off the plane,
+    // the same discipline as e2e-native-dsh / e2e-native-pi /
+    // e2e-delegate-notify (commit 5c73de3).
+    env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     return env;
 }
 
@@ -475,7 +486,7 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
         stopAndFlush,
         persistedSessions: () => ({
             state: JSON.stringify(readDir(path.join(xdg.state, "billion-context", "sessions"))),
-            data: JSON.stringify(readDir(path.join(xdg.data, "billion-context", "sessions"))),
+            data: JSON.stringify(readDir(path.join(xdg.data, dataDirName(), "sessions"))),
         }),
         cleanup: () => { if (process.env.E2E_KEEP_ARTIFACTS === "1") return; try { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* best-effort */ } },
     };
