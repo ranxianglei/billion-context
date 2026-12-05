@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { splitMediaContent } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -172,6 +172,15 @@ const SLOW_INGEST_WARN_MS = 500;
  *  envelopeFrozen on every save route); the unified store keeps receiving
  *  every save, and the first clean sample re-admits the session. */
 export const DRIFT_ESCALATE_STREAK = 3;
+
+/** #8210: the consecutive-ingest-failure counts at which a single loud ERROR
+ *  escalation is emitted. The per-failure log line is deduped (#5140: one
+ *  warn per distinct message), so a long persistence death left the host and
+ *  panel blind — the field case ran 3,460 failed ingests over ~12h with the
+ *  only signal being one warn. One line per threshold crossing keeps the log
+ *  honest without re-spamming every save; the status wire (ingestFailures +
+ *  sidecarLastError) carries the live count for the panel. */
+export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10000, 100000];
 
 /** #3823 + #4614: on win32 two open-time error strings are OS-level refusals,
  * not a corrupt index.db, so the generic "delete the file" recovery advice
@@ -380,6 +389,15 @@ export class UnifiedShadow {
             integrityQuickCheckFailed = true;
             loggerLog("error", `[storage] index.db FAILED at an ingest write (${corruption}) — the integrity check has not run/landed yet (large store / cached verdict), so the corruption surfaced here instead of at quick_check. No file moved, no copy, no automatic rebuild (2026-10-30 owner policy): back up ${this.dbPath ?? "index.db"}{,-wal,-shm}, then MOVE those files aside by hand and start again (#7156)`);
         }
+        // #8210: the per-failure lines above are deduped (#5140) — a 12-hour
+        // persistence death (3,460 failed ingests in the field) left the host
+        // and panel blind because nothing RE-escalated. Cross a threshold and
+        // emit one clear ERROR so the streak is unmistakable in the log; the
+        // status wire (ingestFailures + sidecarLastError) carries the same
+        // fact for the panel. One line per threshold, not per failure.
+        if (INGEST_FAILURE_ESCALATION_STEPS.includes(this.consecutiveFailures)) {
+            loggerLog("error", `[storage] ${this.consecutiveFailures} CONSECUTIVE ingest failures on ${this.dbPath ?? "backend"} — persistence has been failing every save since the first one; the JSON envelope keeps serving but NOTHING new is being durably written. Check the panel's storage section (ingestFailures) and the first failure above for the cause.`);
+        }
     }
 
     /** #3931 step 3: true when this shadow rides a network backend (mysql).
@@ -394,6 +412,15 @@ export class UnifiedShadow {
         return this.sync
             ? { name: this.sync.engine, source: this.sync.engineSource }
             : { name: "mysql", source: "network" };
+    }
+
+    /** #8210: the current consecutive-ingest-failure streak, exposed for the
+     *  status wire. The per-failure log line is deduped (#5140) so a 12-hour
+     *  persistence death left the panel/host blind; the streak + latest error
+     *  on the wire is what makes "persistence is dead" visible without
+     *  re-reading the log. Resets to 0 on the next successful ingest. */
+    get ingestFailures(): number {
+        return this.consecutiveFailures;
     }
 
     /** Opens the sidecar when a knob asks for one; null (no cost) otherwise.
@@ -1694,6 +1721,23 @@ export class UnifiedShadow {
                     legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 }
                 if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
+                // #8239: freeze the view BEFORE the first await. The async
+                // twin runs plan/write/watermark/verify across several SQL
+                // awaits, but the view's fields are LIVE REFERENCES into the
+                // in-memory session (toLegacyLike passes them through; the
+                // rawTail/liveCcr overrides above splice in live objects
+                // too). Session activity during those awaits — appended tail
+                // messages, nested metadata mutation — mutates the very view
+                // verify compares against the plan-time DB write, producing a
+                // spurious DIGEST DRIFT that clears the watermark and
+                // drift-latches every later save into a full re-ingest. The
+                // sync record() above has no awaits between plan and verify,
+                // so it is unaffected. structuredClone deep-copies the whole
+                // view (Map intact — blockContents uses one; no toJSON hooks
+                // exist in the codebase, so clone == the JSON the DB legs
+                // already serialize); every LegacySessionLike field is pure
+                // data (the same purity the JSON persistence legs assume).
+                legacy = structuredClone(legacy);
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
@@ -1852,6 +1896,45 @@ export class UnifiedShadow {
         return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
     }
 
+    listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        const prefix = `${rawId}|sub:`;
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.listSubLanesAfter(rawId, afterUpdatedAt)),
+            async () => {
+                const rows = await this.backend!.sessionSummaries();
+                return rows
+                    .filter((r) => r.sessionId.startsWith(prefix) && r.updatedAt > afterUpdatedAt)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: r.blocks }));
+            },
+        );
+    }
+
+    tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.tailMessageIdentities(sessionId, limit)),
+            async () => {
+                if (limit <= 0) return [];
+                const rows = (await this.backend!.getMessages(sessionId))
+                    .filter((r) => r.retiredAt === null && !r.msgId.startsWith("acp_summary_"));
+                return rows.slice(-limit).map((r) => ({
+                    msgId: r.msgId,
+                    identity: identityOfStoredContent(splitMediaContent(r.content).content),
+                }));
+            },
+        );
+    }
+
+    clearIngestWatermark(sessionId: string): void {
+        if (this.sync !== null) {
+            this.sync.clearIngestWatermark(sessionId);
+        } else if (this.backend !== null) {
+            void this.enqueue(() => this.backend!.clearIngestWatermark(sessionId)).catch(() => {});
+        }
+    }
+
     sessionSummariesAsync(): Promise<SessionSummaryRow[]> {
         return this.viaAsync([], () => this.sessionSummaries(), () => this.backend!.sessionSummaries());
     }
@@ -1874,6 +1957,15 @@ export class UnifiedShadow {
 
     sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
         return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). Async backends have
+     *  no equivalent probe and report false (the gate is a safety net; the
+     *  sync SQLite path is the one that matters for cold-load adoption). */
+    isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        return this.viaAsync(false, () => this.sync!.hasLaneExt(sessionId), async () => false);
     }
 
     sessionTipSeqAsync(sessionId: string): Promise<number> {
