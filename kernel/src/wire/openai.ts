@@ -36,7 +36,14 @@ export type OpenAIContentPart =
 export type OpenAIToolCall = {
   id: string;
   type: "function";
-  function: { name: string; arguments: string };
+  /** Standard OpenAI payload key. */
+  function?: { name: string; arguments: string };
+  /** #8285: TRAE SOLO-style wire variant — the client renames the payload
+   *  key `function` → `function_call` (dsh-providers-hub's TRAE adapter).
+   *  Exactly one of the two keys is present on the wire; openaiToCore reads
+   *  either and records which one, coreToOpenai re-emits the same key so the
+   *  upstream sees the shape the client sent (wire fidelity). */
+  function_call?: { name: string; arguments: string };
 };
 
 export type OpenAIMessage = {
@@ -296,22 +303,41 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
             // (transport plumbing, not content). `text` keeps the host's
             // verbatim arguments string so coreToOpenai rebuilds it
             // byte-stable.
+            // #8285: the TRAE SOLO-style wire renames the payload key
+            // `function` → `function_call`. Read either (standard key wins
+            // when both are present) and record which one the wire used so
+            // coreToOpenai re-emits the same key. A tool call carrying
+            // NEITHER key degrades to empty args / no name instead of
+            // throwing — the rebuild's "unknown" fallback already covers a
+            // missing name, and a crash here would forward the whole body
+            // uncompressed.
+            const payload = tc.function ?? tc.function_call;
+            const args = payload?.arguments ?? "";
+            const name = payload?.name;
+            // The payload came from the variant key exactly when the standard
+            // key is null/undefined (`??` fall-through) and the variant key
+            // carries a value. Mirrors the resolution above so the recorded
+            // key always matches the bytes coreToOpenai must re-emit.
+            const fromVariant = tc.function == null && payload != null;
             const base = deriveCanonicalMessageId(
               "assistant",
               "tool-call",
-              canonicalToolArgs(tc.function.arguments ?? ""),
-              { toolName: tc.function.name },
+              canonicalToolArgs(args),
+              { toolName: name },
             );
             msgs.push({
               id: clusters.next(base),
               role: "assistant",
               contentType: "tool-call",
-              toolName: tc.function.name,
+              toolName: name,
               toolCallId: tc.id,
-              text: tc.function.arguments ?? "",
+              text: args,
+              ...(fromVariant
+                ? { toolCallPayloadKey: "function_call" as const }
+                : {}),
               ...(blankEcho ? { reasoningPresent: true } : {}),
             });
-            toolNames.set(tc.id, tc.function.name);
+            if (name !== undefined) toolNames.set(tc.id, name);
           }
         }
         break;
@@ -457,11 +483,28 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
       } else if (m.contentType === "text") {
         pending.text = (pending.text ?? "") + (m.text ?? "");
       } else if (m.contentType === "tool-call") {
-        pending.toolCalls.push({
-          id: m.toolCallId ?? `call_${m.id}`,
-          type: "function",
-          function: { name: m.toolName ?? "unknown", arguments: m.text ?? "" },
-        });
+        // #8285: re-emit the payload key the wire originally used. The TRAE
+        // SOLO-style variant sends `function_call`; the standard OpenAI shape
+        // sends `function`. Absent marker = standard (the default, and what
+        // pre-#8285 persisted state carries) — so existing sessions rebuild
+        // byte-identically.
+        const payload = {
+          name: m.toolName ?? "unknown",
+          arguments: m.text ?? "",
+        };
+        pending.toolCalls.push(
+          m.toolCallPayloadKey === "function_call"
+            ? {
+                id: m.toolCallId ?? `call_${m.id}`,
+                type: "function",
+                function_call: payload,
+              }
+            : {
+                id: m.toolCallId ?? `call_${m.id}`,
+                type: "function",
+                function: payload,
+              },
+        );
       }
     } else {
       if (m.role !== "user") {

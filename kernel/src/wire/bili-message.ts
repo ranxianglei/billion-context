@@ -95,6 +95,15 @@ export interface BiliMessage extends CoreMessage {
   /** Anthropic tool_result.is_error. Marks the tool result as an error so
    *  the model knows the tool failed (not just returned an error string). */
   toolIsError?: boolean;
+  /** #8285: OpenAI chat — which payload key the wire used for this
+   *  assistant tool call's `{ name, arguments }` object. `"function"` is the
+   *  standard OpenAI shape; `"function_call"` is the TRAE SOLO-style variant
+   *  (dsh-providers-hub's TRAE adapter renames the key). openaiToCore records
+   *  it at parse; coreToOpenai re-emits the SAME key so the upstream receives
+   *  the shape the client sent (wire fidelity — never silently reshape the
+   *  protocol). Absent = standard `function` (the overwhelmingly common
+   *  case, and the pre-#8285 persisted-state default). */
+  toolCallPayloadKey?: "function" | "function_call";
   /** OpenAI: original role was "developer" (reconstructed as "system" by
    *  openaiToCore for the kernel; coreToOpenai restores "developer"). */
   originalRole?: "system" | "developer";
