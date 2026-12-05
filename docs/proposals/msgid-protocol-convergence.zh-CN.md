@@ -4,7 +4,7 @@
 > **性质**:综合治理项目的架构裁定文档,用于把 bili 消息身份(msgid)体系的长期形态**固定化**,防止后来者搞偏。
 > **基线**:代码分析基于 github/master `c06d2e484`(#8264 合并后)的代码状态,所有行号以此为准。
 > **关联**:issue #8276(codex wire-native 发现)/ #8187(覆盖面总账)/ #5643(v6 水位设计)/ #8117(Envelope Current State Review)/ #7064(tail 两形式)/ #7978(信封)。
-> **语言**:本文件为中文版(owner review 用);review 通过后按仓库规范产出英文版 + `.zh-CN.md` 成对并登记 `docs/index.md`(§6.4)。
+> **语言**:本文件为中文版;英文版 [msgid-protocol-convergence.md](./msgid-protocol-convergence.md)(review 通过后按仓库规范产出英文版 + `.zh-CN.md` 成对并登记 `docs/index.md`,§6.4)。
 
 ---
 
