@@ -291,12 +291,12 @@ test("WC-018 validates user-side part order on the Google wire (plain text befor
     }), []);
 });
 
-test("WC-027 validates that a signing conversation never leads a model content with an unsigned functionCall", () => {
+test("WC-028 validates that a signing conversation never leads a model content with an unsigned functionCall", () => {
     const signedTurn = { role: "model", parts: [{ functionCall: { name: "ls", args: {} }, thoughtSignature: "sig" }] };
     const reply = { role: "user", parts: [{ functionResponse: { name: "ls", response: {} } }] };
     assert.match(VALIDATORS.google({
         contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} } }] }, reply, signedTurn],
-    })[0], /WC-027/);
+    })[0], /WC-028/);
     assert.deepEqual(VALIDATORS.google({
         contents: [{ role: "user", parts: [{ text: "go" }] }, { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} }, thoughtSignature: "skip_thought_signature_validator" }, { functionCall: { name: "manage_task", args: {} } }] }, reply, signedTurn],
     }), []);
@@ -373,6 +373,7 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { model: "mimo-v2.5-tts", messages: [{ role: "system", content: "ACP TAGS" }, { role: "user", content: "hi" }], audio: { format: "mp3", voice: "mimo_default" } },
         ],
         responses: [
+            { input: [{ type: "function_call_output", call_id: "", output: "completion" }] },
             { type: "response.create", input: [], stream: true },
             { input: [{ type: "message", role: "assistant", id: "marker-1791393957942-2", content: "marker" }] },
             { input: [{ type: "compaction", id: "fc_bili_local", encrypted_content: "bili:acp:summary" }] },
@@ -389,7 +390,7 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { tools: [{ functionDeclarations: [{ name: "ok", parameters: { anyOf: [] } }] }] },
             // WC-018: the #3159 shape — plain text after a functionResponse part.
             { contents: [{ role: "user", parts: [{ functionResponse: { name: "add", response: {} } }, { text: "nudge" }] }] },
-            // WC-027: a fold kept an unsigned parallel sibling while a later turn stays signed.
+            // WC-028: a fold kept an unsigned parallel sibling while a later turn stays signed.
             { contents: [
                 { role: "model", parts: [{ functionCall: { name: "manage_task", args: {} } }] },
                 { role: "model", parts: [{ functionCall: { name: "ls", args: {} }, thoughtSignature: "S" }] },
