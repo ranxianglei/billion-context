@@ -1,6 +1,6 @@
 # 提案:消息身份协议收敛 —— 一套协议、三种模式、一条消费链、一个兜底
 
-> **状态**:owner 已 review 通过(m00501,2026-12-05)。5 个决策点已拍板(m00483,见 §7)。实现按 §8 顺序在后续 PR 落地;本 PR 仅落地提案文档本身。
+> **状态**:owner 已 review 通过(m00501,2026-12-05)。5 个决策点已拍板(m00483,见 §7)。**实施进度(2026-12-05)**:§8 步 1(信封 GA)、步 5(模式 2 codex wire-native)、步 6(模式 3 harvest 开门)、步 7(文档修正)已落地于 PR #8279。**§8 步 2/3/4(删 C6/C3/C4/C7 死代码、删旧客户端载体、stage0 两形式退役)经 owner 批准(m01000)延后到 follow-up PR**——理由见 §8.1(eg-on 保持 opt-in,删旧载体抽空默认安装的身份路径)。代码中各延后项已加 `RETIRE (#8279 §x, deferred)` 注释标注退役时间。
 > **性质**:综合治理项目的架构裁定文档,用于把 bili 消息身份(msgid)体系的长期形态**固定化**,防止后来者搞偏。
 > **基线**:代码分析基于 github/master `c06d2e484`(#8264 合并后)的代码状态,所有行号以此为准。
 > **关联**:issue #8276(codex wire-native 发现)/ #8187(覆盖面总账)/ #5643(v6 水位设计)/ #8117(Envelope Current State Review)/ #7064(tail 两形式)/ #7978(信封)。
@@ -259,37 +259,66 @@ owner 问题:Gen2(`biliMsgIds` 全量)和 Gen4(`#7064 §8` tail)是"留着标过
 
 ---
 
-## 7. owner 已拍板(m00483)
+## 7. owner 已拍板(m00483;含 m00605/m01000 修订)
 
 | # | 问题 | 决定 |
 |---|---|---|
-| 1 | 信封 GA 前提(信封要求 eg-on) | **eg-on 与信封一起 GA** ✓ |
+| 1 | 信封 GA 前提(信封要求 eg-on) | ~~eg-on 与信封一起 GA~~ → **修订(m00605):eg-on 保持 opt-in,不默认开**。`pluginEnvelope`→100 使信封门归约为 eg-on:eg-on 开时信封=唯一 id 协议,eg-on 关时字段 strip、走 legacy(biliMsgIds)。**因此旧载体不能删(见 §8.1)。** |
 | 2 | codex 主路径 | **wire-native 为主,harvest 读 rollout JSONL 不做** ✓ |
 | 3 | claude harvest 门 | **现在就开** ✓ |
-| 4 | stage0 两形式 hack | **核实,尽量退役** ✓ |
+| 4 | stage0 两形式 hack | **核实,尽量退役** ✓(但退役延后到 eg-on GA,见 §8.1) |
 | 5 | 文档修正(identity-channels.md:77 + kernel 注释) | **同意** ✓ |
+| 6 | §8 步 2/3/4(死代码+旧载体+两形式)延后 | **同意(m01000):延后到 follow-up PR,但文档须明确说明、代码须注释退役时间** ✓ |
 
 ---
 
-## 8. 实施顺序(review 通过后"开干")
+## 8. 实施顺序(分两批:本 PR #8279 + follow-up)
 
-按 §5.3 删除顺序 + §6 新开内容,单 release 内:
+### 8.1 本 PR(#8279)落地 = 步 1/5/6/7;步 2/3/4 延后(m01000 批准)
 
-1. **信封 GA + eg-on**(步 1)+ JS 适配器切 envelope-attach。
-2. **删 0%/死代码**(步 2):C6/C3/C4/C7。
-3. **删旧客户端载体**(步 3):`biliMsgIds`/`x-bili-msg-ids`/pf-channel 客户端代码。
-4. **stage0 两形式退役**(决策 4):核实 stage0 吃显式 `incomingMsgIds`/`incomingTailIds` 字段,退役长度判别。
-5. **模式 2 codex wire-native**(步 4):新增 `identity-codex.ts` + handle.ts 第 4 源。
-6. **模式 3 harvest 开门**(步 4):`identityChannelHarvest` 0→100。
-7. **文档修正 + 登记**(步 5)。
+**为什么延后步 2/3/4(删死代码 + 删旧载体 + stage0 两形式退役):**
 
-**验证**:每步跑 targeted 测试;请求管线改动跑 codex e2e 套件(`ACP_TEST_E2E=1`);gate 双向断言;wire 改动同时推理 pluginMode vs proxy 两种压缩模式(AGENTS.md §6);全量判决 = 远程 CI。
+原计划(§7 决策 1)是"eg-on 与信封一起 GA",那样信封成为唯一 id 协议、旧载体(`biliMsgIds`/`pf-channel`)可立即删。**但 owner 修订(m00605):eg-on 保持 opt-in,不默认开。** 后果:
+
+- eg-on 关(=所有默认安装)→ 信封门 `envelopeGateOn=eg-on && pluginEnvelope` 为 **false** → 信封字段被 strip → 客户端走 **legacy `biliMsgIds`** 路径。
+- 此时若删掉 `biliMsgIds`/`pf-channel`/stage0 两形式 → **默认安装(eg-on off)彻底失去身份路径,退回 h_ 内容哈希**(真实回归,前缀缓存全失效)。
+
+所以**旧载体在 eg-on GA 之前不能删**。当前状态是正确的安全分层,不是打补丁:
+
+| 安装类型 | eg-on | 信封 | JS 宿主(pi/omp/opencode/dsh)身份 | codex/claude 身份 |
+|---|---|---|---|---|
+| **默认安装** | off | 不生效(字段 strip) | **legacy `biliMsgIds`**(保留) | **wire-native / harvest**(本 PR 新增,不依赖 eg-on) |
+| **eg-on 安装** | on | 生效(唯一 id 协议) | 信封 `x_bili_env` | wire-native / harvest(eg-on 时走 egress 账本) |
+
+关键:**codex wire-native + claude harvest 在 eg-on 关时也产出精确 id**(经位置对齐 pin,`stage0.ts:421` `isEgressPinLedger` 在 eg-on 关时 false → 走位置契约;fullForm pin 只需 `pluginLaneServerHistory` 100,不需 eg-on)。所以 owner 的核心目标(codex/claude 拿精确 id)**默认安装即达成**,无需 eg-on。
+
+**本 PR(#8279)落地:**
+- 步 1:信封 GA(`pluginEnvelope` 0→100;eg-on 仍 opt-in)。
+- 步 5:模式 2 codex wire-native(`responsesWireIds`→100 + `identity-codex.ts` + prepare-responses 抽取)。
+- 步 6:模式 3 harvest 开门(`identityChannelHarvest` 0→100)。
+- 步 7:文档修正(本提案 + 代码 `RETIRE` 注释 + identity-channels.md 待 follow-up 一并改)。
+
+**延后到 follow-up PR(步 2/3/4):**
+- 步 2:删 C6/C3/C4/C7 死代码(代码已加 `RETIRE (#8279 §8.2, deferred)` 注释于 `rollout.ts`)。
+- 步 3:删旧客户端载体(`biliMsgIds`/`x-bili-msg-ids`/pf-channel;代码已加 `RETIRE (#8279 §8.3, deferred)` 注释于 `msgid-pin.ts`)。
+- 步 4:stage0 两形式退役(代码已加 `RETIRE (#8279 §8.4, deferred)` 注释于 `stage0.ts`)。
+- **前置**:eg-on GA(信封成为默认安装的 id 协议后,旧载体才可删)。
+
+### 8.2 follow-up PR(待 eg-on GA)
+
+按 §5.3 删除顺序,在 eg-on GA 的 release 内:
+1. 删 C6/C3/C4/C7(零行为变化,纯减负)。
+2. JS 适配器切信封(若尚未切)+ 删 `biliMsgIds`/`x-bili-msg-ids`/pf-channel 客户端载体代码。
+3. stage0 两形式退役:吃显式 `incomingMsgIds`(full)/`incomingTailIds`(tail)字段,去掉长度判别。
+4. 文档修正 + lane 表/lifecycle/deprecations 登记。
+
+**验证**(每步):targeted 测试;请求管线改动跑 codex e2e(`ACP_TEST_E2E=1`);gate 双向断言;wire 改动同时推理 pluginMode vs proxy 两种压缩模式(AGENTS.md §6);全量判决 = 远程 CI。
 
 **风险与回归**:
 - 信封 GA 是 wire 改动 → 必须双向断言 + 两压缩模式推理。
 - codex wire-native 抽取"全有全无"——任一元素无 id 整轮降级,绝不部分 pin(#242/#1474 教训:bili 绝不改写上游 id)。
 - harvest 开门需确认双门开关(env/rollout)× 仅回环的安全边界不被绕过。
-- 删除 C1/C2 客户端载体前,信封 GA 必须先落地(硬排序)。
+- 删旧载体(步 3)前,信封必须已在该安装类型上 GA(硬排序)——这正是延后的原因。
 
 ---
 

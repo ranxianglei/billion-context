@@ -53,6 +53,10 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // byte-identical full-resend behavior. Operators force it on with
     // `rollout.features.pluginIncrementalTurns: true` (or a percent), or
     // `BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS=1`.
+    // RETIRE (#8279 §8.2, deferred): C6 incremental-lane, 0% / no consumer —
+    // removal is scheduled for a follow-up PR (owner ruling 2026-12-05:
+    // retirement = delete, but defer so this PR does not entangle the live
+    // tail path). See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginIncrementalTurns: { percent: 0 },
     // #5403/#5418 full-resend watermark fastpath: plugin-lane turns re-send
     // the ENTIRE history each turn; on a verified hit (count watermark
@@ -67,6 +71,10 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `rollout.features.pluginFullResendWatermark: true` (or a percent)
     // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1`; pinned in
     // tests/wm-fastpath-intro-notice.test.ts.
+    // RETIRE (#8279 §8.2, deferred): C3 watermark fastpath, 0% — removal is
+    // scheduled for a follow-up PR. It SHARES pf-channel.ts with the live
+    // tail form, so deleting it here would entangle the tail path; defer.
+    // See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginFullResendWatermark: { percent: 0 },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
@@ -77,6 +85,9 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // full replay (lossless). Requires storage.unified=full (reads); default
     // 0% — force on with `rollout.features.wsDeltaContinuation: true` or
     // `BILI_ROLLOUT_WS_DELTA_CONTINUATION=1`.
+    // RETIRE (#8279 §8.2, deferred): C7 WS delta continuation, 0% — removal is
+    // scheduled for a follow-up PR (entangled with the WS relay path). See
+    // docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     wsDeltaContinuation: { percent: 0 },
     // #2926 anthropic Threads reforge: when the mirrored thread history
     // crosses the window on a `continue`, swap it for a fresh `create`
@@ -145,6 +156,9 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // the full / incremental / tail / non-intersecting shapes; it is inert
     // until a shim actually claims delta (x-bili-pf-delta: 1). Roll back with
     // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0`.
+    // RETIRE (#8279 §8.2, deferred): C4 delta arm, 100% but NO emitter (no
+    // shim sends x-bili-pf-delta) — dead code. Removal is scheduled for a
+    // follow-up PR. See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginDeltaResend: { percent: 100 },
     // #7398/#7439: the egress plane — ONE switch for the whole new path.
     // ON: every lane (OpenAI/Anthropic/Responses/Google) records its
