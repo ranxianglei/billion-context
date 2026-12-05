@@ -1,4 +1,4 @@
-import { collectBlockContent } from "acp-kernel";
+import { collectBlockContent, defaultCountTokens } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -9,6 +9,7 @@ import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
 import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
+import { NET_SHRINK_TOLERANCE } from "./preflight.js";
 
 // Re-exported for callers that historically imported it here; the canonical
 // home is the leaf module (kept import-graph-light for display surfaces).
@@ -73,6 +74,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const work: SummaryWork[] = [];
     const valid: ParsedRange[] = [];
     let hasProbeChanges = false;
+    const noRoom: string[] = [];
     // Kernel protection and aggregate size checks must see the complete batch.
     const probes = resolved.translatedRanges.map((range, index) => {
         const maximum = Math.min(ctx.config.compress.maxSummaryLength, range.summaryMaxChars ?? Infinity);
@@ -105,11 +107,25 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             otherSummaries: state.blocks.filter((candidate) => candidate.active && !directBlockIds.has(candidate.blockId))
                 .map(({ topic, summary }) => ({ topic, summary })),
         });
-        valid.push(range);
+        // The net-shrink gate (stream.ts) refuses a fold that creates a block unless the summary is
+        // smaller than the mass it credits: the direct messages it folds plus the summaries of the
+        // blocks it consumes. `content` can carry more than that (originals that stay visible
+        // elsewhere), so a flat cap lets the summarizer write a summary the gate must refuse after
+        // the fact. Bound the ask by the credited mass, as preflight does (#1819), in characters at
+        // the content's own chars-per-token. A pure in-place refold is not gated: it keeps the flat cap.
         // #3635: state the EXACT cap the validator enforces in the instructions
         // — the preflight path has told its summarizers this number since #1775;
         // without it the compress path asked for output it could never accept.
-        const maxSummaryChars = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        const configuredCap = Math.min(range.summaryMaxChars ?? Infinity, ctx.config.compress.maxSummaryLength);
+        const gated = blocks.every((block) => !before.has(block.blockId));
+        const credited = blocks.reduce((sum, block) => sum + block.compressedTokens, 0);
+        const shrinkChars = Math.floor(credited / NET_SHRINK_TOLERANCE * (content.length / Math.max(1, defaultCountTokens(content))));
+        const maxSummaryChars = !gated ? configuredCap : configuredCap > 0 ? Math.min(configuredCap, shrinkChars) : shrinkChars;
+        if (maxSummaryChars < ctx.config.compress.minSummaryLength) {
+            noRoom.push(`${range.startRef}–${range.endRef} (replaces ~${credited} tokens; room ${shrinkChars} chars, floor ${ctx.config.compress.minSummaryLength})`);
+            continue;
+        }
+        valid.push(range);
         work.push({ content, reference, minSummaryChars: ctx.config.compress.minSummaryLength, maxSummaryChars,
             instructions: `${ctx.session.meta.summaryInstructions ?? buildCompressSystemPrompt(undefined, messageTimestampSections(undefined))}\nWrite a faithful summary of the selected range ${range.startRef}-${range.endRef}. Preserve task status, constraints, decisions, exact code identifiers, paths and errors, and unfinished objectives with their source message refs. Submitted summary hints are non-authoritative. Never summarize or change the read-only reference.`
                 + summaryLengthBudgetClause(maxSummaryChars, ctx.config.compress.minSummaryLength) });
@@ -120,6 +136,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         // If a probe changed state but yielded no content, never fold a hint
         // without the configured external summary.
         if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
+        if (noRoom.length > 0) return compressResult(`[Compression refused: no room to shrink — ${noRoom.join("; ")}: a summary that nets a shrink would fall below the summary floor, so no summary was requested. Nothing was folded. Target a span with more raw content; do not retry this one.]`, "refused", 0, "gate:no-net-shrink-room");
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
     const batch = await plan.summarize(work, signal);
