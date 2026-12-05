@@ -1,0 +1,255 @@
+// #8187 follow-up (owner 2026-12-05): the x_bili_env lane on opencode V2 —
+// with both gates armed the http.request hook swaps the vendor body (ANY
+// detectable wire — the V2 twin covers every wire, where the V1 lane is
+// anthropic-only) for the minimal envelope over the SAME core-aligned host id
+// list the x-bili-msg-ids stamp uses; the http.response seam feeds acks so
+// the next turn appends from the anchor instead of re-creating. Any doubt
+// (gate off, ids unproven, incremental turn) keeps the full vendor body.
+//
+// The fake ctx captures http.request + http.response only (every other ctx
+// seam is `?.`-guarded in the setup); the event carries a REAL fetch Request
+// because the envelope seam probes for req.clone (a host-shaped plain object
+// degrades by design).
+import assert from "node:assert/strict";
+import { describe, it, before, after } from "node:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { createOpencodeV2Setup } from "../src/agent/opencode-v2.js";
+import { INCREMENTAL_TURN_MARKER_HEADER } from "../src/agent/incremental-client.js";
+
+const SID = "ses_v2env_test";
+// Launcher-mode hook bails unless the URL reveals a bili proxy (the /bili/<upstream>
+// zero-config prefix) — same shape the real launcher rewrites provider URLs to.
+const UP_URL = "http://127.0.0.1:8199/bili/https://up.example/v1/messages";
+const UP_URL_RESP = "http://127.0.0.1:8199/bili/https://up.example/v1/responses";
+
+type HookCb = (e: unknown) => unknown;
+
+function makeCtx() {
+    let requestCb: HookCb | undefined;
+    let responseCb: HookCb | undefined;
+    const ctx = {
+        session: {
+            hook: async (name: string, cb: HookCb) => {
+                if (name === "http.request") requestCb = cb;
+                else if (name === "http.response") responseCb = cb;
+                return { dispose: () => {} };
+            },
+        },
+    };
+    const fire = async (e: Record<string, unknown>): Promise<void> => {
+        if (requestCb === undefined) throw new Error("http.request hook not registered");
+        await requestCb(e);
+    };
+    const respond = async (e: Record<string, unknown>): Promise<void> => {
+        if (responseCb === undefined) throw new Error("http.response hook not registered");
+        await responseCb(e);
+    };
+    return { ctx, fire, respond };
+}
+
+const XDG_KEYS: readonly string[] = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+let envGateXdg = "";
+
+const withEnv = async (vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> => {
+    const saved: Record<string, string | undefined> = {};
+    for (const k of [...XDG_KEYS, "BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE", "BILLION_CONTEXT_PLUGIN"]) saved[k] = process.env[k];
+    for (const k of XDG_KEYS) process.env[k] = envGateXdg;
+    process.env.BILLION_CONTEXT_PLUGIN = "1";
+    for (const [k, v] of Object.entries(vars)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    try {
+        await fn();
+    } finally {
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    }
+};
+
+const GATE_ON = { BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" };
+const GATE_OFF = { BILI_ROLLOUT_EGRESS_PLANE: undefined, BILI_ROLLOUT_PLUGIN_ENVELOPE: undefined };
+
+function req(url: string, body: unknown, headers: Record<string, string> = {}): Request {
+    return new Request(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+    });
+}
+
+const readSwapped = async (e: { request?: unknown }): Promise<Record<string, unknown>> => {
+    const r = e.request as Request | undefined;
+    if (r === undefined || typeof r.text !== "function") throw new Error("event no longer carries a Request");
+    return JSON.parse(await r.text()) as Record<string, unknown>;
+};
+
+describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
+    before(async () => {
+        envGateXdg = await fs.mkdtemp(path.join(os.tmpdir(), "bili-oc2-envgate-"));
+    });
+    after(async () => {
+        await fs.rm(envGateXdg, { recursive: true, force: true });
+    });
+
+    it("both gates armed: anthropic-wire turn swaps to the minimal envelope body, stamped headers ride along", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const e = {
+                sessionID: SID,
+                messages: [{ id: "msg_v2a00000000001", role: "user" }, { id: "msg_v2a00000000002", role: "assistant" }],
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    max_tokens: 100,
+                    system: "you are t",
+                    messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.equal(body.model, "claude-x");
+            assert.equal(body.max_tokens, 100);
+            assert.equal(body.x_bili_system, "you are t");
+            assert.ok(!("messages" in body), "vendor conversation stripped");
+            assert.ok(!("system" in body), "vendor system carrier stripped");
+            const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
+            assert.equal(env.v, 1);
+            assert.equal(env.cmd, "create");
+            assert.deepEqual(env.entries, [
+                { id: "msg_v2a00000000001", msg: { role: "user", content: "hello" } },
+                { id: "msg_v2a00000000002", msg: { role: "assistant", content: "hi there" } },
+            ]);
+            // the stamped lane headers survive the payload replacement
+            const swapped = e.request as Request;
+            assert.equal(swapped.headers.get("x-bili-plugin-conversation"), SID);
+            assert.equal(swapped.headers.get("x-bili-msg-ids"), "msg_v2a00000000001,msg_v2a00000000002");
+        });
+    });
+
+    it("both gates armed: responses-wire turn swaps too (every wire covered per mode)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const e = {
+                sessionID: `${SID}_resp`,
+                messages: [{ id: "msg_v2b00000000001", role: "user" }, { id: "msg_v2b00000000002", role: "assistant" }],
+                request: req(UP_URL_RESP, {
+                    model: "gpt-x",
+                    input: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.equal(body.model, "gpt-x");
+            assert.ok(!("input" in body), "vendor conversation stripped");
+            const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
+            assert.equal(env.v, 1);
+            assert.equal(env.cmd, "create");
+            assert.deepEqual(env.entries, [
+                { id: "msg_v2b00000000001", msg: { role: "user", content: "hello" } },
+                { id: "msg_v2b00000000002", msg: { role: "assistant", content: "hi there" } },
+            ]);
+        });
+    });
+
+    it("ack on the http.response seam makes the next turn append from the anchor", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            // turn 1: create
+            const e1 = {
+                sessionID: `${SID}_ack`,
+                messages: [{ id: "msg_v2c00000000001", role: "user" }, { id: "msg_v2c00000000002", role: "assistant" }],
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e1);
+            const body1 = await readSwapped(e1);
+            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "create");
+            // the server acks on the envelope turn; the host delivers it via http.response
+            await h.respond({
+                request: e1.request,
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+            });
+            // turn 2: one more message — the anchor is the last-acked entry
+            const e2 = {
+                sessionID: `${SID}_ack`,
+                messages: [
+                    { id: "msg_v2c00000000001", role: "user" },
+                    { id: "msg_v2c00000000002", role: "assistant" },
+                    { id: "msg_v2c00000000003", role: "user" },
+                ],
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                        { role: "user", content: "next" },
+                    ],
+                }),
+            };
+            await h.fire(e2);
+            const body2 = await readSwapped(e2);
+            const env2 = body2.x_bili_env as { cmd: string; anchorId?: string; entries: Array<{ id: string; msg: unknown }> };
+            assert.equal(env2.cmd, "append");
+            assert.equal(env2.anchorId, "msg_v2c00000000002");
+            assert.deepEqual(env2.entries, [{ id: "msg_v2c00000000003", msg: { role: "user", content: "next" } }]);
+        });
+    });
+
+    it("gates off (default install): the vendor body goes out untouched", async () => {
+        await withEnv(GATE_OFF, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const e = {
+                sessionID: `${SID}_off`,
+                messages: [{ id: "msg_v2d00000000001", role: "user" }],
+                request: req(UP_URL, { model: "claude-x", messages: [{ role: "user", content: "hello" }] }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(Array.isArray(body.messages), "vendor body untouched");
+            assert.ok(!("x_bili_env" in body));
+        });
+    });
+
+    it("both gates armed, ids unproven (a missing id poisons the turn): body stays full", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const e = {
+                sessionID: `${SID}_badids`,
+                messages: [{ id: "msg_v2e00000000001", role: "user" }, { role: "assistant" }],
+                request: req(UP_URL, { model: "claude-x", messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi" }] }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(Array.isArray(body.messages), "vendor body untouched");
+            assert.ok(!("x_bili_env" in body));
+        });
+    });
+
+    it("both gates armed, incremental lane owns the turn (marker header): never re-stamped", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const e = {
+                sessionID: `${SID}_inc`,
+                messages: [{ id: "msg_v2f00000000001", role: "user" }],
+                request: req(UP_URL, { model: "claude-x", messages: [{ role: "user", content: "hello" }] }, { [INCREMENTAL_TURN_MARKER_HEADER]: "1" }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(Array.isArray(body.messages), "vendor body untouched");
+            assert.ok(!("x_bili_env" in body));
+        });
+    });
+});
