@@ -37,7 +37,11 @@ import { listSessions, type Session } from "../src/session.ts";
 
 const WINDOW = 32_000;
 const RELAY_WINDOW = 29_500; // the relay's hidden tolerance (tokens, chars/4)
-const BIG = 12_000; // chars per tool_result (well over minOutputTokens 1000)
+// The when-not-to-compress gate section (~+450 est-tokens on every outbound
+// body) moved this constant down from 12_000: at 12_000 the ~97%-of-window
+// payload crossed the preflight trigger and the 401 test saw a preflight-fold
+// stamp instead of a clean pass-through.
+const BIG = 11_800; // chars per tool_result (well over minOutputTokens 1000)
 const STEPS = 9; // big tool steps (outside the protected recent zone)
 
 const RELAY_ERROR_BODY = JSON.stringify({

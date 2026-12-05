@@ -717,3 +717,75 @@ test("(O) #7009: the preflight egress-fuse probe block is structurally unreachab
         await h.close();
     }
 });
+
+// #6880 × envelope (egressplane gate finding 2026-12-05): a SIDE-lane
+// request (declared auxiliary purpose) that still carries the envelope
+// fields must NOT forward them upstream — the side lane is passthrough with
+// no envelope splice, so a minimal body (bili-only carriers, no vendor
+// conversation) would 400 the upstream AND leak the internal field. The
+// relay strips both carriers before the hop; the upstream's own rejection
+// of the conversation-less body stays the loud signal. A normal side body
+// (full vendor conversation) rides verbatim, unchanged.
+test("(P) side lane never relays the envelope field upstream (#6880 x envelope, gate finding 2026-12-05)", async () => {
+    const h = await harness();
+    try {
+        const conv = "env-side";
+        await h.dshSend(conv, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
+        const hits0 = h.forwarded.length;
+        const sideHeaders: Record<string, string> = {
+            "content-type": "application/json",
+            "x-acp-session": conv,
+            "x-bili-plugin": "dsh",
+            "x-bili-plugin-conversation": conv,
+            "x-bili-plugin-purpose": "session-title", // declared auxiliary -> side lane (#6880)
+        };
+        // 1. Miswired shape: a client attached the envelope on the side dispatch.
+        const r1 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: sideHeaders,
+            body: JSON.stringify({
+                model: "claude-test",
+                max_tokens: 256,
+                stream: false,
+                x_bili_system: "You generate short titles.",
+                x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: [{ type: "text", text: "hello" }] } }] },
+            }),
+        });
+        assert.equal(r1.status, 200, await r1.text());
+        assert.equal(h.forwarded.length, hits0 + 1, "the side request reaches upstream exactly once");
+        const stripped = h.forwarded.at(-1)! as Record<string, unknown>;
+        assert.equal("x_bili_env" in stripped, false, "x_bili_env must never reach upstream");
+        assert.equal("x_bili_system" in stripped, false, "x_bili_system must never reach upstream");
+        assert.equal(stripped["model"], "claude-test", "the model scalar survives the strip");
+        assert.equal(stripped["max_tokens"], 256, "the scalar fields survive the strip");
+        // 1b. Miswired shape with the legacy msgid stamp on top: the strip
+        //     re-serializes the POST-SCRUB buffer, so the fields the scrubs
+        //     already removed (biliMsgIds/biliLedgerSeqs, #6539) stay removed
+        //     — spreading the pre-scrub object would resurrect them.
+        const r2 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: sideHeaders,
+            body: JSON.stringify({
+                model: "claude-test",
+                max_tokens: 256,
+                stream: false,
+                x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: [{ type: "text", text: "hello" }] } }] },
+                biliMsgIds: ["m00001"],
+                biliLedgerSeqs: [1],
+            }),
+        });
+        assert.equal(r2.status, 200, await r2.text());
+        assert.equal(h.forwarded.length, hits0 + 2, "the second side request reaches upstream exactly once");
+        const stripped2 = h.forwarded.at(-1)! as Record<string, unknown>;
+        assert.equal("x_bili_env" in stripped2, false, "x_bili_env must never reach upstream");
+        assert.equal("biliMsgIds" in stripped2, false, "the scrubbed msgid stamp must not be resurrected by the strip");
+        assert.equal("biliLedgerSeqs" in stripped2, false, "the scrubbed ledger seqs must not be resurrected by the strip");
+        // 2. Control: a full vendor body side request rides through unchanged
+        //    (what a correctly-wired client sends).
+        await h.dshSend(conv, [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024);
+        const plain = h.forwarded.at(-1)! as { messages?: unknown[] };
+        assert.ok(plain.messages?.some((m) => JSON.stringify(m).includes("Generate a title.")), "the full vendor conversation rides through unchanged");
+    } finally {
+        await h.close();
+    }
+});

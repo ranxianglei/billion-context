@@ -1,3 +1,4 @@
+import net from "node:net";
 import { Agent } from "undici";
 import { currentFetchTransport } from "./fetch-transport.js";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
@@ -85,6 +86,22 @@ export function upstreamTimeoutMs(): number {
     return knobUpstreamTimeoutMs();
 }
 
+// Node's Happy Eyeballs (autoSelectFamily, on by default since Node 20) tries
+// each candidate address in sequence and abandons an attempt after
+// net.getDefaultAutoSelectFamilyAttemptTimeout() (250 ms) — below the handshake
+// RTT on a slow or saturated uplink, so a dual-stack upstream (Cloudflare: 2 A
+// + 2 AAAA) fails the whole connect with ETIMEDOUT even though the host is
+// reachable (#8065). Raise the per-attempt budget to a 1000 ms floor (4× Node's
+// default) while respecting a higher operator-set global (NODE_OPTIONS
+// --network-family-autoselection-attempt-timeout). Set per-connect, not via
+// net.setDefaultAutoSelectFamilyAttemptTimeout, so we never mutate a
+// process-wide default other subsystems may rely on.
+const AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_FLOOR_MS = 1000;
+
+export function autoSelectFamilyAttemptTimeoutMs(): number {
+    return Math.max(net.getDefaultAutoSelectFamilyAttemptTimeout(), AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_FLOOR_MS);
+}
+
 // Direct (non-proxied) requests go through Node's hidden global agent, whose
 // undici headersTimeout/bodyTimeout defaults are both 300s — that cap silently
 // killed long prefills before this watchdog ever got a chance (#551). Inject an
@@ -107,7 +124,11 @@ function directDispatcher(timeoutMs: number): Agent {
     let agent = directDispatchers.get(key);
     if (!agent) {
         const ca = upstreamExtraCa();
-        agent = new Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs, ...(ca ? { connect: { ca } } : {}) });
+        agent = new Agent({
+            headersTimeout: timeoutMs,
+            bodyTimeout: timeoutMs,
+            connect: { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) },
+        });
         directDispatchers.set(key, agent);
     }
     return agent;
@@ -124,6 +145,12 @@ function closeDirectDispatchers(): void {
 export function _resetFetchUtilForTest(): void {
     closeDirectDispatchers();
     _resetUpstreamCaForTest();
+}
+
+// Test seam (#8065): the cached direct Agent (created on demand), so a test can
+// assert the Happy Eyeballs per-attempt budget is wired into its connect bag.
+export function _directDispatcherForTest(timeoutMs: number): Agent {
+    return directDispatcher(timeoutMs);
 }
 
 /** undici's fetch accepts a `dispatcher` option (its own Dispatcher type) that

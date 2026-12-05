@@ -39,7 +39,8 @@ import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue } from "./store.js";
+import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
+import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { MessageContentStore } from "acp-kernel";
 import type { StorageBackend, StorageReadView } from "./backend.js";
@@ -57,11 +58,12 @@ import type {
 
 /** The mysql2/promise driver module, injected by openBackend() at open time.
  *  THIS FILE MUST NEVER HOLD A TOP-LEVEL VALUE IMPORT OF THE DRIVER (#4008):
- *  under tsup's single-file bundle (splitting:false) any value import here
- *  hoists to the top of dist/index.js and resolves at MODULE LOAD — crashing
- *  every install without a node_modules tree with ERR_MODULE_NOT_FOUND even
- *  when sqlite is selected. Type imports erase at compile time and are safe.
- *  Same discipline as the jimp lazy load (src/image-rescale.ts, #3516). */
+ *  a value import would resolve when this module's chunk loads, bypassing
+ *  openBackend's lazy injection + degrade path — on an install without a
+ *  node_modules tree (dsh profile bare copies, #4008's crash class) that is
+ *  ERR_MODULE_NOT_FOUND the moment the mysql backend is opened. Type imports
+ *  erase at compile time and are safe. Same discipline as the jimp lazy load
+ *  (src/image-rescale.ts, #3516). */
 export type Mysql2Module = typeof import("mysql2/promise");
 
 /** v11 (#5539): FK-child indexes on every content(hash)-referencing column
@@ -2473,6 +2475,10 @@ export class MysqlBackend implements StorageBackend {
     }
 
     async setKv(namespace: string, key: string, value: unknown): Promise<void> {
+        // KDD #25: same eg-plane cap as the SQLite lane (flag-gated; legacy
+        // mode keeps the historical 4 MB budget — pre-existing keys may hold
+        // large values).
+        if (egressPlaneGateOn()) assertKvValueSize(namespace, key, value);
         validateExtKey(namespace, "namespace");
         validateExtKey(key, "key");
         const valueJson = serializeExtValue(value);
@@ -2609,6 +2615,7 @@ export class MysqlBackend implements StorageBackend {
             firstTopic: nullableStr(r.firstTopic),
             firstSummary: nullableStr(r.firstSummary),
             activeCompressedTokens: num(r.activeCompressed),
+            egressRecords: 0,
             status: str(r.status ?? "active"),
         }));
     }
