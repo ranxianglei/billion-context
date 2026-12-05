@@ -107,15 +107,58 @@ await withMode("shadow", "guard ownership: single-instance saves collapse to one
     store.closeQuietly();
 });
 
-await withMode("legacy", "guard ownership: legacy mode stays exact — one full read per save", async (dir) => {
+await withMode("legacy", "guard ownership: #7921 — legacy collapses to one full read (stat-stamp fast path)", async (dir) => {
     const store = new SessionStore({ dir, debounceMs: 1, enabled: true, log: () => {} });
-    const s = makeSession("legacy-exact");
-    const SAVES = 5;
+    const s = makeSession("legacy-fast");
+    const SAVES = 12;
     for (let i = 1; i <= SAVES; i++) {
         s.stats.requests = i;
+        s.metadata.peak = `round-${i}`;
         await store.writeNow(s);
     }
-    assert.equal(store.__staleGuardFullReadsForTests(), SAVES, "no sidecar → no fast path → exact full read every save");
+    const file = envelopeFileOf(dir, "legacy-fast");
+    const payload = (JSON.parse(readFileSync(file, "utf8")) as { payload: { stats: { requests: number }; metadata: { peak: string } } }).payload;
+    assert.equal(payload.stats.requests, SAVES, "counters on disk track every save");
+    assert.equal(payload.metadata.peak, `round-${SAVES}`);
+    // #7921: legacy used to bail out of the fast path (no sidecar) and re-read
+    // the whole envelope on EVERY save. The landed-write stamp is stamped in
+    // legacy too, so the first save full-reads (unstamped token) and every
+    // later save collapses to the stamp check — same shape as shadow mode.
+    const fullReads = store.__staleGuardFullReadsForTests();
+    assert.ok(fullReads <= 2, `legacy fast path must collapse full reads (got ${fullReads} for ${SAVES} saves)`);
+    store.closeQuietly();
+});
+
+await withMode("legacy", "guard ownership: #7921 — a foreign file write (dual-instance sibling) trips the stamp check in legacy", async (dir) => {
+    const warnings: string[] = [];
+    const log = (level: string, msg: string): void => {
+        if (level === "warn") warnings.push(msg);
+    };
+    const store = new SessionStore({ dir, debounceMs: 1, enabled: true, log });
+    const s = makeSession("legacy-foreign");
+    s.stats.requests = 3;
+    await store.writeNow(s);
+    const fullReadsBefore = store.__staleGuardFullReadsForTests();
+
+    // A second instance sharing the sessions dir (no index.db) writes a NEWER
+    // envelope. Legacy has no row-counter signal, so ONLY the landed-write
+    // stamp can catch it: the foreign bytes change the file's size/mtime and
+    // mismatch the stamp, forcing the exact full read.
+    const file = envelopeFileOf(dir, "legacy-foreign");
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { payload: { stats: { requests: number }; metadata: Record<string, unknown> } };
+    parsed.payload.stats.requests = 9;
+    parsed.payload.metadata.lineage = "sibling-newer";
+    writeFileSync(file, JSON.stringify(parsed));
+
+    // Same in-memory counters — only the stamp can catch the foreign write.
+    s.stats.requests = 3;
+    await store.writeNow(s);
+
+    assert.equal(store.__staleGuardFullReadsForTests(), fullReadsBefore + 1, "size/mtime mismatch vs the landed-write stamp forces the full read (fast path must NOT fire)");
+    const after = (JSON.parse(readFileSync(envelopeFileOf(dir, "legacy-foreign"), "utf8")) as { payload: { stats: { requests: number }; metadata: { lineage: string } } }).payload;
+    assert.equal(after.stats.requests, 9, "disk keeps the sibling's fresher counter — no clobber");
+    assert.equal(after.metadata.lineage, "sibling-newer");
+    assert.ok(warnings.some((w) => w.includes("rejected stale snapshot")), "the legacy foreign write still warns");
     store.closeQuietly();
 });
 
