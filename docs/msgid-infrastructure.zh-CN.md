@@ -1,7 +1,7 @@
 # 消息身份公用设施:sessionid+msgid 的生产与消费地图
 
 > 状态:#5826 release review(2026-11-07)owner 裁定落地的缺口修复配套文档。
-> 身份层级教义见根目录 message-identity.md 与会话侧 session-identity.md;本文只负责一件事——把 **sessionid+msgid 这套跨车道的公用设施**的生产端、传输形态、校验副本、持久化单一事实源、五个消费方、信任边界,一次说明白。改动任何一处之前先读这里。
+> 身份层级教义见根目录 message-identity.md 与会话侧 session-identity.md;本文只负责一件事——把 **sessionid+msgid 这套跨车道的公用设施**的生产端、传输形态、校验副本、持久化单一事实源、六个消费方、信任边界,一次说明白。改动任何一处之前先读这里。
 
 ## 1. 这是什么
 
@@ -49,7 +49,7 @@
 
 统一存储 `messages.msg_id` 列是唯一 id 事实源:ingest 时把校验过的 id 钉进行(T5 裁定:无双平行 ledger、skeleton 行不携 id)。账本主键 `(session_id, msg_id, content_hash)`;canonical 行按 **MSGID 而非内容 hash** 键控(#4491);fork 克隆保号(#4316 L3 PR3/3 `cloneSessionRows`)。**KDD #23 例外(仅 egress-on 会话):op log 是正史消息权威**(`egress_flow.msgid` + `rid`);messages 行降级为**惰性投影**(平面回滚 / web 读 / 恢复时一次性重建),pin 通道(KDD #21/#22)对这些会话改解析 op log 的 I 行而非本账本——其余消费者不变。
 
-## 6. 消费方(五个,id 各自回答什么问题)
+## 6. 消费方(六个,id 各自回答什么问题)
 
 | 消费方 | 位置 | 回答的问题 | id 使用边界 |
 |---|---|---|---|
@@ -58,6 +58,7 @@
 | ③ 结算 membership 探针 #4805 | probeRequestMembership(src/request-membership.ts;调用点 src/server/prepare-openai.ts:597、prepare-anthropic.ts:640;消费 cache-ledger.ts:1866) | 这个 id 是否已被本会话账本准入?needle = 最近准入 id | **纯证据,永不进身份空间**、永不 re-key/fork;误伤仅致一轮结算未决,自癒 |
 | ④ 增量车道 canonical 行 #4491/#4834 | src/incremental-lane.ts(validateMsgIds :623、认领复用 400 :628、cache-control rekey :631-635;dsh 侧 burned-claim 预筛 ~:2584) | 本轮增量追加了哪些正史行? | 认领语义:已认领 id 再上行=重试风暴信号,整回合 400 |
 | ⑤ 水位尾连续性 v2-v4 #5403/#5418 | PF_TAIL_IDS_HEADER(src/server/fastpath.ts:48) | 客户端 delta 窗口的起点还和服务端 seed 对齐吗? | v4 宽度自洽(len=T−K+1,服务端重验)时计数回声降为纯诊断;id 只证**窗口来源**,永不证前缀完整性(owner 裁定 2026-11-02;§7.4 盲点照旧,§7 边界 A) |
+| ⑥ 折叠块范围恢复 #7961 | `src/decompress-shared.ts` → `messages.msg_id` | 哪些原文可以补全请求的块内范围？ | CCR 和请求视图均缺项时，用块覆盖的原始 ID 在同一会话查找。只有一个存储版本时，即使该行已经退出当前历史，也能取回正文。 |
 
 ## 7. 信任边界(声明为契约的一部分,不是 bug)
 

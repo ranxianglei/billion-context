@@ -233,6 +233,7 @@ export type MessageRefContentRow = { refNum: number; role: string; kind: string;
  *  restampRefsToLedger renumbering, so it is the correct join key for the web
  *  hydration lane once the live ref space has diverged from the stored numbers. */
 export type MessageIdContentRow = { msgId: string; role: string; kind: string; content: string };
+export type MessageIdReadMode = "live" | "fold-original";
 
 export interface BlockRow {
     blockId: string;
@@ -3644,19 +3645,21 @@ export class UnifiedStore {
      *  refs at cold load (the #5196 parked band lands on fresh high numbers), but
      *  messages.ref_num is frozen at index time, so a ref-number join silently
      *  misses every renumbered row. msg_id never moves under a restamp; unknown
-     *  ids come back absent and retired rows stay excluded, exactly like the
-     *  ref-number sibling. */
-    messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+     *  ids come back absent. Live reads exclude retired rows. A fold names
+     *  its original msg_ids but does not pin their versions. For that read
+     *  include retired rows and require one row across the entire ID history. */
+    messageContentByMsgIds(sessionId: string, msgIds: readonly string[], mode: MessageIdReadMode = "live"): MessageIdContentRow[] {
         if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
         const CHUNK = 500;
         const out: MessageIdContentRow[] = [];
+        const selection = mode === "fold-original" ? "GROUP BY msg_id HAVING COUNT(*) = 1" : "AND retired_at IS NULL";
         for (let i = 0; i < ids.length; i += CHUNK) {
             const chunk = ids.slice(i, i + CHUNK);
             const ph = chunk.map(() => "?").join(",");
             for (const r of this.db
-                .prepare(`SELECT msg_id, role, kind, content_hash FROM messages WHERE session_id = ? AND retired_at IS NULL AND msg_id IN (${ph})`)
+                .prepare(`SELECT msg_id, role, kind, content_hash FROM messages WHERE session_id = ? AND msg_id IN (${ph}) ${selection}`)
                 .all(sessionId, ...chunk) as { msg_id: string; role: string; kind: string; content_hash: string }[]) {
                 const base = this.getContent(r.content_hash);
                 if (base !== null) out.push({ msgId: r.msg_id, role: r.role, kind: r.kind, content: this.hydrateMedia(base) });
