@@ -177,6 +177,9 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // MCP stdio children talk only to each case's listen(0) HTTP fixture;
+    // teardown reaps each child and closes its listener. No shared port or state.
+    "tests/mcp-initialize-metadata.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
