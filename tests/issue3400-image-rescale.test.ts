@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createHash } from "node:crypto";
 import { responsesToCoreWithToolImages, coreToResponsesWithToolImages } from "../src/responses-tool-output.js";
 import assert from "node:assert/strict";
@@ -6,8 +6,9 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import type { ServerResponse } from "node:http";
 import { Jimp } from "jimp";
-import { type BiliMessage } from "acp-kernel/wire";
+import type { AnthropicBlock, AnthropicMessage, BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
 
 // #3400: egress image rescale (simplified re-do of #3295's removal). Contract:
@@ -326,24 +327,14 @@ test("executeReadOriginalImage: invalid / unknown / evicted refs fail cleanly", 
     assert.match(evicted.text, /evicted/);
 });
 
-// #3400 spec goal 2 pin: the shrink must happen on the OUTBOUND COPY ONLY.
-// Regression pinned: prepare-* once reassigned its local processedMessages to
-// the rescaled array, and Prepared returned that local — leaking shrunken bytes
-// plus synthetic acp_imgnote_* messages into rememberPluginMessages() →
-// session.transient.pluginMessages (the tool-API compress anchor view), i.e.
-// the session storage no longer kept what the wire received. This test drives
-// one real request through startServer and checks BOTH halves: upstream saw the
-// shrunken image, while the remembered session view keeps the original bytes
-// byte-exact and contains no synthetic note messages.
-test("persistence invariant: remembered session view keeps ORIGINAL image bytes while egress sends shrunken (#3400)", async () => {
-    const fake = await startFakeUpstream("anthropic");
+async function startImageProxy(upstream: string) {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,
         host: "127.0.0.1",
-        upstream: fake.url,
-        routes: { [fake.url]: { models: { "claude-test": { context: 100_000 } } } },
+        upstream,
+        routes: { [upstream]: { models: { "claude-test": { context: 100_000 } } } },
         modelContextLimit: 100_000,
         kernelConfig: defaultConfig(100_000),
         compress: { injectTool: true, injectNudge: true },
@@ -363,8 +354,23 @@ test("persistence invariant: remembered session view keeps ORIGINAL image bytes 
         mitm: { enabled: false, domains: [] },
     };
     const proxy = await startServer(opts);
+    await once(proxy, "listening");
+    return proxy;
+}
+
+// #3400 spec goal 2 pin: the shrink must happen on the OUTBOUND COPY ONLY.
+// Regression pinned: prepare-* once reassigned its local processedMessages to
+// the rescaled array, and Prepared returned that local — leaking shrunken bytes
+// plus synthetic acp_imgnote_* messages into rememberPluginMessages() →
+// session.transient.pluginMessages (the tool-API compress anchor view), i.e.
+// the session storage no longer kept what the wire received. This test drives
+// one real request through startServer and checks BOTH halves: upstream saw the
+// shrunken image, while the remembered session view keeps the original bytes
+// byte-exact and contains no synthetic note messages.
+test("persistence invariant: remembered session view keeps ORIGINAL image bytes while egress sends shrunken (#3400)", async () => {
+    const fake = await startFakeUpstream("anthropic");
+    const proxy = await startImageProxy(fake.url);
     try {
-        await once(proxy, "listening");
         const port = (proxy.address() as { port: number }).port;
         const res = await fetch(`http://127.0.0.1:${port}/bili/${fake.url}/v1/messages`, {
             method: "POST",
@@ -401,6 +407,133 @@ test("persistence invariant: remembered session view keeps ORIGINAL image bytes 
         await new Promise<void>((resolve, reject) => proxy.close((e) => (e ? reject(e) : resolve())));
         await fake.close();
     }
+});
+
+const chart = await makePng(2400, 110);
+const readImage = "acp_read_original_image";
+const clientCall = { type: "tool_use", id: "client-1", name: "show_chart", input: { page: 1 } } as const;
+
+async function imageReadRequest(t: TestContext, otherCalls: AnthropicBlock[], continuation?: (res: ServerResponse) => void) {
+    const sessionId = "image-" + t.name;
+    const fake = await startFakeUpstream("anthropic", { reply(body, res, round) {
+        const messages = body.messages as AnthropicMessage[];
+        let content: AnthropicBlock[];
+        if (round === 1) {
+            const note = messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(b => b.type === "text")
+                .map(b => b.text).find(text => text.includes('acp_read_original_image("'));
+            const ref = note?.match(/acp_read_original_image\("(m\d+)"\)/)?.[1];
+            content = [{ type: "tool_use", id: "read-1", name: readImage, input: { ref } }, ...otherCalls];
+        } else {
+            if (continuation) return continuation(res);
+            const result = messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+                .find(b => b.type === "tool_result" && b.tool_use_id === "read-1");
+            const image = result?.type === "tool_result" && Array.isArray(result.content) && result.content.find(b => b.type === "image");
+            const received = image && (image.source as { data: string }).data === chart.b64;
+            content = [{ type: "text", text: received ? "Read full chart." : "Missing original." }];
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "msg-" + round, type: "message", role: "assistant", model: "claude-test",
+            content, stop_reason: round === 1 ? "tool_use" : "end_turn", usage: { input_tokens: 10, output_tokens: 5 } }));
+    } });
+    t.after(() => fake.close());
+    const proxy = await startImageProxy(fake.url);
+    t.after(() => new Promise<void>((resolve, reject) => proxy.close(e => e ? reject(e) : resolve())));
+    const url = "http://127.0.0.1:" + (proxy.address() as { port: number }).port + "/bili/" + fake.url + "/v1/messages";
+    const messages: AnthropicMessage[] = [{ role: "user", content: [
+        { type: "text", text: "Inspect this chart." },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: chart.b64 } },
+    ] }];
+    for (let i = 0; i < 7; i++) messages.push({ role: "assistant", content: "Recorded row " + i }, { role: "user", content: "Inspect the fine print." });
+    const post = async (history: AnthropicMessage[] = [], signal?: AbortSignal) => {
+        const res = await fetch(url, { method: "POST", signal,
+            headers: { "content-type": "application/json", "x-acp-session": sessionId, "anthropic-version": "2023-06-01" },
+            body: JSON.stringify({ model: "claude-test", stream: false, max_tokens: 800, messages: [...messages, ...history],
+                tools: [{ name: clientCall.name, input_schema: { type: "object", properties: { page: { type: "integer" } } } }] }),
+        });
+        assert.equal(res.status, 200);
+        return await res.json() as { content: AnthropicBlock[]; stop_reason: string };
+    };
+    return { fake, post, reads: () => peekSession(sessionId)?.metadata.imageRescaleReads };
+}
+
+test("non-stream Anthropic original image: model reads the exact PNG in its own tool_result", async t => {
+    const missing = { type: "tool_use", id: "read-missing", name: readImage, input: { ref: "m99999" } } as const;
+    const { fake, post, reads } = await imageReadRequest(t, [missing]);
+    const answer = await post();
+    assert.deepEqual(fake.violations, []);
+    assert.equal(fake.requests.length, 2);
+    const first = fake.requests[0].body as { tools: { name: string }[]; messages: AnthropicMessage[] };
+    assert.ok(first.tools.some(tool => tool.name === readImage));
+    const preview = first.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).find(b => b.type === "image");
+    assert.ok(preview);
+    const decoded = await Jimp.read(Buffer.from((preview.source as { data: string }).data, "base64"));
+    assert.ok(decoded.width < 2400);
+    assert.equal(JSON.stringify(first.messages).includes(chart.b64), false);
+    const { messages } = fake.requests[1].body as { messages: AnthropicMessage[] };
+    const assistant = messages.at(-2)!;
+    assert.deepEqual(assistant, { role: "assistant", content: [
+        { type: "tool_use", id: "read-1", name: readImage, input: { ref: "m00002" } }, missing,
+    ] });
+    const tail = messages.at(-1)!;
+    assert.equal(tail.role, "user");
+    assert.ok(Array.isArray(tail.content));
+    const [restored, absent] = tail.content;
+    assert.equal(tail.content.length, 2);
+    assert.ok(restored.type === "tool_result" && restored.tool_use_id === "read-1");
+    assert.ok(Array.isArray(restored.content), "the read must return text and original image blocks in tool_result.content");
+    const [receipt, image] = restored.content;
+    assert.equal(restored.content.length, 2);
+    assert.ok(receipt.type === "text");
+    const digest = createHash("sha256").update(Buffer.from(chart.b64, "base64")).digest("hex");
+    assert.ok(receipt.text.endsWith("Billion original image receipt v1 sha256=" + digest));
+    assert.ok(image.type === "image");
+    const source = image.source as { type: string; media_type: string; data: string };
+    assert.equal(source.type, "base64");
+    assert.equal(source.media_type, "image/png");
+    assert.ok(Buffer.from(source.data, "base64").equals(Buffer.from(chart.b64, "base64")));
+    assert.ok(absent.type === "tool_result" && absent.tool_use_id === missing.id && typeof absent.content === "string");
+    assert.match(absent.content, /no original image stored for m99999/);
+    assert.deepEqual(answer.content, [{ type: "text", text: "Read full chart." }]);
+    assert.equal(answer.stop_reason, "end_turn");
+    // A normal subsequent prepare must keep the original inside this result
+    // even while it resizes the initial user image again.
+    const replay = await post([assistant, tail, { role: "assistant", content: answer.content }, { role: "user", content: "Check the pixels again." }]);
+    assert.deepEqual(replay.content, answer.content);
+    assert.equal(fake.requests.length, 3);
+    assert.deepEqual(fake.violations, []);
+    assert.deepEqual(reads(), { count: 1, bytes: chart.bytes });
+});
+
+test("non-stream Anthropic original image: mixed client call stays executable after one read", async t => {
+    const { fake, post, reads } = await imageReadRequest(t, [clientCall]);
+    const answer = await post();
+    assert.equal(fake.requests.length, 1);
+    assert.equal(answer.stop_reason, "tool_use");
+    assert.equal(answer.content.length, 2);
+    const [receipt, tool] = answer.content;
+    assert.ok(receipt.type === "text");
+    assert.match(receipt.text, /Original image for m00002 restored/);
+    assert.deepEqual(tool, clientCall);
+    assert.equal(JSON.stringify(answer).includes(chart.b64), false);
+    assert.deepEqual(reads(), { count: 1, bytes: chart.bytes });
+});
+
+test("non-stream Anthropic original image: cancelling the continuation ends the upstream request", { timeout: 15_000 }, async t => {
+    const reached = Promise.withResolvers<ServerResponse>();
+    const { fake, post, reads } = await imageReadRequest(t, [], reached.resolve);
+    const controller = new AbortController();
+    const pending = post([], controller.signal);
+    const upstream = await Promise.race([reached.promise, pending.then(() => assert.fail("expected a pending continuation"))]);
+    try {
+        const closed = once(upstream, "close", { signal: AbortSignal.timeout(5_000) });
+        controller.abort();
+        await assert.rejects(pending, { name: "AbortError" });
+        await closed;
+    } finally {
+        upstream.destroy();
+    }
+    assert.equal(fake.requests.length, 2);
+    assert.deepEqual(reads(), { count: 1, bytes: chart.bytes });
 });
 
 test("PTC original receipt: real restore survives an Anthropic ipython tool result", async () => {
