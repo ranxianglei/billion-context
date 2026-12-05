@@ -85,6 +85,13 @@ const ROLE_REJECTION_PATTERNS = [
     // order of pattern 1, so it needs its own rule:
     //   messages[0].role: unknown variant `developer`, expected one of ...
     /role\s*:\s*(?:unknown|invalid|unsupported)\s+variant\s*["'`]?([a-z][a-z0-9_-]{1,31})["'`]?/i,
+    // OpenAI-compatible gateways (Qwen/DashScope, #7567): the offending role
+    // name comes FIRST, followed by "is not one of [supported list]" — there
+    // is no "role" word anywhere in the message, so patterns 1–3 never match:
+    //   developer is not one of ['system', 'assistant', 'user', 'tool', 'function']
+    // A non-role capture (e.g. "temperature is not one of …") is harmless: the
+    // ladder's hop() rewrites 0 messages and passes the original 400 through.
+    /["'`]?([a-z][a-z0-9_-]{1,31})["'`]?\s+is not one of\s*\[/i,
 ];
 
 /** Detect an upstream 400/422 that exists only because of a message role the
@@ -148,11 +155,10 @@ const ROLE_PRODUCING_TYPES = new Set([
  * #1996 — does this wire body carry the shape placement-strict backends
  * reject? A literal role:"system" message that is not the first chat-producing
  * item (or a second system anywhere) trips Qwen-family Jinja chat templates
- * served by vLLM/SGLang: "System message must be at the beginning." Bili never
- * emits such items itself (front block/anchors ride as developer,
- * nudges/separators as user, top-level instructions stripped), so offenders
- * are client-origin mid-history system items forwarded verbatim by the
- * plugin-mode position-preserving pass-through (#1638). Eligibility mirrors
+ * served by vLLM/SGLang: "System message must be at the beginning." The plugin
+ * lane preserves client-origin mid-history system items (#1638). A developer
+ * instruction rewritten to system for compatibility can also be off-head.
+ * Eligibility mirrors
  * applyCompatRolesJson exactly; on the Responses wire a non-empty top-level
  * `instructions` string becomes a leading system upstream, so with it present
  * ANY input[] system is off-head.
