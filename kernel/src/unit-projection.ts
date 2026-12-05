@@ -470,7 +470,10 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   // applyPairBoundaryAdjustments completed the range, which can split a turn.
   // The DIRECTIONAL invariant that strict-echo providers enforce: an assistant
   // tool-call message that survives the fold must keep its reasoning run
-  // (DeepSeek thinking mode: "reasoning_content ... must be passed back").
+  // (DeepSeek thinking mode: "reasoning_content ... must be passed back") —
+  // on the Gemini wire, the turn's thought-signature anchor too: Gemini
+  // signs ONE part of a parallel-functionCall burst, and an unsigned sibling
+  // call rebuilt without that anchor 400s the request (#7913).
   // The reverse split — reasoning + text kept while the call and result fold —
   // leaves a valid message stream and stays allowed (#564 depends on it), so
   // only turns whose KEPT side carries a tool-call while the FOLDED side
