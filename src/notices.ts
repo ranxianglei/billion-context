@@ -109,7 +109,7 @@ export function sqliteDefaultNoticeActive(env: NodeJS.ProcessEnv = process.env):
 
 /** #8270: any blind tunnel recorded for this instance AND not dismissed.
  *  Never throws (an advisory must not fail a page). */
-export function blindTunnelNoticeActive(env: NodeJS.ProcessEnv = process.env): boolean {
+function blindTunnelNoticeActive(env: NodeJS.ProcessEnv = process.env): boolean {
     try {
         if (getBlindTunnelStats().total === 0) return false;
         return !dismissedUpgradeNotices(env).has(BLIND_TUNNEL_NOTICE_ID);
