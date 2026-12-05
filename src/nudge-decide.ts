@@ -125,9 +125,9 @@ export function parseDecision(raw: string): DecisionOutcome {
     return { kind: "yes", range, topic };
 }
 
-function refNum(ref: string): number {
-    const m = ref.match(/\d+/);
-    return m ? parseInt(m[0], 10) : 0;
+function mRefNum(ref: string): number | null {
+    const m = ref.match(/^m(\d+)$/i);
+    return m ? parseInt(m[1]!, 10) : null;
 }
 
 /** Finalize the executable span from the model's answer against the LIVE
@@ -151,7 +151,9 @@ export function resolveDecisionRange(
             const b = parseInt(m[2]!, 10);
             if (a <= b) {
                 for (const r of ranges) {
-                    if (a >= refNum(r.startRef) && b <= refNum(r.endRef)) {
+                    const rStart = mRefNum(r.startRef);
+                    const rEnd = mRefNum(r.endRef);
+                    if (rStart !== null && rEnd !== null && a >= rStart && b <= rEnd) {
                         return { startRef: r.startRef, endRef: r.endRef };
                     }
                 }
