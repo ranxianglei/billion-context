@@ -1716,7 +1716,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 cacheBlockContent(ctx.session, b.blockId, {
                     one: sameView ? null : { text: one.text, count: one.count },
                     full: { text: full.text, count: full.count },
-                });
+                }, { messages: contentSource, ids: b.effectiveMessageIds });
             }
         }
         // #1179 CCR v2 (fold-time storing): the moment a fold lands, its covered
