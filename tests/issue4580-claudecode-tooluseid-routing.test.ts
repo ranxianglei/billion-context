@@ -20,7 +20,7 @@ import assert from "node:assert/strict";
 import type { Session } from "../src/session.ts";
 
 const { pipePluginChatWithStrip, pipePluginJson, pipePluginResponsesWithStrip, _resetPluginStateForTest, handlePluginTool } = await import("../src/plugin.ts");
-const { recordToolUseId, lookupToolUseIdSession, resetToolRingForTest, _setToolRingClockForTest } = await import("../src/tool-ring.ts");
+const { recordToolUseId, lookupToolUseIdSession, lookupToolWitness, resetToolRingForTest, _setToolRingClockForTest } = await import("../src/tool-ring.ts");
 const { getSession } = await import("../src/session.ts");
 const { createCore, defaultConfig } = await import("acp-kernel");
 type PluginToolDeps = import("../src/plugin.ts").PluginToolDeps;
@@ -194,6 +194,185 @@ describe("#4580 recording: response pipes ring tool_use ids per lane", () => {
             assert.equal(lookupToolUseIdSession("clock-2047"), "lane-clock");
         } finally {
             _setToolRingClockForTest(undefined);
+        }
+    });
+
+    test("anthropic SSE mid-stream: compress block 0 is ringed BEFORE block 1 finishes streaming", async () => {
+        const enc = new TextEncoder();
+        let releaseRest!: () => void;
+        const restGate = new Promise<void>((r) => { releaseRest = r; });
+        let sawStop0!: () => void;
+        const stop0Seen = new Promise<void>((r) => { sawStop0 = r; });
+
+        const compressArgs = '{"content":"m00001–m00009 mid-stream\\nsummary"}';
+        const firstHalf = [
+            sse("message_start", { type: "message_start", message: { id: "msg_mid", role: "assistant" } }),
+            sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_mid_compress", name: "compress" } }),
+            sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: compressArgs } }),
+            sse("content_block_stop", { type: "content_block_stop", index: 0 }),
+            sse("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_mid_second", name: "mcp__other__slow_tool" } }),
+        ];
+        const secondHalf = [
+            sse("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":"invoke"}' } }),
+            sse("content_block_stop", { type: "content_block_stop", index: 1 }),
+            sse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" } }),
+            sse("message_stop", { type: "message_stop" }),
+        ];
+
+        const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+                for (const ev of firstHalf) controller.enqueue(enc.encode(ev));
+                await restGate;
+                for (const ev of secondHalf) controller.enqueue(enc.encode(ev));
+                controller.close();
+            },
+        });
+        const chunks: string[] = [];
+        const res = {
+            write(b: Buffer | string) {
+                const s = typeof b === "string" ? b : b.toString("utf8");
+                chunks.push(s);
+                if (s.includes('"content_block_stop"') && s.includes('"index":0')) sawStop0();
+                return true;
+            },
+            end(b?: Buffer | string) { if (b !== undefined) chunks.push(typeof b === "string" ? b : b.toString("utf8")); },
+            once() {},
+            destroyed: false,
+            writableEnded: false,
+        } as unknown as import("node:http").ServerResponse;
+
+        const pipeDone = pipePluginChatWithStrip(stream, res, "anthropic", makeSession("lane-mid-stream"));
+        await stop0Seen;
+        try {
+            // Host dispatches block 0 IMMEDIATELY on content_block_stop while block 1 is still streaming.
+            assert.equal(lookupToolUseIdSession("toolu_mid_compress"), "lane-mid-stream");
+            assert.ok(lookupToolWitness("compress", JSON.parse(compressArgs)).has("lane-mid-stream"));
+        } finally {
+            releaseRest();
+            await pipeDone;
+        }
+        assert.equal(lookupToolUseIdSession("toolu_mid_second"), "lane-mid-stream");
+    });
+
+    test("anthropic SSE mid-stream: non-compress tool block 0 is ringed BEFORE stream ends", async () => {
+        const enc = new TextEncoder();
+        let releaseRest!: () => void;
+        const restGate = new Promise<void>((r) => { releaseRest = r; });
+        let sawStop0!: () => void;
+        const stop0Seen = new Promise<void>((r) => { sawStop0 = r; });
+
+        const imgArgs = '{"ref":"m00012"}';
+        const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+                controller.enqueue(enc.encode(sse("message_start", { type: "message_start", message: { id: "msg_img", role: "assistant" } })));
+                controller.enqueue(enc.encode(sse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_mid_img", name: "mcp__bili__acp_read_original_image" } })));
+                controller.enqueue(enc.encode(sse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: imgArgs } })));
+                controller.enqueue(enc.encode(sse("content_block_stop", { type: "content_block_stop", index: 0 })));
+                await restGate;
+                controller.enqueue(enc.encode(sse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" } })));
+                controller.enqueue(enc.encode(sse("message_stop", { type: "message_stop" })));
+                controller.close();
+            },
+        });
+        const res = {
+            write(b: Buffer | string) {
+                const s = typeof b === "string" ? b : b.toString("utf8");
+                if (s.includes('"content_block_stop"') && s.includes('"index":0')) sawStop0();
+                return true;
+            },
+            end() {},
+            once() {},
+            destroyed: false,
+            writableEnded: false,
+        } as unknown as import("node:http").ServerResponse;
+
+        const pipeDone = pipePluginChatWithStrip(stream, res, "anthropic", makeSession("lane-sub-img"));
+        await stop0Seen;
+        try {
+            assert.equal(lookupToolUseIdSession("toolu_mid_img"), "lane-sub-img");
+            assert.ok(lookupToolWitness("acp_read_original_image", { ref: "m00012" }).has("lane-sub-img"));
+        } finally {
+            releaseRest();
+            await pipeDone;
+        }
+    });
+
+    test("anthropic SSE multi-tool turn: eager ringing does not double-push and evict early witnesses", async () => {
+        const enc = new TextEncoder();
+        const events = [
+            sse("message_start", { type: "message_start", message: { id: "msg_burst", role: "assistant" } }),
+        ];
+        for (let i = 0; i < 20; i++) {
+            events.push(
+                sse("content_block_start", { type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_burst_${i}`, name: "mcp__bili__search_context" } }),
+                sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify({ query: `q_${i}` }) } }),
+                sse("content_block_stop", { type: "content_block_stop", index: i }),
+            );
+        }
+        events.push(
+            sse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" } }),
+            sse("message_stop", { type: "message_stop" }),
+        );
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                for (const ev of events) controller.enqueue(enc.encode(ev));
+                controller.close();
+            },
+        });
+        const res = {
+            write() { return true; },
+            end() {},
+            once() {},
+            destroyed: false,
+            writableEnded: false,
+        } as unknown as import("node:http").ServerResponse;
+
+        await pipePluginChatWithStrip(stream, res, "anthropic", makeSession("lane-burst"));
+        // Ring capacity is 32; 20 distinct calls must ALL survive after stream-end settleWitnesses.
+        assert.ok(lookupToolWitness("search_context", { query: "q_0" }).has("lane-burst"));
+        assert.ok(lookupToolWitness("search_context", { query: "q_19" }).has("lane-burst"));
+    });
+
+    test("responses SSE mid-stream: function_call item 0 is ringed BEFORE response.completed", async () => {
+        const enc = new TextEncoder();
+        let releaseRest!: () => void;
+        const restGate = new Promise<void>((r) => { releaseRest = r; });
+        let sawArgsDone!: () => void;
+        const argsDoneSeen = new Promise<void>((r) => { sawArgsDone = r; });
+
+        const fcArgs = '{"content":"m00001–m00005\\nresp mid"}';
+        const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+                controller.enqueue(enc.encode(sse("response.created", { type: "response.created", response: { id: "resp_mid", status: "in_progress" } })));
+                controller.enqueue(enc.encode(sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_mid_1", call_id: "call_mid_1", name: "compress", arguments: "" } })));
+                controller.enqueue(enc.encode(sse("response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: "fc_mid_1", output_index: 0, arguments: fcArgs })));
+                await restGate;
+                controller.enqueue(enc.encode(sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_mid_1", call_id: "call_mid_1", name: "compress", arguments: fcArgs } })));
+                controller.enqueue(enc.encode(sse("response.completed", { type: "response.completed", response: { id: "resp_mid", status: "completed" } })));
+                controller.close();
+            },
+        });
+        const res = {
+            write(b: Buffer | string) {
+                const s = typeof b === "string" ? b : b.toString("utf8");
+                if (s.includes('"response.function_call_arguments.done"')) sawArgsDone();
+                return true;
+            },
+            end() {},
+            once() {},
+            destroyed: false,
+            writableEnded: false,
+        } as unknown as import("node:http").ServerResponse;
+
+        const pipeDone = pipePluginResponsesWithStrip(stream, res, makeSession("lane-resp-mid"));
+        await argsDoneSeen;
+        try {
+            assert.equal(lookupToolUseIdSession("fc_mid_1"), "lane-resp-mid");
+            assert.equal(lookupToolUseIdSession("call_mid_1"), "lane-resp-mid");
+            assert.ok(lookupToolWitness("compress", JSON.parse(fcArgs)).has("lane-resp-mid"));
+        } finally {
+            releaseRest();
+            await pipeDone;
         }
     });
 });
