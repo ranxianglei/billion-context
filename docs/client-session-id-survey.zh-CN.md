@@ -28,11 +28,12 @@
   (`x-opencode-session-id`、`x-claude-code-session-id`、`x-deepseek-harness-session-id` 等)、
   请求体字段(`prompt_cache_key`、`thread_id`、`metadata.task_id`)或派生的亲和 key。动机几乎总是
   **provider 侧的 prompt-cache 路由**,不是认证,也不是身份。少数家完全不发会话级信号
-  (gemini-cli、kimi、hermes、aider)。
+  (gemini-cli、kimi、hermes、aider)——但 gemini-cli 每个模型请求都带**安装级**用户 id
+  (§2.3),iflow/workbuddy 则发会话级 id(§2.1)。
 - **问题 2:** 会话内复用同一 id 是常态——该会话每个请求都带同一个 id,resume/fork 会重新收养或
   派生。「每个请求都换新 id」只出现在刻意隔离的调用上(pi 的压缩摘要;codex 的 WS 回退)。
-  跨进程持久(重启后仍是同一个 id)的更少:codebuddy 和 mcode 会持久化;多数家在不开 resume 时
-  新进程就重新铸 id。
+  跨进程持久(重启后仍是同一个 id)的更少:codebuddy/workbuddy 和 mcode 会持久化;iflow 用
+  `--continue`/`--resume` 重新收养上一个会话(实测);多数家在不开 resume 时新进程就重新铸 id。
 - **问题 3:** 区分机制分三族:**显式类别信号**(claude 的 `x-claude-code-request-class` /
   agent-id 对、zcode 的 `x-zcode-session-type`、codex 的 `thread_source` + `x-openai-subagent`、
   qoder 的 `metadata.task_id`)、**继承/亲和**(opencode 让子代理和 fork 指向父 id)、以及
@@ -60,6 +61,8 @@
 | **jcode** | 体 `prompt_cache_key`(仅 Responses wire) | **进程级** `jcode-<pid>-<µs>-<n>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY` | 线上刻意无会话身份(#962:无插件缝) |
 | **copilot**(闭源,1.0.114) | 模型线上头 `X-Agent-Task-Id` + `X-Parent-Agent-Id`(bili 实测);运行时内部 | 每 task 一个 | task/parent 线上显式,但 bili 尚未消费(roster 缺口,见 `client-session-ids.md`) |
 | **codebuddy**(闭源,2.181.0) | 头 `X-Conversation-ID` | 持久,跨重启稳定(transcript 文件名即 id) | 子代理独立会话(`setupSubAgentSession`) |
+| **workbuddy**(闭源,内嵌 CodeBuddy Code fork) | 头 `X-Conversation-ID`(与 codebuddy 同一 CLI fork)+ `X-User-Id`(SSO 用户 id)+ SSO bearer | 持久,跨重启稳定(按 codebuddy 2.181.0 实测) | 子代理独立会话(codebuddy `setupSubAgentSession`);bili 已接线(`src/identity-codebuddy.ts`,#7456) |
+| **iflow**(闭源 bundle,0.5.19,实测) | 头 `session-id`(`session-<uuidv4>`)+ `conversation-id` + `x-iflow-signature`(对 `UA:session-id:timestamp` 的 HMAC-SHA256,key=apiKey)+ `x-iflow-timestamp` + `traceparent`;UA `iFlow-Cli`;内部 whale-wave 主机上体带 `extend_fields.sessionId` | session-id 经 `--continue`/`--resume <id>` 跨进程复用(实测);conversation-id 非交互模式下 per-process 随机 | 共享同一 session-id 的多路流量线上无区分信号;签名把 session-id 绑到 apiKey+timestamp |
 | **mcode**(闭源,0.7.9) | 头 `X-Mavis-Session-Id`(`mvs_` 前缀) | 每会话一个 | 子代理骑**全新**子会话 id(修正了早前「共享」的假设) |
 | **qoder**(闭源,1.1.95) | 仅侧任务带体 `metadata.task_id` / `business_type` / `sub_task`;普通子代理只新铸 `X-Request-Set-Id` | 每会话一个 | 侧任务靠 task_id 区分;普通子代理线上**不可区分** |
 | **kiro**(闭源,3.5.0) | 体 `metadata`(`kiro:agent_continuation_id`、`root_conversation_id`、`agent_mode`) | 每会话一个 | 有 continuation/root id;接线前需一次 live capture(见 `client-session-ids.md`) |
@@ -69,11 +72,22 @@
 
 | Agent | 本地有什么 | 落地缝(见 `client-session-ids.md`) |
 |---|---|---|
-| **gemini-cli** | `createSessionId()` 内部用;只出现在本地遥测/重试事件 | `--session <id>` + `GEMINI_CLI_CUSTOM_HEADERS`(零代码);installationId 仅安装级 |
-| **kimi** | 内部 id 只用于 `--session` resume;线上无信号(`llm/requester.ts` 干净) | 内容 hash 即最优;env 盖戳只能进程级 |
-| **hermes** | `session_id` 只在运行时 context 字段里 | 无线上身份信号(closure memo) |
-| **aider** | 只有机器分析用 uuid(`models.py`) | `--model-settings-file` 的 `extra_params.extra_headers`(零代码) |
-| **trae / iflow / amp / antigravity / workbuddy** | 无可得产物/无信号(closure memo;workbuddy 有配置缝 #7456) | 见 `client-session-ids.md` §2 与 `identity-channels.md` closure memo |
+| **gemini-cli** | `createSessionId()` 内部用;只出现在本地遥测/重试事件。**但**持久安装级用户 id 随每个模型请求上行:`x-gemini-api-privileged-user-id`(§2.3,实测) | `--session <id>` + `GEMINI_CLI_CUSTOM_HEADERS`(零代码);安装 id 不是会话级 |
+| **kimi** | 内部 id 只用于 `--session` resume;线上无内建信号(`llm/requester.ts` 干净) | 线上头完全配置驱动——`mergeHeaders(endpoint?.headers, credential?.headers)`(`llm/endpoint.ts:86`);该配置就是落地缝(优于纯 env 进程级盖戳);内容 hash 仍是拆分最优 |
+| **hermes** | `session_id` 只在运行时 context 字段里;`/models` 目录探测带 UA `hermes-cli/<version>`(`providers/base.py:62-74,655`) | `model.default_headers` 用户配置(合并进 client 头)+ `request_headers()` 归因钩子(默认空);无内建会话身份 |
+| **aider** | 只有机器分析用 uuid(`models.py`);Copilot token 交换头(`Editor-Version`/`Copilot-Integration-Id`,`models.py:958-966`)只走 GitHub API,从不上 LLM wire | `--model-settings-file` 的 `extra_params.extra_headers`(零代码) |
+| **trae / amp / antigravity** | 无可得产物/无已知信号(closure memo;trae 按匿名 prefix-affinity 客户处理,#309) | 见 `client-session-ids.md` §2 与 `identity-channels.md` closure memo |
+
+### 2.3 客户端/安装级身份(非会话级)
+
+「不是 session id」不等于「没有任何身份」——以下家不发会话级 id,但带着稳定的客户端/安装级标记:
+
+| Agent | 线上信号 | 级别 | 复用 |
+|---|---|---|---|
+| **gemini-cli**(0.72.0,实测) | `x-gemini-api-privileged-user-id` = 安装 UUID(文件 `~/.gemini/installation_id`);UA `GeminiCLI-tui/<version>/<model> (<os>; <arch>; <surface>)`;`x-goog-api-client: google-genai-sdk/<ver> gl-node/<ver>` | 安装 | 跨进程稳定(实测:两次独立运行同一 UUID);受 usage statistics 门控,**默认开**(`config.ts:1112` `usageStatisticsEnabled ?? true`) |
+| **iflow**(0.5.19,实测) | UA `iFlow-Cli`;`x-iflow-signature`+`x-iflow-timestamp`(HMAC-SHA256,key=apiKey,message=`UA:session-id:timestamp`);`traceparent`;安装 UUID 文件 `~/.iflow/installation_id`——仅遥测/分析(`client_install_id` 事件、CNA-cookie 信标),**不在模型请求头** | 安装 | session-id 本身是会话级(§2.1);安装 UUID 跨进程稳定 |
+| **hermes** | `/models` 目录探测带 UA `hermes-cli/<version>`(WAF 403 规避);`model.default_headers` 用户配置合并进每个 client | 客户端 | UA 每次安装稳定;配置头用户自定义 |
+| **trae / amp / antigravity** | 无记录——闭源二进制,本机无可验证产物(antigravity 模型通道是闭源 Go `language_server`,Google-native wire) | — | — |
 
 ## 3. 逐家证据
 
@@ -81,7 +95,9 @@
 dsh `0.2.3-alpha.3`、omp `142a6b6`、gemini-cli `8ba1fdb`、qwen-code `56000085`、goose `fa09753`、
 crush `5303294`、jcode `ea0dc3f`、ZCode `a4b44451`、kimi-code `de1460e`、hermes-agent `85073b31`、
 aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二进制 2.1.247(strings)+
-`client-session-ids.md` 里的 2.1.330 实测。
+`client-session-ids.md` 里的 2.1.330 实测。Live capture(2026-12-05):gemini-cli **0.72.0** 与
+iflow **0.5.19** 的 npm bundle 用假 API key + 隔离 `HOME` 对回环抓取服务器 headless 运行——
+线上实际发送的头下文原样引用。
 
 ### pi(native tool lane + launcher)
 
@@ -219,16 +235,53 @@ aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二�
   `jcode-<pid>-<timestamp µs>-<counter>`,或环境变量 `JCODE_OPENAI_PROMPT_CACHE_KEY`
   (`crates/jcode-provider-openai-runtime/src/lib.rs:720-737,805`)。设计上无会话身份(#962)。
 
-### gemini-cli、kimi、hermes、aider——线上无身份
+### gemini-cli、kimi、hermes、aider——线上无会话级身份
 
 - **gemini-cli:** `createSessionId()`(`packages/core/src/utils/session.ts:9`)只用于本地
   遥测/重试事件(`packages/core/src/core/client.ts:151,1250`);没有任何会话级信号到达 API。
-  落地缝:`--session <id>`(用户自定)+ `GEMINI_CLI_CUSTOM_HEADERS`。
-- **kimi:** 内部 id 只用于 `--session` resume;`packages/core/src/llm/requester.ts` 无任何会话信号。
-- **hermes:** `session_id` 在运行时 context 字段里(`agent/auxiliary_client.py:3037`);
-  `agent/codex_headers.py` 是官方后端的账号/CF 头,不是会话身份。
-- **aider:** 只有机器分析 uuid(`aider/models.py`);落地缝是 `--model-settings-file` 的
+  但每个模型请求都带安装级 `x-gemini-api-privileged-user-id`
+  (`packages/core/src/core/contentGenerator.ts:335-342`,由 usage statistics 门控、默认开——
+  `packages/core/src/config/config.ts:1112`);UUID 存在 `~/.gemini/installation_id`
+  (`packages/core/src/config/storage.ts:123-124`、`packages/core/src/utils/installationManager.ts:14-30`)。
+  对 0.72.0 的实抓在 `generateContent` + `streamGenerateContent` 上确认了该头,且两个进程同一
+  UUID;未发送任何 session id。落地缝:`--session <id>`(用户自定)+ `GEMINI_CLI_CUSTOM_HEADERS`。
+- **kimi:** 内部 id 只用于 `--session` resume;`packages/core/src/llm/requester.ts` 无任何会话
+  信号。线上头完全配置驱动:`mergeHeaders(endpoint?.headers, credential?.headers)`
+  (`packages/core/src/llm/endpoint.ts:86`)——该配置就是落地缝。
+- **hermes:** `session_id` 在运行时 context 字段里(`providers/auxiliary_client.py:3037`——仓库根
+  目录就是 `providers/`,没有 `agent/` 前缀);`providers/codex_headers.py` 是官方后端的账号/CF 头,
+  不是会话身份。`/models` 目录探测带 UA `hermes-cli/<version>`(`providers/base.py:62-74,655`);
+  `model.default_headers` 用户配置合并进 client 头,`request_headers()` 是默认空的逐请求归因
+  钩子(`providers/base.py`)——无内建会话身份。
+- **aider:** 只有机器分析 uuid(`aider/models.py`);Copilot token 交换头(`Editor-Version`/
+  `Copilot-Integration-Id`,`aider/models.py:934-970`)只走 GitHub API,从不上 LLM wire;
+  `aider/scrape.py:11` 的 UA 只用于网页抓取。落地缝是 `--model-settings-file` 的
   `extra_params.extra_headers`。
+
+### iflow(闭源 bundle——0.5.19 实测)
+
+- **线上:** 实抓 `POST /chat/completions` 头:`session-id`(`session-<uuidv4>`)、
+  `conversation-id`、`user-agent: iFlow-Cli`、`authorization`、`x-iflow-signature`、
+  `x-iflow-timestamp`、`traceparent`(每请求换新)。内部 whale-wave 主机上体里另带
+  `extend_fields.sessionId`;aone 认证模式下还发 `X-Client-Type`/`X-Client-Version`。
+- **签名:** `x-iflow-signature = HMAC-SHA256(apiKey, "UA:session-id:timestamp")`(hex)——
+  把 session id 绑到账号 key 和时间;未设 apiKey 时不发。
+- **铸造/复用:** `generateSessionId()` = `session-${crypto.randomUUID()}`;`--resume <id>` 收养
+  该 id,`--continue` 重新收养项目最近会话(store 在 `~/.iflow`,每项目最多 100 个会话)。
+  实测:两个 `-c` 进程带同一 `session-id`;非交互模式下 `conversation-id` per-process 随机,
+  两次运行之间会变。
+- **安装 id:** `~/.iflow/installation_id`(randomUUID 文件)存在,但只进遥测事件
+  (`client_install_id`)和分析信标——从不上模型请求头。
+- **区分:** 共享同一 `session-id` 的多路流量,线上没有任何区分信号。
+
+### workbuddy(闭源——引自 bili 文档)
+
+WorkBuddy Desktop 是内嵌 CodeBuddy Code CLI fork 的 Electron 壳;每个会话都是该 CLI。它盖与
+codebuddy 同款的 `X-Conversation-ID`(= transcript 文件名,跨重启稳定,2.181.0 实测),另加
+`X-User-Id`(SSO 用户 id)与 SSO bearer,经 `/bili/` 转发原样通过。子代理经 codebuddy 的
+`setupSubAgentSession` 拿独立会话。bili 已接线(`src/identity-codebuddy.ts`;识别并入
+conversation-id 层——#7456)。配置缝:`bili plugin install workbuddy` 写
+`~/.workbuddy/settings.json`(base-URL 包装 + `autoCompactEnabled:false`)。
 
 ### 闭源组(引自 `client-session-ids.md`,版本以该文档为准)
 
@@ -240,8 +293,9 @@ aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二�
   区分(只有新 `X-Request-Set-Id`)。
 - **kiro 3.5.0:** `metadata.kiro.{agent_continuation_id, root_conversation_id, agent_mode}`;
   接线前需一次 live capture。
-- **trae / iflow / amp / antigravity / workbuddy:** 无可用线上身份(`identity-channels.md`
-  closure memo)。
+- **trae / amp / antigravity:** 无可用线上身份记录(`identity-channels.md` closure memo;
+  amp: 外部无可得产物;trae 按匿名 prefix-affinity 客户处理,#309)。iflow 与 workbuddy——
+  此前被一并归入此条——实际发送会话级身份(各自单独小节)。
 
 ## 4. 横切规律
 
@@ -253,13 +307,14 @@ aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二�
    (codex)。bili 的 roster(`src/session-id.ts:103`)就是围绕这些排序的。
 2. **请求体字段**——`prompt_cache_key`(pi、omp、goose、jcode、codex)、`thread_id`(zed)、
    `metadata.task_id`/`metadata.kiro.*`(qoder、kiro)。这些藏在载荷里,要看 body 而不是只 peek 头。
-3. **仅本地**——gemini-cli、kimi、hermes、aider:agent 内部可能有 id,但网络上没有任何会话级
-   信号;要盖戳只能靠用户主动选择配置缝。
+3. **仅本地(会话级)**——gemini-cli、kimi、hermes、aider:网络上没有任何会话级信号;要盖戳
+   只能靠用户主动选择配置缝。(gemini-cli 仍会上行一个安装级 id——§2.3——它标识的是客户端,
+   不是会话。)
 
 ### 4.2 复用语义——四类
 
 - **会话内稳定,resume 重新收养**(常态):pi、opencode、codex、claude、dsh、omp、zcode、goose、
-  codebuddy、mcode、qoder、kiro。
+  codebuddy、workbuddy、mcode、qoder、kiro、iflow(`--continue`/`--resume`,实测)。
 - **继承/亲和**:opencode(子代理 → 父,fork → fork 源)、omp fork(继承父 key)。线上 id 此时
   表示「谱系」而非「会话」——按它做 key 会把多路流量并在一起。
 - **隔离调用每次换新**:pi 压缩(uuidv7 + `cacheRetention:"none"`)、codex WS 回退。隔离是刻意
@@ -292,7 +347,10 @@ aider `5dc9490`。pi:`ranxianglei/pi-stable` 工作树。Claude Code:本机二�
   capture;omp fork 兄弟与 claude <2.1.330 子代理属于服务端派生场景,是设计使然而非 bug。
 - 审计新 host 或版本升级时,用同一方法:按 AGENTS.md 表克隆官方源,grep
   header-set/prompt-cache/metadata 缝,把 file:line + 版本记在这里或 `client-session-ids.md`——
-  永远不许猜。
+  永远不许猜。对仓库缺失或过时的闭源 bundle(gemini-cli、iflow),用假 key + 隔离 `HOME` 把
+  bundle 对回环抓取服务器 headless 跑一遍——gemini-cli 的安装级头和 iflow 的 `session-id`+签名
+  就是这样抓到的,仓库文本里没有;并且「没有 session id」绝不能记成「没有任何身份」,除非做过
+  同样的核查。
 
 ## 6. 相关文档
 

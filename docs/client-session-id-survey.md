@@ -32,11 +32,14 @@ Headline answers:
   (`x-opencode-session-id`, `x-claude-code-session-id`, `x-deepseek-harness-session-id`, …), a
   body field (`prompt_cache_key`, `thread_id`, `metadata.task_id`), or a derived affinity key.
   The motivation is almost always **provider-side prompt-cache routing**, not authentication or
-  identity. A minority sends nothing session-scoped at all (gemini-cli, kimi, hermes, aider).
+  identity. A minority sends nothing session-scoped at all (gemini-cli, kimi, hermes, aider) —
+  though gemini-cli does stamp a persistent **install-scoped** user id on every model request
+  (§2.3), and iflow/workbuddy do send session-scoped ids (§2.1).
 - **Q2:** Reuse within a session is the norm — the same id rides every request of that session,
   and resume/fork re-adopts or forks it. Per-request-fresh ids exist only where a call is
   deliberately isolated (pi's compaction summaries; codex's WS fallback). Process-persistent ids
-  (survive restart) are rarer: codebuddy and mcode persist theirs; most others re-mint on a new
+  (survive restart) are rarer: codebuddy/workbuddy and mcode persist theirs; iflow re-adopts its
+  last session via `--continue`/`--resume` (live-verified); most others re-mint on a new
   process unless the user resumes.
 - **Q3:** Three families of distinction: **explicit class signals** (claude's
   `x-claude-code-request-class` / agent-id pair, zcode's `x-zcode-session-type`, codex's
@@ -67,6 +70,8 @@ share it.
 | **jcode** | body `prompt_cache_key` (Responses wire only) | **process-scoped** `jcode-<pid>-<µs>-<n>`, or env `JCODE_OPENAI_PROMPT_CACHE_KEY` | no conversation identity on the wire by design (#962: no plugin seam) |
 | **copilot** (closed, 1.0.114) | headers `X-Agent-Task-Id` + `X-Parent-Agent-Id` on the model wire (verified by bili); runtime-internal | per task | parent/task explicit on the wire but bili does not yet consume them (roster gap noted in `client-session-ids.md`) |
 | **codebuddy** (closed, 2.181.0) | header `X-Conversation-ID` | persistent, survives restart (transcript filename = id) | subagents get independent conversations (`setupSubAgentSession`) |
+| **workbuddy** (closed, embedded CodeBuddy Code fork) | headers `X-Conversation-ID` (same CLI fork as codebuddy) + `X-User-Id` (SSO user id) + SSO bearer | persistent, survives restart (per codebuddy 2.181.0 measurement) | subagents get independent conversations (codebuddy `setupSubAgentSession`); bili WIRED via `src/identity-codebuddy.ts` (#7456) |
+| **iflow** (closed bundle, 0.5.19, live-verified) | headers `session-id` (`session-<uuidv4>`) + `conversation-id` + `x-iflow-signature` (HMAC-SHA256 over `UA:session-id:timestamp`, key = apiKey) + `x-iflow-timestamp` + `traceparent`; UA `iFlow-Cli`; body `extend_fields.sessionId` on internal whale-wave hosts | session-id reused across processes via `--continue`/`--resume <id>` (live-verified); conversation-id is per-process random in non-interactive mode | nothing classifies the streams sharing a session-id; the signature binds session-id to apiKey+timestamp |
 | **mcode** (closed, 0.7.9) | header `X-Mavis-Session-Id` (`mvs_` prefix) | per session | subagents ride **fresh** child session ids (corrects the earlier "shared" assumption) |
 | **qoder** (closed, 1.1.95) | body `metadata.task_id` / `business_type` / `sub_task` on side tasks only; ordinary subagents mint a fresh `X-Request-Set-Id` | per conversation | side tasks distinguished by task_id; ordinary subagents **not distinguishable** on the wire |
 | **kiro** (closed, 3.5.0) | body `metadata` (`kiro:agent_continuation_id`, `root_conversation_id`, `agent_mode`) | per conversation | continuation/root ids present; needs one live capture before wiring (per `client-session-ids.md`) |
@@ -76,11 +81,23 @@ share it.
 
 | Agent | What exists locally | Landing seam (per `client-session-ids.md`) |
 |---|---|---|
-| **gemini-cli** | `createSessionId()` internal; appears only in local telemetry/retry events | `--session <id>` + `GEMINI_CLI_CUSTOM_HEADERS` (zero-code); installationId is install-scoped only |
-| **kimi** | internal id used only for `--session` resume; no wire signal (`llm/requester.ts` clean) | content hash is the optimum; env stamp is per-process only |
-| **hermes** | `session_id` in runtime context fields only | no wire identity signal (closure memo) |
-| **aider** | machine-analysis uuids only (`models.py`) | `--model-settings-file` `extra_params.extra_headers` (zero-code) |
-| **trae / iflow / amp / antigravity / workbuddy** | no usable artifact / no signal (closure memos; workbuddy has a config seam, #7456) | see `client-session-ids.md` §2 and `identity-channels.md` closure memos |
+| **gemini-cli** | `createSessionId()` internal; appears only in local telemetry/retry events. **But** a persistent install-scoped id rides every model request: `x-gemini-api-privileged-user-id` (§2.3, live-verified) | `--session <id>` + `GEMINI_CLI_CUSTOM_HEADERS` (zero-code); the install id is not session-scoped |
+| **kimi** | internal id used only for `--session` resume; no built-in wire signal (`llm/requester.ts` clean) | wire headers are fully config-driven — `mergeHeaders(endpoint?.headers, credential?.headers)` (`llm/endpoint.ts:86`); that config is the landing seam (better than a per-process env stamp); content hash remains the optimum for splitting |
+| **hermes** | `session_id` in runtime context fields only; the `/models` catalog probe carries UA `hermes-cli/<version>` (`providers/base.py:62-74,655`) | `model.default_headers` user config (merged over client headers) + `request_headers()` attribution hook (default empty); no session identity built in |
+| **aider** | machine-analysis uuids only (`models.py`); the Copilot token-exchange headers (`Editor-Version`/`Copilot-Integration-Id`, `models.py:958-966`) are GitHub-API only, never the LLM wire | `--model-settings-file` `extra_params.extra_headers` (zero-code) |
+| **trae / amp / antigravity** | no usable artifact / no known signal (closure memos; trae is handled as an anonymous prefix-affinity client, #309) | see `client-session-ids.md` §2 and `identity-channels.md` closure memos |
+
+### 2.3 Client-/install-level identity (not session-scoped)
+
+"Anything that identifies counts" — these agents send no session id, but do put a
+stable client/installation-level marker on the wire:
+
+| Agent | Wire signal | Scope | Reuse |
+|---|---|---|---|
+| **gemini-cli** (0.72.0, live-verified) | `x-gemini-api-privileged-user-id` = installation UUID (file `~/.gemini/installation_id`); UA `GeminiCLI-tui/<version>/<model> (<os>; <arch>; <surface>)`; `x-goog-api-client: google-genai-sdk/<ver> gl-node/<ver>` | install | stable across processes (live-verified: identical UUID in two separate runs); gated by usage statistics, **default on** (`config.ts:1112` `usageStatisticsEnabled ?? true`) |
+| **iflow** (0.5.19, live-verified) | UA `iFlow-Cli`; `x-iflow-signature`+`x-iflow-timestamp` (HMAC-SHA256, key=apiKey, message=`UA:session-id:timestamp`); `traceparent`; install UUID file `~/.iflow/installation_id` — telemetry/analytics only (`client_install_id` events, CNA-cookie beacons), **not** model headers | install | session-id itself is session-scoped (§2.1); install UUID stable across processes |
+| **hermes** | UA `hermes-cli/<version>` on the `/models` catalog probe (WAF workaround); `model.default_headers` user config merged into every client | client | UA stable per install; config headers user-defined |
+| **trae / amp / antigravity** | none recorded — closed binaries, no local artifact to verify (antigravity's model channel is the closed Go `language_server`, Google-native wire) | — | — |
 
 ## 3. Per-agent evidence
 
@@ -89,6 +106,9 @@ codex `e6944d0`, dsh `0.2.3-alpha.3`, omp `142a6b6`, gemini-cli `8ba1fdb`, qwen-
 goose `fa09753`, crush `5303294`, jcode `ea0dc3f`, ZCode `a4b44451`, kimi-code `de1460e`,
 hermes-agent `85073b31`, aider `5dc9490`. pi: `ranxianglei/pi-stable` working tree. Claude Code:
 installed binary 2.1.247 (strings) + 2.1.330 observation in `client-session-ids.md`.
+Live captures (2026-12-05): gemini-cli **0.72.0** and iflow **0.5.19** npm bundles run headless
+against a loopback capture server with a dummy API key and a scratch `HOME` — the exact request
+headers they put on the wire are quoted below.
 
 ### pi (native tool lane + launcher)
 
@@ -237,18 +257,59 @@ installed binary 2.1.247 (strings) + 2.1.330 observation in `client-session-ids.
   (`crates/jcode-provider-openai-runtime/src/lib.rs:720-737,805`). No conversation identity by
   design (#962).
 
-### gemini-cli, kimi, hermes, aider — no wire identity
+### gemini-cli, kimi, hermes, aider — no session-scoped wire identity
 
 - **gemini-cli:** `createSessionId()` (`packages/core/src/utils/session.ts:9`) is used for local
   telemetry/retry events only (`packages/core/src/core/client.ts:151,1250`); nothing session-scoped
-  reaches the API. Landing seam: `--session <id>` (user-chosen) + `GEMINI_CLI_CUSTOM_HEADERS`.
+  reaches the API. But every model request carries the install-scoped
+  `x-gemini-api-privileged-user-id` (`packages/core/src/core/contentGenerator.ts:335-342`, gated
+  by usage statistics which default on — `packages/core/src/config/config.ts:1112`); the UUID lives
+  in `~/.gemini/installation_id` (`packages/core/src/config/storage.ts:123-124`,
+  `packages/core/src/utils/installationManager.ts:14-30`). Live capture of 0.72.0 confirmed it on
+  `generateContent` + `streamGenerateContent` and across two processes; no session id was sent.
+  Landing seam: `--session <id>` (user-chosen) + `GEMINI_CLI_CUSTOM_HEADERS`.
 - **kimi:** internal id exists but only for `--session` resume; `packages/core/src/llm/requester.ts`
-  carries no session signal.
+  carries no session signal. Wire headers are fully config-driven:
+  `mergeHeaders(endpoint?.headers, credential?.headers)` (`packages/core/src/llm/endpoint.ts:86`) —
+  that config is the landing seam.
 - **hermes:** `session_id` lives in runtime-context fields
-  (`agent/auxiliary_client.py:3037`); `agent/codex_headers.py` is account/CF headers for the
-  official backend, not session identity.
-- **aider:** only machine-analysis uuids (`aider/models.py`); landing seam is
+  (`providers/auxiliary_client.py:3037` — the repo root *is* `providers/`, no `agent/` prefix);
+  `providers/codex_headers.py` is account/CF headers for the official backend, not session identity.
+  The `/models` catalog probe carries UA `hermes-cli/<version>` (`providers/base.py:62-74,655`);
+  `model.default_headers` user config merges over client headers, and `request_headers()` is an
+  empty-by-default per-request attribution hook (`providers/base.py`) — no session identity built in.
+- **aider:** only machine-analysis uuids (`aider/models.py`); the Copilot token-exchange headers
+  (`Editor-Version`/`Copilot-Integration-Id`, `aider/models.py:934-970`) are GitHub-API only, never
+  the LLM wire; `aider/scrape.py:11` UA is for web scraping. Landing seam is
   `--model-settings-file` `extra_params.extra_headers`.
+
+### iflow (closed bundle — live-verified 0.5.19)
+
+- **Wire:** captured `POST /chat/completions` headers: `session-id` (`session-<uuidv4>`),
+  `conversation-id`, `user-agent: iFlow-Cli`, `authorization`, `x-iflow-signature`,
+  `x-iflow-timestamp`, `traceparent` (fresh per request). On internal whale-wave hosts the body
+  additionally carries `extend_fields.sessionId`; in "aone" auth mode also `X-Client-Type`/
+  `X-Client-Version`.
+- **Signature:** `x-iflow-signature = HMAC-SHA256(apiKey, "UA:session-id:timestamp")` (hex) —
+  binds the session id to the account key and time; absent when no apiKey is set.
+- **Mint/reuse:** `generateSessionId()` = `session-${crypto.randomUUID()}`; `--resume <id>` adopts
+  that id, `--continue` re-adopts the project's most recent session (store under `~/.iflow`,
+  ≤100 sessions per project). Live-verified: two processes with `-c` carried the identical
+  `session-id`; `conversation-id` is per-process random in non-interactive mode and changed
+  between runs.
+- **Install id:** `~/.iflow/installation_id` (randomUUID file) exists but rides only telemetry
+  events (`client_install_id`) and analytics beacons — never model headers.
+- **Distinction:** nothing on the wire classifies the streams that share one `session-id`.
+
+### workbuddy (closed — cited from bili docs)
+
+WorkBuddy Desktop is an Electron shell embedding a CodeBuddy Code CLI fork; every session is that
+CLI. It stamps the same `X-Conversation-ID` as codebuddy (= transcript filename, stable across
+restarts, 2.181.0 measurement) plus `X-User-Id` (SSO user id) and the SSO bearer, which pass the
+`/bili/` forward untouched. Subagents get independent conversations via codebuddy's
+`setupSubAgentSession`. bili is already WIRED for it (`src/identity-codebuddy.ts`; recognition
+merged into the conversation-id tier — #7456). Config seam: `bili plugin install workbuddy`
+writes `~/.workbuddy/settings.json` (base-URL wrapper + `autoCompactEnabled:false`).
 
 ### Closed group (cited from `client-session-ids.md`, versions pinned there)
 
@@ -261,8 +322,10 @@ installed binary 2.1.247 (strings) + 2.1.330 observation in `client-session-ids.
   subagents are indistinguishable on the wire (fresh `X-Request-Set-Id` only).
 - **kiro 3.5.0:** `metadata.kiro.{agent_continuation_id, root_conversation_id, agent_mode}`; needs
   one live capture before wiring.
-- **trae / iflow / amp / antigravity / workbuddy:** no usable wire identity (closure memos in
-  `identity-channels.md`).
+- **trae / amp / antigravity:** no usable wire identity recorded (closure memos in
+  `identity-channels.md`; amp: no artifact obtainable externally; trae is handled as an anonymous
+  prefix-affinity client, #309). iflow and workbuddy — previously lumped in here — do send
+  session-scoped identity (their own sections above).
 
 ## 4. Cross-cutting patterns
 
@@ -275,14 +338,16 @@ installed binary 2.1.247 (strings) + 2.1.330 observation in `client-session-ids.
 2. **Body fields** — `prompt_cache_key` (pi, omp, goose, jcode, codex), `thread_id` (zed),
    `metadata.task_id`/`metadata.kiro.*` (qoder, kiro). These ride inside the request payload and
    need payload-aware inspection, not just header peeking.
-3. **Local-only** — gemini-cli, kimi, hermes, aider: an id may exist inside the agent, but nothing
-   session-scoped crosses the network; any stamping must come from a config seam the user opts
-   into.
+3. **Local-only (session-scoped)** — gemini-cli, kimi, hermes, aider: nothing session-scoped
+   crosses the network; any stamping must come from a config seam the user opts into. (gemini-cli
+   does still cross an install-scoped id — §2.3 — which identifies the client, not the
+   conversation.)
 
 ### 4.2 Reuse semantics — four classes
 
 - **Stable per session, re-adopted on resume** (the norm): pi, opencode, codex, claude, dsh,
-  omp, zcode, goose, codebuddy, mcode, qoder, kiro.
+  omp, zcode, goose, codebuddy, workbuddy, mcode, qoder, kiro, iflow (`--continue`/`--resume`,
+  live-verified).
 - **Inherited/affinity**: opencode (children → parent, forks → fork source), omp forks (inherit
   parent key). The wire id then means "lineage", not "conversation" — keying on it merges streams.
 - **Fresh per isolated call**: pi compaction (uuidv7 + `cacheRetention:"none"`), codex WS
@@ -321,7 +386,11 @@ pins commits for the open ones.
   server-derivation cases by design, not bugs.
 - When auditing a new host or a version bump, follow the same method: clone from the AGENTS.md
   table, grep for header-set/prompt-cache/metadata seams, and record file:line + version here or
-  in `client-session-ids.md` — never guess.
+  in `client-session-ids.md` — never guess. For closed bundles whose repo is absent or stale
+  (gemini-cli, iflow), run the bundle headless against a loopback capture server with a dummy key
+  and a scratch `HOME` — that turned up gemini-cli's install-scoped header and iflow's
+  `session-id`+signature where the repo text alone did not; and "no session id" must never be
+  recorded as "no identity at all" without the same check.
 
 ## 6. Related docs
 
