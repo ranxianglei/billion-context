@@ -3757,7 +3757,7 @@ export class UnifiedStore {
     }
 
     /** #3928: per-session logical footprint for ls/rm. Inline payloads and
-     *  exclusive CAS blobs are disjoint. eg_debug survives session deletion. */
+     *  exclusive CAS blobs are disjoint. egress_debug survives session deletion. */
     sessionStorageStats(sessionId: string): SessionStorageStats {
         const coreRows = { sessions: 0, sessionExt: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
         const totals = this.db.prepare(`

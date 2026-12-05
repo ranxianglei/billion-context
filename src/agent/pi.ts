@@ -948,6 +948,36 @@ function noProxyWarning(agent: string): string {
 
 const RETRY_INTERVAL_MS = 10000;
 
+/** #7060: is bili's OWN view of this conversation already over the window?
+ *
+ * The compaction takeover (the `session_before_compact` cancel) is only
+ * sound while bili's compression actually keeps the session inside the
+ * window. The proxy reports that state on the status route: `contextTokens`
+ * is the effective (post-fold) context it is serving and `contextLimit` the
+ * effective limit it resolved for the session. When the effective context
+ * reaches the limit, bili's fold is NOT holding the session — the wire the
+ * host measures is already over budget — and a cancel would leave the host
+ * with no compaction path at all: its history grows past the window and the
+ * session becomes unusable (the omp overflow of #7060: 500366/500000).
+ *
+ * The same principle the ownership gate states: "a surviving
+ * native pass is safe (#395), a wrong cancel overflows the session". This
+ * helper is the omp lane's evidence of a WRONG cancel; the pi lane does not
+ * use it (pi's fold is delivered through the ACP tool round-trip, so its
+ * host-visible context follows the proxy's view).
+ *
+ * Missing numbers are NOT over budget: an unmeasured session (no usage
+ * report yet, no resolved limit) keeps today's behaviour — the takeover
+ * stands on the ownership evidence alone, exactly as before. */
+function takeoverOverBudget(status: Record<string, unknown> | undefined): boolean {
+    if (status === undefined) return false;
+    const tokens = status.contextTokens;
+    const limit = status.contextLimit;
+    if (typeof tokens !== "number" || !Number.isFinite(tokens)) return false;
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0) return false;
+    return tokens >= limit;
+}
+
 type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[] };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
@@ -1371,6 +1401,24 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 return false;
             }
         };
+        /** #7060: the budget evidence for the omp takeover — the status
+         * payload that carries bili's own view of this conversation
+         * (`contextTokens` / `contextLimit`). Read fresh on every omp pass —
+         * it is never shared between calls: two passes on different
+         * conversations in flight at once would otherwise be able to read
+         * each other's payload and decide on the wrong one (the very failure
+         * this gate exists to prevent). Never throws — a failed read is "no
+         * evidence", never a release. */
+        const ompBudgetEvidence = async (ctx: Ctx | undefined): Promise<Record<string, unknown> | undefined> => {
+            const proxyBase = proxyBaseForCtx(ctx);
+            const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
+            if (proxyBase === undefined || sid === undefined || sid.length === 0) return undefined;
+            try {
+                return await fetchStatus(proxyBase, sid);
+            } catch {
+                return undefined;
+            }
+        };
         if (agent === "pi" || agent === "omp") {
             if (agent === "pi") {
                 pi.on("session_before_compact", async (event, ctx) => {
@@ -1390,6 +1438,27 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 pi.on("session_before_compact", async (event, ctx) => {
                     if (!autoPending) return undefined;
                     if (!(await ownsCompaction(ctx))) return undefined;
+                    // #7060: the omp lane's takeover is only sound while
+                    // bili's fold is holding the session inside the window.
+                    // On this lane the host's own compaction is the ONLY
+                    // thing that rewrites the host's message array — bili
+                    // folds the outbound wire view — so a cancel taken while
+                    // the proxy's own view is already over budget leaves the
+                    // host with no compaction path at all and the session
+                    // overflows (the 500366/500000 case). Release the pass in
+                    // that state: the host owns this fold, the proxy
+                    // reconciles the boundary on session_compact (#395), and
+                    // a surviving native pass is safe where a wrong cancel
+                    // is not. The pi lane is untouched — its fold rides the
+                    // ACP tool round-trip, so its host-visible context
+                    // follows the proxy's view.
+                    const budget = await ompBudgetEvidence(ctx);
+                    if (takeoverOverBudget(budget)) {
+                        const tokens = budget?.contextTokens;
+                        const limit = budget?.contextLimit;
+                        logHostEvent("warn", "[native-client]", `bili-plugin(omp): native compaction released — bili's own view of this session is over budget (contextTokens ${String(tokens)} >= contextLimit ${String(limit)}), so its fold is not holding the window; the host owns this fold (#7060)`);
+                        return undefined;
+                    }
                     autoPending = false;
                     return { cancel: true };
                 });
