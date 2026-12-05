@@ -906,7 +906,12 @@ function anchorFrom(message: CoreMessage, ctx?: TurnCtx): FoldAnchor {
         anchor.t = t;
         anchor.m = normalizedIdentityNoToolCallId(message);
     }
-    if (message.text !== undefined && message.text !== "" && message.contentType !== "reasoning") {
+    // #8234: image-carrying messages (the codec's "[image]" placeholder or
+    // inline image bytes) have NO text content — the word channel (sh/wh)
+    // would say "same words" for any two images (identical placeholder text),
+    // misclassifying an image replacement as nearDup(MUTATION) instead of
+    // proof-less absence. Mint the word channel only for real text.
+    if (message.text !== undefined && message.text !== "" && message.contentType !== "reasoning" && !storedMessageCarriesImage(message)) {
         anchor.sh = simhashHex(canonicalTextOf(message.text));
         anchor.wh = wordBagDigest(canonicalTextOf(message.text));
     }
