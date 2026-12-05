@@ -65,7 +65,8 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import type { CompressionState } from "acp-kernel";
 
@@ -130,15 +131,71 @@ export type EgressBlockLedgerInput = {
  *  the same snapshots from its incoming rows). Coordinates resolve against
  *  the EGRESS flow view instead of unified rows (an egress-on session has
  *  none): a covered msgid still live in the view carries its canonical
- *  log_seq num; covered ids already D-retired by THIS turn (the fold shape)
- *  keep their msgid bounds with 0/0 seqs — the "unknown bounds" shape
- *  ingest uses for unresolvable coverage. The msgid bounds are the
+ *  rid (the one-shot message number); covered ids already D-retired by THIS turn (the fold shape)
+ *  resolve against `retiredView` (the pre-turn live view — their rids are
+ *  one-shot and immutable, so the union never disagrees); only coverage
+ *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
+ *  it for unresolvable coverage). The msgid bounds are the
  *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
- *  the egress clock. */
-export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: readonly EgressViewRow[]): Map<string, EgressBlockSnapshot> {
-    const numByMsgid = new Map<string, number>();
-    for (const r of view) if (r.num > 0) numByMsgid.set(r.msgid, r.num);
+ *  the egress clock.
+ *  #8098 fix (owner ruling: part ids are INT part numbers, not loose
+ *  strings): a covered id resolves three ways — a part-level wire id
+ *  (elem#pN) EXACTLY against its part row, a bare element id against the
+ *  element's rid RANGE (the head part's rid through the last part's), and
+ *  an id retired from the live view against the same tables built over the
+ *  pre-turn view. Before this fix only the element id was keyed, so every
+ *  #pN id fell through and startSeq/endSeq stayed 0/0 for every block —
+ *  the block plane lost its join to the flow clock.
+ *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
+ *  `prev` (the materialized block table) holds the block and it is not
+ *  reaped, its four coord fields are CARRIED FORWARD from storage — the
+ *  resolution loop does not run for it (and when every block is carried,
+ *  the view index is never built at all). A block's covered rids are
+ *  one-shot: the first turn after a fold they D-retire and leave BOTH
+ *  views, so re-resolving every turn collapses the coords to 0/0 (or
+ *  regresses them when the pinned head survives), emits a spurious U per
+ *  turn, and writes the collapsed value back — permanently losing the
+ *  birth coords. Only a brand-new block (absent from `prev`) resolves
+ *  against the views; the kernel-owned fields (active, one/full, …)
+ *  always flow through. */
+export function buildEgressBlockSnapshots(
+    ledger: EgressBlockLedgerInput,
+    view: readonly EgressViewRow[],
+    retiredView?: readonly EgressViewRow[],
+    /** #8242: the materialized block table (the stored live view) — the
+     *  carry-forward source. Blocks already in it are never re-resolved. */
+    prev?: Map<string, EgressBlockSnapshot>,
+): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
+    // #8242: the view index exists ONLY to resolve coordinates — build it
+    // lazily, and only when a block actually needs resolving. The steady
+    // state carries every block forward: scanning the view there is pure
+    // overhead (the 1.4k-block / 100k-row shape).
+    let index: { numByKey: Map<string, number>; rangeByElement: Map<string, { lo: number; hi: number }> } | null = null;
+    if (ledger.state.blocks.some((b) => { const p = prev?.get(b.blockId); return p === undefined || p.reaped; })) {
+        // #8098 (owner ruling: part ids are INT part numbers, not loose
+        // strings): rows are keyed by the (element, part ordinal) pair — the
+        // same INT pair the schema stores (part_num column). A covered id
+        // decodes into that space through elementOfCore; neither side is
+        // parsed with a "#" scan (the loose-parse shape the original #pN
+        // boundary bug matched against).
+        const numByKey = new Map<string, number>(); // `${element}\u0000${ordinal}` → rid (exact row)
+        const rangeByElement = new Map<string, { lo: number; hi: number }>(); // element → rid span of every row of it
+        // #8098: ids D-retired by THIS turn (the fold shape) still resolve — the
+        // pre-turn live view (`retiredView`) carries their rids, and rids are
+        // one-shot and immutable, so the two views can never disagree on a rid.
+        for (const r of [...(retiredView ?? []), ...view]) {
+            if (typeof r.rid !== "number" || r.rid < 1) continue;
+            numByKey.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r.rid);
+            const agg = rangeByElement.get(r.msgid);
+            if (agg === undefined) rangeByElement.set(r.msgid, { lo: r.rid, hi: r.rid });
+            else {
+                if (r.rid < agg.lo) agg.lo = r.rid;
+                if (r.rid > agg.hi) agg.hi = r.rid;
+            }
+        }
+        index = { numByKey, rangeByElement };
+    }
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
         const full = c?.full ?? (b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
@@ -147,13 +204,35 @@ export function buildEgressBlockSnapshots(ledger: EgressBlockLedgerInput, view: 
         let endMsgid: string | null = null;
         let startSeq = 0;
         let endSeq = 0;
-        for (const id of b.effectiveMessageIds) {
-            const n = numByMsgid.get(id);
-            if (startMsgid === null) startMsgid = id;
-            endMsgid = id;
-            if (n === undefined || n <= 0) continue;
-            if (startSeq === 0 || n < startSeq) startSeq = n;
-            if (n > endSeq) endSeq = n;
+        const carried = prev?.get(b.blockId);
+        if (carried !== undefined && !carried.reaped) {
+            // #8242: coords are a birth fact — carry the stored ones forward,
+            // never re-resolve against the (shrinking) views.
+            startMsgid = carried.startMsgid;
+            startSeq = carried.startSeq;
+            endMsgid = carried.endMsgid;
+            endSeq = carried.endSeq;
+        } else if (index !== null) {
+            for (const id of b.effectiveMessageIds) {
+                // A part-level wire id (elem#pN) decodes to (element, ordinal)
+                // and resolves EXACTLY against its part row; a bare element id
+                // spans the element's whole rid range (the head part's rid is
+                // the element's floor, the last part's its ceiling); an id
+                // absent from BOTH views keeps the 0/0 unknown-bounds shape
+                // (the msgids remain the self-contained keys — ruling 7439-2).
+                const { element, ordinal } = elementOfCore(id);
+                const exact = ordinal > 0 ? index.numByKey.get(`${element}\u0000${ordinal}`) : undefined;
+                const range = index.rangeByElement.get(element);
+                let lo: number | undefined;
+                let hi: number | undefined;
+                if (exact !== undefined) { lo = exact; hi = exact; }
+                else if (range !== undefined) { lo = range.lo; hi = range.hi; }
+                if (startMsgid === null) startMsgid = id;
+                endMsgid = id;
+                if (lo === undefined || lo < 1) continue;
+                if (startSeq === 0 || lo < startSeq) startSeq = lo;
+                if (hi !== undefined && hi > endSeq) endSeq = hi;
+            }
         }
         out.set(b.blockId, {
             tier: b.tier,
@@ -237,11 +316,34 @@ export function rebuildEgressKstateOverlay(
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
     for (const row of view) {
-        if (row.num <= 0 || row.msgid === undefined || row.msgid === "") continue;
-        const ref = typeof row.ref === "string" && row.ref.length > 0 ? row.ref : "m" + String(row.num).padStart(5, "0");
-        byRaw[row.msgid] = ref;
-        byRef[ref] = row.msgid;
-        if (row.ts !== undefined) tsStamps[row.msgid] = row.ts;
+        // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
+        // derived here and never stored; the system row stays outside the
+        // citation space (it is the session's standing preamble, not a
+        // message a kernel ref could point at).
+        if (row.msgid === EGRESS_SYSTEM_MSGID || row.msgid === undefined || row.msgid === "") continue;
+        const ref = "m" + String(row.rid).padStart(5, "0");
+        const wireId = renderCoreId(row.msgid, row.partNum ?? 0);
+        // 2026-11-29 (owner ruling): the kernel looks its ref map up by the
+        // WIRE id — for a #pN-part message that is "<element>#pN", NOT the
+        // element msgid. Key the part id too (explicit column, fixed at the
+        // I row), or the part-suffixed message misses, the stamped number is
+        // treated as a collision, and the counter re-mints it on every
+        // restart → every restart turned into a byte-changing U.
+        //
+        // Multi-part rows share ONE element msgid: the kernel's live map
+        // registers the element key when the HEAD part is rendered (refs.ts
+        // assignRefs, first-come), so the head wins here too — a later part
+        // must not overwrite the element key (that would renumber the head
+        // on the very next restart).
+        if (!(row.msgid in byRaw)) byRaw[row.msgid] = ref;
+        byRef[ref] = wireId;
+        if (row.partNum !== undefined) {
+            byRaw[wireId] = ref;
+        }
+        if (row.ts !== undefined) {
+            if (!(row.msgid in tsStamps)) tsStamps[row.msgid] = row.ts;
+            if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
+        }
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
     if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
@@ -503,7 +605,24 @@ export function egressBlockAppend(
  *  physically deleted by its D op. Throws EgressBlockCorruptError on a shape
  *  violation (a gap or negative in the pos sequence, a malformed snapshot,
  *  or a state row with no I twin in the flow). */
+/** The view is a PURE function of the state table's
+ *  (row count, max op_seq) pair — op_seq is monotonic per session, so any
+ *  append changes the pair. Parsing it costs one JSON.parse per live block
+ *  (118 MB of summary text on a 1.4k-block session ≈ 700 ms per save, and
+ *  the save path asks for it every turn even when nothing changed).
+ *  Memoize per session and revalidate with the cheap pair read. The Map is
+ *  shared: callers must treat it as READ-ONLY. */
+const blockViewCache = new Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>();
+const BLOCK_VIEW_CACHE_MAX = 64;
+
 export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
+    const stamp = db
+        .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM egress_block_state WHERE session_id = ?")
+        .get(sessionId) as { c: number; m: number };
+    const stampCount = Number(stamp.c);
+    const stampOpSeq = Number(stamp.m);
+    const hit = blockViewCache.get(sessionId);
+    if (hit !== undefined && hit.count === stampCount && hit.opSeq === stampOpSeq) return hit.view;
     const rows = db
         .prepare("SELECT pos, op_seq, flow_op_seq, block_id, payload FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC")
         .all(sessionId) as unknown as EgressBlockStateRow[];
@@ -523,6 +642,11 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
             .get(sessionId) as { c: number };
         if (Number(stray.c) > 0) throw new EgressBlockCorruptError(sessionId, `${Number(stray.c)} state row(s) have no I twin in the block flow`);
     }
+    if (blockViewCache.size >= BLOCK_VIEW_CACHE_MAX) {
+        const oldest = blockViewCache.keys().next();
+        if (!oldest.done) blockViewCache.delete(oldest.value);
+    }
+    blockViewCache.set(sessionId, { count: stampCount, opSeq: stampOpSeq, view: blocks });
     return blocks;
 }
 
@@ -583,7 +707,7 @@ export function egressBlockReplay(
  *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
  *  column — block rows carry their own op_seq clock, so filtering them by
  *  their op_seq would align two unrelated clocks) to the child session_id,
- *  inside ONE transaction. op_seq/log_seq are preserved verbatim, so the
+ *  inside ONE transaction. op_seq/rid are preserved verbatim, so the
  *  child inherits the parent's number space (nothing re-issued across the
  *  fork). wm >= the parent's flow MAX is the whole-copy special case (the
  *  existing egressFork path). Pre-existing child rows are replaced (an
@@ -630,16 +754,16 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         if (forkToNow) {
             db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at)
-                 SELECT ?, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
                  SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
-                `INSERT INTO egress_state (session_id, rid, msgid, pos, log_seq, num, ref, tokens, type, role, ts, sys_in, bytes, created_at)
-                 SELECT ?, rid, msgid, pos, log_seq, num, ref, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at)
+                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at)
@@ -649,8 +773,8 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at)
-             SELECT ?, op_seq, log_seq, row_type, rid, msgid, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
+            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
         ).run(toSessionId, fromSessionId, wm);
         // Block rows align on the FLOW clock via their pointer column
         // (dual clocks: their own op_seq is unrelated to wm).
