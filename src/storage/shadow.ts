@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { splitMediaContent } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -1558,6 +1558,23 @@ export class UnifiedShadow {
                     legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 }
                 if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
+                // #8239: freeze the view BEFORE the first await. The async
+                // twin runs plan/write/watermark/verify across several SQL
+                // awaits, but the view's fields are LIVE REFERENCES into the
+                // in-memory session (toLegacyLike passes them through; the
+                // rawTail/liveCcr overrides above splice in live objects
+                // too). Session activity during those awaits — appended tail
+                // messages, nested metadata mutation — mutates the very view
+                // verify compares against the plan-time DB write, producing a
+                // spurious DIGEST DRIFT that clears the watermark and
+                // drift-latches every later save into a full re-ingest. The
+                // sync record() above has no awaits between plan and verify,
+                // so it is unaffected. structuredClone deep-copies the whole
+                // view (Map intact — blockContents uses one; no toJSON hooks
+                // exist in the codebase, so clone == the JSON the DB legs
+                // already serialize); every LegacySessionLike field is pure
+                // data (the same purity the JSON persistence legs assume).
+                legacy = structuredClone(legacy);
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
@@ -1716,6 +1733,45 @@ export class UnifiedShadow {
         return this.viaAsync([], () => this.listSessionIds(), () => this.backend!.listSessionIds());
     }
 
+    listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        const prefix = `${rawId}|sub:`;
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.listSubLanesAfter(rawId, afterUpdatedAt)),
+            async () => {
+                const rows = await this.backend!.sessionSummaries();
+                return rows
+                    .filter((r) => r.sessionId.startsWith(prefix) && r.updatedAt > afterUpdatedAt)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)
+                    .map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: r.blocks }));
+            },
+        );
+    }
+
+    tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        return this.viaAsync(
+            [],
+            () => (this.sync === null ? [] : this.sync.tailMessageIdentities(sessionId, limit)),
+            async () => {
+                if (limit <= 0) return [];
+                const rows = (await this.backend!.getMessages(sessionId))
+                    .filter((r) => r.retiredAt === null && !r.msgId.startsWith("acp_summary_"));
+                return rows.slice(-limit).map((r) => ({
+                    msgId: r.msgId,
+                    identity: identityOfStoredContent(splitMediaContent(r.content).content),
+                }));
+            },
+        );
+    }
+
+    clearIngestWatermark(sessionId: string): void {
+        if (this.sync !== null) {
+            this.sync.clearIngestWatermark(sessionId);
+        } else if (this.backend !== null) {
+            void this.enqueue(() => this.backend!.clearIngestWatermark(sessionId)).catch(() => {});
+        }
+    }
+
     sessionSummariesAsync(): Promise<SessionSummaryRow[]> {
         return this.viaAsync([], () => this.sessionSummaries(), () => this.backend!.sessionSummaries());
     }
@@ -1738,6 +1794,15 @@ export class UnifiedShadow {
 
     sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
         return this.viaAsync(null, () => this.sessionUpdatedAt(sessionId), () => this.backend!.sessionUpdatedAt(sessionId));
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). Async backends have
+     *  no equivalent probe and report false (the gate is a safety net; the
+     *  sync SQLite path is the one that matters for cold-load adoption). */
+    isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        return this.viaAsync(false, () => this.sync!.hasLaneExt(sessionId), async () => false);
     }
 
     sessionTipSeqAsync(sessionId: string): Promise<number> {
