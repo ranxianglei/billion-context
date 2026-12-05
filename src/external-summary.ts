@@ -129,6 +129,26 @@ function summaryErrorDetail(error: unknown): SummaryErrorDetail | undefined {
     return undefined;
 }
 
+/** #8080: the HTTP status of an upstream rejection, parsed from the fixed
+ *  "External summary upstream rejected the request with HTTP {status}" detail
+ *  the HTTP candidate throws. Undefined for any other detail. */
+function upstreamRejectionStatus(detail: string | undefined): number | undefined {
+    if (detail === undefined) return undefined;
+    const prefix = "External summary upstream rejected the request with HTTP ";
+    if (!detail.startsWith(prefix)) return undefined;
+    const status = Number(detail.slice(prefix.length).trim());
+    return Number.isSafeInteger(status) ? status : undefined;
+}
+
+/** #8080: a 4xx that is not a rate-limit (429) is a deterministic upstream
+ *  rejection — wrong or removed model, bad credentials, bad params. Raising the
+ *  budget cannot fix it, so the advice must name it as a configuration problem
+ *  instead of recommending a budget increase. 5xx and 429 are transient (the
+ *  HTTP layer already retried them) and are not configuration errors. */
+function isDeterministicRejection(status: number | undefined): boolean {
+    return status !== undefined && status >= 400 && status < 500 && status !== 429;
+}
+
 /** #6885: pick the advice a failed compress result carries, from the batch's
  *  own stop reason and attempt outcomes — a timeout/deadline means the budget
  *  ran out, an over-cap rejection means the summary cap, and a named
@@ -138,6 +158,16 @@ function summaryErrorDetail(error: unknown): SummaryErrorDetail | undefined {
 export function externalSummaryFailureAdvice(batch: ExternalSummaryBatchResult): string {
     const result = batch.status === "failed" ? undefined : (batch.results.find((entry) => entry.status !== "success") ?? batch.results[0]);
     if (result === undefined) return "see the attempt outcomes for the cause.";
+    // #8080: a non-retryable upstream 4xx (wrong/removed model, bad credentials)
+    // is a configuration problem, not a budget problem — name it and the target
+    // FIRST, before the timeout branch can bury it under budget advice. Scan
+    // every range's attempts: the 4xx may sit in a later range than the first
+    // failing one the timeout branch would surface.
+    const rejected = batch.results.flatMap((entry) => entry.attempts)
+        .find((attempt) => attempt.outcome === "error" && isDeterministicRejection(upstreamRejectionStatus(attempt.detail)));
+    if (rejected !== undefined) {
+        return `target t${rejected.targetIndex} was rejected by its upstream with a non-retryable HTTP ${upstreamRejectionStatus(rejected.detail)} — a configuration problem (wrong or removed model, or bad credentials), not a budget problem; raising the budget will not fix it, so fix or remove that target in the external-summary settings.`;
+    }
     if (result.status === "deadline" || result.attempts.some((attempt) => attempt.outcome === "timeout")) {
         return "candidates ran out of budget before a summary completed, so raise the external-summary budget (budget.totalTimeoutMs / budget.targetTimeoutMs) or request less via per-range summaryMaxChars.";
     }
