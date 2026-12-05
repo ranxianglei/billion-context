@@ -189,6 +189,12 @@ export interface EgressViewRow {
      *  latest U applied to it). Present on rows coming from the store
      *  (state table / flow replay); absent on in-memory diff inputs. */
     opSeq?: number;
+    /** System row only: the CLIENT RAW system text (input form A) — the
+     *  row's `bytes` are the assembled outbound (A + server blocks). The
+     *  flow payload carries it on I/U; replay retains the latest supplied
+     *  value (a U omitting it preserves the prior one) so a rebuild
+     *  materializes the same sys_in the live apply wrote (#8057). */
+    sysIn?: string;
 }
 
 type EgressOpType = "I" | "D" | "U";
@@ -230,7 +236,7 @@ interface StateRow {
     type: string;
     role: string | null;
     ts: number | null;
-    sysIn: string | null;
+    sys_in: string | null;
     bytes: string;
 }
 
@@ -369,6 +375,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // keeps part_num via applyOpsToState, but every in-memory consumer
             // of egressAppendTurn's return value saw a part-less row).
             if (op.partNum !== undefined) entry.partNum = op.partNum;
+            if (op.sysIn !== undefined) entry.sysIn = op.sysIn;
             view.splice(at + 1, 0, entry);
         } else if (op.type === "D") {
             const s = idxOf(op.start);
@@ -388,7 +395,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // Cross-check: the flow row's msgid column must name the same
             // row the rid resolves to — a stale column is corruption.
             if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
-            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
+            view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}), ...(op.sysIn !== undefined ? { sysIn: op.sysIn } : {}) };
         }
     }
     return view;
@@ -610,7 +617,7 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         }
         db.prepare(INSERT_STATE_ROW).run(
             sessionId, r.rid, r.msgid, r.partNum ?? null, i, lastOpSeqByRid.get(r.rid) ?? 0, r.tokens, r.type,
-            r.role ?? null, r.ts ?? null, null, r.bytes, nowMs,
+            r.role ?? null, r.ts ?? null, r.sysIn ?? null, r.bytes, nowMs,
         );
     }
     return Number(removed.changes);
@@ -637,6 +644,7 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
         if (r.part_num !== null) row.partNum = r.part_num;
         if (r.role !== null) row.role = r.role;
         if (r.ts !== null) row.ts = r.ts;
+        if (r.sys_in !== null) row.sysIn = r.sys_in;
         view.push(row);
     }
     return view;
@@ -975,6 +983,7 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         if (row.part_num !== null) entry.partNum = row.part_num;
         if (p.role !== undefined) entry.role = p.role as string;
         if (typeof p.ts === "number") entry.ts = p.ts;
+        if (typeof p.sysIn === "string") entry.sysIn = p.sysIn;
         // `after: null` = the row goes to the FRONT — it was the first
         // row of the view the diff described (a replaced system prompt).
         // 2026-11-27: the anchor is a rid (never a msgid).
@@ -993,7 +1002,10 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         if (s > e) throw new EgressStateCorruptError(sessionId, `delete range inverted (start after end) at op_seq=${row.op_seq}`);
         view.splice(s, e - s + 1);
     } else if (row.row_type === "U") {
-        if (typeof row.rid !== "number" || row.rid < 1) {
+        // rid 0 is the system sentinel (2026-11-29) — a system U targets
+        // it, mirroring the I check above; rid 0 under any other msgid
+        // stays corruption (#8057).
+        if (typeof row.rid !== "number" || row.rid < 0 || (row.msgid !== EGRESS_SYSTEM_MSGID && row.rid < 1)) {
             throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq} has no row id`);
         }
         if (typeof row.msgid !== "string" || typeof row.bytes !== "string") {
@@ -1009,6 +1021,7 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
             // state table's op_seq column mirrors this when materialized).
             opSeq: row.op_seq,
             ...(p.role !== undefined ? { role: p.role as string } : {}),
+            ...(typeof p.sysIn === "string" ? { sysIn: p.sysIn } : {}),
         };
     } else {
         throw new EgressStateCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
