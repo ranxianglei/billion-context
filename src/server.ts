@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -2198,10 +2198,12 @@ export type Prepared = {
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;
     /** Render strategy the prepare used for processTurn ("none" for codex
-     *  compaction triggers / ACP_RENDER_NONE). The #422 fold-refresh hook in
-     *  forward() re-runs processTurn with the same strategy so the re-request
-     *  renders tags exactly like the request that produced it. */
-    renderTags?: "text-only" | "none";
+     *  compaction triggers / ACP_RENDER_NONE; proxy default is
+     *  "text-plus-tool-result" — text and tool-result tags). The #422
+     *  fold-refresh hook in forward() re-runs processTurn with the same
+     *  strategy so the re-request renders tags exactly like the request that
+     *  produced it. */
+    renderTags?: RenderStrategy;
     /** [#1592] The exact reasoning-drop closure this wire's steady path applied
      *  (prepareAnthropic/prepareOpenai/prepareResponses capture theirs; google
      *  serializes thinking itself and leaves it unset). refreshFolded must
@@ -2949,7 +2951,11 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
         if (m.contentType === "tool-call" || m.contentType === "tool-result") toolTagged++;
         else textTagged++;
     }
-    return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged (should be 0 with text-only)`;
+    const expectNote =
+        strategy === "text-only" ? "should be 0 tool tagged"
+        : strategy === "text-plus-tool-result" ? "tool-tagged = tool-result count (tool-call must stay 0)"
+        : "";
+    return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged${expectNote ? ` (${expectNote})` : ""}`;
 }
 
 export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number> } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
