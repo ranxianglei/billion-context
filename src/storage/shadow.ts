@@ -1558,6 +1558,23 @@ export class UnifiedShadow {
                     legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 }
                 if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
+                // #8239: freeze the view BEFORE the first await. The async
+                // twin runs plan/write/watermark/verify across several SQL
+                // awaits, but the view's fields are LIVE REFERENCES into the
+                // in-memory session (toLegacyLike passes them through; the
+                // rawTail/liveCcr overrides above splice in live objects
+                // too). Session activity during those awaits — appended tail
+                // messages, nested metadata mutation — mutates the very view
+                // verify compares against the plan-time DB write, producing a
+                // spurious DIGEST DRIFT that clears the watermark and
+                // drift-latches every later save into a full re-ingest. The
+                // sync record() above has no awaits between plan and verify,
+                // so it is unaffected. structuredClone deep-copies the whole
+                // view (Map intact — blockContents uses one; no toJSON hooks
+                // exist in the codebase, so clone == the JSON the DB legs
+                // already serialize); every LegacySessionLike field is pure
+                // data (the same purity the JSON persistence legs assume).
+                legacy = structuredClone(legacy);
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
