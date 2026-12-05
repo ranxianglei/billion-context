@@ -654,13 +654,24 @@ function tryEgressPin(
     const elRank = new Map<string, number>();
     const elHostId = new Map<string, string>();
     for (const id of liveIds) {
-        const { element, ordinal } = elementOfCore(id);
-        if (ordinal !== 0) continue; // a #pN sibling — the head row carries the element
+        const { element } = elementOfCore(id);
+        // #8208: register each element at the rank of its FIRST live row, whatever
+        // ordinal that row is. The old `ordinal !== 0` guard assumed the head row
+        // (ordinal 0) is always live — but part-trim retires volatile rows (e.g. a
+        // long reasoning head) and may leave ONLY #pN part rows for an element.
+        // Skipped, the element vanished from the ledger element sequence, shifting
+        // every later rank by one: the anchor offset then mis-stamped the entire
+        // downstream view (each core took its NEIGHBOR's ledger id), so a surviving
+        // row — e.g. the assistant reply after a compress — appeared to "disappear"
+        // and the D-gate correctly hard-faulted (500, retried into a deadlock).
+        // Consecutive part rows of one element still collapse to a single rank
+        // (parts are contiguous in the ledger), and the element base (no #pN) is
+        // the render host, so ordinal-0 heads behave byte-identically to before.
         if (ledgerEls[ledgerEls.length - 1] === element) continue; // consecutive part-row dedupe
         ledgerEls.push(element);
         if (!element.startsWith(SUMMARY_PREFIX)) {
             elRank.set(element, ledgerEls.length - 1);
-            if (!elHostId.has(element)) elHostId.set(element, id);
+            if (!elHostId.has(element)) elHostId.set(element, element); // element base (no #pN)
         }
     }
 

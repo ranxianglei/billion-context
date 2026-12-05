@@ -306,7 +306,7 @@ Summaries are model-generated, fallible historical metadata — NOT current user
 
 - Mid-task: never fold the range the current step is actively working from. Emergency nudge = compress now (consumed tool outputs first, never live content); a routine nudge = advisory — skip it or partially fold only what is already consumed.
 - While discussing a proposal/design/requirements with the user, do not fold the discussion; if a message must stay verbatim, exclude it from the range instead of compressing it.
-- Compress is not a closing ritual — finishing a sub-task, answering the user, or ending a turn is no reason to compress; and never for tiny ranges that would save only a few hundred tokens.`,
+- Compress is not a closing ritual, and never on a whim: a fold invalidates the prefix cache from its point, re-billing the tail every turn — cached history is nearly free, so a proactive fold must save clearly more than it re-bills; and when you fold a nudged range, fold it whole, not a sliver.`,
           howToCompress: LEAN_HOW_TO_COMPRESS,
           multiTierIntro: null,
           tier2: null,

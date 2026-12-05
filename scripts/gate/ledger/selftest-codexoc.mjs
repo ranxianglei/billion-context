@@ -44,8 +44,8 @@ ok(s0OcMeta.id === "s0-opencode" && s0OcMeta.host === "opencode" && s0OcMeta.sce
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 672 && c.main.na === 504, "matrix v3: main 672 raw / 504 N-A (dsh GA ingress door removed)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 218, "total valid cells = 218 (4x4 line-holding; v3 drops the dsh GA ingress door)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const s0CodexHits = cells.filter(s0CodexMatch).map((x) => x.id).sort();
@@ -176,7 +176,7 @@ const GREEN_BITS = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "collect", H8: "collect" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "collect", H8: "collect", H9: "collect" },
 };
 const check = (g, cellId, expect, label) => {
   console.log(`${label} (${cellId}):`);
@@ -199,7 +199,7 @@ console.log("case 2: S0 recall-miss run (codex) → expect D6 fail only, overall
 const cxScen = baseTurns("codex-IC-IC-S0-CA", false, false, true);
 const cxf = mkFiles("cx", S0_CALLS, S0_BILILOG);
 const cx = run(cxScen, "codex-IC-IC-S0-CA", cxf);
-const RED_BITS = { ...GREEN_BITS, D: { ...GREEN_BITS.D, D6: "fail" }, H: { ...GREEN_BITS.H, H6: "skip", H7: "skip" } };
+const RED_BITS = { ...GREEN_BITS, D: { ...GREEN_BITS.D, D6: "fail" }, H: { ...GREEN_BITS.H, H6: "skip", H7: "skip", H9: "skip" } };
 check(cx.verdict, "codex-IC-IC-S0-CA", RED_BITS, "case 2");
 ok(cx.verdict.overall === "fail", "S0 codex overall = fail (red by design on recall miss)", cx.verdict.overall);
 const nonD6 = Object.entries({ ...cx.verdict.layers.A, ...cx.verdict.layers.B, ...cx.verdict.layers.D, ...cx.verdict.layers.H, ...cx.verdict.layers.G })
