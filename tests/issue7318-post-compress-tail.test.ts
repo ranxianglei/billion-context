@@ -18,6 +18,9 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressSettings } from "../src/config.ts";
 import { mergeCompress } from "../src/compress-settings.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
+import { getSession } from "../src/session.ts";
+import { handlePluginTool, rememberPluginMessages } from "../src/plugin.ts";
+import { _setStoreForTest, SessionStore } from "../src/persist.ts";
 
 const RANGES_HEADER = "Current compressible ranges (use these refs exactly as listed):";
 const UNCOVERED_HEADER = "Uncovered history remains";
@@ -197,4 +200,63 @@ test("#7318 unit: config surface — parseCompressSettings accepts booleans only
     assert.equal(mergeCompress(undefined, { postComPressTail: true }, undefined).postComPressTail, true, "provider level wins over global");
     assert.equal(mergeCompress({ postComPressTail: true }, undefined, undefined).postComPressTail, true, "global level alone");
     assert.equal(mergeCompress(undefined, undefined, undefined).postComPressTail, undefined, "unset everywhere = off by default");
+});
+
+test("explicit postComPressTail ON still suppresses range solicitation when lastNudge.shouldInject is false", () => {
+    const ctx = withRefs(makeCtx(buildSession(12, 4000, "bash"), { preserveRecentMessages: 3, preserveRecentTokens: 100 }));
+    enableRecommendation(ctx);
+    const first = turnSpan(0, 3);
+    const second = turnSpan(4, 7);
+    ctx.lastNudge = {
+        shouldInject: false,
+        tier: null,
+        compressibleRanges: [offerRange(first.startRef, first.endRef, 36), offerRange(second.startRef, second.endRef, 36)],
+    } as NudgeDecision;
+    const out = runApply(ctx, foldArgs([first]));
+    assert.ok(out.startsWith("[Compressed"), `expected success receipt, got: ${out.slice(0, 160)}`);
+    assert.ok(!out.includes(RANGES_HEADER), "shouldInject=false must suppress remaining-offer list even with postComPressTail=true:\n" + out);
+});
+
+test("handlePluginTool propagates remembered mem.nudge as lastNudge into executeProxyToolAsync", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const runPluginFold = async (sessionId: string, shouldInject: boolean): Promise<string> => {
+        const core = createCore();
+        const config = defaultConfig(200000, { preserveRecentMessages: 3, preserveRecentTokens: 100 });
+        const messages = buildSession(12, 4000, "bash");
+        const session = getSession(sessionId);
+        const refs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0 });
+        session.state.messageRefs = refs.map;
+        session.stats.lastInputTokens = 100000;
+        storeUnpromptedGate(session, { nudgeInjected: shouldInject, requireNudge: false, requireRecommendation: false, postComPressTail: true });
+        const first = turnSpan(0, 3);
+        const second = turnSpan(4, 7);
+        const nudge = {
+            shouldInject,
+            tier: null,
+            compressibleRanges: [offerRange(first.startRef, first.endRef, 36), offerRange(second.startRef, second.endRef, 36)],
+        } as NudgeDecision;
+        rememberPluginMessages(sessionId, messages, messages, nudge);
+
+        let body = "";
+        const res = {
+            writeHead() {},
+            end(chunk?: string) { if (chunk) body += chunk; },
+        } as unknown as import("node:http").ServerResponse;
+        await handlePluginTool(
+            JSON.stringify({ conversationId: sessionId, tool: "compress", args: foldArgs([first]) }),
+            res,
+            { core, config, log: () => {} },
+        );
+        const parsed = JSON.parse(body) as { ok?: boolean; result?: string };
+        assert.equal(parsed.ok, true, `expected ok=true, got ${body}`);
+        return parsed.result ?? "";
+    };
+
+    const suppressed = await runPluginFold(`plugin-nudge-off-${Date.now()}`, false);
+    assert.ok(suppressed.startsWith("[Compressed"), `expected success receipt, got: ${suppressed.slice(0, 160)}`);
+    assert.ok(!suppressed.includes(RANGES_HEADER), `shouldInject=false via mem.nudge must suppress range list:\n${suppressed}`);
+
+    const advertised = await runPluginFold(`plugin-nudge-on-${Date.now()}`, true);
+    assert.ok(advertised.startsWith("[Compressed"), `expected success receipt, got: ${advertised.slice(0, 160)}`);
+    assert.ok(advertised.includes(RANGES_HEADER), `shouldInject=true via mem.nudge must advertise remaining pinned range:\n${advertised}`);
 });

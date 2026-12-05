@@ -3,6 +3,7 @@ import {
     type CompressionCore,
     type Config,
     type CoreMessage,
+    type NudgeDecision,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
 import { estimateCoreMessages } from "../preflight.js";
@@ -242,6 +243,7 @@ export interface LoopCtx {
     session: Session;
     reply?: HandoffReply;
     log: (msg: string) => void;
+    lastNudge?: NudgeDecision;
     proxyUrl?: string;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked
      *  while default-direct mode ran this session's upstream directly. Names
