@@ -1193,6 +1193,23 @@ def ensure_origin(sidecar: Dict[str, str], deadline: Optional[float] = None) -> 
     if found:
         return _attach(found)
 
+    # #8002: Python twin of the attach-only gate in src/launcher.ts — hosts
+    # without real child processes make a spawn fatal to the host (the shim's
+    # simulated stdin pipe throws ENXIO asynchronously, uncatchable). When the
+    # user declared "my proxies are external" (attachExternal), every attach
+    # path above is exhausted: degrade to direct traffic instead of spawning.
+    # The bootstrap thread retries on its backoff and attaches the moment an
+    # external proxy appears.
+    if resolve_attach_external():
+        logger.warning("billion-context: native.attachExternal=true (or %s=1) but no attachable "
+                       "bili proxy instance exists — attach-only mode refuses to spawn a "
+                       "session-owned proxy (on hosts without real child processes a spawn can "
+                       "crash the host itself). Start an external proxy (e.g. `bili start`) and "
+                       "this lane will attach to it on its next retry; until then model traffic "
+                       "goes direct (uncompressed). Remove the setting to allow a session-owned "
+                       "spawn again.", ATTACH_EXTERNAL_ENV)
+        return None
+
     port = pick_port()
     if port is None:
         return None
