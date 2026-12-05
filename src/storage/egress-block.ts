@@ -549,55 +549,68 @@ export function egressBlockAppend(
     nowMs: number,
 ): number[] {
     if (ops.length === 0) return [];
+    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, kstateJson, nowMs));
+    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+}
+
+/** The block-plane half of egressBlockAppend WITHOUT its own transaction —
+ *  for the fold write (egressAppendFoldTurn, discussions/8312) which needs
+ *  the message-plane batch and the block-plane batch in ONE transaction.
+ *  Callers hold the transaction; `ops` must be non-empty. Returns the first
+ *  assigned op_seq (the block table's own pool — dual clocks, #7577). */
+export function egressBlockAppendBody(
+    db: SqliteDatabase,
+    sessionId: string,
+    ops: EgressBlockOp[],
+    kstateJson: string | null,
+    nowMs: number,
+): number {
     // #7577 (b-fix): the state replica read (validation) and the next op_seq
     // are read INSIDE the write transaction — the same discipline the message
     // log established in #7574: never read before the transaction.
-    let firstOpSeq = 0;
-    db.transaction(() => {
-        // Validate against the current materialized live view: duplicate I
-        // and U/D on a missing target are corrupt (the block log is
-        // append-only; a block is born exactly once and dies exactly once).
-        const current = egressBlockView(db, sessionId);
-        let live = current.size;
-        for (const op of ops) {
-            const existing = current.get(op.blockId);
-            if (op.type === "I") {
-                if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
-                live++;
-            } else {
-                if (existing === undefined) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
-                if (op.type === "D") live--;
-            }
+    // Validate against the current materialized live view: duplicate I
+    // and U/D on a missing target are corrupt (the block log is
+    // append-only; a block is born exactly once and dies exactly once).
+    const current = egressBlockView(db, sessionId);
+    let live = current.size;
+    for (const op of ops) {
+        const existing = current.get(op.blockId);
+        if (op.type === "I") {
+            if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
+            live++;
+        } else {
+            if (existing === undefined) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
+            if (op.type === "D") live--;
         }
-        firstOpSeq = blockNextSeq(db, sessionId);
-        const wm = flowWatermark(db, sessionId);
-        for (let i = 0; i < ops.length; i++) {
-            const op = ops[i];
-            const opSeq = firstOpSeq + i;
-            const payload = JSON.stringify(op.snapshot);
-            db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
-            if (op.type === "I") {
-                const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-                db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
-            } else if (op.type === "U") {
-                db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
-            } else {
-                const p = db
-                    .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
-                    .get(sessionId, op.blockId) as { pos: number } | undefined;
-                if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
-                db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
-                // close the pos gap: the rows behind the deleted one shift up
-                // by one (the state view is dense by construction)
-                db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
-            }
+    }
+    const firstOpSeq = blockNextSeq(db, sessionId);
+    const wm = flowWatermark(db, sessionId);
+    for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        const opSeq = firstOpSeq + i;
+        const payload = JSON.stringify(op.snapshot);
+        db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
+        if (op.type === "I") {
+            const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
+            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
+        } else if (op.type === "U") {
+            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
+        } else {
+            const p = db
+                .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
+                .get(sessionId, op.blockId) as { pos: number } | undefined;
+            if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
+            db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
+            // close the pos gap: the rows behind the deleted one shift up
+            // by one (the state view is dense by construction)
+            db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
         }
-        const n = db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sessionId) as { c: number };
-        if (Number(n.c) !== live) {
-            throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
-        }
-    });
-    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    }
+    const n = db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sessionId) as { c: number };
+    if (Number(n.c) !== live) {
+        throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
+    }
+    return firstOpSeq;
 }
 
 /** Direct read of the MATERIALIZED live view (the serving fast path — ORDER
