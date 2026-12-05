@@ -219,6 +219,11 @@ export interface TruncationDiag {
     readError?: string;
     /** Sanitized `Error.cause` chain; names and codes only, never error text. */
     readErrorCause?: Array<{ name: string; code?: string }>;
+    /** #8075: an in-band upstream error frame was observed inside the 200
+     *  stream (e.g. a gateway size refusal riding `data: {"error":...}`) — the
+     *  classification stays no-terminal-seen (accurate: no terminal arrived),
+     *  but the log line must name what the upstream actually said. */
+    replyError?: { code?: string; message?: string };
     /** Safe upstream trace identifiers captured from response headers. */
     upstreamRequestId?: string;
     upstreamLogId?: string;
