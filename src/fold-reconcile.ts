@@ -141,6 +141,7 @@ import { coveredRealHistoryIds, isResponsesTurnSeparatorId } from "./session.js"
 import { dshNativeCompactionWitness, recordConflict } from "./conflict-watch.js";
 import { dshCarrierRawMarkers, oneShotCarrierPaths } from "./durable-message-guards.js";
 import { log as loggerLog } from "./logger.js";
+import { foldFastResendDelta, foldMaxOrder } from "./knobs.js";
 
 type FoldReconcileMode = "off" | "warn" | "repair";
 
@@ -172,7 +173,18 @@ const MAX_ANCHORS = 16384;
 /** Full-pass id order kept as the alignment backbone (oldest dropped beyond
  *  the cap — alignment is content-addressed, so a trimmed head only shifts
  *  where the exact-prefix run starts). */
-const MAX_ORDER = 32768;
+// The order backbone is persisted in session metadata
+// (foldAnchorOrder/foldPositions/foldAnchors) and rewritten wholesale on
+// every save, so its cap is a direct per-save I/O cost (~4.6 MB at 32768 on a
+// 1400-block session). Old entries are historically re-derivable, so the cap
+// is tunable; 32768 stays the default.
+const MAX_ORDER = foldMaxOrder();
+/** Clean-resend memo: the sorted ids that were covered but ABSENT from the
+ *  wire on the last full pass (a stable handful of permanently-absent
+ *  orphans for a long session), plus whether that pass was clean (no claims,
+ *  no reap) — the two facts the fast resend path needs to prove drift-free. */
+const METADATA_ABSENT_COVERED = "foldAbsentCovered";
+const METADATA_CLEAN_PASS = "foldCleanPass";
 const METADATA_DRIFT_STREAK = "foldDriftStreak";
 const METADATA_DRIFT_SINCE = "foldDriftSince";
 // #2815 marker-mint churn acceptance note: one info line per session
@@ -203,6 +215,16 @@ const METADATA_TAIL_TRUNC_NOTED = "foldTailTruncationNoted";
  *  partial-loss verdict (cleared with the rest of the drift state on recovery,
  *  like the #3641/#3724 benign latches). */
 const METADATA_MAJORITY_LOSS_NOTED = "foldMajorityLossNoted";
+/** #8219: one-per-episode latches for the de-hedged :2601 drift warn — the
+ *  census (nearDupResidual / absentEverywhere) names the verdict, so the
+ *  per-pass "mutation OR deletion" hedge is replaced by a single named line
+ *  per episode. MUTATION (word evidence on the wire under churned ids) stays
+ *  at warn; DELETION (content off the wire, no replacement evidence) drops to
+ *  info. Both clear with the rest of the drift state on recovery, so a later
+ *  episode reports fresh (and a case FLIP within an episode — deletion →
+ *  mutation — still gets its own line, the two latches are independent). */
+const METADATA_DRIFT_MUTATION_NOTED = "foldDriftMutationNoted";
+const METADATA_DRIFT_DELETION_NOTED = "foldDriftDeletionNoted";
 /** #3641: the wire order frozen at the moment the drift episode began — the
  *  baseline against which truncation-vs-replacement is decided. */
 const METADATA_EPISODE_ORDER = "foldEpisodeOrder";
@@ -217,6 +239,8 @@ export function epochConfirmPending(session: Session): boolean {
  *  escalate once from warn to error and name the suspect cause instead of
  *  letting the same warn print hundreds of times. */
 const FOLD_DRIFT_ESCALATE_PASSES = 3;
+// Longest appended tail (messages) still treated as a clean resend.
+const FAST_RESEND_MAX_DELTA = foldFastResendDelta();
 /** #3641: the shape pass only fires on MASS churn — at least this many
  *  residual missing cells must sit in the churn region before order-pairing
  *  is admissible evidence. Below it, honest unmatched (per-pass warn) is
@@ -343,6 +367,8 @@ function resetFoldDriftState(session: Session): void {
     delete md[METADATA_TRUNC_NOTED];
     delete md[METADATA_TAIL_TRUNC_NOTED];
     delete md[METADATA_MAJORITY_LOSS_NOTED];
+    delete md[METADATA_DRIFT_MUTATION_NOTED];
+    delete md[METADATA_DRIFT_DELETION_NOTED];
     delete md[METADATA_EPISODE_ORDER];
     // #5142: the expected-rebase RECORD itself (METADATA_EXPECTED_REBASE) is
     // id-level truth and survives episodes on purpose; only its one-shot log
@@ -650,40 +676,64 @@ export function extractThinkingMerge(text: string | undefined): { reasoning: str
  *  key(s) and (for split-form turns) the sibling core id. Built lazily — a
  *  steady-state pass reuses stored anchors and never pays this. */
 interface TurnCtx { p?: string; p2?: string; x?: string }
+/** True when `m` is the text half of a split-form turn started by `prev`
+ *  (reasoning core immediately before it). Both halves share one turn key. */
+function isSplitTwin(prev: CoreMessage | undefined, m: CoreMessage): boolean {
+    return prev !== undefined && prev.id !== undefined && prev.role === "assistant" && prev.contentType === "reasoning" &&
+        (prev.toolCallId === undefined || prev.toolCallId === "") && m.contentType === "text";
+}
+/** The context turnContexts() would record for ONE assistant core, hashing
+ *  only that turn's messages. The seed loop needs a turn key for the handful
+ *  of ids it is about to anchor (a fold's freshly covered tail); building the
+ *  whole map instead hashed every assistant message on the wire — two sha256
+ *  per turn after the p/p2 pair — so one new anchor cost O(full history). */
+function turnContextAt(msgs: CoreMessage[], i: number): TurnCtx | undefined {
+    const m = msgs[i];
+    if (m === undefined || m.id === undefined || m.role !== "assistant") return undefined;
+    if (m.toolCallId !== undefined && m.toolCallId !== "") return undefined;
+    if (m.contentType === "reasoning") {
+        const next = msgs[i + 1];
+        if (next !== undefined && next.id !== undefined && next.role === "assistant" && next.contentType === "text" &&
+            (next.toolCallId === undefined || next.toolCallId === "")) {
+            const key = turnKeyOf(m.text, next.text);
+            const seamless = turnKeyOfSeamless(m.text, next.text);
+            return seamless !== key ? { p: key, p2: seamless, x: next.id } : { p: key, x: next.id };
+        }
+        return { p: turnKeyOf(m.text, undefined) };
+    }
+    if (m.contentType === "text") {
+        const prev = msgs[i - 1];
+        if (isSplitTwin(prev, m)) {
+            const key = turnKeyOf(prev.text, m.text);
+            const seamless = turnKeyOfSeamless(prev.text, m.text);
+            return seamless !== key ? { p: key, p2: seamless, x: prev.id } : { p: key, x: prev.id };
+        }
+        // #3301: merged-form core — its text may be tagged reasoning + reply.
+        // The extracted pair key bridges anchors seeded from the split form
+        // (same turn, different wire shape); the raw full-text key stays for
+        // identical resends of this exact form.
+        const ex = extractThinkingMerge(m.text);
+        if (ex !== null) {
+            const key = turnKeyOf(ex.reasoning, ex.text);
+            const seamless = turnKeyOfSeamless(ex.reasoning, ex.text);
+            return seamless !== key ? { p: key, p2: seamless } : { p: key };
+        }
+        return { p: turnKeyOf(undefined, m.text) };
+    }
+    return undefined;
+}
 export function turnContexts(msgs: CoreMessage[]): Map<string, TurnCtx> {
     const ctx = new Map<string, TurnCtx>();
     for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
         if (m.id === undefined || m.role !== "assistant" || (m.toolCallId !== undefined && m.toolCallId !== "")) continue;
-        if (m.contentType === "reasoning") {
-            const next = msgs[i + 1];
-            if (next !== undefined && next.id !== undefined && next.role === "assistant" && next.contentType === "text" &&
-                (next.toolCallId === undefined || next.toolCallId === "")) {
-                const key = turnKeyOf(m.text, next.text);
-                const seamless = turnKeyOfSeamless(m.text, next.text);
-                ctx.set(m.id, seamless !== key ? { p: key, p2: seamless, x: next.id } : { p: key, x: next.id });
-                ctx.set(next.id, seamless !== key ? { p: key, p2: seamless, x: m.id } : { p: key, x: m.id });
-            } else {
-                ctx.set(m.id, { p: turnKeyOf(m.text, undefined) });
-            }
-        } else if (m.contentType === "text") {
-            const prev = msgs[i - 1];
-            if (prev === undefined || prev.id === undefined || prev.role !== "assistant" || prev.contentType !== "reasoning" ||
-                (prev.toolCallId !== undefined && prev.toolCallId !== "")) {
-                // #3301: merged-form core — its text may be tagged reasoning + reply.
-                // The extracted pair key bridges anchors seeded from the split form
-                // (same turn, different wire shape); the raw full-text key stays for
-                // identical resends of this exact form.
-                const ex = extractThinkingMerge(m.text);
-                if (ex !== null) {
-                    const key = turnKeyOf(ex.reasoning, ex.text);
-                    const seamless = turnKeyOfSeamless(ex.reasoning, ex.text);
-                    ctx.set(m.id, seamless !== key ? { p: key, p2: seamless } : { p: key });
-                } else {
-                    ctx.set(m.id, { p: turnKeyOf(undefined, m.text) });
-                }
-            }
-        }
+        // Split twins are recorded from the reasoning half (one hashing pair
+        // per turn); their own iteration would hash the same turn again.
+        if (isSplitTwin(msgs[i - 1], m)) continue;
+        const own = turnContextAt(msgs, i);
+        if (own === undefined) continue;
+        ctx.set(m.id, own);
+        if (own.x !== undefined) ctx.set(own.x, { p: own.p, p2: own.p2, x: m.id });
     }
     return ctx;
 }
@@ -992,13 +1042,29 @@ export function planReconciliation(
     plan.nextCanon = canon;
     const missing: string[] = [];
     const missingSet = new Set<string>();
+    // #6916: a tool-result id hashes toolName + text only (#3642) and
+    // duplicates take positional `_N` ordinals, so when the client rewrites an
+    // earlier duplicate (Claude Code's media eviction) a later, unfolded
+    // result inherits the covered id. Its tool_use_id betrays it: the id is
+    // missing, and its holder may be claimed only by an exact toolCallId.
+    const displaced = new Set<string>();
     for (const id of covered) {
-        // #5142: expected-rebase ids are absent BY DESIGN (host retired them)
-        // — not missing, so their permanent absence keeps the early exit
-        // reachable (near-zero steady state).
-        if (!byId.has(id) && !expectedAbsent?.has(id)) {
+        const present = byId.get(id);
+        if (present === undefined) {
+            // #5142: expected-rebase ids are absent BY DESIGN (host retired them)
+            // — not missing, so their permanent absence keeps the early exit
+            // reachable (near-zero steady state).
+            if (!expectedAbsent?.has(id)) {
+                missing.push(id);
+                missingSet.add(id);
+            }
+            continue;
+        }
+        const t = anchors[id]?.t;
+        if (t !== undefined && present.toolCallId !== undefined && present.toolCallId !== "" && present.toolCallId !== t) {
             missing.push(id);
             missingSet.add(id);
+            displaced.add(id);
         }
     }
     if (missing.length === 0) return plan;
@@ -1038,6 +1104,9 @@ export function planReconciliation(
         const id = oldOrder[i];
         if (missingSet.has(id)) missingMiddle.push(id);
     }
+    const toolMissing = missingMiddle.concat([...displaced].filter((id) => !missingMiddle.includes(id)));
+    const toolCandidates = candidates.concat(msgs.flatMap((message, pos) =>
+        message.id !== undefined && displaced.has(message.id) ? [{ id: message.id, message, pos }] : []));
 
     // Pass 0 — positional identity (#2480), order-centric since #2915. A
     // codec switch mints new ids for unchanged content, but the array COUNT
@@ -1135,16 +1204,17 @@ export function planReconciliation(
     // unclaimed candidate with the same toolCallId and role is the same
     // message with rewritten bytes. No length guard: the protocol id is
     // authoritative (clients may legitimately re-encode tool_result content).
-    if (missingMiddle.length > 0 && candidates.length > 0) {
+    if (toolMissing.length > 0 && toolCandidates.length > 0) {
         const byToolCallId = new Map<string, typeof candidates>();
-        for (const cand of candidates) {
+        for (const cand of toolCandidates) {
             const t = cand.message.toolCallId;
             if (t === undefined || t === "") continue;
             const bucket = byToolCallId.get(t);
             if (bucket === undefined) byToolCallId.set(t, [cand]);
             else bucket.push(cand);
         }
-        for (const oldId of missingMiddle) {
+        for (const oldId of toolMissing) {
+            if (plan.claims.has(oldId)) continue;
             const anchor = anchors[oldId];
             if (anchor === undefined || anchor.t === undefined || anchor.r === undefined) continue;
             const bucket = byToolCallId.get(anchor.t);
@@ -1719,7 +1789,9 @@ function rewriteBlocks(blocks: BlockLike[], claims: Map<string, string[]>): bool
                 // N→1 collapse), the old id is removed, not kept: two covered
                 // ids collapsing onto one live id is exactly the model-switch
                 // pair→merged shape (#2636).
-                const keep = replacement.filter((target) => !present.has(target));
+                // A target that is itself a claimed id (#6916: displaced
+                // duplicates hand ids along) leaves its own slot this pass.
+                const keep = replacement.filter((target) => !present.has(target) || claims.has(target));
                 const remaining = present.get(id)! - 1;
                 if (remaining === 0) present.delete(id);
                 else present.set(id, remaining);
@@ -1879,6 +1951,93 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
     let expectedSize = Object.keys(expected).length;
 
+    // Clean-resend fast path. The steady state of a long session is
+    // "the client resends its history verbatim and appends its newest turn".
+    // The claim ladder below still walks the whole wire on every such pass
+    // (positional align + resync runs + content passes + continuity set
+    // builds) and cost 3.2 s of a 7.5 s local turn at 78k resent messages,
+    // while nothing CAN drift: no covered id left the wire, the order window
+    // is an exact contiguous run ending just before the appended tail, and
+    // there is no expected-rebase memo. Take a delta-only path that rolls the
+    // backbone forward and returns.
+    //
+    // The backbone (`oldOrder`) is the LAST MAX_ORDER ids of the previous
+    // wire, so the alignment is tail-anchored: the previous pass's last id
+    // must reappear exactly k messages before the new end (k = appended
+    // count, <= FAST_RESEND_MAX_DELTA), and the whole window must then line
+    // up 1:1. A mid-history deletion or a client-side compaction breaks the
+    // run and falls through to the ladder.
+    //
+    // Two memories gate it, both written only by a full pass:
+    //   METADATA_CLEAN_PASS  — that pass ended with zero claims and zero reaps
+    //   METADATA_ABSENT_COVERED — its sorted covered-but-off-wire id set
+    // A long session legitimately covers a few ids the client never resends
+    // (retired one-shot carriers); requiring every covered id on the wire
+    // (the first version of this path) can therefore never hold. Comparing
+    // the absent SET is the correct test: if it changed, something moved and
+    // the ladder decides.
+    if (mode === "repair" && expectedSize === 0 && oldOrder.length > 0
+            && positions !== undefined && positions.ids.length === positions.canon.length
+            && positions.ids.length === oldOrder.length
+            && msgs.length > oldOrder.length) {
+        const wireIds: string[] = [];
+        const wireById = new Map<string, CoreMessage>();
+        for (const m of msgs) if (m.id !== undefined) { wireIds.push(m.id); wireById.set(m.id, m); }
+        const lastId = oldOrder[oldOrder.length - 1];
+        let appended = -1;
+        const scanMax = Math.min(FAST_RESEND_MAX_DELTA, wireIds.length - 1);
+        for (let k = 0; k <= scanMax; k++) {
+            if (wireIds[wireIds.length - 1 - k] === lastId) { appended = k; break; }
+        }
+        let clean = appended >= 0 && appended < oldOrder.length;
+        if (clean) {
+            const base = wireIds.length - appended - oldOrder.length;
+            for (let i = 0; i < oldOrder.length; i++) {
+                if (wireIds[base + i] !== oldOrder[i]) { clean = false; break; }
+            }
+        }
+        if (clean) {
+            const absent: string[] = [];
+            for (const id of covered) if (!wireById.has(id)) absent.push(String(id));
+            absent.sort();
+            const prior = session.metadata[METADATA_ABSENT_COVERED] as unknown;
+            if (!Array.isArray(prior) || prior.length !== absent.length) clean = false;
+            else {
+                for (let i = 0; i < absent.length; i++) {
+                    if (prior[i] !== absent[i]) { clean = false; break; }
+                }
+            }
+            if (session.metadata[METADATA_CLEAN_PASS] !== true) clean = false;
+        }
+        if (clean) {
+            let nextIds = oldOrder.slice(appended);
+            let nextCanon = positions.canon.slice(appended);
+            for (let i = wireIds.length - appended; i < wireIds.length; i++) {
+                const m = wireById.get(wireIds[i]);
+                if (m === undefined) { clean = false; break; }
+                nextIds.push(wireIds[i]);
+                nextCanon.push(positionalFingerprint(m));
+            }
+            if (clean) {
+                if (nextIds.length > MAX_ORDER) {
+                    nextIds = nextIds.slice(-MAX_ORDER);
+                    nextCanon = nextCanon.slice(-MAX_ORDER);
+                }
+                session.metadata[METADATA_POSITIONS] = { ids: nextIds, canon: nextCanon };
+                session.metadata[METADATA_ORDER] = nextIds;
+                if (Object.keys(anchors).length > MAX_ORDER) {
+                    const keep = new Set(nextIds);
+                    for (const id of Object.keys(anchors)) {
+                        if (!keep.has(id)) delete anchors[id];
+                    }
+                    session.metadata[METADATA_ANCHORS] = anchors;
+                }
+                if (((session.metadata[METADATA_DRIFT_STREAK] as number | undefined) ?? 0) !== 0) resetFoldDriftState(session);
+                return { kind: "resend", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
+            }
+        }
+    }
+
     const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
     if (plan.pass0Desync) {
         loggerLog("warn", `[fold-reconcile] Pass 0 disabled: stored positional copy desynced from order backbone (session=${session.id}, copyIds=${positions?.ids.length ?? -1}, backbone=${oldOrder.length})`);
@@ -1986,16 +2145,24 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // freshly claimed ones — the next churn must re-anchor from post-churn
     // bytes), prune anchors for ids no longer covered, and roll the order
     // backbone forward to this pass.
-    // #2636: turn keys for freshly seeded anchors — built lazily so
-    // steady-state passes (no churn) never pay the per-core normalization
-    // (#2334). Only bare assistant cores can carry a turn key
-    // (turnContexts skips every other role), so the lookup is gated on that
-    // shape too: querying a user/tool anchor would build the map for
-    // nothing, every pass.
-    let turnCtx: Map<string, TurnCtx> | undefined;
+    // #2636: turn keys for freshly seeded anchors — resolved per id, so a
+    // fold's handful of new anchors hash only their own turns. Building the
+    // whole map here instead normalized and hashed every assistant core on
+    // the wire, making one newly covered id cost O(full history) per pass
+    // (#2334). Only bare assistant cores can carry a turn key (turnContexts
+    // skips every other role), so the lookup is gated on that shape too:
+    // querying a user/tool anchor would build the map for nothing, every pass.
+    let posById: Map<string, number> | undefined;
     const ctxOf = (id: string): TurnCtx | undefined => {
-        if (turnCtx === undefined) turnCtx = turnContexts(msgs);
-        return turnCtx.get(id);
+        if (posById === undefined) {
+            posById = new Map();
+            for (let i = 0; i < msgs.length; i++) {
+                const mid = msgs[i].id;
+                if (mid !== undefined) posById.set(mid, i);
+            }
+        }
+        const at = posById.get(id);
+        return at === undefined ? undefined : turnContextAt(msgs, at);
     };
     const turnCtxFor = (message: CoreMessage | undefined): TurnCtx | undefined =>
         message !== undefined && message.id !== undefined && message.role === "assistant"
@@ -2405,6 +2572,39 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     }
     session.metadata[METADATA_FOLD_COVERAGE] = nextCov;
 
+    // Arm the clean-resend fast path. A full pass is the only thing
+    // that can prove the wire is drift-free, so it records both facts the
+    // fast path needs: the sorted covered-but-off-wire id set, and whether
+    // this pass ended clean (no claims, no reap). Next pass compares its own
+    // absent set against the memo; equality plus a clean verdict means the
+    // client merely appended, so the O(MAX_ORDER) delta walk is sound.
+    //
+    // Both writes are idempotent: a repeated verdict leaves session.metadata
+    // byte-identical (the persistence layer re-serializes the whole blob, and
+    // a steady-state pass must not perturb it), and an empty memo is deleted
+    // rather than persisted.
+    {
+        const onWire = new Set<string>();
+        for (const m of msgs) if (m.id !== undefined) onWire.add(m.id);
+        const absent: string[] = [];
+        for (const id of covered) if (!onWire.has(id)) absent.push(String(id));
+        absent.sort();
+        const priorRaw = session.metadata[METADATA_ABSENT_COVERED] as unknown;
+        const prior = Array.isArray(priorRaw) ? priorRaw as string[] : [];
+        let same = prior.length === absent.length;
+        if (same) {
+            for (let i = 0; i < absent.length; i++) {
+                if (prior[i] !== absent[i]) { same = false; break; }
+            }
+        }
+        if (!same) {
+            if (absent.length > 0) session.metadata[METADATA_ABSENT_COVERED] = absent;
+            else delete session.metadata[METADATA_ABSENT_COVERED];
+        }
+        if (plan.claims.size === 0 && reapedCount === 0) session.metadata[METADATA_CLEAN_PASS] = true;
+        else delete session.metadata[METADATA_CLEAN_PASS];
+    }
+
     if (plan.claims.size > 0 && mode === "repair") {
         rewriteBlocks(blocks, plan.claims);
         // The kernel pipeline runs reconcileLiveIdsNode (remintCoveredLiveIds)
@@ -2421,6 +2621,18 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         (session.state as { lastPassIds?: string[] }).lastPassIds = [...prior];
     }
 
+    // `foldAnchors` grew one entry per id ever covered and was never
+    // bounded (81,403 entries / 10.5 MiB on one session), while the order
+    // backbone it serves is capped at MAX_ORDER. Metadata is rewritten as one
+    // blob on every save, so that map alone cost ~10 MiB of write per save.
+    // Prune it to the ids the backbone can still position, and only once it
+    // has outgrown that window (healthy sessions never prune).
+    if (Object.keys(nextAnchors).length > MAX_ORDER) {
+        const keep = new Set(nextOrder);
+        for (const id of Object.keys(nextAnchors)) {
+            if (!keep.has(id)) delete nextAnchors[id];
+        }
+    }
     session.metadata[METADATA_ANCHORS] = nextAnchors;
     session.metadata[METADATA_ORDER] = nextOrder;
     // The wire sites already schedule a save on every turn (state replacement
@@ -2575,8 +2787,54 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             // identical warn print hundreds of times"). Recovery resets the
             // latch, so a later episode reports fresh; the persisted latch also
             // keeps a restarted process silent mid-episode (#2293 terminal state).
-            opts.log("warn",
-                `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${plan.idRewriteSuspects > 0 ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)` : ""} (#1921)${driftTok}`);
+            // #8219: de-hedge the per-pass warn. The #3641 census
+            // (nearDupResidual / absentEverywhere, built above from the exact
+            // anchors that survived every claim pass) ALREADY names the verdict
+            // — the old text hedged "mutation OR deletion" every pass because
+            // nothing downstream of the census consumed it. Now:
+            //   MUTATION (nearDupResidual > 0 — word evidence rides the wire
+            //     under churned ids: content edited, content-hash ref
+            //     invalidated, the originals ride unfolded and bill as live
+            //     context) → warn, once per episode.
+            //   DELETION (absentEverywhere > 0, no word evidence anywhere —
+            //     the client dropped the span or natively applied a fold, OR a
+            //     genuine loss the matcher failed safe; the census names
+            //     "word evidence present vs. absent", NOT "benign vs. genuine
+            //     loss", so this stays at warn, never demoted to info — a
+            //     mis-gated pair is absentEverywhere too, #3617 negative)
+            //     → warn, once per episode. The opencode native-fold lane
+            //     (#1685) deletes the folded originals from its resend by
+            //     design, so the same missing ids recur every pass forever —
+            //     the per-pass repetition was pure noise; the throttle (one
+            //     line per episode) addresses it without demoting severity.
+            // One line per verdict per episode; the two latches are independent
+            // so a case FLIP within an episode (deletion → mutation) still gets
+            // its own line. Both clear on recovery (resetFoldDriftState), so a
+            // later episode reports fresh. The #2193 destroy streak and the
+            // epoch-confirm escalation are UNCHANGED (totalDrift still accrues
+            // — this only names and throttles the per-pass report).
+            const toolTwinNote = plan.idRewriteSuspects > 0
+                ? `; ${plan.idRewriteSuspects} of them have an inbound twin with identical normalized content under a different toolCallId — consistent with the host rewriting authoritative tool-call ids across provider projections (host contract: keep tool-call ids byte-stable per conversation, #2396)`
+                : "";
+            if (plan.nearDupResidual.length > 0) {
+                if (session.metadata[METADATA_DRIFT_MUTATION_NOTED] !== true) {
+                    session.metadata[METADATA_DRIFT_MUTATION_NOTED] = true;
+                    opts.log("warn",
+                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — MUTATION suspect: ${plan.nearDupResidual.length} carry word evidence on the wire under churned id(s) (content edited, content-hash ref invalidated, fold silently lost — the originals ride unfolded and bill as live context)${toolTwinNote} (#1921)${driftTok}`);
+                }
+            } else if (plan.absentEverywhere.length > 0) {
+                if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
+                    session.metadata[METADATA_DRIFT_DELETION_NOTED] = true;
+                    opts.log("warn",
+                        `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — client-side deletion/truncation: no word evidence on the wire for any of them (content no longer on the wire — host dropped the span or natively applied a fold, or a genuine loss the matcher failed safe); fold snapshot retained, nothing re-entered (#1921)${driftTok}`);
+                }
+            } else if (session.metadata[METADATA_DRIFT_DELETION_NOTED] !== true) {
+                // No census evidence either way (textless/image-only residual) —
+                // keep the honest hedge, once per episode.
+                session.metadata[METADATA_DRIFT_DELETION_NOTED] = true;
+                opts.log("warn",
+                    `${tag}[fold-reconcile] resent history drifted: ${realUnmatched.length} covered id(s) missing with no anchor match${expectedNote} — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire)${toolTwinNote} (#1921)${driftTok}`);
+            }
         }
     }
     return {

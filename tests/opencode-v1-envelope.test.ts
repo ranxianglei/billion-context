@@ -6,7 +6,10 @@
 // these tests cover the glue: wire gating, sid lookup, degrade classes, and
 // the never-overwrite / never-restamp-diverted guards.
 import assert from "node:assert/strict";
-import { describe, it, beforeEach } from "node:test";
+import { describe, it, beforeEach, before, after } from "node:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 import { opencodeV1EnvelopeBeforeSend } from "../src/agent/opencode-native.js";
 import { harvestOpencodeMsgIds, __resetOpencodeMsgIdsForTests } from "../src/agent/opencode-msgids.js";
@@ -118,5 +121,124 @@ describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/
         );
         await opencodeV1EnvelopeBeforeSend("https://up/v1/chat/completions", openai);
         assert.equal(new Headers(openai.headers).get("x-bili-msg-ids"), null);
+    });
+});
+
+// #8187 follow-up (owner 2026-12-05): the x_bili_env lane on the SAME
+// chokepoint — with both gates armed a proven anthropic-wire turn swaps the
+// vendor body for the minimal envelope (and skips the legacy header stamp for
+// that turn); any doubt keeps the legacy header lane (the block above pins
+// that degrade shape under the default env). Gates arm through the rollout
+// env vars against an EMPTY XDG tier (the issue7884 pattern — config tier
+// empty, so env > file > default resolves to the test value).
+const XDG_KEYS: readonly string[] = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+let envGateXdg = "";
+
+describe("opencodeV1EnvelopeBeforeSend (x_bili_env lane, #8187 follow-up)", () => {
+    before(async () => {
+        envGateXdg = await fs.mkdtemp(path.join(os.tmpdir(), "bili-oc1-envgate-"));
+    });
+    after(async () => {
+        await fs.rm(envGateXdg, { recursive: true, force: true });
+    });
+    beforeEach(() => {
+        __resetOpencodeMsgIdsForTests();
+    });
+
+    const withEnv = async (vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> => {
+        const saved: Record<string, string | undefined> = {};
+        for (const k of [...XDG_KEYS, "BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE"]) saved[k] = process.env[k];
+        for (const k of XDG_KEYS) process.env[k] = envGateXdg;
+        for (const [k, v] of Object.entries(vars)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        try {
+            await fn();
+        } finally {
+            for (const [k, v] of Object.entries(saved)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    };
+
+    it("both gates armed: proven anthropic-wire turn swaps to the minimal envelope body", async () => {
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, async () => {
+            harvestOpencodeMsgIds(SID, [hostMsg("msg_e1a00000000001", "user", ["hello"]), hostMsg("msg_e1a00000000002", "assistant", ["hi there"])]);
+            const init = initFor(
+                { model: "claude-x", max_tokens: 100, system: "you are t", messages: [wireMsg("user", "hello"), wireMsg("assistant", "hi there")] },
+                { "x-bili-plugin-conversation": SID },
+            );
+            await opencodeV1EnvelopeBeforeSend("https://up/v1/messages", init);
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal(body.model, "claude-x");
+            assert.equal(body.max_tokens, 100);
+            assert.equal(body.x_bili_system, "you are t"); // the system carrier survives under the bili field
+            assert.ok(!("messages" in body), "vendor conversation stripped");
+            assert.ok(!("system" in body), "vendor system carrier stripped");
+            const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
+            assert.equal(env.v, 1);
+            assert.equal(env.cmd, "create");
+            assert.deepEqual(env.entries, [
+                { id: "msg_e1a00000000001", msg: { role: "user", content: "hello" } },
+                { id: "msg_e1a00000000002", msg: { role: "assistant", content: "hi there" } },
+            ]);
+            // legacy lane is SKIPPED for the envelope turn (dsh precedent: the
+            // legacy msg-id stamp is disabled while the envelope rides)
+            assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+            // #3304: the original body is stashed under a turn id stamped
+            // atomically with the swap — a dead-proxy direct send restores
+            // byte-identical or refuses instead of shipping lane-only bytes
+            // upstream.
+            assert.ok(new Headers(init.headers).get("x-bili-turn-id"));
+        });
+    });
+
+    it("egress on + pluginEnvelope absent (7884 shape): legacy header lane, body untouched", async () => {
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1" }, async () => {
+            harvestOpencodeMsgIds(SID, [hostMsg("msg_e1b00000000001", "user", ["hello"]), hostMsg("msg_e1b00000000002", "assistant", ["hi there"])]);
+            const init = initFor(
+                { model: "claude-x", messages: [wireMsg("user", "hello"), wireMsg("assistant", "hi there")] },
+                { "x-bili-plugin-conversation": SID },
+            );
+            await opencodeV1EnvelopeBeforeSend("https://up/v1/messages", init);
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal((body.messages as unknown[]).length, 2, "vendor body untouched");
+            assert.ok(!("x_bili_env" in body));
+            assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), "msg_e1b00000000001,msg_e1b00000000002");
+        });
+    });
+
+    it("both gates armed, ids unproven (count drift): no envelope, no legacy stamp", async () => {
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, async () => {
+            harvestOpencodeMsgIds(SID, [
+                hostMsg("msg_e1c00000000001", "user", ["hello"]),
+                hostMsg("msg_e1c00000000002", "assistant", ["hi there"]),
+                hostMsg("msg_e1c00000000003", "user", ["one more"]),
+            ]);
+            const init = initFor(
+                { model: "claude-x", messages: [wireMsg("user", "hello"), wireMsg("assistant", "hi there")] },
+                { "x-bili-plugin-conversation": SID },
+            );
+            await opencodeV1EnvelopeBeforeSend("https://up/v1/messages", init);
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal((body.messages as unknown[]).length, 2, "vendor body untouched");
+            assert.ok(!("x_bili_env" in body));
+            assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+        });
+    });
+
+    it("both gates armed, non-anthropic wire (openai tool shape): body stays full", async () => {
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, async () => {
+            const init = initFor(
+                { model: "gpt-x", messages: [{ role: "tool", tool_call_id: "call_1", content: "x" }] },
+                { "x-bili-plugin-conversation": SID },
+            );
+            await opencodeV1EnvelopeBeforeSend("https://up/v1/chat/completions", init);
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.ok(!("x_bili_env" in body), "wireMessagesLookAnthropic gates the lane");
+            assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+        });
     });
 });
