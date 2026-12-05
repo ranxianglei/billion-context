@@ -761,3 +761,40 @@ test("mode-aware tool schemas relax summary only when enabled without mutating c
         assert.equal(JSON.stringify(withExternalSummaryTools(tools, false)), original);
     }
 });
+
+test("external refold inlines an overlapping active summary instead of re-expanding its covered history", async () => {
+    let sentSource: string | undefined;
+    await fixture(async (_base, externalSummary) => {
+        const ctx = context(externalSummary);
+        ctx.config.compress.minCompressRange = 100;
+        const messages: CoreMessage[] = [
+            { id: "overlap-a", role: "assistant", contentType: "text", text: "RAWTEXT-ALPHA " + RAW },
+            { id: "overlap-b", role: "assistant", contentType: "text", text: "RAWTEXT-BETA " + RAW },
+            { id: "overlap-c", role: "assistant", contentType: "text", text: "RAWTEXT-GAMMA " + RAW },
+            { id: "overlap-user", role: "user", contentType: "text", text: "Current task: finish tests without deployment." },
+        ];
+        ctx.messages = messages;
+        ctx.session.state = ctx.core.processTurn({ messages, state: ctx.session.state, config: ctx.config, tokenCount: 10000 }).state;
+        const refA = ctx.session.state.messageRefs.byRaw["overlap-a"];
+        const refB = ctx.session.state.messageRefs.byRaw["overlap-b"];
+        const refC = ctx.session.state.messageRefs.byRaw["overlap-c"];
+        // Seed one ACTIVE block over a..b, then fold b..c: b is covered by the
+        // block but the block is not consumed, so the new block's
+        // directBlockIds does not name it. One tier up must still show the
+        // block summary, not the raw covered text.
+        const seeded = ctx.core.applyCompression({ messages, state: ctx.session.state, config: ctx.config,
+            ranges: [{ startRef: refA, endRef: refB, summary: "SEED-SUMMARY: keep the alpha plan, the exact file src/example.ts:27, the error E_TEST, and the constraint not to deploy" }] });
+        assert.equal(seeded.result.blocksCreated, 1, JSON.stringify(seeded.result));
+        ctx.session.state = seeded.state;
+        const result = await applyConfiguredCompression({ content: [{ startId: refB, endId: refC }] }, ctx);
+        if (sentSource === undefined) throw new Error(`no summary work dispatched: ${result.outcome} ${result.text}`);
+        assert.ok(sentSource.includes("SEED-SUMMARY: keep the alpha plan, the exact file src/example.ts:27, the error E_TEST, and the constraint not to deploy"), "the overlapping active summary rides one tier up");
+        assert.ok(!sentSource.includes("RAWTEXT-BETA"), "covered raw history is not re-expanded");
+        assert.ok(sentSource.includes("RAWTEXT-GAMMA"), "the newly selected message is still in full");
+    }, (_req, res, body) => {
+        const input = (body.input as Array<{ content: string }>)[0]!;
+        const payload = JSON.parse(input.content) as { content: string };
+        sentSource = payload.content;
+        success(res);
+    });
+});
