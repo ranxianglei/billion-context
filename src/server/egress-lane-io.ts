@@ -66,7 +66,10 @@ type LaneLog = (level: string, msg: string) => void;
  * contentType + text length + (short, ≤32KB) exact text. A mismatch does NOT
  * fail the probe — the seam keeps server bytes regardless of what the client
  * sent; sampling only LOGS the divergence event (ruling: 记日志 + 警告,
- * 内容跟服务端, 出站自然收敛). */
+ * 内容跟服务端, 出站自然收敛). Server rows hold kernel output, so the
+ * rendered `<acp …>mNNNNN</acp>` tag ahead of the body is stripped before
+ * comparing (#8316); the client resends the untagged body, and counting the
+ * tag as divergence warned on every clean turn. */
 export function egressAuthorityProbe(
     base: readonly BiliMessage[],
     client: readonly BiliMessage[],
@@ -92,7 +95,7 @@ export function egressAuthorityProbe(
         if (bi === undefined) continue;
         const b = base[bi];
         const ct = typeof c.text === "string" ? c.text : "";
-        const bt = typeof b.text === "string" ? b.text : "";
+        const bt = (typeof b.text === "string" ? b.text : "").replace(/^<acp\b[^>]*>m\d+<\/acp>\n?/, "");
         if (c.contentType !== b.contentType || ct.length !== bt.length || (ct.length <= 32768 && ct !== bt)) diverged++;
         if (diverged >= 4) break;
     }
