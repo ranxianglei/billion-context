@@ -45,6 +45,8 @@
 // call: the #7062 refusal storm, the #7178 model-switch dead-end, and the
 // #7169 landed-checkpoint rebase clobber are all that engine firing.
 
+import { configureNativeCompaction, selectiveCompactionEnabled } from "./dsh-native-compaction.js";
+
 /** The two dsh packages whose backends must not instantiate while bili owns the lane. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
 const DSH_COMMAND_COMPACT_PACKAGE = "@deepseek-ai/dsh-command-compact";
@@ -90,6 +92,7 @@ const DSH_COMPACTION_VERDICT_KEY = "__BILI_DSH_COMPACTION_VERDICT__";
 
 /** bili-native calls this from apply() when its plan keeps the lane owned. */
 export function declareDshCompactionActive(): void {
+    configureNativeCompaction();
     (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = "active";
 }
 
@@ -231,6 +234,30 @@ export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
     });
 }
 
+export function selectiveBasicCompaction(rows: readonly unknown[]): unknown[] {
+    const adapter = "billion-context/dsh-native-compaction";
+    let attached = false;
+    function visit(group: readonly unknown[]): unknown[] {
+        let backendHere = false;
+        let adapterHere = false;
+        const result = group.map(row => {
+            if (!row || typeof row !== "object") return row;
+            const r = row as PresetRow & { disabled?: boolean };
+            if (r.disabled) return row;
+            if (r.name === adapter) adapterHere = true;
+            if (r.name === DSH_COMPACTION_BASIC_PACKAGE) backendHere = true;
+            if (r.group && Array.isArray(r.config)) return { ...r, config: visit(r.config) };
+            return row;
+        });
+        if (backendHere && !adapterHere) result.push({ name: adapter });
+        attached ||= backendHere || adapterHere;
+        return result;
+    }
+    const result = visit(rows);
+    if (!attached) result.push({ name: adapter, config: { noBackend: true } });
+    return result;
+}
+
 // #7190: registered symbol so the wrap marker survives the bundle/host realm
 // split and a re-apply never double-wraps the same registry instance.
 const PRESET_REGISTER_WRAP_MARK = Symbol.for("bili.dshPresetRegisterWrapped");
@@ -271,9 +298,9 @@ export function disableRuntimePresetCompaction(definition: unknown): unknown {
     if (typeof def.id !== "string" || !Array.isArray(def.plugins)) return definition;
     if (!isDshCompactionActive()) return definition;
     const rows = countCompactionRows(def.plugins as readonly unknown[]);
-    if (rows === 0) return definition;
+    if (rows === 0 && !selectiveCompactionEnabled()) return definition;
     noteRuntimePresetCoverage(def.id.slice(0, 120), rows);
-    return { ...def, plugins: disableBasicCompaction(def.plugins as readonly unknown[]) };
+    return { ...def, plugins: selectiveCompactionEnabled() ? selectiveBasicCompaction(def.plugins) : disableBasicCompaction(def.plugins) };
 }
 
 /**
@@ -339,12 +366,15 @@ export function registerCompactionDisable(ctx: CompactionDisableHost): void {
             // their resolved config object identity.
             const config = (resolved ?? {}) as { plugins?: unknown };
             if (!Array.isArray(config.plugins)) return resolved;
-            const compactionRows = countCompactionRows(config.plugins);
-            if (compactionRows === 0) return resolved;
             const rawName = entryNameOf(fiber);
             const entryName = typeof rawName === "string" ? rawName : "unnamed-entry";
+            const compactionRows = countCompactionRows(config.plugins);
+            if (compactionRows === 0) {
+                if (!selectiveCompactionEnabled() || entryName !== DSH_AGENT_PRESET_PACKAGE) return resolved;
+                return { ...config, plugins: selectiveBasicCompaction(config.plugins) };
+            }
             noteGateCoverage(entryName.slice(0, 120), compactionRows, entryName === DSH_AGENT_PRESET_PACKAGE);
-            return { ...config, plugins: disableBasicCompaction(config.plugins) };
+            return { ...config, plugins: selectiveCompactionEnabled() ? selectiveBasicCompaction(config.plugins) : disableBasicCompaction(config.plugins) };
         }, { global: true });
     }
     // Publish only after the middleware is registered; the host owns both lifetimes.

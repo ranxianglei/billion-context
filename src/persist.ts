@@ -2080,7 +2080,7 @@ export class SessionStore {
      *  excluded by seqByRaw itself — their legacy refs stay put. */
     private maybeRestampToLedger(session: Session): void {
         const state = session.state as (CompressionState & { refLedgerAligned?: boolean });
-        if (state.refLedgerAligned === true) return;
+        if (state.refLedgerAligned === true || session.metadata.dshGenerationParent !== undefined) return; // inherited citations retain parent numbering
         if (!state.messageRefs || Object.keys(state.messageRefs.byRaw).length === 0) return;
         try {
             const seqByRawId = this.unifiedSeqByRaw(session.id);
