@@ -103,10 +103,10 @@ function seedEgress(db: DbLike, sid: string, rows: [string, number | null][]): v
         const id = coreId(msgid, partNum);
         const bytes = JSON.stringify({ id, role: "user", content: `c-${id}` });
         db.prepare(
-            "INSERT OR IGNORE INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, 10, 'message', 'user', 0, NULL, ?, ?)",
+            "INSERT OR IGNORE INTO eg_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, 10, 'message', 'user', 0, NULL, ?, ?)",
         ).run(sid, rid, msgid, partNum, pos, opSeq, bytes, now);
         db.prepare(
-            "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO eg_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, ?, ?, ?, ?)",
         ).run(sid, opSeq, rid, msgid, partNum, bytes, bytes, now);
     });
 }

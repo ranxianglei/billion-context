@@ -46,11 +46,11 @@
  * never messages, and the model never sees it.
  *
  * THE TWO TABLES (7773 §2):
- *   egress_flow  — the record: EVERY I/U/D op in order, append-only,
+ *   eg_flow  — the record: EVERY I/U/D op in order, append-only,
  *                  physically NEVER deleted. Growth optimization is a
  *                  separate, deferred project (#7475 family) — nothing
  *                  here ever prunes it.
- *   egress_state — the MATERIALIZED live view: one row per live message
+ *   eg_state — the MATERIALIZED live view: one row per live message
  *                  (PK (session_id, rid); msgid kept as an indexed column —
  *                  the client-facing identity, read by the pin channel),
  *                  pos = the row's position in the current view. I inserts
@@ -69,7 +69,7 @@
  * hash references, no content table. Content identity is judged by DIRECT
  * BYTE EQUALITY; a replay of the flow needs nothing but the flow table.
  *
- * THE STATE ROW (2026-11-28): egress_state carries NO number columns at
+ * THE STATE ROW (2026-11-28): eg_state carries NO number columns at
  * all — the rid IS the number (its primary key, next to session_id), the
  * model-visible tag is "m" + rid derived at render, and the row's
  * position anchor (the "after" rid of its I op) lives in the flow's
@@ -192,18 +192,44 @@ export interface EgressViewRow {
 }
 
 type EgressOpType = "I" | "D" | "U";
+/** 'G' is not an op — it is the GENERATION BOUNDARY row (discussions/7896):
+ * a trust boundary written when the writer's LEDGER_GENERATION differs from
+ * the flow's last row. Its payload is a FULL materialized-view snapshot;
+ * replays start from the latest G at or below their target, so the pre-G
+ * prefix (written under an older semantics) is never judged by the new law. */
+type EgressFlowRowType = EgressOpType | "G";
+
+/** Ledger GENERATION (discussions/7896, pre-GA discipline): the version
+ * stamp of the ROW SEMANTICS of the eg_flow / eg_block_flow logs — the
+ * numbering law, the replay invariants, the addressing scheme. DDL/layout
+ * changes are NOT generations (they follow the storage schema version); a
+ * semantics change is one that makes OLD rows unreadable under the new
+ * rules, so the log can no longer be judged row-by-row against it.
+ * Raising this constant REQUIRES (review gate, AGENTS.md rule):
+ *   (a) the writer appends a 'G' boundary row on the first turn under the
+ *       new generation (maybeWriteGenerationBoundary — payload = the full
+ *       materialized view at the boundary);
+ *   (b) every replay (egressStateAt / egressFlowWalkBack / egressBlockReplay)
+ *       starts from the latest G at or below its target — the pre-G prefix
+ *       is never judged by the new law;
+ *   (c) a cross-generation fixture test (an old prefix containing rows the
+ *       new law would reject, replaying cleanly from its G boundary).
+ * Rows copied from the pre-rename egress_flow tables carry gen=0 (their
+ * writer's law is gone with the old code — same boundary semantics). */
+export const LEDGER_GENERATION = 1;
 
 interface FlowRow {
     op_seq: number;
-    row_type: EgressOpType;
+    row_type: EgressFlowRowType;
     rid: number | null;
     msgid: string | null;
     part_num: number | null;
     payload: string;
     bytes: string | null;
+    gen: number;
 }
 
-/** One row of the materialized live view (egress_state). NO number
+/** One row of the materialized live view (eg_state). NO number
  * columns (2026-11-28): the rid IS the number, and the I-time anchor
  * ("after") lives in the flow payload, where the replay reads it from.
  * `sysIn` is the system row only: the CLIENT RAW system text (input form
@@ -234,9 +260,9 @@ interface StateRow {
     bytes: string;
 }
 
-const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
+const INSERT_FLOW = `INSERT INTO eg_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, gen, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const INSERT_STATE_ROW = `INSERT INTO eg_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes FROM eg_state WHERE session_id = ? ORDER BY pos ASC`;
 
 /** The canonical message frontier: the highest message number ever ISSUED
  * (retired messages included — I rows only advance it, D/U never do).
@@ -255,29 +281,29 @@ export function egressMessageHighWater(db: SqliteDatabase, sessionId: string): n
  * allocates new rids strictly above it. */
 export function egressRowHighWater(db: SqliteDatabase, sessionId: string): number {
     const row = db
-        .prepare("SELECT COALESCE(MAX(rid), 0) AS n FROM egress_flow WHERE session_id = ?")
+        .prepare("SELECT COALESCE(MAX(rid), 0) AS n FROM eg_flow WHERE session_id = ?")
         .get(sessionId) as { n: number } | undefined;
     return Number(row?.n) || 0;
 }
 
 function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
-    // egress_flow is the record and a superset of egress_state after every
+    // eg_flow is the record and a superset of eg_state after every
     // turn, so the flow's MAX(op_seq) IS the session's page cursor: op_seq
     // orders the operations (I/D/U each take a page) and feeds the
     // concurrent-write CAS. 2026-11-28: the message-number cursor is GONE
     // — the rid is issued by diffEgressView from the flow's MAX(rid)
     // frontier and no write path numbers messages any more.
     // #7577 (owner ruling 2026-11-24): DUAL CLOCKS — the block lifecycle log
-    // numbers itself (egress_block_flow.op_seq dense within its own table,
+    // numbers itself (eg_block_flow.op_seq dense within its own table,
     // see egress-block.ts); its rows carry flow_op_seq as a POINTER to this
     // clock (flow's MAX at write time) for cross-table alignment at point
     // forks. The flow table keeps its exclusive number pool: the op_seq
-    // cursor is egress_flow-only, and its density invariant (#7574) stays
+    // cursor is eg_flow-only, and its density invariant (#7574) stays
     // intact regardless of what the block table does.
     //
     // #7574: must be read INSIDE the append transaction, never before it.
     const row = db
-        .prepare("SELECT COALESCE(MAX(op_seq), 0) AS o FROM egress_flow WHERE session_id = ?")
+        .prepare("SELECT COALESCE(MAX(op_seq), 0) AS o FROM eg_flow WHERE session_id = ?")
         .get(sessionId) as { o: number } | undefined;
     const head = Number(row?.o) || 0;
     return { opSeq: head + 1 };
@@ -543,8 +569,68 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
 
 /** Write one FLOW row (the record). The state table is applied separately
  * (materialized, 7773) — there is no twin-pair copy anymore. */
-function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, payload: string, bytes: string | null, nowMs: number): void {
-    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, payload, bytes, nowMs);
+function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressFlowRowType, rid: number | null, msgid: string | null, partNum: number | null, payload: string, bytes: string | null, gen: number, nowMs: number): void {
+    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, payload, bytes, gen, nowMs);
+}
+
+/** Decode + validate a 'G' boundary row's payload into the full view it
+ * snapshots. Throws EgressStateCorruptError on any malformation (a corrupt
+ * boundary is a corrupt log — the caller's ladder decides the damage).
+ * Rows are positional: the snapshot is the view at the boundary, in pos
+ * order; every field the I-row validation requires is required here too
+ * (the snapshot IS the materialized view). 2026-11-28: the view carries NO
+ * number columns (the rid IS the number), so the snapshot rows carry rid +
+ * msgid + tokens/type/bytes (+ optional partNum/role/ts) — nothing else. */
+function decodeGenSnapshot(sessionId: string, row: FlowRow): EgressViewRow[] {
+    let parsed: Record<string, unknown>;
+    try {
+        parsed = JSON.parse(row.payload) as Record<string, unknown>;
+    } catch {
+        throw new EgressStateCorruptError(sessionId, `G boundary at op_seq=${row.op_seq} is not an object`);
+    }
+    if (parsed.gen !== LEDGER_GENERATION) {
+        throw new EgressStateCorruptError(sessionId, `G boundary at op_seq=${row.op_seq} names an unknown generation ${String(parsed.gen)}`);
+    }
+    if (!Array.isArray(parsed.rows)) {
+        throw new EgressStateCorruptError(sessionId, `G boundary at op_seq=${row.op_seq} has no rows array`);
+    }
+    const view: EgressViewRow[] = [];
+    const seenRids = new Set<number>();
+    for (let i = 0; i < parsed.rows.length; i++) {
+        const o = parsed.rows[i] as Record<string, unknown>;
+        if (typeof o?.rid !== "number" || o.rid < 1
+            || typeof o.msgid !== "string" || typeof o.tokens !== "number"
+            || typeof o.type !== "string" || typeof o.bytes !== "string") {
+            throw new EgressStateCorruptError(sessionId, `G boundary at op_seq=${row.op_seq} has a malformed snapshot row ${i}`);
+        }
+        if (seenRids.has(o.rid)) {
+            throw new EgressStateCorruptError(sessionId, `G boundary at op_seq=${row.op_seq} has a duplicate row id ${o.rid}`);
+        }
+        seenRids.add(o.rid);
+        const entry: EgressViewRow = { rid: o.rid, msgid: o.msgid, tokens: o.tokens, type: o.type, bytes: o.bytes };
+        if (o.partNum !== undefined) entry.partNum = Number(o.partNum);
+        if (o.role !== undefined) entry.role = String(o.role);
+        if (typeof o.ts === "number") entry.ts = o.ts;
+        view.push(entry);
+    }
+    return view;
+}
+
+/** 7896: return the op_seq the NEW ops must start at. When the flow's last
+ * row was written by an OLDER generation, close the old prefix with a 'G'
+ * boundary row first — payload = the full live view read BEFORE any of the
+ * new ops apply (the boundary is exactly "the view as the old generation
+ * left it") — and the ops take the slot after it. A fresh log (no rows)
+ * or a same-generation log needs no boundary. Runs inside the caller's
+ * write transaction. */
+function maybeWriteGenerationBoundary(db: SqliteDatabase, sessionId: string, firstOpSeq: number, nowMs: number): number {
+    const last = db
+        .prepare("SELECT gen FROM eg_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT 1")
+        .get(sessionId) as { gen: number } | undefined;
+    if (last === undefined || last.gen === LEDGER_GENERATION) return firstOpSeq;
+    const snapshot = egressStateView(db, sessionId);
+    writeFlowRow(db, sessionId, firstOpSeq, "G", null, null, null, JSON.stringify({ gen: LEDGER_GENERATION, rows: snapshot }), null, LEDGER_GENERATION, nowMs);
+    return firstOpSeq + 1;
 }
 
 /** Write a batch of ops to the FLOW. Every op gets the next op_seq (the
@@ -558,17 +644,17 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         if (op.type === "I") {
             const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, JSON.stringify(payload), op.bytes, LEDGER_GENERATION, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, JSON.stringify({ start: op.start, end: op.end }), null, LEDGER_GENERATION, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
             // U never changes a message's id (kernel ids are one-shot), so
             // the part_num column is written only on I rows.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, JSON.stringify(payload), op.bytes, LEDGER_GENERATION, nowMs);
         }
     }
 }
@@ -585,20 +671,20 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
     // op_seq order means later ops overwrite earlier ones.
     const lastOpSeqByRid = new Map<number, number>();
     for (const r of db
-        .prepare("SELECT op_seq, rid FROM egress_flow WHERE session_id = ? AND row_type IN ('I', 'U') ORDER BY op_seq ASC")
+        .prepare("SELECT op_seq, rid FROM eg_flow WHERE session_id = ? AND row_type IN ('I', 'U') ORDER BY op_seq ASC")
         .all(sessionId) as unknown as { op_seq: number; rid: number | null }[]) {
         if (typeof r.rid !== "number") continue;
         lastOpSeqByRid.set(r.rid, r.op_seq);
     }
     for (const r of db
-        .prepare("SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq ASC")
+        .prepare("SELECT rid FROM eg_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq ASC")
         .all(sessionId) as { rid: number | null }[]) {
         if (typeof r.rid !== "number") throw new EgressStateCorruptError(sessionId, `I row has no rid`);
         if (iRids.has(r.rid)) throw new EgressStateCorruptError(sessionId, `duplicate I row for rid ${r.rid}`);
         iRids.add(r.rid);
     }
     const removed = db
-        .prepare("DELETE FROM egress_state WHERE session_id = ?")
+        .prepare("DELETE FROM eg_state WHERE session_id = ?")
         .run(sessionId) as { changes: number };
     for (let i = 0; i < view.length; i++) {
         const r = view[i];
@@ -652,8 +738,8 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
 function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     const stray = db
         .prepare(
-            `SELECT COUNT(*) AS c FROM egress_state s
-               LEFT JOIN egress_flow f ON f.session_id = s.session_id AND f.rid = s.rid AND f.row_type = 'I'
+            `SELECT COUNT(*) AS c FROM eg_state s
+               LEFT JOIN eg_flow f ON f.session_id = s.session_id AND f.rid = s.rid AND f.row_type = 'I'
               WHERE s.session_id = ? AND f.op_seq IS NULL`,
         )
         .get(sessionId) as { c: number };
@@ -668,9 +754,9 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     const seqPairs = db
         .prepare(
             `SELECT s.rid, s.op_seq AS so,
-                    COALESCE((SELECT MAX(f2.op_seq) FROM egress_flow f2
-                               WHERE f2.session_id = s.session_id AND f2.rid = s.rid AND f2.row_type IN ('I','U')), 0) AS fo
-               FROM egress_state s
+                COALESCE((SELECT MAX(f2.op_seq) FROM eg_flow f2
+                           WHERE f2.session_id = s.session_id AND f2.rid = s.rid AND f2.row_type IN ('I','U')), 0) AS fo
+           FROM eg_state s
               WHERE s.session_id = ?`,
         )
         .all(sessionId) as unknown as { rid: number; so: number; fo: number }[];
@@ -681,8 +767,8 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     }
     const counts = db
         .prepare(
-            `SELECT (SELECT COUNT(*) FROM egress_state WHERE session_id = ?) AS s,
-                    (SELECT COUNT(*) FROM egress_flow WHERE session_id = ?) AS f`,
+            `SELECT (SELECT COUNT(*) FROM eg_state WHERE session_id = ?) AS s,
+                    (SELECT COUNT(*) FROM eg_flow WHERE session_id = ?) AS f`,
         )
         .get(sessionId, sessionId) as { s: number; f: number };
     if (Number(counts.s) > 0 && Number(counts.f) === 0) {
@@ -763,7 +849,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             const at = op.after === null ? -1 : posOf.get(op.after);
             if (at === undefined && op.after !== null) throw new EgressStateCorruptError(sessionId, `state apply: insert anchor rid ${op.after} missing`);
             const pos = (at ?? -1) + 1;
-            db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
+            db.prepare("UPDATE eg_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
             db.prepare(INSERT_STATE_ROW).run(
                 sessionId, op.rid, op.msgid, op.partNum ?? null, pos, opSeq, op.tokens, op.typeTag,
                 op.role ?? null, op.ts ?? null, op.sysIn ?? null, op.bytes, nowMs,
@@ -777,8 +863,8 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             if (e === undefined) throw new EgressStateCorruptError(sessionId, `state apply: delete end rid ${op.end} missing`);
             if (s > e) throw new EgressStateCorruptError(sessionId, "state apply: delete range inverted");
             const span = e - s + 1;
-            db.prepare("DELETE FROM egress_state WHERE session_id = ? AND pos BETWEEN ? AND ?").run(sessionId, s, e);
-            db.prepare("UPDATE egress_state SET pos = pos - ? WHERE session_id = ? AND pos > ?").run(span, sessionId, e);
+            db.prepare("DELETE FROM eg_state WHERE session_id = ? AND pos BETWEEN ? AND ?").run(sessionId, s, e);
+            db.prepare("UPDATE eg_state SET pos = pos - ? WHERE session_id = ? AND pos > ?").run(span, sessionId, e);
             for (const [k, p] of posOf) {
                 if (p >= s && p <= e) posOf.delete(k);
                 else if (p > e) posOf.set(k, p - span);
@@ -796,7 +882,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
                 sets.push("sys_in = ?");
                 params.push(op.sysIn);
             }
-            db.prepare(`UPDATE egress_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
+            db.prepare(`UPDATE eg_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
         }
     }
 }
@@ -835,15 +921,16 @@ export function egressStateAppend(
             }
         }
         const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
+        const firstOpSeq = maybeWriteGenerationBoundary(db, sessionId, seqs.opSeq, nowMs);
+        writeFlowOps(db, sessionId, ops, firstOpSeq, nowMs);
+        applyOpsToState(db, sessionId, ops, stamped, firstOpSeq, nowMs);
         const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
+            .prepare("SELECT COUNT(*) AS c FROM eg_state WHERE session_id = ?")
             .get(sessionId) as { c: number };
         if (Number(n.c) !== stamped.length) {
             throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
         }
-        return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
+        return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
     });
 }
 
@@ -881,10 +968,11 @@ export function egressAppendTurn(
             }
         }
         const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
+        const firstOpSeq = maybeWriteGenerationBoundary(db, sessionId, seqs.opSeq, nowMs);
+        writeFlowOps(db, sessionId, ops, firstOpSeq, nowMs);
+        applyOpsToState(db, sessionId, ops, stamped, firstOpSeq, nowMs);
         const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
+            .prepare("SELECT COUNT(*) AS c FROM eg_state WHERE session_id = ?")
             .get(sessionId) as { c: number };
         if (Number(n.c) !== stamped.length) {
             throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
@@ -899,7 +987,7 @@ export function egressAppendTurn(
 export function egressStateAt(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, gen FROM eg_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
         )
         .all(sessionId, x) as unknown as FlowRow[];
     return applyOps(sessionId, rows);
@@ -919,18 +1007,18 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
     if (fromSessionId === toSessionId) throw new Error("egressFork: conflicting fork lineage (child equals parent)");
     return db.transaction(() => {
         const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?")
+            .prepare("SELECT COUNT(*) AS c FROM eg_flow WHERE session_id = ?")
             .get(fromSessionId) as { c: number };
         if (Number(n.c) === 0) return 0; // no egress rows — nothing to copy
-        db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
-        db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
+        db.prepare("DELETE FROM eg_state WHERE session_id = ?").run(toSessionId);
+        db.prepare("DELETE FROM eg_flow WHERE session_id = ?").run(toSessionId);
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+            `INSERT INTO eg_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, gen, created_at)
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, gen, created_at FROM eg_flow WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
-            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at)
-             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+            `INSERT INTO eg_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at)
+             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM eg_state WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         // The usage event stream rides with the whole copy (owner ruling:
         // one usage stream per session) — idempotent re-fork: replace.
@@ -1018,12 +1106,22 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
 
 /** Full-history replay of the flow (op_seq dense from 1 — a jump means a
  * row was lost or removed between two survivors, and every later anchor
- * would refer to a view that never existed). Throws
- * EgressStateCorruptError on any anchor/endpoint/id violation. */
+ * would refer to a view that never existed). 7896: the latest 'G' row in
+ * the prefix is the trust boundary — rows BEFORE it were written by an
+ * older generation and are never judged by this code (its numbering law
+ * may differ); the G snapshot IS the starting view, and density counting
+ * resumes at the G row itself. Throws EgressStateCorruptError on any
+ * anchor/endpoint/id violation (and on a malformed G payload). */
 function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
+    let boundary = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].row_type === "G") { boundary = i; break; }
+    }
     let view: EgressViewRow[] = [];
+    if (boundary >= 0) view = decodeGenSnapshot(sessionId, rows[boundary]);
     let prevSeq: number | null = null;
-    for (const row of rows) {
+    for (let i = boundary + 1; i < rows.length; i++) {
+        const row = rows[i];
         if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
             throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
         }
@@ -1048,12 +1146,29 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, gen FROM eg_flow WHERE session_id = ? ORDER BY op_seq ASC",
         )
         .all(sessionId) as unknown as FlowRow[];
+    // 7896: rows before the latest G boundary were written by an older
+    // generation — never judged by this code. A corrupt G (or a pre-boundary
+    // failure) means the healthy prefix is the EMPTY prefix: return null
+    // (the caller hard-fails; a G-less old-gen prefix that violates the new
+    // law is one-time legacy damage, not a per-turn error).
+    let boundary = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].row_type === "G") { boundary = i; break; }
+    }
     let view: EgressViewRow[] = [];
-    let prevSeq: number | null = null;
-    for (let i = 0; i < rows.length; i++) {
+    if (boundary >= 0) {
+        try {
+            view = decodeGenSnapshot(sessionId, rows[boundary]);
+        } catch (err) {
+            if (!(err instanceof EgressStateCorruptError)) throw err;
+            return null;
+        }
+    }
+    let prevSeq: number | null = boundary >= 0 ? rows[boundary].op_seq : null;
+    for (let i = boundary + 1; i < rows.length; i++) {
         const row = rows[i];
         try {
             if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
@@ -1063,8 +1178,10 @@ export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq
             view = applyRow(sessionId, view, row);
         } catch (err) {
             if (!(err instanceof EgressStateCorruptError)) throw err;
-            // Row i does not apply: the newest healthy prefix ends at i-1.
-            if (i > 0 && view.length > 0) {
+            // Row i does not apply: the newest healthy prefix ends at i-1
+            // (a failure at the FIRST post-boundary row leaves the snapshot
+            // — a non-empty view at the boundary is healthy).
+            if (i > boundary && view.length > 0) {
                 return { seq: rows[i - 1].op_seq, view };
             }
             return null;

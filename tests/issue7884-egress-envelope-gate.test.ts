@@ -10,8 +10,8 @@
 //   2. the server hard-rejects (400 + x-bili-env-fault, not a silent strip)
 //      an x_bili_env that arrives while its own gate is off, so a stale client
 //      re-anchors with a full body on its next turn instead of dying upstream;
-//   3. the egress_debug wire-evidence table (renamed from eg_debug in the same
-//      ruling) is created ONLY under the egress-plane gate.
+//   3. the eg_debug wire-evidence table (eg_* prefix per the 7896 egress-family
+//      rename) is created ONLY under the egress-plane gate.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -199,8 +199,8 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     }
 });
 
-// 3. STORAGE — the egress_debug evidence table is created only under the gate.
-test("issue 7884 storage: egress_debug table exists only with the gate on", async () => {
+// 3. STORAGE — the eg_debug evidence table is created only under the gate.
+test("issue 7884 storage: eg_debug table exists only with the gate on", async () => {
     const saved = saveEnv();
     test.after(() => restoreEnv(saved));
     process.env.BILI_STORAGE_UNIFIED = "full";
@@ -221,9 +221,9 @@ test("issue 7884 storage: egress_debug table exists only with the gate on", asyn
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
                 const n = (db.prepare(
-                    "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'egress_debug'",
+                    "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'eg_debug'",
                 ).get() as { n: number }).n;
-                assert.equal(n, want, `gate=${gate}: egress_debug presence must be ${want} (got ${n})`);
+                assert.equal(n, want, `gate=${gate}: eg_debug presence must be ${want} (got ${n})`);
             } finally {
                 db.close();
             }

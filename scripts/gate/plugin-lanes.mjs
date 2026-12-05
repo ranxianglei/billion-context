@@ -660,7 +660,7 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
-  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
+  // ---- eg_debug evidence (database check, owner ruling 2026-12-05) ----
   // The egress plane writes ONE row per forwarded request; the `ids` JSON
   // records the wire channels observed — "body.x_bili_env" (the envelope,
   // stripped before egress so it is recorded from prepare, not the body) and
@@ -683,7 +683,7 @@ async function runLane(agent, recipe) {
     const egressOn = feats.egressPlane === true;
     const envelopeOn = feats.pluginEnvelope === true;
     if (!egressOn) {
-      record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
+      record(agent, "eg_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
     } else {
       const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
       let rows = null, dbErr = "";
@@ -691,20 +691,20 @@ async function runLane(agent, recipe) {
         const { DatabaseSync } = requireSync("node:sqlite");
         const db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
         try {
-          const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
-          if (has.n) rows = db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all();
+          const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='eg_debug'").get();
+          if (has.n) rows = db.prepare("SELECT url, ids, inc_headers, status FROM eg_debug").all();
           else rows = [];
         } finally { db.close(); }
       } catch (e) { dbErr = String(e?.message ?? e); }
       if (dbErr) {
-        record(agent, "egress_debug evidence (db)", false,
+        record(agent, "eg_debug evidence (db)", false,
           `could not open ${dbFile}: ${dbErr.slice(0, 120)}${fs.existsSync(ctx.laneDir) && !fs.existsSync(path.join(ctx.laneDir, "xdg/data")) ? " — lane data dir missing, the lane likely never ran (see the lane driver record)" : ""}`);
       } else if (rows.length === 0) {
         // A client-blocked lane never forwarded anything — no evidence is
         // the CORRECT evidence there; everything else with egressPlane on
         // must have rows (one per forwarded request).
-        record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
-          BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
+        record(agent, "eg_debug evidence (db)", BLOCKED.has(agent),
+          BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `eg_debug has no rows though ${reqs.length} upstream request(s) were seen`);
       } else {
         // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
         // The two are mutually exclusive per request (attaching the envelope
@@ -720,17 +720,17 @@ async function runLane(agent, recipe) {
             return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
               && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
           });
-          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
+          record(agent, "eg_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
             good.length > 0
               ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
               : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
         } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
-          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
+          record(agent, "eg_debug records plugin identity headers (db, id seam absent)", identitySeen,
             identitySeen
               ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
               : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
         } else {
-          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+          record(agent, "eg_debug evidence rows (db)", identitySeen || recipe.type !== "native",
             `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
         }
       }

@@ -91,9 +91,9 @@ function turn(
     });
 }
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
-    Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);
+    Number((db.prepare("SELECT COUNT(*) AS n FROM eg_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
-    (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
+    (db.prepare("SELECT rid, msgid FROM eg_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
 /** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A kernel block set (in-memory CompressionState shape) covering the given
@@ -323,15 +323,15 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
     turn(st, sid, [M("u1", "hello"), M("a1", "reasoning…", "assistant"), M("a1#p1", "the answer", "assistant"), M("b1", "bye")]);
     turn(st, sid, [M("acp_summary_y2", "fold summary"), M("b1", "bye")], { blockLedger: fold("blk1", ["u1", "a1", "a1#p1"]) });
     const db = dbOf(st);
-    const stateRow = db.prepare("SELECT payload, flow_op_seq FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk1") as { payload: string; flow_op_seq: number };
+    const stateRow = db.prepare("SELECT payload, flow_op_seq FROM eg_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk1") as { payload: string; flow_op_seq: number };
     const p = JSON.parse(stateRow.payload) as Record<string, unknown>;
-    assert.equal(p["startSeq"], 1, "startSeq = the first covered rid (u1) — non-zero, joins to egress_state.rid (was 0 before the fix)");
+    assert.equal(p["startSeq"], 1, "startSeq = the first covered rid (u1) — non-zero, joins to eg_state.rid (was 0 before the fix)");
     assert.equal(p["endSeq"], 3, "endSeq = the last covered rid (a1#p1) — the #pN fix resolves part rows");
     assert.equal(p["startMsgid"], "u1");
     assert.equal(p["endMsgid"], "a1#p1");
     // the JOIN: every covered rid exists in the flow (append-only — the D
     // rows never remove the I rows, so the retired ids still join back)
-    const joined = db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND rid BETWEEN ? AND ?").get(sid, 1, 3) as { n: number };
+    const joined = db.prepare("SELECT COUNT(*) AS n FROM eg_flow WHERE session_id = ? AND rid BETWEEN ? AND ?").get(sid, 1, 3) as { n: number };
     assert.equal(joined.n, 3, `the covered rids join back to the flow (${joined.n} rows)`);
     // dual clocks: the block row's flow watermark points at the flow's
     // current high water at write time (op_seq is dense from 1)
@@ -528,7 +528,7 @@ test("#8152: a mid-element fold start retires the element's uncovered prefix row
     // And the block plane caught up — the incident's "compressed twice, DB
     // shows once" was the throw skipping ledgerEgressBlocks:
     const db = dbOf(st);
-    const blk = (db.prepare("SELECT row_type, block_id FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as Array<{ row_type: string; block_id: string | null }>);
+    const blk = (db.prepare("SELECT row_type, block_id FROM eg_block_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as Array<{ row_type: string; block_id: string | null }>);
     assert.ok(blk.some((o) => o.row_type === "I" && o.block_id === "b2"), `the second fold's block op recorded (got: ${JSON.stringify(blk)})`);
 });
 

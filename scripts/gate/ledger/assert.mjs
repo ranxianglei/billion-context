@@ -337,8 +337,8 @@ function evalG(ledger, b, cell) {
 // self-generated h_ row in the identity tables = FAIL — the regression forces
 // the lane to be fixed.
 // Channel tables (storage-side truth for "did the HTTP request bring a msgid"):
-//   egress-on cells (C-B) → egress_flow.msgid/part_id + egress_state.msgid
-//   legacy cells    (C-A) → messages.msg_id (+ egress_state, which bili also
+//   egress-on cells (C-B) → eg_flow.msgid/part_id + eg_state.msgid
+//   legacy cells    (C-A) → messages.msg_id (+ eg_state, which bili also
 //                           books while the plane is off)
 // eg_debug.ids is DIAGNOSTIC ONLY — its collection is known to be incomplete
 // and it is never the basis of the verdict.
@@ -396,7 +396,7 @@ function p1Eval(calls, scenario, cell) {
 
 // ------------------------------------- P2: egress storage is wire-agnostic
 // 协议转换门禁 — "eg 模式数据库必须无协议" (owner decision 2026-12-02): the
-// egress-plane tables (egress_flow / egress_state) must store the CORE shape,
+// egress-plane tables (eg_flow / eg_state) must store the CORE shape,
 // never a wire-protocol body. Source of truth: egress-record.ts:561,613 —
 // `bytes` is "the FINAL core JSON of the message" (JSON.stringify of the core
 // msg, ledgerSeq stamp stripped); egress-state.ts:559 — flow `payload` is core
@@ -418,7 +418,7 @@ function p2HasWireKey(o) {
 }
 /**
  * P2 — protocol-conversion gate: the egress-mode database stores CORE, not a
- * wire protocol. Scans egress_flow.payload/bytes + egress_state.bytes for any
+ * wire protocol. Scans eg_flow.payload/bytes + eg_state.bytes for any
  * stored object carrying a wire-protocol top-level key (a leak of the outbound
  * wire shape into storage). C-A (legacy) cells are skip by design — the egress
  * plane is not their storage. Empty/lazy egress tables → collect (nothing to
@@ -435,9 +435,9 @@ function p2Eval(roots, cell) {
   const value = { db: `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}` };
   // (table, columns-to-scan) — payload = core metadata JSON, bytes = core msg JSON.
   const scan = [];
-  if (tables.has("egress_flow")) scan.push(["egress_flow", ["payload", "bytes"]]);
-  if (tables.has("egress_state")) scan.push(["egress_state", ["bytes"]]);
-  if (!scan.length) return { status: "collect", value, detail: "no egress_flow/egress_state tables present" };
+  if (tables.has("eg_flow")) scan.push(["eg_flow", ["payload", "bytes"]]);
+  if (tables.has("eg_state")) scan.push(["eg_state", ["bytes"]]);
+  if (!scan.length) return { status: "collect", value, detail: "no eg_flow/eg_state tables present" };
   let inspected = 0, rowsTotal = 0;
   const leaks = [];
   for (const [t, cols] of scan) {
@@ -543,8 +543,8 @@ function h6Eval(roots, cell) {
   // Per-channel identity tables (union — a self-generated id in ANY of them
   // is a lane failure; the per-table breakdown shows where it came from).
   const plan = lane === "egress"
-    ? [["egress_flow", ["msgid", "part_id"]], ["egress_state", ["msgid", "part_id"]]]
-    : [["messages", ["msg_id"]], ["egress_state", ["msgid", "part_id"]]];
+    ? [["eg_flow", ["msgid", "part_id"]], ["eg_state", ["msgid", "part_id"]]]
+    : [["messages", ["msg_id"]], ["eg_state", ["msgid", "part_id"]]];
   const allIds = [];
   value.tables = {};
   for (const [t, cols] of plan) {
@@ -712,8 +712,8 @@ function h8Eval(roots, cell) {
     if (trows != null) {
       const tables = new Set(trows.map((t) => t.name));
       const plan = [
-        ["egress_flow", ["msgid", "part_id"]],
-        ["egress_state", ["msgid", "part_id"]],
+        ["eg_flow", ["msgid", "part_id"]],
+        ["eg_state", ["msgid", "part_id"]],
         ["messages", ["msg_id"]],
       ];
       const ids = [];
@@ -746,14 +746,14 @@ function h8Eval(roots, cell) {
 // ------------------------------------- H9: block coord immutability (#8242)
 // 坐标结转门禁 — a block's coords (startMsgid/startSeq/endMsgid/endSeq) are a
 // BIRTH fact: resolved once at the I row, then carried forward from storage on
-// every later turn (#8242 owner ruling). In egress_block_flow that contract is
+// every later turn (#8242 owner ruling). In eg_block_flow that contract is
 // directly observable: ANY U (or terminal D) whose coord fields differ from the
 // block's I row means the derivation ran AGAIN against the (shrinking) view —
 // the covered rids are one-shot, so a re-derivation after a fold collapses the
 // coords (0/0, or a regression when the pinned head survives), emits a spurious
 // U per turn, and clobbers the stored birth value. C-A (legacy) cells: the
 // egress block ledger is not their storage → skip. Plane not armed (no
-// egress_block_flow table) → skip. Block table present but empty (lazy) →
+// eg_block_flow table) → skip. Block table present but empty (lazy) →
 // collect. Unreadable → collect (never a false red).
 function h9Eval(roots, cell) {
   const { c } = h6CellInfo(cell);
@@ -764,11 +764,11 @@ function h9Eval(roots, cell) {
   value.db = `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}`;
   const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
   if (trows == null) return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
-  if (!trows.some((t) => t.name === "egress_block_flow"))
-    return { status: "skip", value, detail: "no egress_block_flow table — the egress block plane is not armed in this run" };
+  if (!trows.some((t) => t.name === "eg_block_flow"))
+    return { status: "skip", value, detail: "no eg_block_flow table — the egress block plane is not armed in this run" };
   const rows = h6Query(dbPath,
-    "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
-  if (rows == null) return { status: "collect", value, detail: "egress_block_flow unreadable" };
+    "SELECT session_id, block_id, row_type, op_seq, payload FROM eg_block_flow ORDER BY session_id, block_id, op_seq");
+  if (rows == null) return { status: "collect", value, detail: "eg_block_flow unreadable" };
   value.rows = rows.length;
   const byBlock = new Map();
   for (const r of rows) {
@@ -781,7 +781,7 @@ function h9Eval(roots, cell) {
   }
   value.blocks = byBlock.size;
   if (!byBlock.size)
-    return { status: "collect", value, detail: "egress_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
+    return { status: "collect", value, detail: "eg_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
   const coordsOf = (row) => {
     let o = null;
     try { o = JSON.parse(row.payload); } catch { return null; }
@@ -809,7 +809,7 @@ function h9Eval(roots, cell) {
   value.dRows = dRows;
   if (violations.length)
     return { status: "fail", value: { ...value, violations: violations.slice(0, 5) },
-      detail: `${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}` };
+      detail: `${violations.length} eg_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}` };
   return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable)` };
 }
 

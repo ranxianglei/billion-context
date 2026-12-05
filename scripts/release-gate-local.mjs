@@ -806,7 +806,7 @@ async function main() {
 
       // Per-request DB verification (owner 2026-11-30, requirement ⑤):
       // alignment is checked after EVERY request, not just at the end —
-      //   - egress_state element ids == the client's branch ids, exact and
+      //   - eg_state element ids == the client's branch ids, exact and
       //     ordered, one-not-more one-not-less (pre-fold); post-fold the
       //     state is the branch's surviving subsequence (head + contiguous
       //     client-id tail, h_ re-derivation allowed on content-changed
@@ -814,7 +814,7 @@ async function main() {
       //   - zero U ops PRE-FOLD (steady-state convergence is via
       //     reanchor/create — never in-place byte drift; post-fold
       //     create-convergence may U the fold's re-derived rows);
-      //   - egress_debug ids plane: the row matching THIS request (cmd +
+      //   - eg_debug ids plane: the row matching THIS request (cmd +
       //     entry count + anchorId — 400'd attempts and the egress probe
       //     leave empty rows that shadow the last-row) carries
       //     body.x_bili_env {cmd, anchorId?, entries} and
@@ -822,7 +822,7 @@ async function main() {
       //     (count = live non-system element count).
       // pos = the served conversation order (fold re-I'd rows get new rids; rid
       // order is allocation order, not view order). Pre-fold the two agree.
-      const stateRows = (sid) => (db(`SELECT msgid FROM egress_state WHERE session_id='${sid}' ORDER BY pos`) ?? "").split("\n").filter(Boolean);
+      const stateRows = (sid) => (db(`SELECT msgid FROM eg_state WHERE session_id='${sid}' ORDER BY pos`) ?? "").split("\n").filter(Boolean);
       const stateElements = (sid, dropSummary) => {
         const out = [];
         for (const m of stateRows(sid)) {
@@ -832,7 +832,7 @@ async function main() {
         }
         return out;
       };
-      const foldedSid = (sid) => db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D'`) !== "0";
+      const foldedSid = (sid) => db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${sid}' AND row_type='D'`) !== "0";
       const perReqCheck = (sid, sentIds, sentCount, envCmd, anchorId, checks) => {
         const problems = [];
         const isFolded = foldedSid(sid);
@@ -859,8 +859,8 @@ async function main() {
           // the NEXT create re-pins them (one-turn convergence — the
           // following request's check is the proof; gate #8 E2 req#1 measured
           // the pure h_ fold state after exactly this turn).
-          const curMaxOp = Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
-          const foldThisTurn = curMaxOp > checks.lastOpSeq && db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='D' AND op_seq > ${checks.lastOpSeq}`) !== "0";
+          const curMaxOp = Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM eg_flow WHERE session_id='${sid}'`) ?? 0);
+          const foldThisTurn = curMaxOp > checks.lastOpSeq && db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${sid}' AND row_type='D' AND op_seq > ${checks.lastOpSeq}`) !== "0";
           checks.lastOpSeq = curMaxOp;
           if (els.length === 0) {
             problems.push("post-fold state is empty");
@@ -892,13 +892,13 @@ async function main() {
         // Zero-U is the STEADY-STATE invariant (appends are pure I ops);
         // post-fold create-convergence may legally U the fold's re-derived
         // rows (7439 ruling 5: server bytes win).
-        const u = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='U'`);
+        const u = db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${sid}' AND row_type='U'`);
         if (u !== "0" && !isFolded) problems.push(`U ops present (${u}) pre-fold — envelope convergence must be reanchor/create, never in-place drift`);
-        // The last egress_debug row is NOT necessarily this request's: 400'd
+        // The last eg_debug row is NOT necessarily this request's: 400'd
         // attempts and the egress probe leave empty-ids-plane rows that
         // shadow it. Scan recent rows for the one matching THIS request
         // (cmd + entry count + anchorId).
-        const dbgRows = (db(`SELECT ids FROM egress_debug WHERE session_id='${sid}' ORDER BY id DESC LIMIT 20`) ?? "").split("\n").filter(Boolean);
+        const dbgRows = (db(`SELECT ids FROM eg_debug WHERE session_id='${sid}' ORDER BY id DESC LIMIT 20`) ?? "").split("\n").filter(Boolean);
         let dbg = "";
         for (const row of dbgRows) {
           let cj = {};
@@ -907,25 +907,25 @@ async function main() {
               && (envCmd !== "append" || cj["body.x_bili_env"]?.anchorId === anchorId)) { dbg = row; break; }
         }
         if (!dbg) {
-          // The egress_debug ids plane is a best-effort evidence table (the
+          // The eg_debug ids plane is a best-effort evidence table (the
           // server's insert is try/catch'd — "never throw into the request
           // path"). Systematic gap observed: the FIRST request right after a
           // process restart has no row (00:20 run row-16, gate #5 row-16).
           // Evidence gap, not a protocol failure — warn, don't fail.
-          checks.warns.push(`req#${checks.n}: egress_debug has no ids-plane row for this request (best-effort evidence table; first-after-restart gap)`);
+          checks.warns.push(`req#${checks.n}: eg_debug has no ids-plane row for this request (best-effort evidence table; first-after-restart gap)`);
         } else {
           let j = {};
           try { j = JSON.parse(dbg); } catch { /* reported below */ }
           const env = j["body.x_bili_env"];
           const ack = j["resp.x-bili-ack"];
-          if (!env) problems.push("egress_debug ids: body.x_bili_env missing");
+          if (!env) problems.push("eg_debug ids: body.x_bili_env missing");
           else {
-            if (env.cmd !== envCmd) problems.push(`egress_debug cmd ${env.cmd} != sent ${envCmd}`);
-            if (envCmd === "append" && env.anchorId !== anchorId) problems.push(`egress_debug anchorId ${env.anchorId} != sent ${anchorId}`);
-            if (env.entries !== sentCount) problems.push(`egress_debug entries ${env.entries} != sent ${sentCount}`);
+            if (env.cmd !== envCmd) problems.push(`eg_debug cmd ${env.cmd} != sent ${envCmd}`);
+            if (envCmd === "append" && env.anchorId !== anchorId) problems.push(`eg_debug anchorId ${env.anchorId} != sent ${anchorId}`);
+            if (env.entries !== sentCount) problems.push(`eg_debug entries ${env.entries} != sent ${sentCount}`);
           }
           const am = /^(\d+),(\d+)$/.exec(String(ack ?? ""));
-          if (!am) problems.push("egress_debug ids: resp.x-bili-ack missing/malformed");
+          if (!am) problems.push("eg_debug ids: resp.x-bili-ack missing/malformed");
           else {
             const expectCount = isFolded ? stateElements(sid, false).length : sentIds.length;
             if (Number(am[2]) !== expectCount) problems.push(`ack count ${am[2]} != live element count ${expectCount}`);
@@ -947,7 +947,7 @@ async function main() {
       // EVERY successful request runs perReqCheck() right after its response.
       const envClient = (sid, seed = []) => {
         const entries = seed.map((e) => ({ id: e.id, msg: { ...e.msg } }));
-        const checks = { n: 0, fails: [], warns: [], lastOpSeq: Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0) };
+        const checks = { n: 0, fails: [], warns: [], lastOpSeq: Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM eg_flow WHERE session_id='${sid}'`) ?? 0) };
         let ackedId = null;
         // Restarted clients inherit the seed's ids — the fresh counter must
         // continue PAST them or new ids collide with seeded ones (duplicate
@@ -964,7 +964,7 @@ async function main() {
           const env = shape();
           const sentIds = entries.map((e) => e.id);
           const lastId = sentIds[sentIds.length - 1];
-          // Pre-request state snapshot: egress_state can lag the 200 (row ops
+          // Pre-request state snapshot: eg_state can lag the 200 (row ops
           // flush right after the response; a fold-heavy turn writes the fold
           // batch before the turn batch). The per-request check must observe
           // THIS request's rows — gate #5/#6 E2 reds measured the pre-create
@@ -1000,7 +1000,7 @@ async function main() {
           const ack = resp.headers.get("x-bili-ack");
           if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
           // Bounded wait until THIS request's rows are visible in
-          // egress_state. Stop condition = the newest sent element is live
+          // eg_state. Stop condition = the newest sent element is live
           // (the turn batch's last row), NOT merely "state changed": a
           // fold-heavy turn commits the fold batch before the turn batch
           // (gate #5/#6/#7 E2 reds all measured the pre-create fold state
@@ -1087,21 +1087,21 @@ async function main() {
       // after a 200 + well-formed x-bili-ack, so an append line means the
       // ack flowed end-to-end through the real model path.
       record("E", "in-turn appends seen (ack flows client<-200+x-bili-ack->client)", /envelope: append anchor=/.test(sE1), "");
-      record("E", "per-request DB alignment pre-fold (state==branch exact+ordered, zero U, egress_debug ids plane)", e1ok && c1.checks.fails.length === 0, c1.checks.fails[0] ?? (c1.checks.warns.length ? `${c1.checks.n} checked — ${c1.checks.warns.length} warn(s): ${c1.checks.warns[0]}` : `${c1.checks.n} requests checked`));
-      const ic1 = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='I'`);
+      record("E", "per-request DB alignment pre-fold (state==branch exact+ordered, zero U, eg_debug ids plane)", e1ok && c1.checks.fails.length === 0, c1.checks.fails[0] ?? (c1.checks.warns.length ? `${c1.checks.n} checked — ${c1.checks.warns.length} warn(s): ${c1.checks.warns[0]}` : `${c1.checks.n} requests checked`));
+      const ic1 = db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${SID}' AND row_type='I'`);
       record("E", "DB: ledger recorded the client's rows (I ops)", ic1 !== null && ic1 !== "0", ic1 === null ? "db unreadable" : `I ops=${ic1}`);
-      record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
+      record("E", "DB: no content-hash (h_) ids — stamped session never degrades", db(`SELECT COUNT(*) FROM eg_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) === "0", "");
       // Twin invariant: state rows == the I rows still LIVE (I minus D'd).
       // The flow is append-only history — counting ALL I ops over-counts
       // once a fold retires rows.
-      const liveI = () => db(`SELECT COUNT(DISTINCT f.rid) FROM egress_flow f WHERE f.session_id='${SID}' AND f.row_type='I' AND NOT EXISTS (SELECT 1 FROM egress_flow d WHERE d.session_id=f.session_id AND d.row_type='D' AND f.rid >= json_extract(d.payload,'$.start') AND f.rid <= json_extract(d.payload,'$.end'))`);
-      const twin1b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}'`);
+      const liveI = () => db(`SELECT COUNT(DISTINCT f.rid) FROM eg_flow f WHERE f.session_id='${SID}' AND f.row_type='I' AND NOT EXISTS (SELECT 1 FROM eg_flow d WHERE d.session_id=f.session_id AND d.row_type='D' AND f.rid >= json_extract(d.payload,'$.start') AND f.rid <= json_extract(d.payload,'$.end'))`);
+      const twin1b = db(`SELECT COUNT(*) FROM eg_state WHERE session_id='${SID}'`);
       const twin1a = liveI();
       record("E", "DB: state/flow twin (one I per live rid)", twin1a !== null && twin1a === twin1b, `live-I=${twin1a} state-rows=${twin1b}`);
-      const dup1 = db(`SELECT COUNT(*) - COUNT(DISTINCT rid) FROM egress_flow WHERE session_id='${SID}' AND row_type='I'`);
+      const dup1 = db(`SELECT COUNT(*) - COUNT(DISTINCT rid) FROM eg_flow WHERE session_id='${SID}' AND row_type='I'`);
       record("E", "DB: rid issued exactly once (no re-issue)", dup1 === "0", dup1 === null ? "db unreadable" : `dup=${dup1}`);
-      record("E", "DB: zero U ops pre-fold (steady state appends only, no byte drift)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='U'`) === "0", "");
-      const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
+      record("E", "DB: zero U ops pre-fold (steady state appends only, no byte drift)", db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${SID}' AND row_type='U'`) === "0", "");
+      const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM eg_flow WHERE session_id='${SID}'`) ?? 0);
 
       // Shrink the window + RESTART the proxy (server-side restart leg) and
       // use a FRESH client instance (client-side restart leg: no in-memory
@@ -1129,8 +1129,8 @@ async function main() {
       record("E", "E2 turn completes after window shrink + proxy + client restart", e2ok, e2ok ? "" : e2why);
       record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
       record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
-      record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
-      record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, egress_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? (c2.checks.warns.length ? `${c2.checks.n} checked — ${c2.checks.warns.length} warn(s): ${c2.checks.warns[0]}` : `${c2.checks.n} requests checked`));
+      record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM eg_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
+      record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, eg_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? (c2.checks.warns.length ? `${c2.checks.n} checked — ${c2.checks.warns.length} warn(s): ${c2.checks.warns[0]}` : `${c2.checks.n} requests checked`));
 
       // RESTART #2 (owner ⑦: repeated restarts, not just the first).
       await killProxy();
@@ -1170,20 +1170,20 @@ async function main() {
       record("E", "E4 create→append pair completes after the THIRD restart (post-fold in-turn append)", e4ok && /FINE/.test(finalE4), e4ok ? `final="${finalE4.trim().slice(0, 40)}"` : e4why);
       record("E", "E4 post-fold in-turn append aligned per-request", e4ok && c4.checks.fails.length === 0, c4?.checks.fails[0] ?? (c4?.checks.warns.length ? `${c4?.checks.n ?? 0} checked — ${c4?.checks.warns.length} warn(s): ${c4?.checks.warns[0]}` : `${c4?.checks.n ?? 0} requests checked`));
 
-      const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
+      const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM eg_flow WHERE session_id='${SID}'`) ?? 0);
       record("E", "DB: numbering continued after 3 restarts + fold (rid strictly advanced)", maxRidAfter > maxRidBefore > 0, `maxRid ${maxRidBefore} -> ${maxRidAfter}`);
       {
         // Post-fold contract: h_ rows appear ONLY where the fold compressed
         // content (server bytes win — 7439 ruling 5); every SURVIVING row must
         // keep a client branch id (u*/a*/t*). The pre-fold "no h_" invariant
         // is unchanged (asserted on E1 above).
-        const hCount = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) ?? "0";
-        const nonH = (db(`SELECT DISTINCT msgid FROM egress_state WHERE session_id='${SID}' AND substr(msgid,1,2)!='h_'`) ?? "").split("\n").filter(Boolean);
+        const hCount = db(`SELECT COUNT(*) FROM eg_state WHERE session_id='${SID}' AND substr(msgid,1,2)='h_'`) ?? "0";
+        const nonH = (db(`SELECT DISTINCT msgid FROM eg_state WHERE session_id='${SID}' AND substr(msgid,1,2)!='h_'`) ?? "").split("\n").filter(Boolean);
         const foreign = nonH.filter((id) => id !== "egress-system" && !id.startsWith("acp_summary_") && !/^[uat]\d+$/.test(id));
         record("E", "DB: no silent degrade after fold (h_ only on fold-compressed rows; surviving rows keep client ids)", foreign.length === 0, foreign.length ? `foreign non-client ids: ${foreign.join(", ")}` : `h_ rows: ${hCount} (fold-compressed only)`);
       }
       const twin3a = liveI();
-      const twin3b = db(`SELECT COUNT(*) FROM egress_state WHERE session_id='${SID}'`);
+      const twin3b = db(`SELECT COUNT(*) FROM eg_state WHERE session_id='${SID}'`);
       record("E", "DB: state/flow twin intact after fold (state = live I rows; D'd rids retired)", twin3a !== null && twin3a === twin3b, `live-I=${twin3a} state-rows=${twin3b}`);
 
       // E5: multi-model (owner: 多个模型 比如 glm-5.2) — the same protocol on

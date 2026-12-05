@@ -3998,7 +3998,7 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
-                // #8100: hand the inbound body-msgid count to the egress_debug
+                // #8100: hand the inbound body-msgid count to the eg_debug
                 // ids plane. `stampedInboundMsgIds` is the CLIENT's original
                 // `biliMsgIds` body field (read at the top of the handler,
                 // BEFORE any header/harvest stamping) — the prepare lane strips

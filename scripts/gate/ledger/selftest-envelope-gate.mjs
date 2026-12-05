@@ -21,12 +21,12 @@
 // DATABASE CHECK (owner ruling 2026-12-05): the wire headers above are only
 // half the proof — the evidence table must record them too. Each accepted leg
 // additionally opens the lane's SQLite store (XDG_DATA_HOME/<data-dir>/
-// sessions/index.db, the unified store) and asserts the egress_debug row for
+// sessions/index.db, the unified store) and asserts the eg_debug row for
 // the forwarded request: `ids` JSON carries "body.x_bili_env" (the envelope
 // observed + stripped, cmd/anchorId/entry count) and "resp.x-bili-ack" (the
 // ack that went out); leg A (rejected at prepare) asserts the NEGATIVE — a
-// rejected envelope is never forwarded, so no egress_debug row may record it.
-// egress_debug exists only with the egress plane on (KDD #25 7-table gate),
+// rejected envelope is never forwarded, so no eg_debug row may record it.
+// eg_debug exists only with the egress plane on (KDD #25 7-table gate),
 // which every instance here runs, so a missing table is a real failure.
 //
 // Usage: node selftest-envelope-gate.mjs [--tarball <path>]
@@ -180,8 +180,8 @@ const WELL_FORMED = {
   entries: [{ id: "env-probe-a1", msg: { role: "user", content: "hi" } }],
 };
 
-// ---- egress_debug evidence (the database half of the wire checks) -----------
-// relay.ts inserts ONE egress_debug row per forwarded request — the `ids`
+// ---- eg_debug evidence (the database half of the wire checks) -----------
+// relay.ts inserts ONE eg_debug row per forwarded request — the `ids`
 // JSON carries the id channels observed: "body.x_bili_env" (cmd/anchorId/
 // entry count, identity only — the field itself is stripped before egress)
 // and "resp.x-bili-ack" (the ack header). The insert is fire-and-forget, so
@@ -208,9 +208,9 @@ const egDebugRows = (b) => {
   let db;
   try {
     db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
-    const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+    const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='eg_debug'").get();
     if (!has.n) return { table: false, rows: [] };
-    return { table: true, rows: db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all() };
+    return { table: true, rows: db.prepare("SELECT url, ids, inc_headers, status FROM eg_debug").all() };
   } catch (e) {
     return { error: String(e?.message ?? e) };
   } finally {
@@ -257,7 +257,7 @@ try {
     {
       const res = egDebugRows(bili);
       const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
-      check("A5 db: rejected envelope leaves no egress_debug record", !res.error && res.table === true && envRows.length === 0, res.error ?? (res.table === false ? "egress_debug table absent" : `env rows=${envRows.length}`));
+      check("A5 db: rejected envelope leaves no eg_debug record", !res.error && res.table === true && envRows.length === 0, res.error ?? (res.table === false ? "eg_debug table absent" : `env rows=${envRows.length}`));
     }
   }
   await killBili(bili);
@@ -277,8 +277,8 @@ try {
       const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env"));
       const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
       const ids = envRows[0] ? egIds(envRows[0]) : {};
-      check("B4 db: egress_debug row records body.x_bili_env", !res.error && res.table === true && envRows.length >= 1, res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"}`));
-      check("B5 db: egress_debug ids carry resp.x-bili-ack", typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0, `ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 120));
+      check("B4 db: eg_debug row records body.x_bili_env", !res.error && res.table === true && envRows.length >= 1, res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"}`));
+      check("B5 db: eg_debug ids carry resp.x-bili-ack", typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0, `ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 120));
     }
   }
   await killBili(bili);
@@ -319,7 +319,7 @@ try {
       const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env"));
       const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
       const ids = envRows[0] ? egIds(envRows[0]) : {};
-      check("D4 db: anthropic-lane egress_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 100)));
+      check("D4 db: anthropic-lane eg_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 100)));
     }
   }
   await killBili(bili);
@@ -340,7 +340,7 @@ try {
       const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env") && (r.url ?? "").includes("/v1/responses"));
       const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env") && (r.url ?? "").includes("/v1/responses"));
       const ids = envRows[0] ? egIds(envRows[0]) : {};
-      check("E4 db: responses-lane egress_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} urls=${(res.rows ?? []).map((x) => x.url).join("|").slice(0, 80)}`));
+      check("E4 db: responses-lane eg_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} urls=${(res.rows ?? []).map((x) => x.url).join("|").slice(0, 80)}`));
     }
   }
   await killBili(bili);

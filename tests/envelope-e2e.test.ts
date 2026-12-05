@@ -103,7 +103,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const stateMsgids = (): string[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID) as { msgid: string }[]).map((r) => r.msgid);
+                return (db.prepare("SELECT msgid FROM eg_state WHERE session_id = ? ORDER BY rid").all(SID) as { msgid: string }[]).map((r) => r.msgid);
             } finally {
                 db.close();
             }
@@ -114,7 +114,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const maxFlowSeq = (): number => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                const r = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(SID) as { m: number };
+                const r = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM eg_flow WHERE session_id = ?").get(SID) as { m: number };
                 return r.m;
             } finally {
                 db.close();
@@ -123,7 +123,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const flowOpsSince = (seq: number): string[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT row_type FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(SID, seq) as { row_type: string }[]).map((r) => r.row_type);
+                return (db.prepare("SELECT row_type FROM eg_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(SID, seq) as { row_type: string }[]).map((r) => r.row_type);
             } finally {
                 db.close();
             }
@@ -131,7 +131,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         const stateParts = (msgid: string): (number | null)[] => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                return (db.prepare("SELECT part_num FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_num: number | null }[]).map((r) => r.part_num);
+                return (db.prepare("SELECT part_num FROM eg_state WHERE session_id = ? AND msgid = ? ORDER BY rid").all(SID, msgid) as { part_num: number | null }[]).map((r) => r.part_num);
             } finally {
                 db.close();
             }
@@ -194,14 +194,14 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4.includes(id), `ledger holds ${id} after recovery (got ${JSON.stringify(ids4)})`);
         assert.ok(!ids4.some((m) => m.startsWith("h_")), `recovery leaves no hash ids (got ${JSON.stringify(ids4)})`);
 
-        // 5b. WIRE EVIDENCE — egress_debug's ids plane tracked the envelope channel
+        // 5b. WIRE EVIDENCE — eg_debug's ids plane tracked the envelope channel
         //     (discussions/7978): identity only (cmd + anchorId + entry count),
         //     never folded into the header JSON, plus the matching x-bili-ack.
         {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
-                const rows = (db.prepare("SELECT ids FROM egress_debug WHERE session_id = ? ORDER BY id").all(SID) as { ids: string }[]).map((r) => JSON.parse(r.ids) as Record<string, unknown>);
-                assert.ok(rows.length >= 3, `egress_debug recorded the forwarded envelope turns (got ${rows.length} rows)`); // the two 400 faults never forward, so no rows
+                const rows = (db.prepare("SELECT ids FROM eg_debug WHERE session_id = ? ORDER BY id").all(SID) as { ids: string }[]).map((r) => JSON.parse(r.ids) as Record<string, unknown>);
+                assert.ok(rows.length >= 3, `eg_debug recorded the forwarded envelope turns (got ${rows.length} rows)`); // the two 400 faults never forward, so no rows
                 const creates = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "create");
                 const appends = rows.filter((r) => (r["body.x_bili_env"] as Record<string, unknown> | undefined)?.["cmd"] === "append");
                 assert.ok(creates.length >= 2, `ids plane saw the create envelopes (got ${creates.length})`);
@@ -274,7 +274,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.ok(ops6.every((op) => op === "I"), `an append only INSERTS — zero U ops (got ${JSON.stringify(ops6)})`);
         const db6 = new DatabaseSync(dbPath, { readOnly: true });
         try {
-            const all = db6.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
+            const all = db6.prepare("SELECT msgid, part_num FROM eg_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
             assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids in msgid (part_num is INT — it cannot carry one; got ${JSON.stringify(all)})`);
         } finally {
             db6.close();
@@ -353,7 +353,7 @@ test("envelope e2e: create → append → replay 400 → create recovery", async
         assert.ok(ops6d.every((op) => op === "I"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
         const db6d = new DatabaseSync(dbPath, { readOnly: true });
         try {
-            const all = db6d.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
+            const all = db6d.prepare("SELECT msgid, part_num FROM eg_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
             assert.ok(!all.some((r) => r.msgid.startsWith("h_")), `no hash ids minted by the convergence (got ${JSON.stringify(all)})`);
         } finally {
             db6d.close();

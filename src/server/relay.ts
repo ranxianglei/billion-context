@@ -901,7 +901,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             gcDumpDirIfConfigured(path.dirname(rawBase));
         } catch (err) { logDumpFailure("REQ dump", err); }
     }
-    // egress_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
+    // eg_debug (wire evidence table, 2026-11-29 owner ruling): ONE row per
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`

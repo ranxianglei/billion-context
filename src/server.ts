@@ -610,7 +610,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     void hydratePluginConversationsUnified();
     log("info", `[persist] ${getStore().enabled ? "enabled" : "disabled"}`);
     // Egress usage plane (8th egress table): the cache ledger is in-memory;
-    // these sinks append its event stream to egress_usage (null store =
+    // these sinks append its event stream to eg_usage (null store =
     // legacy backend → the ledger simply never survives a restart, same as
     // before this plane existed). Sink failures are swallowed inside the
     // emitter (warn-once) — the stream degrades, the request never does.
@@ -2152,14 +2152,14 @@ export type Prepared = {
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  egress_debug ids plane. The field is stripped from the outbound body during
+     *  eg_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
      envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
-      *  the egress_debug ids plane. The field is stripped from the outbound
+      *  the eg_debug ids plane. The field is stripped from the outbound
       *  body during prepare (never forwarded upstream), so the relay cannot
       *  regex it out of the wire; handle.ts hands the inbound count over here
       *  (the value BEFORE any header/harvest stamping — a header-only client

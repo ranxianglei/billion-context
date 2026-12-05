@@ -677,7 +677,7 @@ export function evaluateDeltaResend(
     // prefix cores + raw system (A) ride the egress live view (KDD#23: the
     // flow is the sole authority — each row carries its core's final bytes,
     // the system row's sys_in the client raw system). Nothing is cached:
-    // the per-turn cost is one local egress_state read plus a prefix parse
+    // the per-turn cost is one local eg_state read plus a prefix parse
     // (owner-accepted), and a restarted proxy serves delta turns instead of
     // 400-ing them into a frozen flow.
     const saved = readSaved(session.id);

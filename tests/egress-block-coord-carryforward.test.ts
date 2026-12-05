@@ -1,6 +1,6 @@
 /**
  * 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth):
- * regression for the spurious `egress_block_flow` U rows.
+ * regression for the spurious `eg_block_flow` U rows.
  *
  * The bug: `buildEgressBlockSnapshots` re-resolved `startSeq`/`endSeq` EVERY
  * turn against the live egress view. The block's covered rids are one-shot,

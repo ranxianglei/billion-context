@@ -246,24 +246,24 @@ if (!h6Writer) {
   const ledger7 = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CA" });
   const runCell = (cellId, storageDir) =>
     evaluate({ ledger: ledger7, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir, scenario: scenBase });
-  // egress lane (C-B): self-generated h_ rows in egress_state → fail, sinks overall
+  // egress lane (C-B): self-generated h_ rows in eg_state → fail, sinks overall
   const rawDir = path.join(tmp, "h6-raw", "sessions");
   mkDb(rawDir, [[
-    "CREATE TABLE egress_state (msgid TEXT, part_id TEXT);",
-    ["INSERT INTO egress_state VALUES ('h_deadbeefdeadbeef', '');",
-     "INSERT INTO egress_state VALUES ('h_0123456789abcdef', '');",
-     "INSERT INTO egress_state VALUES ('acp_summary_k1', '');"],
+    "CREATE TABLE eg_state (msgid TEXT, part_id TEXT);",
+    ["INSERT INTO eg_state VALUES ('h_deadbeefdeadbeef', '');",
+     "INSERT INTO eg_state VALUES ('h_0123456789abcdef', '');",
+     "INSERT INTO eg_state VALUES ('acp_summary_k1', '');"],
   ]]);
   const h6raw = runCell("dsh-IC-IC-S0-CB", path.join(tmp, "h6-raw"));
   ok(h6raw.layers.H.H6.status === "fail", "H6 = fail (self-generated h_ rows, egress lane)", `${h6raw.layers.H.H6.status} ${h6raw.layers.H.H6.detail ?? ""}`);
   ok(h6raw.overall === "fail", "H6 fail sinks overall", h6raw.overall);
-  // egress lane: client ids reached storage (egress_flow + egress_state) → pass
+  // egress lane: client ids reached storage (eg_flow + eg_state) → pass
   const okDir = path.join(tmp, "h6-ok", "sessions");
   mkDb(okDir, [
-    ["CREATE TABLE egress_flow (msgid TEXT, part_id TEXT);",
-     ["INSERT INTO egress_flow VALUES ('dsh#msg-001', 'p1');", "INSERT INTO egress_flow VALUES ('dsh#msg-002', '');"]],
-    ["CREATE TABLE egress_state (msgid TEXT, part_id TEXT);",
-     ["INSERT INTO egress_state VALUES ('dsh#msg-001', 'p1');"]],
+    ["CREATE TABLE eg_flow (msgid TEXT, part_id TEXT);",
+     ["INSERT INTO eg_flow VALUES ('dsh#msg-001', 'p1');", "INSERT INTO eg_flow VALUES ('dsh#msg-002', '');"]],
+    ["CREATE TABLE eg_state (msgid TEXT, part_id TEXT);",
+     ["INSERT INTO eg_state VALUES ('dsh#msg-001', 'p1');"]],
   ]);
   const h6ok = runCell("dsh-IC-IC-S0-CB", path.join(tmp, "h6-ok"));
   ok(h6ok.layers.H.H6.status === "pass", "H6 = pass (client ids reached storage)", `${h6ok.layers.H.H6.status} ${h6ok.layers.H.H6.detail ?? ""}`);
@@ -589,13 +589,13 @@ const covMd = renderCoverage(m, cov);
 ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("218"), "coverage.md renders table + legend + 218 valid total");
 
 // ---- case 15: H9 block coord immutability (#8242 carry-forward) --------------
-// Synthetic egress_block_flow: coords are a BIRTH fact — every U/D row must
+// Synthetic eg_block_flow: coords are a BIRTH fact — every U/D row must
 // carry the I-row coords unchanged. A U that moves them = the per-turn
 // re-derivation the carry-forward killed (#8242: covered rids are one-shot, a
 // fold D-retires them, re-resolution collapses to 0/0 + spurious U + clobbers
 // the stored birth value). Skipped subcase without a sqlite writer (same env
 // gate as case 7).
-console.log("case 15: H9 block coord immutability (synthetic egress_block_flow):");
+console.log("case 15: H9 block coord immutability (synthetic eg_block_flow):");
 if (!h6Writer) {
   console.log("  (skipped — no sqlite writer: node:sqlite absent/flag-gated and sqlite3 CLI missing)");
 } else {
@@ -615,17 +615,17 @@ if (!h6Writer) {
   const coordLedger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
   const runCoord = (cellId, dir) =>
     evaluate({ ledger: coordLedger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline, storageDir: dir, scenario: scenBase });
-  const FLOW_DDL = "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, block_id TEXT, payload TEXT);";
+  const FLOW_DDL = "CREATE TABLE eg_block_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, block_id TEXT, payload TEXT);";
   const P = (sm, ss, em, es, extra) => JSON.stringify({ startMsgid: sm, startSeq: ss, endMsgid: em, endSeq: es, active: true, ...(extra ?? {}) });
   // (a) healthy plane: b1 I + U (coords identical, active flips), b2 I + U + D
   // (terminal reaped carries the same coords) → pass.
   const goodDir = path.join(tmp, "h9-good", "sessions");
   mkBlockDb(goodDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', '${P("a", 1, "c", 3, { active: false })}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', '${P("e", 5, "h", 8, { reaped: true })}');`,
+    `INSERT INTO eg_block_flow VALUES ('s1', 1, 'I', 'b1', '${P("a", 1, "c", 3)}');`,
+    `INSERT INTO eg_block_flow VALUES ('s1', 2, 'U', 'b1', '${P("a", 1, "c", 3, { active: false })}');`,
+    `INSERT INTO eg_block_flow VALUES ('s1', 3, 'I', 'b2', '${P("e", 5, "h", 8)}');`,
+    `INSERT INTO eg_block_flow VALUES ('s1', 4, 'U', 'b2', '${P("e", 5, "h", 8)}');`,
+    `INSERT INTO eg_block_flow VALUES ('s1', 5, 'D', 'b2', '${P("e", 5, "h", 8, { reaped: true })}');`,
   ]]]);
   const h9good = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-good"));
   ok(h9good.layers.H.H9.status === "pass", "H9 = pass (U/D rows carry the I-row coords)", `${h9good.layers.H.H9.status} ${h9good.layers.H.H9.detail ?? ""}`);
@@ -634,8 +634,8 @@ if (!h6Writer) {
   // fail, sinks overall.
   const badDir = path.join(tmp, "h9-bad", "sessions");
   mkBlockDb(badDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', '${P(null, 0, null, 0)}');`,
+    `INSERT INTO eg_block_flow VALUES ('s2', 1, 'I', 'b3', '${P("a", 1, "c", 3)}');`,
+    `INSERT INTO eg_block_flow VALUES ('s2', 2, 'U', 'b3', '${P(null, 0, null, 0)}');`,
   ]]]);
   const h9bad = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-bad"));
   ok(h9bad.layers.H.H9.status === "fail" && /#8242/.test(h9bad.layers.H.H9.detail ?? ""), "H9 = fail (U moved coords off the I row)", `${h9bad.layers.H.H9.status} ${h9bad.layers.H.H9.detail ?? ""}`);
@@ -643,9 +643,9 @@ if (!h6Writer) {
   // (c) C-A cell: the block ledger is not legacy storage → skip.
   const h9ca = runCoord("dsh-IC-IC-S0-CA", path.join(tmp, "h9-good"));
   ok(h9ca.layers.H.H9.status === "skip", "H9 = skip (C-A legacy cell)", h9ca.layers.H.H9.status);
-  // (d) plane not armed (no egress_block_flow table) → skip.
+  // (d) plane not armed (no eg_block_flow table) → skip.
   const plainDir = path.join(tmp, "h9-plain", "sessions");
-  mkBlockDb(plainDir, [["CREATE TABLE egress_flow (msgid TEXT, part_id TEXT);", ["INSERT INTO egress_flow VALUES ('s3#m1', '');"]]]);
+  mkBlockDb(plainDir, [["CREATE TABLE eg_flow (msgid TEXT, part_id TEXT);", ["INSERT INTO eg_flow VALUES ('s3#m1', '');"]]]);
   const h9plain = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-plain"));
   ok(h9plain.layers.H.H9.status === "skip" && /not armed/.test(h9plain.layers.H.H9.detail ?? ""), "H9 = skip (egress block plane not armed)", `${h9plain.layers.H.H9.status} ${h9plain.layers.H.H9.detail ?? ""}`);
   // (e) table present but empty (lazy plane) → collect.

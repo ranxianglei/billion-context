@@ -1,4 +1,4 @@
-// #8100 — the egress_debug ids plane must observe the BODY msgid channel
+// #8100 — the eg_debug ids plane must observe the BODY msgid channel
 // (`biliMsgIds`, MSG_IDS_BODY_FIELD). The field is stripped from the outbound
 // body during prepare (never forwarded upstream), so the relay can never
 // regex it out of the wire — handle.ts hands the inbound count over via
@@ -30,7 +30,7 @@ function listen(server: http.Server): Promise<void> {
     return once(server, "listening").then(() => undefined);
 }
 
-test("issue 8100: egress_debug ids plane observes the body.biliMsgIds channel", async () => {
+test("issue 8100: eg_debug ids plane observes the body.biliMsgIds channel", async () => {
     const dir = mkdtempSync(join(tmpdir(), "issue8100-egdebug-"));
     test.after(() => {
         _resetStoreForTest();
@@ -105,14 +105,14 @@ test("issue 8100: egress_debug ids plane observes the body.biliMsgIds channel", 
         }, "sid-nobody");
         assert.equal(r2.status, 200, `no-body-msgid request must succeed (got ${r2.status}: ${r2.body.slice(0, 200)})`);
 
-        // 3. Verify the egress_debug ids plane.
+        // 3. Verify the eg_debug ids plane.
         const db = new DatabaseSync(join(dir, "sessions", "index.db"), { readOnly: true });
         try {
-            const rows = (db.prepare("SELECT session_id, ids FROM egress_debug WHERE session_id IN (?, ?) ORDER BY session_id, id").all("sid-body", "sid-nobody") as { session_id: string; ids: string }[]).map((r) => ({ sid: r.session_id, ids: JSON.parse(r.ids) as Record<string, unknown> }));
+            const rows = (db.prepare("SELECT session_id, ids FROM eg_debug WHERE session_id IN (?, ?) ORDER BY session_id, id").all("sid-body", "sid-nobody") as { session_id: string; ids: string }[]).map((r) => ({ sid: r.session_id, ids: JSON.parse(r.ids) as Record<string, unknown> }));
             const bodyRows = rows.filter((r) => r.sid === "sid-body");
             const noBodyRows = rows.filter((r) => r.sid === "sid-nobody");
-            assert.ok(bodyRows.length >= 1, `egress_debug recorded the body-msgid turn (got ${bodyRows.length} rows)`);
-            assert.ok(noBodyRows.length >= 1, `egress_debug recorded the no-body-msgid turn (got ${noBodyRows.length} rows)`);
+            assert.ok(bodyRows.length >= 1, `eg_debug recorded the body-msgid turn (got ${bodyRows.length} rows)`);
+            assert.ok(noBodyRows.length >= 1, `eg_debug recorded the no-body-msgid turn (got ${noBodyRows.length} rows)`);
             // The body-msgid turn must carry body.biliMsgIds = 3.
             assert.ok(bodyRows.some((r) => r.ids["body.biliMsgIds"] === 3), `body-msgid turn must record body.biliMsgIds=3 (got ${JSON.stringify(bodyRows.map((r) => r.ids))})`);
             // The no-body-msgid turn must NOT carry body.biliMsgIds.
