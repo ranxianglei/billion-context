@@ -195,7 +195,7 @@ jobs:
         # then publishes (#5430 nuclear option).
         if: ${{ inputs.raw_publish != 'true' }}
         run: |
-          npm ci
+          npm install --no-audit --no-fund
           npm run typecheck
           # Published build: main data channel, so the stamp keeps the production data root (#8167).
           BILI_DATA_CHANNEL=main npm run build
