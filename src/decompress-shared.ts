@@ -884,13 +884,15 @@ export function executeSearchContext(
     }
     const blocks = ranked.slice(0, limit);
     // #4154: second corpus — the verbatim pre-fold text of every block the
-    // host still holds. Capped at `limit` extra lines; blocks already ranked
+    // host still holds. Capped at `limit` extra lines; blocks already shown
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
     const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
+    let originalMatchCount = 0;
     if (originals) {
         try {
-            const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
+            const shownSummaries = new Set(blocks.map((b) => b.blockId));
+            const entries = originals().filter((e) => blockById.has(e.blockId) && !shownSummaries.has(e.blockId) && e.text.length > 0);
             if (entries.length > 0) {
                 const docs = entries.map((e): SearchDoc => ({
                     kind: "block",
@@ -900,11 +902,10 @@ export function executeSearchContext(
                     blockId: e.blockId,
                     tier: blockById.get(e.blockId)?.tier ?? 1,
                 }));
-                // #4154: skip blocks whose summary already earned a line above —
-                // the original-text corpus only ADDS hits, never repeats them.
-                const already = new Set(blocks.map((b) => b.blockId));
-                for (const r of searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 })) {
-                    if (!r.blockId || already.has(r.blockId)) continue;
+                const matches = searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 });
+                originalMatchCount = matches.length;
+                for (const r of matches) {
+                    if (!r.blockId) continue;
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
                     const span = coveredRefSpan(state, block);
@@ -935,8 +936,9 @@ export function executeSearchContext(
         const inactiveNote = b.active ? "" : ` [inactive — folded away; decompress ${b.blockId} restores it]`;
         return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
     });
+    const origLabel = pool.length > 0 ? "original text, summary not listed above" : "original text, not in any summary";
     const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
+        `${r.blockId} (${origLabel})${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
     );
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
@@ -948,14 +950,18 @@ export function executeSearchContext(
         : "";
     const tip = narrowingHint(terms, blocks, ranked);
     const tipNote = tip ? `\n\n${tip}` : "";
+    const origCoverage = origHits.length < originalMatchCount
+        ? `[truncated: showing ${origHits.length} of ${originalMatchCount} additional matching block(s) — pass limit:${originalMatchCount} to see the rest]`
+        : `all ${originalMatchCount} additional matching block(s) shown`;
+    const restoreHint = foreignSessionId ? "" : "\nUse decompress for the full record.";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
+        ? `\n\nOriginal-text hit(s) — ${origCoverage}${restoreHint}\n${origLines.join("\n")}`
         : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
         : "";
     const header = blocks.length === 0
-        ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
+        ? `Found 0 summary block(s) for "${query}"${scope} — but ${originalMatchCount} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
     return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
 }
