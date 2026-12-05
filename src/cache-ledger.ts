@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+    baseIdOf,
     computeFoldEconomics,
     decomposeSample,
+    defaultCountTokens,
     type CoreMessage,
     FOLD_CLAIM_COLD_ROUNDS,
     FOLD_CLAIM_WARM_HIT_PCT,
@@ -375,25 +377,73 @@ interface CacheLedger {
 
 const LEDGER_KEY = "cacheLedger";
 
-function refNum(ref: string): number {
-    return Number(ref.replace(/\D/g, "")) || 0;
+function refNum(ref: string | undefined): number {
+    return ref ? Number(ref.replace(/\D/g, "")) || 0 : 0;
+}
+
+function mRefNum(ref: string | undefined): number {
+    if (!ref) return 0;
+    const m = /^m(\d+)$/i.exec(ref.trim());
+    return m ? Number(m[1]) || 0 : 0;
 }
 
 function round1(n: number): number {
     return Math.round(n * 10) / 10;
 }
 
-/** Token offset of the view prefix that survives a fold starting at `ref`:
- *  sum of first-render token counts of all refs chronologically before it.
- *  Refs are assigned in message order and never reused (kernel contract),
- *  so numeric order IS view order. */
+function earliestBlockMRef(
+    block: CompressionBlock,
+    byRaw: Record<string, string> | undefined,
+): number {
+    const direct = mRefNum(block.startRef);
+    if (direct > 0) return direct;
+    let minIdRef = 0;
+    for (const id of block.effectiveMessageIds ?? []) {
+        const r = byRaw?.[id] ?? byRaw?.[baseIdOf(id)];
+        const rn = mRefNum(r);
+        if (rn > 0 && (minIdRef === 0 || rn < minIdRef)) minIdRef = rn;
+    }
+    return minIdRef;
+}
+
+/** Token offset of the live view prefix that survives a fold starting at `ref`.
+ *  `messageRefs.byRef` keeps folded refs forever (kernel immutability contract),
+ *  so active blocks replace their covered raw refs with their summary tokens
+ *  (or 0 when retired, #5765) instead of counting historical raw mass. */
 export function prefixTokensBeforeRef(session: Session, ref: string): number {
     const byRef = session.state?.messageRefs?.byRef;
+    const byRaw = session.state?.messageRefs?.byRaw;
     const snap = session.state?.tokenSnapshot;
-    if (!byRef || !snap || refNum(ref) === 0) return 0;
-    let n = 0;
-    for (const key of Object.keys(byRef)) {
-        if (refNum(key) < refNum(ref)) n += snap[key] ?? 0;
+    const blocks = session.state?.blocks ?? [];
+    if (!byRef || !snap) return 0;
+
+    let target = mRefNum(ref);
+    if (target === 0 && ref) {
+        const targetBlock = blocks.find((b) => b.blockId === ref);
+        if (targetBlock) target = earliestBlockMRef(targetBlock, byRaw);
+    }
+    if (target === 0) return 0;
+
+    const coveredBases = new Set<string>();
+    let blockSummaryTokens = 0;
+    for (const b of blocks) {
+        if (!b.active) continue;
+        for (const id of b.effectiveMessageIds ?? []) {
+            coveredBases.add(baseIdOf(id));
+        }
+        if (b.retired) continue;
+        const bStart = earliestBlockMRef(b, byRaw);
+        if (bStart > 0 && bStart < target) {
+            blockSummaryTokens += defaultCountTokens(b.summary ?? "");
+        }
+    }
+
+    let n = blockSummaryTokens;
+    for (const [key, msgId] of Object.entries(byRef)) {
+        const rn = mRefNum(key);
+        if (rn === 0 || rn >= target) continue;
+        if (coveredBases.has(baseIdOf(msgId))) continue;
+        n += snap[key] ?? 0;
     }
     return n;
 }
