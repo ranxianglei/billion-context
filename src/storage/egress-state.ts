@@ -872,7 +872,9 @@ export function egressAppendTurn(
 /** The message-plane half of egressAppendTurn WITHOUT its own transaction —
  *  for the fold write (egressAppendFoldTurn, discussions/8312) which needs
  *  the message-plane batch and the block-plane batch in ONE transaction.
- *  Callers hold the transaction. Same contract as egressAppendTurn. */
+ *  Callers hold the transaction. Unlike egressAppendTurn, `ops` may be empty
+ *  here (a block-only fold turn): the call then only runs the moved-log guard
+ *  and returns the live view. */
 export function egressAppendTurnBody(
     db: SqliteDatabase,
     sessionId: string,
