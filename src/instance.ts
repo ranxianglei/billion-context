@@ -750,7 +750,24 @@ function liveOverlappingPeers(ownInstanceId: string, ownLane: string | undefined
     return readAllRegistryEntries().filter((e) => e.instanceId !== ownInstanceId && isPidAlive(e.pid) && lanesOverlap(ownLane, e.lane));
 }
 
+/** #8176: this process's own registry identity — set at the single
+ *  registration choke point (registerInstanceAndWarn) so storage opened by
+ *  this process can exclude ITS OWN marker when scanning the registry for
+ *  live foreign writers. A process that never registers (CLI maintenance
+ *  tools, the inline lane) has none: its pid is absent from the registry
+ *  anyway, so there is nothing to exclude. */
+let ownInstanceId: string | undefined;
+
+function setOwnInstanceId(id: string): void {
+    ownInstanceId = id;
+}
+
+export function getOwnInstanceId(): string | undefined {
+    return ownInstanceId;
+}
+
 export function registerInstanceAndWarn(entry: RegistryEntry, warn: (msg: string) => void, info?: (msg: string) => void): string[] {
+    setOwnInstanceId(entry.instanceId);
     const warned: string[] = [];
     for (const other of liveOverlappingPeers(entry.instanceId, entry.lane)) {
         const laneNote = entry.lane !== undefined && other.lane !== undefined ? ` on lane "${entry.lane}"` : "";

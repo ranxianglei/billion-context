@@ -18,7 +18,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
@@ -78,7 +78,7 @@ import {
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
-import { listInstances, type RegistryEntry } from "../instance.js";
+import { discoverLiveInstances, getOwnInstanceId, listInstances, type ProxyInstanceFile, type RegistryEntry } from "../instance.js";
 import type { MessageContentStore } from "acp-kernel";
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
@@ -583,6 +583,20 @@ function processAlive(pid: number): boolean {
         return true;
     } catch (err) {
         return (err as NodeJS.ErrnoException).code === "EPERM";
+    }
+}
+
+/** #8176: canonical form of a sessions directory for identity comparison —
+ *  realpath when the directory exists (symlink-insensitive), plain resolve
+ *  otherwise; case-folded on win32, mirroring sessionsDirsDiffer's fold.
+ *  resolve is pure string math and cannot fail, so this always yields a
+ *  value; the `null` in the return type is defensive only. */
+function normalizedSessionsDir(p: string): string | null {
+    const fold = (r: string): string => (process.platform === "win32" ? r.toLowerCase() : r);
+    try {
+        return fold(realpathSync(p));
+    } catch {
+        return fold(resolve(p));
     }
 }
 
@@ -1164,19 +1178,21 @@ export class UnifiedStore {
         return this.foreignLockHolder;
     }
 
-    /** #4612: a live pid besides ours currently writing this db — the union of
-     *  two evidence sources: (1) the foreign holder captured at open, re-validated
-     *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — #8167: the file records the FIRST live
-     *  writer (later openers no longer overwrite it), so this source proves the
-     *  first writer's liveness even when we opened second. A LATER writer is
-     *  invisible to the file, so this guard cannot see it: the #4612 refusal is
-     *  best-effort, only as strong as the two sources above. The #394 instance
-     *  warning and the per-session split-brain contest are informational alarms
-     *  — neither refuses a full VACUUM, so neither backs this guard up.
-     *  Null when no live foreign writer is provably present; an unreadable
-     *  lockfile means "no evidence" (fail-open) — callers need proof of
-     *  liveness to refuse, not certainty of absence. */
+    /** #4612: a live pid besides ours currently writing this db — the union
+     *  of three evidence sources: (1) the foreign holder captured at open,
+     *  re-validated for liveness (it may have exited since); (2) a fresh read
+     *  of <db>.lock pointing at another live pid — #8167: the file records
+     *  the FIRST live writer (later openers no longer overwrite it), so this
+     *  source proves the first writer's liveness even when we opened second;
+     *  (3) the #394 cross-instance registry (#8176 option B) — a live
+     *  registered instance recording this store's sessions directory. The
+     *  lockfile can never show a LATER writer, so source 3 is what makes the
+     *  detection bidirectional: a first writer now sees a later registered
+     *  one. Best-effort: every source fails open (unreadable = no evidence)
+     *  — callers need proof of liveness to refuse, not certainty of absence.
+     *  Residual blind spot: a peer that registered no marker (the inline
+     *  lane, short-lived CLI tools) is invisible to source 3, and a first
+     *  writer sees it in the lockfile not at all. */
     activeForeignWriter(): number | null {
         if (this.foreignLockHolder !== null && processAlive(this.foreignLockHolder.pid)) {
             return this.foreignLockHolder.pid;
@@ -1191,6 +1207,46 @@ export class UnifiedStore {
             } catch {
                 /* unreadable lockfile: no evidence of a writer */
             }
+        }
+        return this.registryForeignWriter();
+    }
+
+    /** #8176 option B: third evidence source for activeForeignWriter — the
+     *  #394 cross-instance registry, independent of the lockfile. A registry
+     *  entry counts as a live foreign peer only when ALL hold: it is live
+     *  (discoverLiveInstances filters by pid liveness); it is not our own
+     *  marker (self-exclusion by instance identity, set at registration —
+     *  the open path has no other way to know which live marker, if any, is
+     *  this process's); it carries a sessionsDir — pre-#5046 markers carry
+     *  none, and those legacy builds re-stamp the lockfile unconditionally,
+     *  so the lockfile sources above still catch them; and that directory
+     *  normalizes equal to the one THIS store serves. Shared-topology stores
+     *  only: a private-path store serves no sessions dir, so registry
+     *  evidence does not apply and its behavior is unchanged. Best-effort:
+     *  any read failure degrades to "no evidence" (fail-open); union
+     *  semantics mean any source proving a peer suffices. */
+    private registryForeignWriter(): number | null {
+        if (!this.sharedTopology) return null;
+        const ours = normalizedSessionsDir(dirname(this.dbPath));
+        if (ours === null) return null;
+        let entries: ProxyInstanceFile[];
+        try {
+            entries = discoverLiveInstances();
+        } catch {
+            return null;
+        }
+        const own = getOwnInstanceId();
+        // #3923 generation rule: in containers the PID is typically reused
+        // across restarts (1 → 1) — a same-pid marker that predates this
+        // process's boot belongs to a dead predecessor, not a live twin.
+        const bootMs = Date.now() - Math.round(process.uptime() * 1000);
+        for (const e of entries) {
+            if (own !== undefined && e.instanceId === own) continue;
+            if (e.sessionsDir === undefined) continue;
+            if (e.pid === process.pid && e.startedAt > 0 && e.startedAt < bootMs - 1000) continue;
+            const theirs = normalizedSessionsDir(e.sessionsDir);
+            if (theirs === null || theirs !== ours) continue;
+            return e.pid;
         }
         return null;
     }
@@ -3901,8 +3957,10 @@ export class UnifiedStore {
      *  page" signature is exactly what that produces); the cost is that the
      *  file does not shrink below the peer's read horizon until the peer
      *  exits and a later vacuum truncates. Known limit (same as the #7156
-     *  integrity-cache gate): detection is best-effort dual-evidence, so a
-     *  FIRST writer cannot see a LATER peer in the lockfile — the
+     *  integrity-cache gate): detection is best-effort — the lockfile can
+     *  never show a LATER peer, so a first writer sees only REGISTERED
+     *  peers via the #394 registry (#8176); a later peer with no marker
+     *  (inline lane, short-lived CLI tools) stays invisible — the
      *  unconditional fix for the delete class is the #8167 hard exit
      *  (shared-topology close(): no db.close() while the WAL may be
      *  shared; private stores close normally). */
