@@ -190,13 +190,24 @@ function isCompressToolMsg(m: CoreMessage): boolean {
 }
 
 function isCompressReceipt(m: CoreMessage): boolean {
+  if (!isCompressToolMsg(m) || m.contentType !== "tool-result") return false;
   // normText (not raw text): with the "text-plus-tool-result" render strategy
   // the exit-side receipt text carries a leading <acp> tag line, so a raw
   // startsWith would miss the carrier and read every post-fold plugin-lane
   // request as unfolded (false-positive I1 storm — the exact failure #4401
   // built this judge to prevent). normText strips the render tag and trims;
   // its echo-artifact pass is a no-op for a clean receipt prefix.
-  return isCompressToolMsg(m) && m.contentType === "tool-result" && normText(m).startsWith(COMPRESS_RECEIPT_PREFIX);
+  const t = normText(m);
+  if (t.startsWith(COMPRESS_RECEIPT_PREFIX)) return true;
+  if (t.startsWith("{")) {
+    try {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      return typeof o.text === "string" && o.text.startsWith(COMPRESS_RECEIPT_PREFIX);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function isCarrier(m: CoreMessage): boolean {
