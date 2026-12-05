@@ -177,6 +177,11 @@ export const LIVE_FILES = [
     // children SIGKILL'd in t.after, so the zone band is irrelevant — the
     // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
     "tests/issue8167-lock-lifecycle.test.ts",
+    // #8268: spawns `node --import tsx` store holder children and bare
+    // `node -e` dummy PID holders against per-test mkdtemp dirs; binds no
+    // ports, no servers, children SIGKILL'd in t.after, so the zone band is
+    // irrelevant — the entry is for the SPAWN_RE tripwire alone, like #8167.
+    "tests/issue8268-gc-vacuum-lock.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
