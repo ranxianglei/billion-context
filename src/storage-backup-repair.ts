@@ -59,13 +59,14 @@
  * copy of itself) would silently discard newer sessions — the honest
  * rollback move stays a deliberate manual rename.
  */
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { sessionsDir } from "./paths.js";
 import { openSqliteDatabase } from "./storage/driver.js";
 import { migrateSchema, STORAGE_SCHEMA_VERSION } from "./storage/schema.js";
 import { integrityCachePath } from "./storage/integrity-check.js";
+import { findLiveLockWriter } from "./storage/store.js";
 
 interface CmdResult {
     code: number;
@@ -153,23 +154,11 @@ export function quickCheckVerdict(path: string): { ok: boolean; detail: string; 
     }
 }
 
-/** #4175 pid discipline: the live foreign pid holding <db>.lock, if any.
- *  A dead pid (stale lock) or unreadable file = no live writer. */
+/** #4175 / #8268 pid discipline: any live writer holding <db> across the
+ *  primary lockfile (<db>.lock), per-handle lease files, or live instance
+ *  registry. A dead pid (stale lock) or unreadable file = no live writer. */
 export function liveWriterPid(dbPath: string): number | null {
-    const lockPath = `${dbPath}.lock`;
-    if (!existsSync(lockPath)) return null;
-    try {
-        const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-        if (typeof parsed.pid !== "number") return null;
-        try {
-            process.kill(parsed.pid, 0);
-            return parsed.pid;
-        } catch {
-            return null; // ESRCH: stale lock
-        }
-    } catch {
-        return null;
-    }
+    return findLiveLockWriter(dbPath, { includeRegistry: true });
 }
 
 function indexDbPath(dir: string): string {
