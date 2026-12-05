@@ -113,12 +113,16 @@ test("#7821: armed stale-ref refusal does NOT increment n or refresh lastAt", ()
 
     // A stale-ref failure (m99999 is far above the highest mapped ref) while
     // armed must be a REFUSAL, not a new failure: n stays at 6, lastAt is not
-    // refreshed.
+    // refreshed. The receipt is the #8193 short gate-refusal (a gate-rejected
+    // range past the arm moment collapses to the short refusal instead of the
+    // full "[Compression FAILED:" receipt — the no-increment invariant of
+    // #7821 is what this test pins, and it holds on either receipt shape).
     const r = applyRanges(parseCompressInput(compressArgs("m99999", "m99999")), ctx);
     const st = streakOf(ctx.session);
     assert.equal(st?.n, 6, "armed stale-ref refusal must not increment n");
     assert.equal(st?.lastAt, armedLastAt, "armed stale-ref refusal must not refresh lastAt");
-    assert.ok(r.text.startsWith("[Compression FAILED:"), `stale-ref receipt (got: ${r.text.slice(0, 80)})`);
+    assert.ok(r.text.startsWith("[Compression refused:"), `stale-ref receipt (got: ${r.text.slice(0, 80)})`);
+    assert.match(r.text, /compress circuit breaker is still armed \(6 consecutive failures\)/, "receipt names the (unchanged) counter");
 });
 
 test("#7821: the decay can elapse while the breaker is armed (no re-arming by refusal)", () => {
