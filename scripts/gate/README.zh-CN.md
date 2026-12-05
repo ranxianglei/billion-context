@@ -47,9 +47,26 @@ scripts/gate/bili-gate.sh --config ... --dry-run           # 只打印 docker �
 model,apiKey}`、`model2.{baseUrl,model,apiKey}`(Lane B)、`rev`、`skip`、
 `sourceRepo`、`mirror`(容器 clone 的本地裸 git 镜像——容器零出站,且可走宿主
 git 代理)、`gitProxy`、`npmRegistry`(构建依赖镜像;与容器内车道 registry
-无关)、`turnTimeoutMs`、`agents`(Lane P 集合)、`agentsR`(Lane R 集合,默认 `dsh,pi`;加 `claude` 跑 anthropic wire 车道)、`snapBase`(仅 P/R 车道:在 gate 的 bili.json 里打开候选的 egress op-log 平面——写 `rollout.features.egressPlane=true`;`storage.snapBase` 已在 bc51c9445 退役,平面没有按协议 cohort,任何开值 = 整平面开;缺省/`"off"` = 关,gate 行为逐字节不变;用于候选分支验证,如 #6785)、`laneScript`(仅 P 车道:强制指定 harness 脚本副本,如内置 `/gate-tools/plugin-lanes.mjs`——候选 checkout 早于 harness 修复时需要;默认优先用候选自己的 `scripts/gate/plugin-lanes.mjs`,内置副本兜底)、`snapshotRender`(填 `"1"` 在 P/R 车道 bili.json 写 `rollout.features.snapshotRender=true`——配置层,压过 0% rollout 默认;插件模式车道按设计仍由客户端权威)、`r.{corpusTokens,window,capRatio,cacheRatio}`、`network`
+无关)、`turnTimeoutMs`、`agents`(Lane P 集合)、`agentsR`(Lane R 集合,默认 `dsh,pi`;加 `claude` 跑 anthropic wire 车道)、`snapBase`(仅 P/R 车道:在 gate 的 bili.json 里打开候选的 egress op-log 平面——写 `rollout.features.egressPlane=true`;`storage.snapBase` 已在 bc51c9445 退役,平面没有按协议 cohort,任何开值 = 整平面开;缺省/`"off"` = 关,gate 行为逐字节不变;用于候选分支验证,如 #6785;`snapBase` 打开时 **x_bili_env 车道默认随行**——P 车道的 bili.json 同时写 `rollout.features.pluginEnvelope=true`,native 车道宿主(dsh/pi/omp/opencode/opencode2)走最小 envelope 体、服务端在模型侧把台账拼回完整 wire 体;`GATE_ENVELOPE=0` 保留 snapbase 的旧 egress 行为做对照;`GATE_ENVELOPE=1` 可在不开 snapbase 时单独打开 envelope,它同时强制 `egressPlane=true`——envelope 把 id 钉进 egress op-log 台账,依赖该平面)、`envelope`(配置层开关,透传 `GATE_ENVELOPE`,同上)、`laneScript`(仅 P 车道:强制指定 harness 脚本副本,如内置 `/gate-tools/plugin-lanes.mjs`——候选 checkout 早于 harness 修复时需要;默认优先用候选自己的 `scripts/gate/plugin-lanes.mjs`,内置副本兜底)、`snapshotRender`(填 `"1"` 在 P/R 车道 bili.json 写 `rollout.features.snapshotRender=true`——配置层,压过 0% rollout 默认;插件模式车道按设计仍由客户端权威)、`r.{corpusTokens,window,capRatio,cacheRatio}`、`network`
 (`host` | `bridge`;bridge 是 Docker Desktop 形态——把配置里的 URL 指向
 `host.docker.internal`)、`outDir`、`keep`。
+
+**egress_debug 数据库校验(owner 裁决 2026-12-05)。** wire 上的 header 只算
+一半证明——证据表必须也有记录。egress 平面打开的每条 P 车道,额外打开车道
+自己的 SQLite 库(`XDG_DATA_HOME/<data-dir>/sessions/index.db`,即同时承载
+session 的统一存储),对 `egress_debug` 行(每个转发请求一行)断言:native
+车道且 envelope 打开时,**主机 id 缝可观察**(任一行的 `inc_headers` 出现
+`x-bili-msg-ids`)就必须存在一行其 `ids` JSON 同时带 `body.x_bili_env`
+(cmd/anchorId/entry 数——该字段在 egress 前被剥掉,所以是从 prepare 记的,
+不是从 body 正则抓的)与 `resp.x-bili-ack`,且该行的 `inc_headers`(客户端→bili
+原样收到)带 `x-bili-plugin-conversation` 身份头。id 缝缺席时(opencode V1
+非 anthropic wire 全轮次不打戳;opencode V2 某些构建如 @opencode/cli 2.4.4
+无 per-message id),预期证据是行 + 插件身份头——此时要求 envelope 会误杀
+正确行为;prefix 车道只断言有行(无宿主侧插件可挂 envelope)。hermetic 拒绝面 selftest
+(`scripts/gate/ledger/selftest-envelope-gate.mjs`)在四条 wire 车道上带同样的
+校验,外加**负例**——prepare 阶段被拒的 envelope 不得在 `egress_debug` 留下
+记录。`egress_debug` 表仅在 egress 平面打开时存在(KDD #25 七表创建门),
+所以 snapbase 运行里缺表 = 真失败。
 
 并发:P(插件)车道与 R(重启)车道默认**并行**跑(各 agent 完全隔离——独立
 recorder 端口、XDG 目录、端口区间;共享上游能吃 ~6 路并发)。用宿主环境变量
