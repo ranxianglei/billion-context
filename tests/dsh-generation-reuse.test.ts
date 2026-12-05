@@ -490,6 +490,34 @@ test("full unified history repairs a failed child through a missing and a failed
     assert.equal(detectGenerationBoundary(first, [{ ...f.rows[0]!, text: "m80000 m90000" }]), true);
     assert.equal(reconcileNativeCompactionBoundary(target), false);
     assert.deepEqual(run()?.adopted, []);
+    await t.test("a protected middle range does not discard or mislabel the other folds", () => {
+        const parent = generation(30), child = generation(31);
+        parent.meta.protocol = "anthropic";
+        const exchange = (id: string) => [
+            { role: "assistant", content: [{ type: "tool_use", name: "bash", id, input: { id } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: f.text + id }] },
+        ];
+        const body = { messages: [
+            { role: "user", content: "opening" },
+            ...exchange("first"),
+            { role: "assistant", content: f.text },
+            ...exchange("last"),
+            { role: "user", content: "tail" },
+        ] };
+        const rows = anthropicToCore(body as Parameters<typeof anthropicToCore>[0]).msgs;
+        const ids = [[1, 2], [3], [4, 5]].map(group => group.map(i => rows[i]!.id));
+        ids.forEach((effectiveMessageIds, i) => parent.state.blocks.push({
+            ...root, blockId: "b" + (i + 1), summary: "summary " + i, effectiveMessageIds,
+        }));
+        parent.lastMessages = rows;
+        assert.ok(store.flushSync(parent));
+        const report = visitGeneration(child, generationScope(sid, child.id)!, "anthropic", body,
+            { ...policy, preserveRecentMessages: 4, neverPreserveRecentTools: ["bash"] }, () => parent);
+        assert.deepEqual(report?.adopted, ["b1", "b3"], JSON.stringify(report));
+        assert.equal(report?.rejected.b2, "range-left-visible");
+        assert.deepEqual(child.state.blocks.map(b => [b.summary, b.effectiveMessageIds]),
+            [["summary 0", ids[0]], ["summary 2", ids[2]]]);
+    });
     await t.test("mixed protected edge stays visible; verified aged receipts inside the range fold", () => {
         const parent = generation(20),
             child = generation(21);

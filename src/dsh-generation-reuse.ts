@@ -492,16 +492,33 @@ function repairRanges(
         config,
         ranges,
     });
-    if (result.result.errors.length || result.state.blocks.length !== safe.length) {
-        rejected.repair = result.result.errors[0] ?? "incomplete-ranges";
+    if (result.result.errors.length) {
+        rejected.repair = result.result.errors[0]!;
         return;
+    }
+    // Protected ranges may legally emit no block. Match by coverage, never
+    // by output index: a skipped range can occur anywhere in the batch.
+    const emitted = new Map<CompressionBlock, Span>();
+    const pending = new Set(safe);
+    for (const b of result.state.blocks) {
+        const first = to.get(b.effectiveMessageIds[0]!);
+        const j = safe.findIndex(g => first !== undefined && g.a <= first && first <= g.z);
+        const g = safe[j];
+        if (!g || !pending.delete(g) || b.summary.trim() !== ranges[j]!.summary.trim()) {
+            rejected.repair = "ambiguous-projection";
+            return;
+        }
+        emitted.set(b, g);
+    }
+    for (const g of pending) {
+        for (const root of g.roots) rejected[root.blockId] = "range-left-visible";
     }
     // Verify effective coverage AFTER kernel projection, including expansions.
     const aged = collectAgedCompressCallIds(rows, config);
     const failed = collectFailedCompressCallIds(rows, config);
     const adopted: string[] = [];
-    result.state.blocks = result.state.blocks.filter((b, j) => {
-        const g = safe[j]!;
+    result.state.blocks = result.state.blocks.filter((b) => {
+        const g = emitted.get(b)!;
         const folded = new Set(b.effectiveMessageIds);
         for (const id of folded) {
             const i = to.get(id)!;
