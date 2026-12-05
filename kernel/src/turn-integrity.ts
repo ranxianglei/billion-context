@@ -7,6 +7,39 @@ function isAssistantAct(msg: CoreMessage): boolean {
   );
 }
 
+/** Structural sidecar view matching BiliMessage's Google signature fields —
+ *  core modules must not import from src/wire/ (same pattern as
+ *  protected.ts and media-refs.ts). */
+interface GoogleSignatureSidecar {
+  googleThoughtSignature?: string;
+  rawGoogleParts?: unknown[];
+}
+
+function hasGoogleThoughtSignature(msg: CoreMessage): boolean {
+  if (msg.role !== "assistant") return false;
+  const m = msg as CoreMessage & GoogleSignatureSidecar;
+  if (
+    typeof m.googleThoughtSignature === "string" &&
+    m.googleThoughtSignature.length > 0
+  ) {
+    return true;
+  }
+  if (Array.isArray(m.rawGoogleParts)) {
+    for (const p of m.rawGoogleParts) {
+      if (
+        typeof p === "object" &&
+        p !== null &&
+        typeof (p as { thoughtSignature?: unknown }).thoughtSignature ===
+          "string" &&
+        (p as { thoughtSignature: string }).thoughtSignature.length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Atomic turn groups for compression integrity (#684).
  *
@@ -141,7 +174,9 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   const resultIdByCallId = new Map<string, string>();
   for (const m of messages) {
     if (!m.id) continue;
-    if (m.contentType === "reasoning") reasoningIds.add(m.id);
+    if (m.contentType === "reasoning" || hasGoogleThoughtSignature(m)) {
+      reasoningIds.add(m.id);
+    }
     if (m.role === "assistant" && m.contentType === "tool-call") {
       callIds.add(m.id);
       callMessages.push(m);
@@ -224,10 +259,7 @@ export function computeIntegrityWithdrawals(
       );
       if (!foldHasReasoning) continue;
       const keptHasCall = group.some(
-        (id) =>
-          !remaining.has(id) &&
-          callIds.has(id) &&
-          !invisibleIds?.has(id),
+        (id) => !remaining.has(id) && callIds.has(id) && !invisibleIds?.has(id),
       );
       if (!keptHasCall) continue;
       handledTurns.add(g);
