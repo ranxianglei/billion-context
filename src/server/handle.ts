@@ -3046,6 +3046,31 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
+            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
+            // request that still carries the envelope fields (clients must
+            // not attach them on declared-purpose dispatches — dsh-native
+            // skips them) has no splice on this lane: the side lane is
+            // passthrough. Strip both bili-only carriers before the relay so
+            // the upstream never sees them; the minimal body then carries no
+            // vendor conversation and the upstream rejects it loudly, by
+            // design (loud failure beats a silent leak of internal fields).
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
+                // Re-serialize from the post-scrub buffer, not the pre-scrub
+                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
+                // from their own copies, and spreading the original object
+                // would resurrect them (the #6539/#1757 contract — bili-internal
+                // fields never reach the upstream).
+                let cur: unknown = parsed;
+                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
+                    const stripped = { ...(cur as Record<string, unknown>) };
+                    delete stripped["x_bili_env"];
+                    delete stripped["x_bili_system"];
+                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
+                }
+            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
