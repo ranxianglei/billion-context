@@ -3990,6 +3990,16 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                // #8100: hand the inbound body-msgid count to the egress_debug
+                // ids plane. `stampedInboundMsgIds` is the CLIENT's original
+                // `biliMsgIds` body field (read at the top of the handler,
+                // BEFORE any header/harvest stamping) — the prepare lane strips
+                // it from the outbound body, so the relay can never regex it
+                // out of the wire. A header-only client leaves this undefined
+                // and is observed on its header channel instead.
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()

@@ -3061,7 +3061,7 @@ export class UnifiedStore {
     // ONE row per forwarded request: inc_headers = client→bili as received,
     // out_headers = bili→upstream actually forwarded, resp_headers + status =
     // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
-    // the header JSON — body x-bili-msg-ids is a body field, the pf-tail-ids /
+    // the header JSON — body biliMsgIds is a body field, the pf-tail-ids /
     // branch-ids headers are headers; never folded into the header columns).
     // Evidence table: NEVER pruned. Every method is fire-and-forget guarded —
     // debug logging must never break the request path.
