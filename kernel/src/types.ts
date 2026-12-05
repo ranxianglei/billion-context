@@ -624,6 +624,11 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
+  /** #8153: denominator for the nudge percentage bands (usage, pressure,
+   *  escalation) — the UNRESERVED window the host declares, while
+   *  `modelContextLimit` may carry the output-headroom-reserved judging
+   *  window. Absent = bands judge against `modelContextLimit` (legacy). */
+  bandBaseLimit?: number;
   /** Instant tool-result absorption (see absorb.ts). Absent/disabled = feature off. */
   absorb?: AbsorbConfig;
   /** #5765: block-lifecycle tools (acp_retire/acp_restore/acp_rewrite).

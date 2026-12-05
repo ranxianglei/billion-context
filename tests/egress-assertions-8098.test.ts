@@ -459,3 +459,107 @@ test("#8098-6h-contrast: the carrier exemption is prefix-specific — a client-m
         /disappeared from the view with its whole element/,
     );
 });
+
+test("#8152: a mid-element fold start retires the element's uncovered prefix rows (head + parts before the range) — designed D, not a fault", { timeout: 60_000 }, () => {
+    // Incident 01a23745 (issue #8152): the second compress fold started at
+    // m00023 = 1090ecc9#p2 — MID-element. The kernel's block ledger covers
+    // only p2..p7 (per-part wire ids, exactly as b1's payload in the live
+    // DB: ["ced5a200#p1".."#p6", ...]). But the fold rendering replaces the
+    // WHOLE element with its block carrier, so the ledger diff sees the
+    // head (rid 21) AND p1 (rid 22) D out uncovered. The old check queried
+    // only the part-rendered id: head passed via the part→bare add, p1
+    // faulted → EgressInvariantFaultError 500 on EVERY retry (the same D
+    // shape repeats each turn) → the session bricked permanently; the
+    // block-plane I ops for b2–b5 never recorded ("compressed twice,
+    // database shows once" — the throw aborted the batch before
+    // egressAppendTurn/ledgerEgressBlocks).
+    const st = openStore();
+    const sid = "s-mid-element-fold";
+    const asst = (id: string, text: string, extra: object = {}) =>
+        ({ id, role: "assistant", text, ...extra }) as EgressSourceMsg;
+    turn(st, sid, [
+        M("u1", "task"),
+        // a1: 8 rows (head + p1..p7) — the fold range starts at p2.
+        asst("a1", "head reasoning"),
+        asst("a1#p1", "t1"), asst("a1#p2", "t2"), asst("a1#p3", "t3"), asst("a1#p4", "t4"),
+        asst("a1#p5", "t5"), asst("a1#p6", "t6"), asst("a1#p7", "t7"),
+        M("m1", "filler"),
+        // p1: the incident's m00035 shape — the head was EXCLUDED from the
+        // fold (protected, "stays visible"), its parts WERE folded; the
+        // renderer retires the whole element with the carrier anyway.
+        asst("p1", "protected head"),
+        asst("p1#p1", "x1"), asst("p1#p2", "x2"), asst("p1#p3", "x3"),
+        asst("p1#p4", "x4"), asst("p1#p5", "x5"), asst("p1#p6", "x6"),
+        M("n1", "filler"),
+        // w1: survives the fold (the incident's rid 89 shape — a row AFTER
+        // the D span that stays in the view). Without it the D run would
+        // end at the prev tail → (a) suffix exemption, or (with the new
+        // tail anchored at u1) the (b) flank exemption — both would mask
+        // the per-row coverage check this test exists for.
+        M("w1", "survivor after the fold span"),
+    ]);
+    assert.equal(st.egressStateView(sid).length, 1 + 1 + 8 + 1 + 7 + 1 + 1, "system + 19 rows recorded");
+    // The fold turn: a1, m1, p1, n1 all retire (one contiguous D run that
+    // ends BEFORE the survivor w1), a fresh tail lands AFTER w1 (the
+    // incident's new rows anchored at rid 89, not at u1). NO summary
+    // carrier in the recorded conversation — exactly the incident shape
+    // (the [diag] next-view had 24 rows, zero acp_summary_ rows; the
+    // carrier rides at a level the conversation record excludes).
+    const view = turn(st, sid, [
+        M("u1", "task"),
+        M("w1", "survivor after the fold span"),
+        asst("k1", "reasoning"),
+        asst("k1#p1", "compress the middle", { contentType: "tool-call", toolCallId: "call_8152", toolName: "compress" }),
+        { id: "r1", role: "tool", contentType: "tool-result", toolCallId: "call_8152", text: "[Compressed m00023–m00047 → 1 block(s), ~70000 tokens saved. Excluded 1 protected message(s) m00035 from compression range." } as never,
+    ], {
+        blockLedger: fold("b2", [
+            "a1#p2", "a1#p3", "a1#p4", "a1#p5", "a1#p6", "a1#p7", "m1",
+            "p1#p1", "p1#p2", "p1#p3", "p1#p4", "p1#p5", "p1#p6", "n1",
+        ]),
+    });
+    // The prefix rows retired DESIGNED — no fault. Pre-fix, the run's row
+    // a1#p1 faulted here (covered held "a1#p2".."a1#p7" + bare "a1", so the
+    // head passed but p1 queried "a1#p1" and missed — the incident's rid 22).
+    assert.ok(!view.some((r) => r.msgid === "a1") && !view.some((r) => r.msgid === "p1"), "fold-touched elements retired from the live view");
+    assert.ok(view.some((r) => r.msgid === "w1"), "survivor keeps its row");
+    // (state-view rows carry msgid + partNum as separate fields; #pN is a
+    // rendered form, not a stored msgid)
+    assert.ok(view.some((r) => r.msgid === "k1" && r.partNum === 1), "fresh tail's part row recorded");
+    // And the block plane caught up — the incident's "compressed twice, DB
+    // shows once" was the throw skipping ledgerEgressBlocks:
+    const db = dbOf(st);
+    const blk = (db.prepare("SELECT row_type, block_id FROM eg_block_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as Array<{ row_type: string; block_id: string | null }>);
+    assert.ok(blk.some((o) => o.row_type === "I" && o.block_id === "b2"), `the second fold's block op recorded (got: ${JSON.stringify(blk)})`);
+});
+
+test("#8152-contrast: the element-granular exemption is element-specific — an UNCOVERED multi-part element vanishing in the same fold turn is still a hard 500", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-mid-element-fold-contrast";
+    const asst = (id: string, text: string) => ({ id, role: "assistant", text }) as EgressSourceMsg;
+    turn(st, sid, [
+        M("u1", "task"),
+        asst("a1", "head reasoning"),
+        asst("a1#p1", "t1"), asst("a1#p2", "t2"), asst("a1#p3", "t3"),
+        // z1: a sibling multi-part element the fold did NOT cover.
+        asst("z1", "z head"), asst("z1#p1", "z1 part"),
+        M("n1", "filler"),
+        M("w1", "survivor after the fold span"),
+    ]);
+    // Same fold as the #8152 test (a1 from p2 + n1) — but the client ALSO
+    // drops z1 in full: no covered row of z1 exists, so the bare-id
+    // fallback has nothing to match → the gate still catches the deletion.
+    // w1 survives AFTER the span (keeps the D run off the (a) suffix
+    // exemption) and the new tail anchors at w1, not u1 (off the (b) flank
+    // exemption) — so the per-row check this contrast proves against is
+    // actually the one that runs.
+    assert.throws(
+        () => turn(st, sid, [
+            M("u1", "task"),
+            M("w1", "survivor after the fold span"),
+            M("k1", "tail"),
+        ], {
+            blockLedger: fold("b2", ["a1#p2", "a1#p3", "n1"]),
+        }),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view with its whole element/.test(err.message),
+    );
+});

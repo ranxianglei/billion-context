@@ -294,7 +294,7 @@ function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
     // — the rid is issued by diffEgressView from the flow's MAX(rid)
     // frontier and no write path numbers messages any more.
     // #7577 (owner ruling 2026-11-24): DUAL CLOCKS — the block lifecycle log
-    // numbers itself (egress_block_flow.op_seq dense within its own table,
+    // numbers itself (eg_block_flow.op_seq dense within its own table,
     // see egress-block.ts); its rows carry flow_op_seq as a POINTER to this
     // clock (flow's MAX at write time) for cross-table alignment at point
     // forks. The flow table keeps its exclusive number pool: the op_seq

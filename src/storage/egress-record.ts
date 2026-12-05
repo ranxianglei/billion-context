@@ -274,9 +274,13 @@ function egressIsCompressExchangeRow(
  *      EgressInvariantFaultError (500). The system row is EXEMPT (its byte
  *      change is the designed cache-anchor refresh — owner-confirmed).
  *  D — a ledger row may vanish from the view ONLY under one of the seven
- *      designed shapes: (1) a fold covers it (its wire id sits in the
- *      in-memory kernel block set — active OR superseded this turn; the
- *      superseded block is still in the state on its supersede turn);
+ *      designed shapes: (1) a fold covers its ELEMENT (any of the element's
+ *      wire ids — the part-level #pN OR the bare msgid — sits in the
+ *      in-memory kernel block set, active OR superseded this turn; the
+ *      superseded block is still in the state on its supersede turn).
+ *      Element granularity, not row granularity: the rendered carrier
+ *      replaces the whole element, so a mid-element fold start retires the
+ *      uncovered head/prefix parts too (#8152);
  *      (2) the turn is a reanchor (create = the client's fresh truth; the
  *      old rows retire by diff); (3) a FORK/BRANCH/TRUNCATE — the run
  *      reaches the end of the prev view (the client re-pointed the session
@@ -475,7 +479,20 @@ function assertEgressOpsInvariants(
                 }
                 continue;
             }
-            if (covered.has(renderCoreId(r.msgid, r.partNum ?? 0))) continue;
+            // (1) fold coverage — match the part-level rendered id OR the
+            // bare element id: the kernel's fold rendering replaces a WHOLE
+            // element with its block carrier when ANY row of it is covered,
+            // so the uncovered prefix rows of a mid-element fold start (the
+            // head + the parts before the range) retire with the rest.
+            // #8152: fold m00023–m00075 started at 1090ecc9#p2 — the head
+            // (rid 21) passed via the part→bare add below, but p1 (rid 22)
+            // queried "1090ecc9#p1", missed, and faulted; the identical D
+            // shape re-fires on every retry, a permanent 500 brick. `covered`
+            // holds the bare id for every covered part id, so the bare check
+            // below covers every row of a fold-touched element — including
+            // the excluded-but-folded-siblings rows (a "protected" head whose
+            // parts were folded retires with the element too).
+            if (covered.has(renderCoreId(r.msgid, r.partNum ?? 0)) || covered.has(r.msgid)) continue;
             if (egressIsCompressExchangeRow(r, compressEx)) {
                 // (d) COMPRESS EXCHANGE the kernel hid after its fold
                 // materialized (hideConsumedCompressCalls, #3769): the
@@ -826,8 +843,14 @@ function ledgerEgressBlocks(
 ): void {
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
-        const current = buildEgressBlockSnapshots(ledger, view, prevView);
+        // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
+        // an existing block CARRIES its stored startSeq/endSeq forward; only
+        // a fresh block (I) resolves against the flow views. Re-resolving
+        // every turn collapses the coords to 0/0 once the covered rids are
+        // D-retired (they are one-shot), emitting a spurious U per turn and
+        // clobbering the birth coords in the materialized state.
         const prev = store.egressBlockView(sessionId);
+        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
