@@ -295,6 +295,7 @@ billion-context/
 │   ├── host-profiles.ts          # Per-agent declared-defaults registry, import-free leaf (#3417)
 │   ├── identity-claude.ts        # Identity harvest source: claude-code transcript JSONL uuids (#5825)
 │   ├── identity-codebuddy.ts     # Identity harvest source: codebuddy local transcript jsonl (#5825)
+│   ├── identity-codex.ts         # Mode 2 wire-native identity: lift stable element ids off the responses wire (#8276)
 │   ├── identity-goose.ts         # Identity harvest source: goose sessions.db message rows (#5825)
 │   ├── identity-harvest.ts       # Registry harvesting per-message ids from client local stores (#5825)
 │   ├── identity-mcode.ts         # Identity harvest source: mcode (MiniMax Code) runtime sqlite (#5825)
