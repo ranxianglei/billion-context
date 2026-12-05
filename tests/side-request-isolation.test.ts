@@ -1445,3 +1445,182 @@ test("#5765: BILI_TOOL_NAMES covers the kernel-fixed ACP names + block ops", asy
         assert.ok(BILI_TOOL_NAMES.has(name), `${name} must be bili-owned`);
     }
 });
+
+test("#8206: side request on raw key with newer legacy fork lane skips adoption and leaves legacyForkChecked unset", async () => {
+    _resetSessionsForTest();
+    setRegistryForTest({});
+    const { anthropicToCore } = await import("acp-kernel/wire");
+    const { createSession, zeroStats } = await import("../src/session.ts");
+    const { setLogCapture } = await import("../src/logger.ts");
+    const dir = mkdtempSync(join(tmpdir(), "bili-side-8206-"));
+    const prevUnified = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "sqlite";
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    _setStoreForTest(store);
+
+    const upstream = http.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+            JSON.stringify({
+                id: "msg_side_8206",
+                type: "message",
+                role: "assistant",
+                model: "claude-sonnet-4-5",
+                content: [{ type: "text", text: "ok" }],
+                stop_reason: "end_turn",
+                usage: { input_tokens: 500, output_tokens: 10 },
+            }),
+        );
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+
+    const rawId = "side-8206-raw";
+    const laneId = `${rawId}|sub:0123456789abcdef:fedcba9876543210`;
+    const mainWire = Array.from({ length: 7 }, (_, i) => ({
+        role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        content: `main-8206 message #${i + 1}`,
+    }));
+    const mainCore = anthropicToCore({ model: "claude-sonnet-4-5", max_tokens: 1024, messages: mainWire }).msgs;
+
+    const buildSeed = (id: string, msgs: typeof mainCore, blockCount: number, requests: number) => {
+        const s = createSession(id, { protocol: "anthropic", upstreamOrigin, label: rawId });
+        s.state = createInitialState();
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        for (let i = 0; i < msgs.length; i++) {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[msgs[i]!.id] = ref;
+            byRef[ref] = msgs[i]!.id;
+        }
+        s.state.messageRefs = { byRaw, byRef };
+        s.state.blocks = Array.from({ length: blockCount }, (_, b) => {
+            const bid = `b${b + 1}`;
+            const covered = msgs.slice(b, Math.min(b + 2, msgs.length)).map((m) => m.id);
+            s.blockContents.set(bid, { one: null, full: { text: `summary ${bid}`, count: covered.length } });
+            return {
+                blockId: bid,
+                runId: "r1",
+                tier: 1 as const,
+                summary: `summary ${bid}`,
+                directMessageIds: covered,
+                effectiveMessageIds: covered,
+                directBlockIds: [],
+                compressedTokens: 100,
+                createdAt: Date.now() - 10_000,
+                survivedCount: 0,
+                generation: "young" as const,
+                active: true,
+                expanded: false,
+            };
+        });
+        s.state.nextBlockId = blockCount + 1;
+        s.stats = { ...zeroStats(), requests, lastInputTokens: 20_000 };
+        s.lastMessages = msgs;
+        s.lastMessagesFolded = false;
+        return s;
+    };
+
+    store.flushSync(buildSeed(rawId, mainCore.slice(0, 3), 1, 5));
+    await store.waitForReplicas();
+    await new Promise((r) => setTimeout(r, 5));
+    store.flushSync(buildSeed(laneId, mainCore.slice(0, 6), 4, 25));
+    await store.waitForReplicas();
+
+    const captured: { level: string; msg: string }[] = [];
+    setLogCapture((level, msg) => captured.push({ level, msg }));
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: upstreamOrigin,
+        routes: { [upstreamOrigin]: { models: { "claude-sonnet-4-5": { context: 200_000 } } } },
+        modelContextLimit: 200_000,
+        kernelConfig: defaultConfig(200_000),
+        compress: { injectTool: true, injectNudge: false },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: true,
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        passthroughSource: null,
+        updateTag: "latest",
+        mitm: { enabled: false, domains: [] },
+    } as ProxyOptions);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const headers = {
+        "content-type": "application/json",
+        "x-api-key": "test-key",
+        "anthropic-version": "2023-06-01",
+        "x-claude-code-session-id": rawId,
+    };
+
+    try {
+        // First request is a tiny-budget sidecar (sideRequestLike === true):
+        // must NOT run the legacy fork adoption check or set legacyForkChecked.
+        const rSide = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                model: "claude-sonnet-4-5",
+                max_tokens: 100,
+                messages: [{ role: "user", content: "Generate a short title." }],
+            }),
+        });
+        assert.equal(rSide.status, 200);
+        await rSide.text();
+
+        const afterSide = peekSession(rawId);
+        assert.ok(afterSide, "raw session loaded");
+        assert.equal(afterSide.state.blocks.length, 1, "side request must not adopt the legacy lane");
+        assert.equal(afterSide.legacyForkChecked, undefined, "side request must leave legacyForkChecked unset");
+        assert.equal(
+            captured.some((l) => l.msg.includes("pre-#7525 fork lane")),
+            false,
+            "side request must not emit legacy fork adoption/warning logs",
+        );
+
+        // Next real main turn runs the check and adopts the 4-block legacy lane.
+        const rMain = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                model: "claude-sonnet-4-5",
+                max_tokens: 1024,
+                messages: mainWire,
+            }),
+        });
+        assert.equal(rMain.status, 200);
+        await rMain.text();
+
+        const afterMain = peekSession(rawId);
+        assert.ok(afterMain);
+        assert.equal(afterMain.legacyForkChecked, true, "main turn marks legacyForkChecked");
+        assert.equal(afterMain.state.blocks.length, 4, "main turn adopts the newer continued legacy lane");
+        assert.ok(
+            captured.some((l) => l.level === "warn" && l.msg.includes("[persist] adopted orphaned pre-#7525 fork lane") && l.msg.includes(laneId)),
+            "main turn logs adoption warning",
+        );
+    } finally {
+        setLogCapture(null);
+        proxy.closeAllConnections?.();
+        upstream.closeAllConnections?.();
+        proxy.close();
+        await once(proxy, "close");
+        upstream.close();
+        await once(upstream, "close");
+        store.closeQuietly();
+        _setStoreForTest(new SessionStore({ enabled: false }));
+        if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        rmrf(dir);
+    }
+});

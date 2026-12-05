@@ -111,7 +111,7 @@ async function main() {
   distIdx = L.length;
   push(`__DIST__`);
   push("");
-  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits（H 列含 H6/H7/H8）。`);
+  push(`**位图例**：✓ pass · ✗ fail · ⚠ warn · ⊙ collect（观测不判）· – skip（宿主/车道不适用）· ✚ blocked（环境挡）；列 \`D:A:B:G:H\` 顺序为该格 owned bits（H 列含 H6/H7/H8/H9）。`);
   push(`**†** = 该格跑批早于 H6/H7 位上线且未离线重判（dsh 车道按 #8100 预期红：工具消息缺宿主 id，整 dispatch 降级 h_）。本报告已对全部存活 scratch 离线重判，† 只标记 scratch 已被清理、无法重判的格。`);
   push("");
   push(`**红灯归因**（fail 不是 ${rows.fail} 个独立 bug）：H6 红 = #8100 msgid 平面（dsh 车道工具消息缺宿主 id → 整 dispatch 降级自铸 h_，已知产品缺陷，按设计红到修复为止）；G1/G2 红 = 性能超基线 margin 1.2；A 层红多为模型行为（深 fold 后指令服从性 flaky / 不守读指令，见 findings）；其余为已知缺陷 #8061（fork 500）/#8062（撤回缺失）。逐位红位见每格"结果"列括号。`);
