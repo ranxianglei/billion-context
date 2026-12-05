@@ -417,9 +417,18 @@ export function hideConsumedCompressCalls(
     const callId = messages[i]!.toolCallId;
     if (!info.isCompressCall || !callId) continue;
     let hide = false;
-    if (info.fate === "inactive") {
-      hide = true;
-    } else if (info.fate === "orphan") {
+    // #8312: a compress call whose block merely went INACTIVE is the summary
+    // carrier — its args hold the summary and #4311 skips the redundant block
+    // render while the call is visible. Hiding it is a one-way ratchet: the
+    // hidden call drops hasVisibleCompressCall(view) to false, so syncBlocks'
+    // freshFold presence exemption lapses and the block can never recover its
+    // activity; the summary then lives only in an inactive block that
+    // decompress refuses to read (#8319). Keep every call a block claims
+    // (active OR inactive); sweep only orphans (#3769 — a failed / re-issued
+    // compress with no block behind it). #8153 still retires AGED line-form
+    // pairs to recall pointers, and it only ever sees calls that are NOT in
+    // hiddenCallIds, so keeping these here hands the aged-pair cleanup to it.
+    if (info.fate === "orphan") {
       const ref = state.messageRefs.byRaw[messages[i]!.id];
       const rememberedHidden: string[] = state.hiddenOrphanRefs ?? [];
       if (sweptSet.has(callId)) {
