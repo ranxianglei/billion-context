@@ -1717,12 +1717,28 @@ export class UnifiedStore {
                 const existingIdentity = this.db.prepare(
                     "SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
+                // A plan can carry the same identity twice: the client
+                // re-sent two byte-identical messages in one save, or a
+                // re-derived tail repeats inside itself. The second row
+                // would be dropped by UNIQUE(session_id, msg_id,
+                // content_hash) while its tailSeqs slot stayed behind,
+                // pointing at nothing — the read view loses an entry and the
+                // sampled digest reports drift. The planner cannot see this
+                // (it works on the wire, not on rows), so the guard is here:
+                // any duplicate inside the plan falls back to the full path,
+                // whose `intern` maps both slots onto one row and keeps both
+                // pointers.
+                const seenIdentity = new Set<string>();
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
+                    const identity = m.identity ?? identityOfStoredContent(m.content);
+                    const planKey = `${m.msgId}\u0000${identity}`;
+                    if (seenIdentity.has(planKey)) return false;
+                    seenIdentity.add(planKey);
                     // #4390: join on identity (position-independent). Retired
                     // rows count as existing — a rewind-redo falls back to the
                     // full path, which reactivates the tombstone in place.
-                    if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return false;
+                    if (existingIdentity.get(s.sessionId, m.msgId, identity)) return false;
                 }
                 // Placeholder→absolute renumber: the plan emitted
                 // watermark+1.. under the aligned assumption; anchoring at
