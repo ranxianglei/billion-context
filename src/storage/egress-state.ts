@@ -866,31 +866,45 @@ export function egressAppendTurn(
     nowMs: number,
     guard: { baseSeq: number },
 ): EgressViewRow[] {
-    return db.transaction(() => {
-        const seqs = nextSeqs(db, sessionId);
-        if (seqs.opSeq - 1 !== guard.baseSeq) {
-            throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
+    return db.transaction(() => egressAppendTurnBody(db, sessionId, ops, nowMs, guard));
+}
+
+/** The message-plane half of egressAppendTurn WITHOUT its own transaction —
+ *  for the fold write (egressAppendFoldTurn, discussions/8312) which needs
+ *  the message-plane batch and the block-plane batch in ONE transaction.
+ *  Callers hold the transaction. Unlike egressAppendTurn, `ops` may be empty
+ *  here (a block-only fold turn): the call then only runs the moved-log guard
+ *  and returns the live view. */
+export function egressAppendTurnBody(
+    db: SqliteDatabase,
+    sessionId: string,
+    ops: EgressOp[],
+    nowMs: number,
+    guard: { baseSeq: number },
+): EgressViewRow[] {
+    const seqs = nextSeqs(db, sessionId);
+    if (seqs.opSeq - 1 !== guard.baseSeq) {
+        throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
+    }
+    const frontier = egressRowHighWater(db, sessionId);
+    for (const op of ops) {
+        if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
+            throw new EgressStateCorruptError(
+                sessionId,
+                `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
+            );
         }
-        const frontier = egressRowHighWater(db, sessionId);
-        for (const op of ops) {
-            if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
-                throw new EgressStateCorruptError(
-                    sessionId,
-                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-                );
-            }
-        }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
-        const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
-            .get(sessionId) as { c: number };
-        if (Number(n.c) !== stamped.length) {
-            throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
-        }
-        return stamped;
-    });
+    }
+    const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
+    writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
+    applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
+    const n = db
+        .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
+        .get(sessionId) as { c: number };
+    if (Number(n.c) !== stamped.length) {
+        throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
+    }
+    return stamped;
 }
 
 /** Replay the FLOW table up to (and including) op_seq x — the rollback /
