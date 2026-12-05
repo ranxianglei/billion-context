@@ -28,6 +28,10 @@ const WITNESS_TTL_MS = 10 * 60 * 1000;
 interface WitnessEntry {
     hash: string;
     at: number;
+    /** Wire tool-call id the stream carried with this call (openai
+     *  `tool_calls[].id`, anthropic `tool_use.id`, responses
+     *  `function_call.call_id`); absent when the protocol mints none. */
+    callId?: string;
 }
 
 /** sessionId → ring of recent witness hashes (oldest first, capped). */
@@ -114,11 +118,13 @@ function sweep(sessionId: string, now: number): void {
 
 /** Record that `sessionId`'s response stream carried a complete tool call.
  *  Called from the plugin response pipes (the only path model output takes)
- *  once a call's name and full arguments are known. */
-export function recordToolWitness(sessionId: string, name: string, args: string | Record<string, unknown>): void {
+ *  once a call's name and full arguments are known. `callId` is the id the
+ *  host will resend the call under — the carrier key for #7478. */
+export function recordToolWitness(sessionId: string, name: string, args: string | Record<string, unknown>, callId?: string): void {
     if (name.length === 0) return;
     const hash = witnessHash(name, args);
     if (!hash) return;
+    const id = callId && callId.length <= 512 ? callId : undefined;
     const now = nowMs();
     // Native-id routing may never look up a hash witness. Reclaim other
     // sessions on writes too, amortizing the full scan over the TTL window.
@@ -128,10 +134,14 @@ export function recordToolWitness(sessionId: string, name: string, args: string 
     }
     sweep(sessionId, now);
     const ring = rings.get(sessionId) ?? [];
-    if (ring.length > 0 && ring[ring.length - 1].hash === hash) {
-        ring[ring.length - 1].at = now;
+    const last = ring[ring.length - 1];
+    // Same call re-settled (degenerate-turn retry) refreshes in place; the same
+    // args under a NEW id is a second call and keeps its own entry.
+    if (last && last.hash === hash && (id === undefined || last.callId === undefined || last.callId === id)) {
+        last.at = now;
+        if (id !== undefined) last.callId = id;
     } else {
-        ring.push({ hash, at: now });
+        ring.push({ hash, at: now, ...(id !== undefined ? { callId: id } : {}) });
         // capacity eviction must drop the index entry too, or hashIndex keeps
         // every over-capacity hash forever (unbounded growth + stale hits) —
         // but only when no surviving slot still carries the hash (duplicates).
@@ -157,6 +167,24 @@ export function lookupToolWitness(name: string, args: unknown): Set<string> {
     for (const sessionId of [...rings.keys()]) sweep(sessionId, now);
     const sessions = hashIndex.get(hash);
     return sessions ? new Set(sessions) : new Set();
+}
+
+/** The wire tool-call id of the newest witnessed call in `sessionId` matching
+ *  this (name, args); undefined when nothing matches, the entry expired, or
+ *  the lane's protocol carried no id. Newest first: an identical call the
+ *  model re-issued is the one the host is executing now. Consumed by
+ *  handlePluginTool when the host forwards no id of its own (#7478). */
+export function lookupToolWitnessCallId(sessionId: string, name: string, args: unknown): string | undefined {
+    const hash = witnessHash(name, args);
+    if (!hash) return undefined;
+    sweep(sessionId, nowMs());
+    const ring = rings.get(sessionId);
+    if (!ring) return undefined;
+    for (let i = ring.length - 1; i >= 0; i--) {
+        const entry = ring[i];
+        if (entry?.hash === hash && entry.callId !== undefined) return entry.callId;
+    }
+    return undefined;
 }
 
 // ── #4580: tool_use id → session ring ────────────────────────────────────────
