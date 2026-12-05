@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gcDebugDir, type DumpGcPolicy } from "../src/state-gc.ts";
+import { gcDebugDir, gcDumpDirsAtBoot, type DumpGcPolicy } from "../src/state-gc.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // #2412: retention GC for debug dump dirs. Core contract under test:
@@ -129,4 +129,46 @@ test("subdirectories are ignored (dump dirs are flat-file)", () => {
         assert.deepEqual(names(dir), ["nested"]);
         assert.deepEqual(readdirSync(sub), ["inner.txt"]);
     } finally { rmrf(dir); }
+});
+
+test("gcDumpDirsAtBoot sweeps both canonical dirs under the live knob policy (#8244)", () => {
+    const dumps = mkdtempSync(path.join(tmpdir(), "bili-boot-dumps-"));
+    const raw = mkdtempSync(path.join(tmpdir(), "bili-boot-raw-"));
+    const saved = {
+        ACP_DUMP_DIR: process.env.ACP_DUMP_DIR,
+        ACP_RAW_DUMP_DIR: process.env.ACP_RAW_DUMP_DIR,
+        BILI_DUMP_MAX_AGE_DAYS: process.env.BILI_DUMP_MAX_AGE_DAYS,
+        BILI_DUMP_MAX_TOTAL_BYTES: process.env.BILI_DUMP_MAX_TOTAL_BYTES,
+    };
+    try {
+        process.env.ACP_DUMP_DIR = dumps;
+        process.env.ACP_RAW_DUMP_DIR = raw;
+        // 3-day age cap on, byte cap off — the default-on policy this PR ships.
+        process.env.BILI_DUMP_MAX_AGE_DAYS = "3";
+        process.env.BILI_DUMP_MAX_TOTAL_BYTES = "0";
+        const realNow = Date.now();
+        const DAY = 86_400_000;
+        // gcDumpDirsAtBoot resolves nowMs from Date.now(), so age the files
+        // relative to the real clock: 4-day-old files go, 1-day-old files stay.
+        for (const dir of [dumps, raw]) {
+            const oldP = path.join(dir, "old.txt");
+            writeFileSync(oldP, "x".repeat(KB));
+            const oldT = new Date(realNow - 4 * DAY);
+            utimesSync(oldP, oldT, oldT);
+            const youngP = path.join(dir, "young.txt");
+            writeFileSync(youngP, "x".repeat(KB));
+            const youngT = new Date(realNow - DAY);
+            utimesSync(youngP, youngT, youngT);
+        }
+        gcDumpDirsAtBoot();
+        for (const dir of [dumps, raw]) {
+            assert.deepEqual(names(dir), ["young.txt"]);
+        }
+    } finally {
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete process.env[k]; else process.env[k] = v;
+        }
+        rmrf(dumps);
+        rmrf(raw);
+    }
 });

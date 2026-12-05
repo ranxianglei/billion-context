@@ -37,6 +37,14 @@
     "cacheRatio": 0.5
   },
 
+  "_doc_cc": "Lane C (compressed cache) only: daemon-proxy (`bili start --host`) + pi host, append-heavy session, small-window fold, then `steadyTurns` tool-call turns with NO kills. Post-fold AGGREGATE upstream cache hit (Σ cached_tokens / Σ prompt_tokens) must stay ≥ cacheRatio or the gate is RED (the #7366 collapse sat at ~0% here).",
+  "cc": {
+    "corpusTokens": 80000,
+    "window": 16384,
+    "steadyTurns": 4,
+    "cacheRatio": 0.5
+  },
+
   "network": "host",
   "outDir": "./out",
   "keep": false
