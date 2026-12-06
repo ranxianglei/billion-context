@@ -604,33 +604,28 @@ async function runLane(agent, recipe) {
 
   // #8312 owner assertion (discussions/8308): a tier-1 compress carrier that a
   // tier-2 distill CONSUMES is removed from the live model view; the tier-2
-  // carrier is kept. The kernel hide-consumed logic is shared (eg-on ≡ eg-off —
-  // the kernel never reads egress config); tests/t1t2-distill-e2e.test.ts
-  // asserts it deterministically at kernel level on every CI push. This gate
-  // assertion verifies it END-TO-END with a real model: the small-window
-  // distillation marathon merges tier-1→tier-2 (preflight.ts tier-N->N+1
-  // distillation line), and — when egressPlane is on — the egress plane records
-  // the carrier retirement (egress-record.ts hide-consumed warn).
-  const distill = /tier-(\d+)->(\d+) distillation merged/.exec(log);
+  // carrier is kept. This gate check verifies END-TO-END with a real model that
+  // the tier-1→tier-2 distill path fires and CONSUMES the tier-1 block range —
+  // the preflight "tier-N->N+1 distillation merged b-range bX..bY" line names
+  // the consumed tier-1 blocks (bX..bY) outright.
+  //
+  // The carrier REMOVAL itself is a pure-kernel behavior
+  // (hideConsumedCompressCalls, kernel/src/hide-consumed.ts, #8312 refinement:
+  // consumed→removed, presence-lost→kept), asserted deterministically at kernel
+  // level on every CI push by tests/t1t2-distill-e2e.test.ts, and is eg-on ≡
+  // eg-off (the kernel never reads egress config). It does NOT surface as an
+  // egress-mirror log in these host-fold plugin lanes: they fold host-side and
+  // the model never mints compress tool-call exchanges, so the hide-consumed
+  // compress-exchange row (src/storage/egress-record.ts:497-511) never occurs
+  // here. An earlier revision gated on that log — a category error, structurally
+  // always-FAIL in plugin lanes (verified against the 2026-12-06 full gate run:
+  // claude lane, 0 compress tool-calls over 78 wire requests, 0 compress-exchange
+  // deletions in egress_flow, egress_block_state empty). Removed; the b-range
+  // consumption line is the real-model signal, carrier removal stays CI-asserted.
+  const distill = /tier-(\d+)->(\d+) distillation merged b-range (\S+)/.exec(log);
   if (distill) {
-    record(agent, "t2 distill fired on real model (tier-1→tier-2 merged)", true, `tier-${distill[1]}→tier-${distill[2]} merged`);
-    const egressOn = ((gateRolloutCfg().rollout || {}).features || {}).egressPlane === true;
-    if (egressOn) {
-      // eg-on: the egress plane mirrors the kernel hide — carrier retirement is
-      // logged (egress-record.ts). A tier-2 carrier is active (kept), so a
-      // hide-consumed row after the distill can only be a consumed tier-1 carrier.
-      const hideConsumed = /compress-exchange row hidden by the fold \(kernel hide-consumed\)/.test(log);
-      record(agent, "consumed t1 carrier removed (egress hide-consumed mirror)", hideConsumed,
-        hideConsumed
-          ? "egress logged 'compress-exchange row hidden by the fold (kernel hide-consumed)' — consumed t1 carrier retirement mirrored"
-          : "distill fired but NO hide-consumed log — consumed carrier NOT removed (REGRESSION of the #8312 refinement)");
-    } else {
-      // eg-off: no egress table to mirror into; the kernel hide is still
-      // exercised (CI t1t2-distill-e2e). Recorded so the eg-on/off pair is
-      // explicit in the gate report.
-      record(agent, "consumed t1 carrier removed (eg off — kernel-level, CI-asserted)", true,
-        "egressPlane off: no egress mirror; carrier removal asserted at kernel level (tests/t1t2-distill-e2e.test.ts)");
-    }
+    record(agent, "t2 distill consumed tier-1 b-range on real model", true,
+      `tier-${distill[1]}→tier-${distill[2]} merged b-range ${distill[3]}; carrier removal kernel-asserted by tests/t1t2-distill-e2e.test.ts (eg-on≡eg-off)`);
   }
 
   const toolsNames = (r) => {
