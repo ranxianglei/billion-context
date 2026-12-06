@@ -36,7 +36,8 @@ export type ResponseFunctionCall = {
 
 export type ResponseFunctionCallOutput = {
   type: "function_call_output";
-  call_id: string;
+  /** Codex named notifications are standalone external context. */
+  call_id?: string;
   output: string;
   [key: string]: unknown;
 };
@@ -537,16 +538,19 @@ export function responsesToCore(
       }
       case "function_call_output": {
         const output = item as ResponseFunctionCallOutput;
+        const name =
+          output.call_id === undefined
+            ? undefined
+            : toolNames.get(output.call_id);
         const text =
           typeof output.output === "string"
             ? output.output
             : JSON.stringify(output.output);
         coreId = clusters.next(
           deriveCanonicalMessageId("tool", "tool-result", text, {
-            toolName: toolNames.get(output.call_id),
+            toolName: name,
           }),
         );
-        const name = toolNames.get(output.call_id);
         msgs.push({
           id: coreId,
           role: "tool",
@@ -728,7 +732,7 @@ function patchOriginalItem(
   if (original.type === "function_call_output") {
     return {
       ...original,
-      call_id: next.toolCallId ?? String(original.call_id ?? ""),
+      ...(next.toolCallId !== undefined ? { call_id: next.toolCallId } : {}),
       output: next.text ?? "",
     };
   }
@@ -1084,8 +1088,8 @@ export function coreToResponses(
         }
       }
     } else if (message.role === "tool") {
-      const callId = message.toolCallId ?? "";
-      if (customToolCallIds.has(callId)) {
+      const callId = message.toolCallId;
+      if (callId !== undefined && customToolCallIds.has(callId)) {
         out.push({
           type: "custom_tool_call_output",
           call_id: callId,
@@ -1093,8 +1097,9 @@ export function coreToResponses(
         } as ResponseInputItem);
       } else {
         out.push({
+          ...(raw?.type === "function_call_output" ? raw : {}),
           type: "function_call_output",
-          call_id: callId,
+          ...(callId !== undefined ? { call_id: callId } : {}),
           output: message.text ?? "",
         });
       }

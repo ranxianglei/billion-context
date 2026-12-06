@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -178,10 +179,43 @@ def state_dir() -> Path:
     return base / "billion-context"
 
 
+_CHANNEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _data_dir_name() -> str:
+    """#8167 channel split — mirrors src/paths.ts dataDirName(): the main
+    (published) channel keeps the historical "billion-context" root; every
+    other build writes "billion-context-<channel>". The channel is a build
+    property stamped into dist/build-info.json (scripts/write-build-info.mjs);
+    resolve it from the bili dist this plugin would spawn (load_sidecar), with
+    the same fallbacks as the TS side: absent/corrupt stamp → "dev". An old
+    unstamped dist predates the split and wrote the bare root; mixed-version
+    pairing is out of scope (the plugin and its dist ship as one package)."""
+    ch = "dev"
+    sidecar = load_sidecar()
+    if sidecar and isinstance(sidecar.get("script"), str):
+        entry = Path(sidecar["script"])
+        for dir in (entry.parent, entry.parent.parent):
+            try:
+                raw = json.loads((dir / "build-info.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            c = raw.get("channel")
+            if c == "main":
+                ch = "main"
+                break
+            if isinstance(c, str) and _CHANNEL_RE.match(c):
+                ch = c
+                break
+    return "billion-context" if ch == "main" else f"billion-context-{ch}"
+
+
 def data_dir() -> Path:
     raw = os.environ.get("XDG_DATA_HOME", "").strip()
     base = Path(raw).expanduser() if raw else Path.home() / ".local" / "share"
-    return base / "billion-context"
+    return base / _data_dir_name()
 
 
 def hermes_home() -> Path:
@@ -1158,6 +1192,23 @@ def ensure_origin(sidecar: Dict[str, str], deadline: Optional[float] = None) -> 
     found = discover_instance(sidecar["script"], deadline=deadline, stop=_state.get("stop_event"))
     if found:
         return _attach(found)
+
+    # #8002: Python twin of the attach-only gate in src/launcher.ts — hosts
+    # without real child processes make a spawn fatal to the host (the shim's
+    # simulated stdin pipe throws ENXIO asynchronously, uncatchable). When the
+    # user declared "my proxies are external" (attachExternal), every attach
+    # path above is exhausted: degrade to direct traffic instead of spawning.
+    # The bootstrap thread retries on its backoff and attaches the moment an
+    # external proxy appears.
+    if resolve_attach_external():
+        logger.warning("billion-context: native.attachExternal=true (or %s=1) but no attachable "
+                       "bili proxy instance exists — attach-only mode refuses to spawn a "
+                       "session-owned proxy (on hosts without real child processes a spawn can "
+                       "crash the host itself). Start an external proxy (e.g. `bili start`) and "
+                       "this lane will attach to it on its next retry; until then model traffic "
+                       "goes direct (uncompressed). Remove the setting to allow a session-owned "
+                       "spawn again.", ATTACH_EXTERNAL_ENV)
+        return None
 
     port = pick_port()
     if port is None:
