@@ -321,10 +321,11 @@ test("hot reload: rewriting the file between calls changes resolution", () => {
     assert.equal(knobs.streamKeepAliveMs(), 15_000);
 });
 
-test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
+test("dump GC caps: age defaults to 3 days, floors, explicit-off env wins (#2412)", () => {
     clearConfig();
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
-    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    // Default-on 3-day age cap (owner ruling 2026-12-04); the byte cap stays opt-in.
+    assert.equal(knobs.dumpGcMaxAgeMs(), 3 * 86_400_000);
 
     setConfig({ diagnostics: { maxTotalBytes: 8 * 1024 * 1024, maxAgeDays: 7 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), 8 * 1024 * 1024);
@@ -338,6 +339,14 @@ test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
     // 0/negative file values = off
     setConfig({ diagnostics: { maxTotalBytes: 0, maxAgeDays: -3 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+
+    // A present-but-non-numeric file value = off (the deliberate gate): it keeps
+    // the pre-#2412-default contract instead of silently upgrading to the 3-day
+    // default, so a malformed config never changes retention behavior.
+    setConfig({ diagnostics: { maxAgeDays: "7" } });
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    setConfig({ diagnostics: { maxAgeDays: true } });
     assert.equal(knobs.dumpGcMaxAgeMs(), null);
 
     // a SET env var always wins over the file tier — including explicit off
@@ -363,7 +372,7 @@ test("sessions warm/resident budgets: file tier + env precedence (#2803)", () =>
     // #3050 R3 ②-0: warm set is off by default (lazy first touch) — set warmMax to opt back in
     assert.equal(knobs.sessionWarmMax(), 0);
     assert.equal(knobs.sessionWarmMaxBytes(), 64 * 1024 * 1024);
-    assert.equal(knobs.sessionResidentMaxBytes(), 512 * 1024 * 1024);
+    assert.equal(knobs.sessionResidentMaxBytes(), 4 * 1024 * 1024 * 1024);
 
     setConfig({ sessions: { warmMax: 3, warmMaxBytes: 123456, residentMaxBytes: 777 } });
     assert.equal(knobs.sessionWarmMax(), 3);
@@ -380,7 +389,7 @@ test("sessions warm/resident budgets: file tier + env precedence (#2803)", () =>
     setConfig({ sessions: { warmMax: -2, warmMaxBytes: "big", residentMaxBytes: -1 } });
     assert.equal(knobs.sessionWarmMax(), 0);
     assert.equal(knobs.sessionWarmMaxBytes(), 64 * 1024 * 1024);
-    assert.equal(knobs.sessionResidentMaxBytes(), 512 * 1024 * 1024);
+    assert.equal(knobs.sessionResidentMaxBytes(), 4 * 1024 * 1024 * 1024);
 
     withEnv({ BILI_SESSION_WARM_MAX: "5", BILI_SESSION_WARM_MAX_BYTES: "999", BILI_SESSION_RESIDENT_MAX_BYTES: "42" }, () => {
         assert.equal(knobs.sessionWarmMax(), 5);

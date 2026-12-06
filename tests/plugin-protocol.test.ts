@@ -65,8 +65,8 @@ function textScript(): string[] {
     ];
 }
 
-function compressToolScript(): string[] {
-    const compressArgs = JSON.stringify({ startId: "m00001", endId: "m00002", topic: "plugin-e2e-topic", summary: "plugin e2e compress summary" });
+function compressToolScript(summary = "plugin e2e compress summary with enough context about the folded range"): string[] {
+    const compressArgs = JSON.stringify({ startId: "m00001", endId: "m00002", topic: "plugin-e2e-topic", summary });
     return [
         anthropicSse("message_start", {
             type: "message_start",
@@ -172,14 +172,15 @@ async function callPluginAnthropic(
     h: Harness,
     conversationId: string,
     messages: AnthropicMessage[],
-    opts: { tools?: unknown[]; stream?: boolean; contextWindow?: number } = {},
+    opts: { tools?: unknown[]; stream?: boolean; contextWindow?: number; compressionProxy?: boolean; agent?: string } = {},
 ): Promise<{ raw: string; events: SseEvent[]; json: Record<string, unknown> | undefined }> {
     const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/messages`, {
         method: "POST",
         headers: {
             "content-type": "application/json",
-            "x-bili-plugin": "pi-plugin/0.0.1",
+            "x-bili-plugin": opts.agent ?? "pi-plugin/0.0.1",
             "x-bili-plugin-conversation": conversationId,
+            ...(opts.compressionProxy ? { "x-bili-plugin-compression": "proxy" } : {}),
             ...(opts.contextWindow !== undefined ? { "x-bili-plugin-context-window": String(opts.contextWindow) } : {}),
         },
         body: JSON.stringify({
@@ -843,6 +844,141 @@ test("plugin-reported context window becomes the nudge denominator and is visibl
             contextLimit: number | null;
         };
         assert.equal(status2.contextLimit, 400000);
+    } finally {
+        await h.close();
+    }
+});
+
+function sizedPluginHistory(): AnthropicMessage[] {
+    const headFiller = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ".repeat(28);
+    const tailFiller = "enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat duis aute irure dolor in reprehenderit in voluptate. ".repeat(28);
+    const history: AnthropicMessage[] = [];
+    for (let i = 1; i <= 2; i++) {
+        history.push({ role: "user", content: `turn-${i}-marker question: ${headFiller}` });
+        history.push({ role: "assistant", content: `turn-${i}-marker answer: ${headFiller}` });
+    }
+    for (let i = 3; i <= 5; i++) {
+        history.push({ role: "user", content: `turn-${i} padding question: ${tailFiller}` });
+        history.push({ role: "assistant", content: `turn-${i} padding answer: ${tailFiller}` });
+    }
+    return history;
+}
+
+test("plugin-bound proxy compression continues the tool loop instead of ending on the marker", async () => {
+    const h = await startHarness([compressToolScript(), textScript()], undefined, { visibilityMarkers: false });
+    try {
+        const { raw } = await callPluginAnthropic(h, "20261031_032204_cec004da", sizedPluginHistory(), {
+            agent: "hermes",
+            tools: ["tool_search", "tool_describe", "tool_call"].map((name) => ({
+                name, description: `Hermes ${name}`, input_schema: { type: "object", properties: {} },
+            })),
+            compressionProxy: true,
+        });
+
+        assert.equal(h.captured.length, 2, `proxy compression must re-request the model after executing compress; raw=${raw}`);
+        assert.ok(raw.includes("plain answer"), `expected the continued answer, got: ${raw}`);
+    } finally {
+        await h.close();
+    }
+});
+
+test("a successful compression summary containing FAILED still continues with markers hidden", async () => {
+    const summary = "summary records an earlier FAILED tool result while this compression itself succeeds";
+    const h = await startHarness([compressToolScript(summary), textScript()], undefined, { visibilityMarkers: false });
+    try {
+        const { raw } = await callPluginAnthropic(h, "plug-conv-failed-in-summary", sizedPluginHistory(), {
+            agent: "hermes",
+            tools: ["tool_search", "tool_describe", "tool_call"].map((name) => ({
+                name, description: `Hermes ${name}`, input_schema: { type: "object", properties: {} },
+            })),
+            compressionProxy: true,
+        });
+
+        assert.equal(h.captured.length, 2, `a success marker must not be classified by FAILED inside its summary; raw=${raw}`);
+        assert.ok(raw.includes("plain answer"), `expected the continued answer, got: ${raw}`);
+    } finally {
+        await h.close();
+    }
+});
+
+// Hermes defers plugin toolsets through tool_search, so a healthy plugin session sends requests
+// whose tools array carries NONE of the ACP names. Those requests must still bind the plugin
+// identity and budget (that is exactly what /acp reads) while compression falls back to the proxy —
+// signalled by x-bili-plugin-compression: proxy. The pure plugin lane (no such header) keeps
+// suppressing wire injection, and a plain client cannot reach the override without the agent marker.
+test("x-bili-plugin-compression: proxy keeps plugin identity, moves compression server-side", async () => {
+    const h = await startHarness([textScript(), textScript(), textScript(), textScript()]);
+    try {
+        const post = async (headers: Record<string, string>, tools: unknown[] | undefined): Promise<void> => {
+            const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/messages`, {
+                method: "POST",
+                headers: { "content-type": "application/json", ...headers },
+                body: JSON.stringify({
+                    model: "claude-test",
+                    max_tokens: 1024,
+                    stream: true,
+                    system: UPSTREAM_SYSTEM,
+                    messages: [{ role: "user", content: "hello" }],
+                    ...(tools ? { tools } : {}),
+                }),
+            });
+            for await (const _ of resp.body ?? []) { /* drain */ }
+            assert.equal(resp.status, 200);
+        };
+        const forwarded = (index: number): string[] => {
+            const parsed = JSON.parse(h.captured[index]!.body) as { tools?: Array<Record<string, unknown>> };
+            return (parsed.tools ?? []).map((t) => String(t.name ?? ""));
+        };
+        const roleTool = [{ name: "read_file", description: "read a file", input_schema: { type: "object" } }];
+        const CORE = ["compress", "decompress", "acp_status"];
+
+        // A: deferred toolset + override -> wire injection, plugin identity and budget intact.
+        await post({
+            "x-bili-plugin": "hermes",
+            "x-bili-plugin-conversation": "sess-defer",
+            "x-bili-plugin-compression": "proxy",
+            "x-bili-plugin-context-window": "500000",
+        }, roleTool);
+        const a = forwarded(0);
+        for (const name of CORE) assert.ok(a.includes(name), `proxy must inject ${name}; got ${a.join(",")}`);
+        assert.ok(a.includes("read_file"), "the client's own tools survive");
+        const status = (await (await fetch(
+            `http://127.0.0.1:${h.proxyPort}/__bili/plugin/status?conversationId=sess-defer`,
+        )).json()) as { ok: boolean; contextLimit: number | null; pluginAgent: string | null; requests: number };
+        assert.equal(status.ok, true, "the hermes session id resolves — /acp works in fallback mode");
+        assert.equal(status.pluginAgent, "hermes");
+        // min semantics (gate S4, #8055): the plugin-reported window (500000) is capped by the
+        // operator's per-model configured window (harness: claude-test context=400000) — the
+        // lower of the two declarations sizes the budget. The uncapped plugin-wins case is pinned
+        // in tests/configured-window-caps-plugin.test.ts.
+        assert.equal(status.contextLimit, 400000, "the operator-configured window caps the plugin-reported window (min)");
+        assert.equal(status.requests, 1);
+
+        // B: partial snapshot (one ACP name present) — nothing is injected twice.
+        await post({
+            "x-bili-plugin": "hermes",
+            "x-bili-plugin-conversation": "sess-defer-partial",
+            "x-bili-plugin-compression": "proxy",
+        }, [{ name: "compress", description: "x", input_schema: { type: "object" } }]);
+        const b = forwarded(1);
+        assert.equal(b.filter((n) => n === "compress").length, 1, "compress not duplicated");
+        for (const name of ["decompress", "acp_status"]) assert.ok(b.includes(name), `${name} still injected`);
+
+        // C: no override header -> pure plugin lane, unchanged (no injection).
+        await post({
+            "x-bili-plugin": "hermes",
+            "x-bili-plugin-conversation": "sess-pure",
+        }, roleTool);
+        for (const name of CORE) assert.ok(!forwarded(2).includes(name), `pure plugin lane must not inject ${name}`);
+
+        // D: the override without the agent marker is inert — an anonymous proxy-mode request (which
+        // injects anyway) must not be bound to a plugin conversation by the header alone.
+        await post({
+            "x-bili-plugin-conversation": "sess-plain",
+            "x-bili-plugin-compression": "proxy",
+        }, roleTool);
+        const plain = await fetch(`http://127.0.0.1:${h.proxyPort}/__bili/plugin/status?conversationId=sess-plain`);
+        assert.equal(plain.status, 404, "marker-less conversation id is never bound");
     } finally {
         await h.close();
     }

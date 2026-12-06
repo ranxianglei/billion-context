@@ -36,7 +36,8 @@ export type ResponseFunctionCall = {
 
 export type ResponseFunctionCallOutput = {
   type: "function_call_output";
-  call_id: string;
+  /** Codex named notifications are standalone external context. */
+  call_id?: string;
   output: string;
   [key: string]: unknown;
 };
@@ -78,6 +79,13 @@ export type ResponsesProjection = {
   customToolCallIds: Set<string>;
   layout: ResponseLayoutSlot[];
   stringInput?: { original: string; coreId: string };
+  /** Role of the client's leading system/developer message when it was hoisted
+   *  into `systemParts`. Hosts re-inject that block as one head message; they
+   *  must reuse the client's role instead of hardcoding `developer`, or a model
+   *  that declares `compat.supportsDeveloperRole: false` rejects the request
+   *  (DeepSeek answers HTTP 422 unknown variant `developer`). Undefined means
+   *  the body carried no head message — keep the historical `developer`. */
+  headRole?: "system" | "developer";
   /** Reasoning items dropped because ACP_REASONING_KEEP=none. 0 by default —
    *  reasoning is normally routed through the compression pipeline so it is
    *  hidden automatically once its turn is summarized. */
@@ -247,6 +255,7 @@ export function responsesToCore(
     };
   }
   let sysDevHead = true;
+  let headRole: "system" | "developer" | undefined;
   for (const [wireIndex, raw] of body.input.entries()) {
     const item = normalizeEasyInputItem(raw);
     let coreId: string | undefined;
@@ -287,6 +296,7 @@ export function responsesToCore(
         const text = messageContent(message.content);
         if (message.role === "system" || message.role === "developer") {
           if (sysDevHead) {
+            headRole ??= message.role;
             systemParts.push(text);
             idx++;
             continue;
@@ -385,6 +395,11 @@ export function responsesToCore(
                   text: CANONICAL_IMAGE_TEXT,
                   imagePart: true,
                   rawResponsesItem: item,
+                  rawResponseImagePart: {
+                    ...(part as object),
+                    type: "input_image",
+                    image_url: part.image_url,
+                  } as { type: "input_image"; image_url: string; [key: string]: unknown },
                   ...(image
                     ? {
                         imageMediaType: image.mediaType,
@@ -512,16 +527,19 @@ export function responsesToCore(
       }
       case "function_call_output": {
         const output = item as ResponseFunctionCallOutput;
+        const name =
+          output.call_id === undefined
+            ? undefined
+            : toolNames.get(output.call_id);
         const text =
           typeof output.output === "string"
             ? output.output
             : JSON.stringify(output.output);
         coreId = clusters.next(
           deriveCanonicalMessageId("tool", "tool-result", text, {
-            toolName: toolNames.get(output.call_id),
+            toolName: name,
           }),
         );
-        const name = toolNames.get(output.call_id);
         msgs.push({
           id: coreId,
           role: "tool",
@@ -645,6 +663,7 @@ export function responsesToCore(
     customToolCallIds,
     layout,
     droppedReasoning,
+    ...(headRole ? { headRole } : {}),
   };
 }
 
@@ -702,7 +721,7 @@ function patchOriginalItem(
   if (original.type === "function_call_output") {
     return {
       ...original,
-      call_id: next.toolCallId ?? String(original.call_id ?? ""),
+      ...(next.toolCallId !== undefined ? { call_id: next.toolCallId } : {}),
       output: next.text ?? "",
     };
   }
@@ -791,8 +810,16 @@ export function patchResponsesInput(
         // The SOURCE core decides image-ness: render/ref-tag injection may
         // rewrite the marker text, and a wire image part has no text slot.
         if (entry.core?.imagePart || bili.text === CANONICAL_IMAGE_TEXT) {
-          const part = imageParts[img++];
-          if (part) parts.push(part);
+          // #7824: the parse-time binding wins — a shared cursor across one
+          // raw message's parts drifts (marker-text collision) and the old
+          // `if (part)` then SILENTLY DROPPED the image. Legacy cores (no
+          // binding) keep the cursor; nothing may vanish without a throw.
+          const part = entry.core?.rawResponseImagePart ?? imageParts[img++];
+          if (!part)
+            throw new Error(
+              "coreToResponses: image core without a source part — refusing to drop content (#7824)",
+            );
+          parts.push(part);
         } else if (bili.text) {
           parts.push({ type: "input_text", text: bili.text });
         }
@@ -855,6 +882,24 @@ export function coreToResponses(
             (part) => part.type === "input_image",
           ),
         });
+      else if (
+        ((message as BiliMessage).imagePart ||
+          (message as BiliMessage).text === CANONICAL_IMAGE_TEXT) &&
+        (message as BiliMessage).imageBase64 &&
+        (message as BiliMessage).imageMediaType
+      )
+        // Cross-lane image: no foreign raw item — rebuild the input_image
+        // part from the media sidecars (never the "[image]" text).
+        out.push({
+          type: "message",
+          role: "user",
+          content: [
+            {
+              type: "input_image",
+              image_url: `data:${(message as BiliMessage).imageMediaType};base64,${(message as BiliMessage).imageBase64}`,
+            },
+          ],
+        });
       else
         out.push({
           type: "message",
@@ -873,6 +918,26 @@ export function coreToResponses(
       rawItem?.type === "message"
         ? (rawItem as ResponseInputMessage)
         : undefined;
+    // #7824: a run spanning MULTIPLE distinct raw items cannot be merged into
+    // one message losslessly — the old merge read image parts only from the
+    // FIRST carrier and silently dropped every image (or whole item) from
+    // later items. Emit each distinct raw item verbatim in run order: the
+    // Responses wire is a list, so nothing is lost and nothing is invented.
+    if (run.every((m) => (m as BiliMessage).rawResponsesItem !== undefined)) {
+      const seen = new Set<object>();
+      const distinctItems: ResponseInputMessage[] = [];
+      for (const m of run) {
+        const it = (m as BiliMessage).rawResponsesItem as ResponseInputItem;
+        if (it.type === "message" && !seen.has(it)) {
+          seen.add(it);
+          distinctItems.push(it as ResponseInputMessage);
+        }
+      }
+      if (distinctItems.length > 1) {
+        out.push(...distinctItems);
+        return;
+      }
+    }
     const fullCover =
       rawMessage &&
       Array.isArray(rawMessage.content) &&
@@ -893,8 +958,28 @@ export function coreToResponses(
       // render/ref-tag injection rewrites the marker, and image parts have
       // no text slot to carry a tag.
       if (bili.imagePart && bili.rawResponsesItem) {
-        const part = imageParts[img++];
-        if (part) parts.push(part);
+        // #7824: per-message binding (exact source part) instead of a shared
+        // cursor across the FIRST carrier's parts — images from a later
+        // raw item in the run were unreachable and SILENTLY DROPPED.
+        // Legacy cores keep the cursor; a missing source is a throw, never
+        // a silent drop.
+        const part = bili.rawResponseImagePart ?? imageParts[img++];
+        if (!part)
+          throw new Error(
+            "coreToResponses: image core without a source part — refusing to drop content (#7824)",
+          );
+        parts.push(part);
+      } else if (
+        bili.imagePart &&
+        bili.imageBase64 &&
+        bili.imageMediaType
+      ) {
+        // Cross-lane image: no foreign raw item — rebuild the input_image
+        // part from the media sidecars (never the "[image]" text).
+        parts.push({
+          type: "input_image",
+          image_url: `data:${bili.imageMediaType};base64,${bili.imageBase64}`,
+        });
       } else if (bili.text) {
         parts.push({ type: "input_text", text: bili.text });
       }
@@ -980,10 +1065,20 @@ export function coreToResponses(
         }
       } else if (message.contentType === "reasoning") {
         if (raw) out.push(raw);
+        else if ((message.text ?? "").trim().length > 0) {
+          // Cross-lane reasoning: no raw item to reuse and no signature the
+          // Responses API would accept — degrade to a visible assistant text
+          // message instead of dropping the content silently.
+          out.push({
+            type: "message",
+            role: "assistant",
+            content: message.text ?? "",
+          });
+        }
       }
     } else if (message.role === "tool") {
-      const callId = message.toolCallId ?? "";
-      if (customToolCallIds.has(callId)) {
+      const callId = message.toolCallId;
+      if (callId !== undefined && customToolCallIds.has(callId)) {
         out.push({
           type: "custom_tool_call_output",
           call_id: callId,
@@ -991,8 +1086,9 @@ export function coreToResponses(
         } as ResponseInputItem);
       } else {
         out.push({
+          ...(raw?.type === "function_call_output" ? raw : {}),
           type: "function_call_output",
-          call_id: callId,
+          ...(callId !== undefined ? { call_id: callId } : {}),
           output: message.text ?? "",
         });
       }
@@ -1005,6 +1101,7 @@ export function coreToResponses(
 export function injectResponsesDeveloperMessage(
   input: string | ResponseInputItem[],
   content: string,
+  role: "system" | "developer" = "developer",
 ): ResponseInputItem[] {
   const items: ResponseInputItem[] =
     typeof input === "string"
@@ -1012,7 +1109,7 @@ export function injectResponsesDeveloperMessage(
       : [...input];
   let index = 0;
   while (items[index]?.type === "additional_tools") index++;
-  items.splice(index, 0, { type: "message", role: "developer", content });
+  items.splice(index, 0, { type: "message", role, content });
   return items;
 }
 

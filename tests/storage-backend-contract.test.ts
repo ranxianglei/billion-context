@@ -3,13 +3,17 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+import { planIngest, planIngestDelta, type LegacySessionLike } from "../src/storage/ingest.ts";
 // The contract suite deliberately imports NOTHING from store.ts: every
 // assertion goes through the StorageBackend interface only. When the mysql
 // backend lands (#3388 step 2) this same file runs against it unchanged.
 import { openBackend, listBackendNames, type StorageBackend } from "../src/storage/backend.ts";
 
 const MYSQL_DSN = process.env.BILI_MYSQL_TEST_DSN ?? "";
+// KDD #25: the contract suite exercises the legacy ingest path on fresh
+// databases; force the full table set so a host config with egressPlane
+// forced on cannot make openBackend skip the legacy group.
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
 /** The suite runs against every backend it can reach: sqlite always, mysql
  *  when BILI_MYSQL_TEST_DSN is exported (CI runs a mysql:8.0 service). The
@@ -77,6 +81,31 @@ test("registry: sqlite resolves through the registry; names are advertised", asy
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+for (const lane of lanes) {
+    test(`${lane.name}: KV prefixes match literal keys without case or accent folding`, async () => {
+        const dir = scratch();
+        const backend = await lane.open(dir);
+        const namespace = `kv-prefix-${lane.name}-${process.pid}-${Date.now()}`;
+        try {
+            for (const key of ["Prefix:one", "prefix:two", "café:one", "cafe:two", "a%_\\[literal]:one", "aXYZliteral:two"]) {
+                await backend.setKv(namespace, key, { key });
+            }
+            const keys = async (prefix: string) => (await backend.listKv(namespace, prefix)).map((r) => r.key);
+            assert.deepEqual(await keys("Prefix:"), ["Prefix:one"]);
+            assert.deepEqual(await keys("prefix:"), ["prefix:two"]);
+            assert.deepEqual(await keys("café:"), ["café:one"]);
+            assert.deepEqual(await keys("cafe:"), ["cafe:two"]);
+            assert.deepEqual(await keys("a%_\\[literal]:"), ["a%_\\[literal]:one"]);
+            assert.deepEqual(await keys("missing:"), []);
+            assert.equal((await keys("")).length, 6);
+        } finally {
+            await backend.deleteKv(namespace);
+            await backend.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
 
 test("contract: ingest → reads round-trip through the interface", async () => {
     const dir = scratch();
@@ -210,6 +239,47 @@ test("contract: conversation lookup + delete releases content refs", async () =>
     }
 });
 
+test("contract: fork clone copies rows, records lineage, replays idempotently (#4316 PR3/3, #4911)", async () => {
+    const dir = scratch();
+    try {
+        const backend = await openBackend("sqlite", path.join(dir, "index.db"));
+        try {
+            const msgs = [mkMsg("m1", "alpha ".repeat(80)), mkMsg("m2", "beta ".repeat(80)), mkMsg("m3", "gamma ".repeat(80))];
+            await backend.ingestSession(planIngest(mkSession("sess-clone-parent", msgs)));
+            const parentRows = await backend.getMessages("sess-clone-parent");
+            assert.equal(parentRows.length, 3, "parent rows landed");
+
+            // throughSeq is INCLUSIVE: seq 0..1 of the three rows are copied.
+            const refBefore = await backend.contentRefCountOfBody("alpha ");
+            assert.ok(await backend.cloneSessionRows("sess-clone-parent", "sess-clone-child", 1), "clone ok");
+            const childRows = await backend.getMessages("sess-clone-child");
+            assert.equal(childRows.length, 2, "throughSeq is inclusive");
+            for (let i = 0; i < childRows.length; i++) {
+                assert.equal(childRows[i]!.seq, parentRows[i]!.seq, "child keeps the parent's seq values");
+                assert.equal(childRows[i]!.msgId, parentRows[i]!.msgId);
+                assert.equal(childRows[i]!.contentHash, parentRows[i]!.contentHash);
+            }
+            const childRow = await backend.getSessionRow("sess-clone-child");
+            assert.ok(childRow, "child session row created");
+            assert.equal(childRow!.parentSessionId, "sess-clone-parent", "lineage recorded");
+            assert.equal(childRow!.forkPointSeq, 1, "fork point recorded");
+            assert.equal(await backend.contentRefCountOfBody("alpha "), refBefore + 1, "one refcount bump per copied row");
+
+            // Idempotent replay — a retried fork must not duplicate rows.
+            assert.ok(await backend.cloneSessionRows("sess-clone-parent", "sess-clone-child", 1), "replay ok");
+            assert.equal((await backend.getMessages("sess-clone-child")).length, 2, "replay is a no-op");
+
+            // A parent with no row clones nothing and reports false (the fork
+            // then proceeds kernel-only) — both backends must agree on this.
+            assert.equal(await backend.cloneSessionRows("sess-clone-absent", "sess-clone-orphan", 5), false, "absent parent → false");
+        } finally {
+            await backend.close();
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 // ---------------------------------------------------------------------------
 // MySQL lane (#3388 step 2): the same contract surface against MySQL 8.0.
 // Runs only when BILI_MYSQL_TEST_DSN is exported (CI starts a mysql:8.0
@@ -254,6 +324,41 @@ test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length 
     assert.ok(await backend.ingestSession(planIngest(mkSession(sid, msgs))), "re-ingest ok");
     const rows2 = await backend.getMessages(sid);
     assert.equal(rows2.length, 2, "no duplicate rows on identical re-ingest");
+    await backend.readSnapshot(async (reader) => {
+        assert.equal((await reader.getSessionRow(sid))!.sessionId, sid);
+        assert.deepEqual(await reader.getMessages(sid, { seqs: [] }), []);
+        const selected = await reader.getMessages(sid, { seqs: [rows2[1]!.seq] });
+        assert.equal(selected.length, 1);
+        assert.equal(selected[0]!.content, rows2[1]!.content);
+        assert.deepEqual(await reader.getBlocks(sid, { limit: 1 }), []);
+    });
+
+    // fork clone (#4316 PR3/3, #4911): the same contract surface the shadow
+    // async twins route into on the real fork lane — semantics must match
+    // the sqlite lane's dedicated test line for line.
+    const cpSid = `sess-mysql-clone-parent-${run}`;
+    const chSid = `sess-mysql-clone-child-${run}`;
+    const cmsgs = [mkMsg("cm1", "c-alpha ".repeat(80)), mkMsg("cm2", "c-beta ".repeat(80)), mkMsg("cm3", "c-gamma ".repeat(80))];
+    assert.ok(await backend.ingestSession(planIngest(mkSession(cpSid, cmsgs))), "clone parent ingested");
+    const cParentRows = await backend.getMessages(cpSid);
+    assert.equal(cParentRows.length, 3, "parent rows landed");
+    const cRefBefore = await backend.contentRefCountOfBody("c-alpha ");
+    assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "clone ok");
+    const cChildRows = await backend.getMessages(chSid);
+    assert.equal(cChildRows.length, 2, "throughSeq is inclusive");
+    for (let i = 0; i < cChildRows.length; i++) {
+        assert.equal(cChildRows[i]!.seq, cParentRows[i]!.seq, "child keeps the parent's seq values");
+        assert.equal(cChildRows[i]!.msgId, cParentRows[i]!.msgId);
+        assert.equal(cChildRows[i]!.contentHash, cParentRows[i]!.contentHash);
+    }
+    const cChildRow = await backend.getSessionRow(chSid);
+    assert.ok(cChildRow, "child session row created");
+    assert.equal(cChildRow!.parentSessionId, cpSid, "lineage recorded");
+    assert.equal(cChildRow!.forkPointSeq, 1, "fork point recorded");
+    assert.equal(await backend.contentRefCountOfBody("c-alpha "), cRefBefore + 1, "one refcount bump per copied row");
+    assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "idempotent replay ok");
+    assert.equal((await backend.getMessages(chSid)).length, 2, "replay is a no-op");
+    assert.equal(await backend.cloneSessionRows(`sess-mysql-absent-${run}`, `${chSid}-orphan`, 5), false, "absent parent → false");
 
     // reap journal
     await backend.reapBlocks(sid, new Set(["b2"]), new Map([["b2", { one: null, full: { text: "orphaned", count: 0 } }]]));
@@ -288,6 +393,8 @@ test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length 
     assert.equal(after, before - 1, "delete releases exactly this session's refs");
     assert.equal(await backend.getSessionRow(sharedA), null, "row gone");
     await backend.deleteSession(sharedB);
+    await backend.deleteSession(chSid);
+    await backend.deleteSession(cpSid);
     await backend.deleteSession(sid);
 
     // verifyProjections on a fresh session
@@ -297,3 +404,63 @@ test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length 
     assert.ok(verified.ok, `projections verified (${verified.ok ? verified.checks : verified.error})`);
     await backend.deleteSession(vSid);
 });
+
+for (const lane of lanes) {
+    for (const completeLog of [false, true]) {
+        test(`${lane.name}: sparse reactivation preserves absolute seqs and media (completeLog=${completeLog})`, async () => {
+            const dir = scratch();
+            const backend = await lane.open(dir);
+            const sid = `reactivation-${lane.name}-${completeLog}-${process.pid}-${Date.now()}`;
+            const other = `${sid}-other`;
+            const image = "QUJD".repeat(2048);
+            const messages = Array.from({ length: 400 }, (_, i) => i === 3
+                ? { ...mkMsg(`m-${i}`, `body ${i}`), contentType: "image", imageBase64: image, imageMediaType: "image/png" }
+                : mkMsg(`m-${i}`, `body ${i}`));
+            const save = (tail: CoreMsg[], full: boolean) => backend.ingestSession(planIngest(mkSession(sid, tail)), undefined, { completeLog: full });
+            try {
+                assert.ok(await save(messages, true));
+                await backend.ingestSession(planIngest(mkSession(other, messages.slice(0, 2))));
+                const untouched = await backend.getMessages(other, { includeRetired: true });
+                assert.ok(await save(messages.slice(-2), true));
+                const before = await backend.getMessages(sid, { includeRetired: true });
+                assert.equal(before.filter((m) => m.retiredAt !== null).length, 398);
+
+                assert.ok(await save([messages[399], messages[101], messages[3], messages[3]], completeLog));
+                const restored = await backend.getMessages(sid, { includeRetired: true });
+                assert.equal(restored.length, 400, "duplicate presented messages do not mint duplicate generations");
+                assert.deepEqual(restored.filter((m) => m.retiredAt === null).map((m) => m.seq), completeLog ? [3, 101, 399] : [3, 101, 398, 399]);
+                assert.deepEqual(JSON.parse(restored[3].content), messages[3], "retired image bytes hydrate after reactivation");
+                for (const row of restored) {
+                    assert.equal(row.seq, before[row.seq].seq);
+                    assert.equal(row.contentHash, before[row.seq].contentHash);
+                    if (![3, 101, 398, 399].includes(row.seq)) assert.equal(row.retiredAt, before[row.seq].retiredAt);
+                }
+
+                assert.ok(await save([mkMsg("m-101", "edited body")], true));
+                const edited = await backend.getMessages(sid, { includeRetired: true });
+                assert.equal(edited.length, 401);
+                assert.notEqual(edited[101].retiredAt, null, "the old edited generation remains retired");
+                assert.equal(edited[400].seq, 400);
+                assert.equal(edited[400].retiredAt, null);
+                assert.ok(await save([messages[101]], true));
+                const undone = await backend.getMessages(sid, { includeRetired: true });
+                assert.equal(undone[101].retiredAt, null, "undo recovers the original absolute sequence");
+                assert.notEqual(undone[400].retiredAt, null, "undo retires the superseded generation");
+
+                assert.ok(await save([], true));
+                assert.deepEqual(await backend.getMessages(sid), []);
+                assert.ok(await save([messages[3]], true));
+                const last = await backend.getMessages(sid);
+                assert.equal(last.length, 1);
+                assert.equal(last[0].seq, 3);
+                assert.deepEqual(JSON.parse(last[0].content), messages[3]);
+                assert.deepEqual(await backend.getMessages(other, { includeRetired: true }), untouched);
+            } finally {
+                await backend.deleteSession(sid);
+                await backend.deleteSession(other);
+                await backend.close();
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+    }
+}

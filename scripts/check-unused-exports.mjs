@@ -26,6 +26,7 @@ const ENTRY_FILES = new Set([
     "src/mcp.ts",
     "src/claude-mcp-entry.ts",
     "src/claude-native-bootstrap.ts",
+    "src/claude-subagent-hook.ts",
     "src/agent/pi.ts",
     "src/agent/pi-native.ts",
     "src/agent/omp.ts",
@@ -72,6 +73,27 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // discussions/7978: the two envelope wire types are the PUBLIC SDK
+    // contract (docs/envelope-client-spec.md §2): integrators type their
+    // branch extraction against EnvEntry/EnvPayload without importing the
+    // class; consumers reference them structurally (envelope-client.test.ts,
+    // the spec, the discussion), no nominal import in src/.
+    ["src/agent/envelope-client.ts", new Set(["EnvEntry", "EnvPayload"])],
+    // 4-lane envelope (2026-12-04): EnvelopeLane is the union naming the four
+    // host wires and appears in the EXPORTED signatures (parseEnvelopeForLane,
+    // stripEnvelopeField callers type-check against it); dropping the export
+    // would break declaration emit for the public functions. The lanes bind
+    // their lane by literal string, so no nominal import exists in src/.
+    ["src/server/envelope.ts", new Set(["EnvelopeLane"])],
+    // 4-lane envelope (2026-12-04): EnvelopeAttach is the SDK instance shape —
+    // pi.ts and dsh-native.ts consume it structurally through
+    // createEnvelopeAttach()'s return type (attach/shape/lastBail/lastError),
+    // same structural-contract pattern as EnvEntry/EnvPayload above.
+    ["src/agent/envelope-attach.ts", new Set(["EnvelopeAttach"])],
+    // #7806: PinSource is the machine-level pin's git provenance shape;
+    // consumers read it off PinRecord.source structurally (update-actions.ts
+    // status payload, web badge) — no nominal import needed.
+    ["src/update-pin.ts", new Set(["PinSource"])],
     // #2170 lane-guard: ANY hunk in src/server/side-request.ts forces a paired
     // update of the pinned side-lane suites. These type demotions are
     // behavior-neutral, so we keep the exports rather than churn suites that
@@ -87,11 +109,21 @@ const WAIVERS = new Map([
     // structurally via Awaited<ReturnType<typeof getLastInstall>>); keep the
     // export so the wire shape stays named at its definition site.
     ["src/update.ts", new Set(["LastInstallRecord"])],
+    // #5146 /__bili/upstreams read contract: the two report payload interfaces
+    // are referenced only inside src/upstream-alerts.ts (admin.ts consumes
+    // getUpstreamHealthReport() structurally via JSON.stringify); keep the
+    // exports so the wire shape stays named at its definition site.
+    ["src/upstream-alerts.ts", new Set(["UpstreamHealthEntry", "UpstreamHealthReport"])],
     // #3962 gate telemetry: the coverage record crosses the gate/dsh-native
     // BUNDLE boundary on the globalThis channel — consumers use it
     // structurally through dshCompactionGateTelemetry()'s return type; keep
     // the export so the channel payload stays named at its definition site.
     ["src/agent/dsh-compaction-disable.ts", new Set(["DshCompactionGateTelemetry"])],
+    // #6003 egress-transform plugin contract: the four match/ctx/result/module
+    // type shapes are referenced only inside src/egress-transforms.ts (callers
+    // consume them through applyEgressTransforms' parameter types); keep the
+    // exports so the user-plugin contract stays named at its definition site.
+    ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
 ]);
 
 const findings = [];

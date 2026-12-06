@@ -50,6 +50,7 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
+import { dataDirName } from "../../src/paths.js";
 
 const DSH_BIN = process.env.E2E_DSH_BIN ?? "dsh";
 const DSH_SCRIPT = DSH_BIN.endsWith(".js") || DSH_BIN.endsWith(".mjs") || DSH_BIN.endsWith(".cjs");
@@ -218,6 +219,15 @@ function cleanEnv(): NodeJS.ProcessEnv {
     )
       delete env[key];
   }
+  // #6480 flipped the absent-default to pure-sqlite (JSON envelope writer
+  // off) — this suite asserts the legacy JSON persistence surface, so pin
+  // the dual-write writer explicitly.
+  env.BILI_STORAGE_JSON_WRITER = "on";
+  // ci:full branch: the egress plane (default 100) arms these REAL plugin lanes —
+  // egress-on sessions freeze the legacy JSON persistence surface (op log +
+  // index.db are the authority), which this legacy-persistence e2e asserts.
+  // Scope the plane off; the armed behavior is pinned by the egress suites.
+  env.BILI_ROLLOUT_EGRESS_PLANE = "0";
   // NODE_TEST_CONTEXT: set by the node:test runner and inherited by the
   // spawned dsh — dsh-native.ts deliberately stands down inside node:test
   // (unit-test guard), which would silently disable the very bootstrap this
@@ -369,21 +379,15 @@ function writeBiliConfig(ctx: Ctx): void {
 
 // Graceful-stop the hermetic native proxy (SIGTERM — the server flushes
 // dirty sessions on shutdown) so persisted state is observable on disk.
-async function stopProxiesGracefully(ctx: Ctx): Promise<void> {
-  const instancesDir = path.join(ctx.xdg.state, "billion-context", "instances");
+function liveInstancePids(instancesDir: string): number[] {
+  const out: number[] = [];
   try {
     for (const f of fs.readdirSync(instancesDir)) {
       try {
         const rec = JSON.parse(
           fs.readFileSync(path.join(instancesDir, f), "utf8"),
         ) as { pid?: number };
-        if (typeof rec.pid === "number" && rec.pid > 0) {
-          try {
-            process.kill(rec.pid, "SIGTERM");
-          } catch {
-            /* already gone */
-          }
-        }
+        if (typeof rec.pid === "number" && rec.pid > 0) out.push(rec.pid);
       } catch {
         /* unreadable record */
       }
@@ -391,7 +395,35 @@ async function stopProxiesGracefully(ctx: Ctx): Promise<void> {
   } catch {
     /* no instances dir */
   }
-  await new Promise((r) => setTimeout(r, 500));
+  return out;
+}
+
+async function stopProxiesGracefully(ctx: Ctx): Promise<void> {
+  const instancesDir = path.join(ctx.xdg.state, "billion-context", "instances");
+  for (const pid of liveInstancePids(instancesDir)) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      /* already gone */
+    }
+  }
+  // Wait for actual EXIT, not a blind sleep: the product drains keep-alives
+  // BEFORE flushing sessions on SIGTERM (SHUTDOWN_DRAIN_GRACE_MS = 10s
+  // backstop), so a fixed short read can land pre-flush and flake
+  // ("proxy must persist the session", #4599). Exit ⇒ flush completed.
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const alive = liveInstancePids(instancesDir).filter((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (alive.length === 0 || Date.now() > deadline) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 function teardown(ctx: Ctx): void {
@@ -441,6 +473,10 @@ function dshRun(
     cwd: ctx.dshCwd,
     env: {
       ...cleanEnv(),
+      // Pure-SQLite is the default storage writer now (2026-11-13): this lane
+      // asserts the JSONL session envelopes — pin dual-write so coverage does
+      // not depend on the default (pure-SQLite path: unit tests + gate).
+      BILI_STORAGE_JSON_WRITER: "1",
       HOME: ctx.homeDir,
       TMPDIR: ctx.tmpDir,
       DSH_HOME: ctx.dshHome,
@@ -535,7 +571,7 @@ type SessionFile = {
 };
 
 function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
-  const dir = path.join(ctx.xdg.data, "billion-context", "sessions");
+  const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
   const out: { file: string; parsed: SessionFile }[] = [];
   try {
     for (const prov of fs.readdirSync(dir)) {

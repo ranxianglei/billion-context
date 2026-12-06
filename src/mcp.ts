@@ -21,6 +21,15 @@
 // to this shim's global conversationId — main/sub-agent threads sharing one
 // MCP process must not clobber each other's binding. Absent or malformed
 // metadata leaves the legacy channels untouched.
+// #4580: a sixth channel, Claude Code ≥2.1.308 — every tools/call carries the
+// originating tool_use id at _meta["claudecode/toolUseId"]. Its Task
+// subagents run through the SAME MCP shim process, so the shim's binding
+// names the parent conversation while the subagent's traffic streams through
+// a different proxy lane. The shim forwards the id as body toolCallId (the
+// field agent/shared.ts's forwardTool already uses) WITHOUT re-routing its
+// binding: the proxy witnessed that exact tool_use in exactly one session's
+// stream and routes the call there (id ring, host-stamped authority); an id
+// the proxy never saw falls back to the existing ladder unchanged.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -30,13 +39,17 @@ import { parseBlocksCreated, parseToolOutcome, partialOutcomeNote } from "./prox
 import type { ToolOutcomeKind } from "./proxy-tool-result.js";
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 type JsonRpcId = string | number | null;
 
@@ -151,7 +164,7 @@ function ensureManifest(): Promise<void> {
 // partial note for clients that only render content text.
 export type McpForwardedToolResult = { text: string; failed: boolean; outcome?: ToolOutcomeKind; blocksCreated?: number };
 
-export async function forwardTool(tool: string, args: unknown, timeoutMs: number = TOOL_TIMEOUT_MS, conversationIdOverride: string | undefined = undefined, nativeCaller: boolean = false): Promise<McpForwardedToolResult> {
+export async function forwardTool(tool: string, args: unknown, timeoutMs: number = TOOL_TIMEOUT_MS, conversationIdOverride: string | undefined = undefined, nativeCaller: boolean = false, toolCallId: string | undefined = undefined): Promise<McpForwardedToolResult> {
     for (let attempt = 0; ; attempt++) {
         // Recomputed per attempt: an in-loop adoption (#656/#4168) rewrites the
         // global binding, and the retry must carry the NEW id — capturing it
@@ -165,6 +178,12 @@ export async function forwardTool(tool: string, args: unknown, timeoutMs: number
             // bindings and model-transcribed ids are NOT flagged — their
             // precedence stays exactly as #1685 wrote it.
             if (nativeCaller && effectiveConversationId) body.nativeCaller = true;
+            // #4580: the host-stamped tool_use id rides alongside whichever id
+            // channel routed this call. The proxy's id ring (populated as it
+            // witnessed outbound tool_use blocks) resolves it to the lane that
+            // actually streamed the call — Task subagents sharing this shim get
+            // routed to their own lane instead of the shim's stale binding.
+            if (toolCallId) body.toolCallId = toolCallId;
             res = await fetch(`${resolveProxyOrigin()}/__bili/plugin/tool`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
@@ -263,13 +282,79 @@ export function _resetMcpBindingForTest(nextConversationId?: string): void {
     conversationId = nextConversationId;
 }
 
+// #6361: claude /clear (or /new) starts a NEW session id but keeps this stdio
+// child running — the spawn-time CLAUDE_CODE_SESSION_ID env (CONVERSATION_FROM_ENV)
+// goes stale and NEITHER recovery path fires: the #656 404 adoption needs the
+// bound id to be unknown (it is still registered + active, so calls succeed
+// against it) and the #4168 409 re-bind needs a witness conflict (none occurs).
+// The host's CURRENT session id lives in <CLAUDE_CONFIG_DIR|~/.claude>/sessions/
+// <host-pid>.json (rewritten on /clear; the host pid is stable for this child's
+// lifetime). The claude entry (claude-mcp-entry.ts) injects a resolver that reads
+// it; on each tools/call we re-read it and, when it differs from the bound id,
+// re-bind + re-register so the new session enters plugin mode. Identity-bound
+// hosts only (the resolver is injected solely by the claude entry); a per-call /
+// native override still wins for the current call — it never touches this global.
+let claudeSessionResolver: (() => string | undefined) | undefined;
+
+export function setClaudeSessionResolver(fn: (() => string | undefined) | undefined): void {
+    claudeSessionResolver = fn;
+}
+
+/** Re-point the default binding at the host's current session id when it has
+ *  changed under a live shim (claude /clear). Returns the new id when a re-bind
+ *  happened, else undefined. The register is fire-and-forget (identity binding
+ *  survives any arrival order, same as initialize); the binding update is
+ *  synchronous so the in-flight forward already carries the new id. */
+export function maybeRebindConversation(): string | undefined {
+    if (!IDENTITY_BINDING || claudeSessionResolver === undefined) return undefined;
+    let current: string | undefined;
+    try {
+        current = claudeSessionResolver();
+    } catch {
+        current = undefined;
+    }
+    if (!current || current === conversationId) return undefined;
+    const previous = conversationId;
+    conversationId = current;
+    process.stderr.write(
+        `[bili-mcp] host session id changed ${previous ?? "(none)"} → ${current} (claude /clear?); re-binding\n`,
+    );
+    if (!registeredConversations.has(current)) {
+        registeredConversations.add(current);
+        void fetch(`${resolveProxyOrigin()}/__bili/plugin/register`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ conversationId: current, agent: "mcp", identity: true }),
+            signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
+    }
+    return current;
+}
+
+// Remote Control children (`claude --print --sdk-url … --resume=<session url>`)
+// spawn this shim under a fresh CLAUDE_CODE_SESSION_ID, then adopt the remote
+// session's id before their first model request, without any /clear and before
+// any bili tool call. Re-check on a timer so the registration follows the host
+// before its requests arrive (#6917).
+export function watchClaudeSession(intervalMs = 1000): () => void {
+    maybeRebindConversation();
+    const timer = setInterval(maybeRebindConversation, intervalMs);
+    timer.unref();
+    return () => clearInterval(timer);
+}
+
+// Test seam: clear the injected resolver between cases (it is module state).
+export function _resetClaudeSessionResolverForTest(): void {
+    claudeSessionResolver = undefined;
+}
+
 const ERR_TOOL = -32602;
 
 async function handleMessage(msg: {
     id?: JsonRpcId;
     method?: string;
     params?: {
-        _meta?: { ui?: { sessionId?: string }; threadId?: unknown };
+        _meta?: { ui?: { sessionId?: string }; threadId?: unknown; "claudecode/toolUseId"?: unknown };
         [k: string]: unknown;
     };
 }): Promise<void> {
@@ -369,6 +454,17 @@ async function handleMessage(msg: {
             // deliberately not consumed.
             const metaThreadId = params._meta?.threadId;
             const nativeThreadId = typeof metaThreadId === "string" && metaThreadId.trim().length > 0 ? metaThreadId.trim() : undefined;
+            // #4580: Claude Code (≥2.1.308) stamps the originating tool_use id
+            // on every tools/call via _meta["claudecode/toolUseId"] — including
+            // Task-subagent calls, whose traffic lives in a different proxy
+            // conversation than the one this shim bound at startup. Validated
+            // with the same strict rule as threadId: anything that is not a
+            // non-empty string after trim is treated as ABSENT. Per-call only;
+            // it never touches routing channels (routeOverride) or the global
+            // binding — the proxy resolves the id against its own witness of
+            // the outbound stream.
+            const metaToolUseId = params._meta?.["claudecode/toolUseId"];
+            const hostToolUseId = typeof metaToolUseId === "string" && metaToolUseId.trim().length > 0 ? metaToolUseId.trim() : undefined;
             // A native caller counts as "bound" for the search-target
             // exception (#841 extended by #2024): the call routes to the
             // native thread while args.conversation_id stays the read-only
@@ -378,12 +474,16 @@ async function handleMessage(msg: {
             const args = { ...rawArgs };
             if (!keepForSearch) delete args.conversation_id;
             const routeOverride = nativeThreadId ?? (keepForSearch ? undefined : perCall || undefined);
+            // #6361: before forwarding, re-point the default binding at the
+            // host's current session id if claude /clear moved it (identity
+            // hosts only; a routeOverride above still wins for THIS call).
+            maybeRebindConversation();
             // #1685: with no binding and no per-call id, forward anyway — the
             // proxy routes the id-less POST itself (outbound tool_use witness,
             // else single-active arbitration) and answers a loud 400 when it
             // genuinely cannot tell. The shim no longer hard-fails here.
             try {
-                const out = await forwardTool(tool, args, effectiveToolTimeoutMs(tool), routeOverride, nativeThreadId !== undefined);
+                const out = await forwardTool(tool, args, effectiveToolTimeoutMs(tool), routeOverride, nativeThreadId !== undefined, hostToolUseId);
                 // #2752: the business state rides MCP structuredContent (spec
                 // field alongside content; clients predating it ignore it).
                 // isError semantics are unchanged — partial stays non-error.

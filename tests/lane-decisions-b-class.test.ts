@@ -86,6 +86,31 @@ test("nudgeOn: deliberate per-lane differences stay explicit (#3482)", () => {
     assert.equal(nudgeOn(laneInputs({ ...base, autoFoldEngaged: true, growthFoldingArmed: false })), true);
 });
 
+// #8193: the armed breaker seals the one-shot RESCUE, not every nudge — the
+// incident sat at 70→100% usage with the emergency nudge (the only channel
+// naming foldable mass) suppressed 132 times while 146 failing compress calls
+// bled the context to overflow. Both directions asserted (#3617). The existing
+// 1024-cube test above stays green untouched: breakerRescue is an optional
+// input, and absent it the gate degrades to the pre-#8193 `!breakerArmed`.
+test("nudgeOn: armed breaker admits the one-shot rescue and nothing else (#8193)", () => {
+    const armed: NudgeGateInputs = {
+        injectNudge: true, hasNudgePlan: true, compressSurfaceOn: true, compactionTrigger: false,
+        suppressionBypassed: true, breakerArmed: true, autoFoldEngaged: false, growthFoldingArmed: false, modelWantsIt: true,
+    };
+    // sealed without the permission (the incident's 132 ARMED-SUPPRESSED)
+    assert.equal(nudgeOn(armed), false, "armed + no rescue field → off (pre-#8193 behavior)");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: false }), false, "armed + explicit false → off");
+    // the one-shot rescue punches through
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true }), true, "armed + rescue permission → on");
+    // the permission only lifts the breaker term — every other conjunct still rules
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, suppressionBypassed: false }), false, "suppression latch still wins");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, modelWantsIt: false }), false, "no emergency plan ⇒ nothing to rescue with");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, autoFoldEngaged: true, growthFoldingArmed: true }), false, "growth-folding gate still wins");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, compactionTrigger: true }), false, "responses trigger still wins");
+    // disarmed + rescue=true is a harmless pass (callers only set it while armed)
+    assert.equal(nudgeOn({ ...armed, breakerArmed: false, breakerRescue: true }), true, "disarmed + rescue → on");
+});
+
 // #3482 site 1: billing-block policy in the registry, observation over
 // defaults (any request observed carrying the #2189 block keeps it honored).
 test("resolveLaneDecisions: billingBlockWanted = profile-declared OR wire-observed (#3482 site 1)", () => {
@@ -142,4 +167,53 @@ test("surfaceOffDetail: names observed tools on reachability-off, silent otherwi
     assert.equal(surfaceOffDetail(dsh({}, true), true), "surface=off(no-tools)");
     // scoped lane with unrecognized names → the future-rename signal
     assert.equal(surfaceOffDetail(dsh({ tools: [{ name: "get_weather" }, { name: "code_run2" }] }, true), true), "surface=off(top-level=[get_weather,code_run2])");
+});
+
+// #5456: personaSplit:false strips instructionsFingerprintKeyed at resolve
+// time (WIRE_CLIENTS literals stay untouched); identity and other profile
+// fields are preserved. Symmetric for claude-responses and codex entries.
+test("personaSplit:false strips the instructions fingerprint but keeps identity", () => {
+    const base = {
+        headerNames: new Set(["x-claude-code-session-id"]),
+        conversationSourceName: "x-claude-code-session-id",
+        codexUserAgent: false,
+    };
+    const on = resolveWireClientProfile(base);
+    assert.equal(on.instructionsFingerprintKeyed, true);
+    assert.equal(on.identity, "claude-responses");
+
+    const off = resolveWireClientProfile({ ...base, personaSplitOff: true });
+    assert.equal(off.instructionsFingerprintKeyed, false);
+    assert.equal(off.identity, "claude-responses"); // identity 不受影响
+});
+
+test("personaSplit:false also strips fingerprint on the codex wire-client entry", () => {
+    const base = {
+        headerNames: new Set(["x-codex-turn-metadata"]),
+        conversationSourceName: undefined as string | undefined,
+        codexUserAgent: false,
+    };
+    const on = resolveWireClientProfile(base);
+    assert.equal(on.instructionsFingerprintKeyed, true);
+    assert.equal(on.identity, "codex");
+
+    const off = resolveWireClientProfile({ ...base, personaSplitOff: true });
+    assert.equal(off.instructionsFingerprintKeyed, false);
+    assert.equal(off.identity, "codex");
+
+    // session-id wrapper threads the same opt-out
+    assert.equal(instructionsFingerprintApplies({ "x-codex-turn-metadata": "t=1" }, true), false);
+    assert.equal(instructionsFingerprintApplies({ "x-claude-code-session-id": "uuid-1" }, true), false);
+    assert.equal(instructionsFingerprintApplies({ "x-claude-code-session-id": "uuid-1" }, false), true);
+});
+
+test("personaSplit:false leaves anonymous and non-keyed clients untouched (#3617)", () => {
+    const anon = {
+        headerNames: new Set(["x-acp-session"]),
+        conversationSourceName: "x-acp-session",
+        codexUserAgent: false,
+    };
+    const withOff = resolveWireClientProfile({ ...anon, personaSplitOff: true });
+    assert.equal(withOff.identity, "");
+    assert.equal(withOff.instructionsFingerprintKeyed, false);
 });

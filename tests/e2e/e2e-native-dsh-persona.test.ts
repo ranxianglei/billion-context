@@ -59,6 +59,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import os from "node:os";
+import { dataDirName } from "../../src/paths.js";
 
 const DSH_BIN = process.env.E2E_DSH_BIN ?? "dsh";
 const GATE = process.env.ACP_TEST_E2E_DSH_NATIVE === "1";
@@ -77,6 +78,20 @@ function cleanEnv(): NodeJS.ProcessEnv {
         if (key.startsWith("BILI") || key.startsWith("BILLION_CONTEXT") || key.startsWith("ACP_") || key.startsWith("DSH_") || key.startsWith("ZCODE")) delete env[key];
     }
     for (const key of ["NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_TEST_CONTEXT", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"]) delete env[key];
+    // #6480 flipped the absent-default to pure-sqlite (JSON envelope writer
+    // off) — this suite asserts the legacy JSON persistence surface (raw
+    // conversation keys persisting sessions), so pin the dual-write writer.
+    env.BILI_STORAGE_JSON_WRITER = "on";
+    // The egress plane (default ON on this ci:full evidence branch) arms
+    // these real dsh lanes and freezes the legacy JSON persistence surface
+    // (index-only), and egress-serve replays the recorded transcript across
+    // the mid-session model/protocol switches this suite exercises — both
+    // effects are pinned by the egress suites (egress-fork-host-e2e,
+    // storage-engine-proofs). This suite's contract is the LEGACY
+    // persistence + no-fork-on-switch behavior, so run it off the plane,
+    // the same discipline as e2e-native-dsh / e2e-native-pi /
+    // e2e-delegate-notify (commit 5c73de3).
+    env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     return env;
 }
 
@@ -400,6 +415,11 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
 
     const env: NodeJS.ProcessEnv = {
         ...cleanEnv(),
+        // Pure-SQLite is the default storage writer now (2026-11-13): this lane
+        // asserts the JSONL session envelopes — pin dual-write (same reason as
+        // the other client e2e lanes); pure-sqlite semantics are covered by the
+        // unit tests and the real-model gate.
+        BILI_STORAGE_JSON_WRITER: "1",
         HOME: home,
         TMPDIR: tmp,
         DSH_HOME: dshHome,
@@ -441,13 +461,17 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
                     try {
                         const j = JSON.parse(fs.readFileSync(p, "utf8")) as { payload?: { id?: string; stats?: { requests?: number }; state?: { messageRefs?: { byRaw?: Record<string, unknown> }; blocks?: Record<string, unknown> } } };
                         const inner = j.payload;
-                        if (!inner?.id) return;
-                        found.push({
-                            id: String(inner.id),
-                            requests: inner.stats?.requests ?? null,
-                            refs: Object.keys(inner.state?.messageRefs?.byRaw ?? {}).length,
-                            blocks: Object.keys(inner.state?.blocks ?? {}).length,
-                        });
+                        // Skip (don't abort the walk on) non-envelope .json
+                        // sidecars — e.g. index.db.chk — so one stray file can't
+                        // blind the whole directory scan.
+                        if (inner?.id) {
+                            found.push({
+                                id: String(inner.id),
+                                requests: inner.stats?.requests ?? null,
+                                refs: Object.keys(inner.state?.messageRefs?.byRaw ?? {}).length,
+                                blocks: Object.keys(inner.state?.blocks ?? {}).length,
+                            });
+                        }
                     } catch { /* skip unreadable */ }
                 }
             }
@@ -462,7 +486,7 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
         stopAndFlush,
         persistedSessions: () => ({
             state: JSON.stringify(readDir(path.join(xdg.state, "billion-context", "sessions"))),
-            data: JSON.stringify(readDir(path.join(xdg.data, "billion-context", "sessions"))),
+            data: JSON.stringify(readDir(path.join(xdg.data, dataDirName(), "sessions"))),
         }),
         cleanup: () => { if (process.env.E2E_KEEP_ARTIFACTS === "1") return; try { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* best-effort */ } },
     };

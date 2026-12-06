@@ -40,6 +40,7 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
+import { dataDirName } from "../../src/paths.js";
 
 const OC_BIN = process.env.E2E_OC_BIN ?? "opencode";
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -183,6 +184,10 @@ function cleanEnv(): NodeJS.ProcessEnv {
     )
       delete env[key];
   }
+  // #6480 flipped the absent-default to pure-sqlite (JSON envelope writer
+  // off) — this suite asserts the legacy JSON persistence surface, so pin
+  // the dual-write writer explicitly.
+  env.BILI_STORAGE_JSON_WRITER = "on";
   // NODE_TEST_CONTEXT: set by the node:test runner and inherited by the spawned
   // client — the native entry deliberately stands down inside node:test (unit-
   // test guard), which would silently disable the bootstrap this suite
@@ -344,7 +349,11 @@ async function stopProxiesGracefully(ctx: Ctx): Promise<void> {
       }
     }
   }
-  await new Promise((r) => setTimeout(r, 500));
+  // Wait for actual EXIT, not a blind sleep: the product drains keep-alives
+  // BEFORE flushing sessions on SIGTERM (SHUTDOWN_DRAIN_GRACE_MS = 10s
+  // backstop), so a fixed short read can land pre-flush and flake
+  // ("proxy must persist the session", #4599). Exit ⇒ flush completed.
+  await awaitProxyExit(ctx, 20_000);
 }
 
 /** Wait (bounded) for the parent-watched proxy to exit so the next run starts
@@ -417,6 +426,10 @@ async function ocRun(
       cwd: ctx.ocCwd,
       env: {
         ...cleanEnv(),
+        // Pure-SQLite is the default storage writer now (2026-11-13): this lane
+        // asserts the JSONL session envelopes — pin dual-write so coverage does
+        // not depend on the default (pure-SQLite path: unit tests + gate).
+        BILI_STORAGE_JSON_WRITER: "1",
         HOME: ctx.homeDir,
         TMPDIR: ctx.tmdir,
         XDG_CONFIG_HOME: ctx.xdg.config,
@@ -472,7 +485,7 @@ type SessionFile = {
 };
 
 function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
-  const dir = path.join(ctx.xdg.data, "billion-context", "sessions");
+  const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
   const out: { file: string; parsed: SessionFile }[] = [];
   try {
     for (const prov of fs.readdirSync(dir)) {

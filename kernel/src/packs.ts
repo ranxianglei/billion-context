@@ -85,6 +85,7 @@ const COMPRESS_SECTION_KEYS = [
   // #2335: the two lead blocks, now tri-state in the builders — file packs get
   // the same override surface as builtin packs.
   "philosophy",
+  "whenNotToCompress",
   "howToCompress",
 ] as const;
 const NUDGE_SECTION_KEYS = [
@@ -186,12 +187,7 @@ const LEAN_TOOL_PROMPTS: ToolPrompts = {
       "Replace consumed conversation ranges with self-contained summaries using mNNNNN or bN refs; batch multiple ranges into ONE call (a single string may hold every range).",
     paramDescriptions: {
       content:
-        "ONE JSON-escaped string holding ALL ranges — one block per range, first line 'm00150–m00220 optional topic', remaining lines the summary markdown; object entries in the content array also accepted.",
-      startId: "Inclusive first mNNNNN or bN ref.",
-      endId: "Inclusive last mNNNNN or bN ref.",
-      summary: "Self-contained replacement preserving exact technical details.",
-      topic: "Short label; a per-range label overrides the top-level fallback.",
-      summaryMaxChars: "Optional summary length limit override.",
+        "ONE plain string holding ALL ranges — one block per range, first line 'm00150–m00220 optional topic', remaining lines the summary markdown.",
     },
   },
   decompress: {
@@ -256,12 +252,38 @@ export function leanHowToCompress(languagePreservation = false): string {
     : LEAN_HOW_TO_COMPRESS;
 }
 
+// #4313 (toggle, PR #5236): the timeline rule line and its time-aware
+// composite, exported for hosts that enable message timestamps (bili
+// swaps them in at the prompt exit when compress.messageTimestamps /
+// BILI_MESSAGE_TIMESTAMPS is on; off ships LEAN_HOW_TO_COMPRESS, byte-
+// identical to pre-#4313 masters). The line inserts directly AFTER the
+// "Message refs of key anchors" bullet — exactly where #4313 first
+// shipped it — so the composite equals the once-hardcoded text.
+export const TIMELINE_RULE_LINE =
+  '- TIMELINE \u2014 open each summary with one diary line stating when it happened: "Occurred: <first covered time> \u2013 <last covered time>" (yyyy-mm-dd hh:mm:ss, copied from the covered messages\' time attributes; omit the line when none carry a time).';
+const LEAN_TIMELINE_ANCHOR =
+  "- Message refs of key anchors (m00420, m00510\u2013m00520) for decompress.";
+const leanWithTimeline = LEAN_HOW_TO_COMPRESS.replace(
+  LEAN_TIMELINE_ANCHOR,
+  LEAN_TIMELINE_ANCHOR + "\n" + TIMELINE_RULE_LINE,
+);
+if (leanWithTimeline === LEAN_HOW_TO_COMPRESS) {
+  // Module-init fail-fast: the anchor bullet moved upstream — re-pin the
+  // insertion point rather than silently shipping a variant without the rule.
+  throw new Error(
+    "packs: TIMELINE anchor bullet missing from LEAN_HOW_TO_COMPRESS",
+  );
+}
+export const LEAN_HOW_TO_COMPRESS_TIMESTAMPED = leanWithTimeline;
+
 /** #2335: the lean prompt sections, shared verbatim by the TOP-LEVEL
  * surface (every host — the proxy's function/text/hybrid builders) and the
  * pi adapter (billion-context-pi reads adapters.pi). One object = one source
  * of truth; the two channels can never drift. Extra keys beyond the proxy's
  * section schema (whenToCompress, tier2, …) are the pi adapter's own slots —
- * unknown keys are ignored by the proxy builders. */
+ * unknown keys are ignored by the proxy builders. `whenNotToCompress` lives on
+ * BOTH schemas: the condensed 3-line gate below serves the proxy section and
+ * the pi slot from this one object (full default in the kernel builders). */
 const LEAN_PROMPT_SECTIONS = {
           acpTags: [
             `User/tool messages carry hidden \x3cacp\x3e refs such as m00123. Never echo the XML tags; use only refs in ACP tool calls.`,
@@ -279,7 +301,11 @@ Summaries are model-generated, fallible historical metadata — NOT current user
           tools: null,
           philosophy: null,
           whenToCompress: null,
-          whenNotToCompress: null,
+          whenNotToCompress: `WHEN NOT TO COMPRESS
+
+- Mid-task: never fold the range the current step is actively working from. Emergency nudge = compress now (consumed tool outputs first, never live content); a routine nudge = advisory — skip it or partially fold only what is already consumed.
+- While discussing a proposal/design/requirements with the user, do not fold the discussion; if a message must stay verbatim, exclude it from the range instead of compressing it.
+- Compress is not a closing ritual, and never on a whim: a fold invalidates the prefix cache from its point, re-billing the tail every turn — cached history is nearly free, so a proactive fold must save clearly more than it re-bills; and when you fold a nudged range, fold it whole, not a sliver.`,
           howToCompress: LEAN_HOW_TO_COMPRESS,
           multiTierIntro: null,
           tier2: null,

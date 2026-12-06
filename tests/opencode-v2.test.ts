@@ -14,11 +14,13 @@ import { fetchManifest, fitNoticeDescription } from "../src/agent/shared.ts";
 
 const EXPECTED_TOOLS = [...ACP_TOOLS_OPENAI.map((t) => t.function.name), ABSORB_TOOL_OPENAI.function.name];
 
-const LONG_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
+const LONG_PANEL = Array.from({ length: 400 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
+// ~1.6 KB: above the pre-#8171 cap (1024), below the current one (16384) — must render verbatim.
+const MID_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
 const LONG_REPORT = Array.from({ length: 200 }, (_, i) => `report line ${String(i + 1).padStart(3, "0")}: ${"y".repeat(38)}`).join("\n");
 
-function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }>; compacts: string[]; close: () => Promise<void> }> {
-    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }> = [];
+function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
+    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }> = [];
     const compacts: string[] = [];
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
@@ -26,7 +28,7 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             let body = "";
             req.on("data", (c) => (body += c));
             req.on("end", () => {
-                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown };
+                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown; toolCallId?: string };
                 toolCalls.push(data);
                 res.writeHead(200, { "content-type": "application/json" });
                 if (data.tool === "acp_status") {
@@ -63,7 +65,9 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             const webUrl = sid && sid !== "ses_acp_noweb" ? `http://127.0.0.1:9/__bili/#/session/${sid}` : null;
             const panel = sid === "ses_acp_long" || sid === "ses_acp_noweb"
                 ? (webUrl !== null ? `${LONG_PANEL}\nWeb UI: ${webUrl}` : LONG_PANEL)
-                : "ACP-PANEL-OK";
+                : sid === "ses_acp_mid"
+                    ? (webUrl !== null ? `${MID_PANEL}\nWeb UI: ${webUrl}` : MID_PANEL)
+                    : "ACP-PANEL-OK";
             res.end(JSON.stringify({ ok: true, panel, webUrl }));
             return;
         }
@@ -92,7 +96,7 @@ interface FakeAddedTool {
     description?: string;
     input: unknown;
     options?: Record<string, unknown>;
-    execute: (input: Record<string, unknown>, ctx: { sessionID: string }) => Promise<{ content: string }>;
+    execute: (input: Record<string, unknown>, ctx: { sessionID: string; id?: string }) => Promise<{ content: string }>;
 }
 
 interface FakeAddedCommand {
@@ -108,7 +112,8 @@ function makeFakeCtx() {
     let signal: AbortSignal | undefined;
     const addedTools: FakeAddedTool[] = [];
     const addedCommands: FakeAddedCommand[] = [];
-    const syntheticCalls: Array<{ sessionID: string; text: string; description?: string; resume?: boolean }> = [];
+    const syntheticCalls: Array<{ id?: string; sessionID: string; text: string; description?: string; resume?: boolean }> = [];
+    const contextHooks = new Map<string, (e: Record<string, unknown>) => void | Promise<void>>();
     let modelRequestCb: ((e: Record<string, unknown>) => void | Promise<void>) | undefined;
     let wsHandshakeCb: ((e: Record<string, unknown>) => void | Promise<void>) | undefined;
     const disposed: number[] = [];
@@ -118,10 +123,11 @@ function makeFakeCtx() {
             hook: async (name: string, cb: (e: Record<string, unknown>) => void | Promise<void>) => {
                 if (name === "http.request") modelRequestCb = cb;
                 else if (name === "experimental.ws.handshake") wsHandshakeCb = cb;
+                else if (["context", "compaction", "title", "generate"].includes(name)) contextHooks.set(name, cb);
                 else assert.fail(`unexpected hook ${name}`);
                 return { dispose: () => { disposed.push(1); } };
             },
-            synthetic: async (input: { sessionID: string; text: string; description?: string; resume?: boolean }) => {
+            synthetic: async (input: { id?: string; sessionID: string; text: string; description?: string; resume?: boolean }) => {
                 syntheticCalls.push(input);
                 return {};
             },
@@ -165,6 +171,7 @@ function makeFakeCtx() {
 
     return {
         ctx,
+        contextHooks,
         fireModelRequest: async (opts: { sessionID?: unknown; baseURL?: unknown; model?: unknown; headers?: Record<string, string> }) => {
             const store: Record<string, string> = {};
             await modelRequestCb!({
@@ -211,6 +218,79 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void | Prom
         }
     });
 }
+
+test("v2 reports: outgoing hooks exclude only generated report IDs, including after restart", async () => {
+    const fake = makeFakeCtx();
+    const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+    let report: (typeof fake.syntheticCalls)[number];
+    try {
+        await fake.addedCommands.find((c) => c.name === "acp")!.execute({ sessionID: "ses_report" });
+        report = fake.syntheticCalls[0];
+        assert.match(report.id!, /^msg_bili_report_[0-9a-f]{32}$/);
+    } finally {
+        cleanup();
+    }
+    const restarted = makeFakeCtx();
+    const stop = await biliOpencodePlugin.setup(restarted.ctx as never);
+    try {
+        for (const name of ["context", "compaction", "title", "generate"]) {
+            const retained = [
+                { id: "msg_user", role: "user", content: [{ type: "text", text: report.text }] },
+                { role: "user", content: [{ type: "text", text: report.text }] },
+                { id: report.id, role: "assistant", content: [] },
+                { id: "msg_bili_report_invalid", role: "user", content: [] },
+            ];
+            const history = [{ id: report.id, role: "user", content: [{ type: "text", text: report.text }] }, ...retained];
+            const event = { sessionID: "ses_report", messages: [...history] };
+            await restarted.contextHooks.get(name)!(event);
+            assert.deepEqual(event.messages, retained, name);
+            assert.equal(history.length, 5, "persisted history is unchanged");
+        }
+    } finally {
+        stop();
+    }
+});
+
+for (const name of ["context", "compaction", "title", "generate"]) {
+    test(`v2 reports: ${name} filters long histories in place without an argument limit`, async () => {
+        const fake = makeFakeCtx();
+        const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+        try {
+            const reportId = `msg_bili_report_${"a".repeat(32)}`;
+            const kept = Array.from({ length: 250_000 }, (_, i) => ({
+                id: `msg_${i}`, role: i % 2 === 0 ? "user" : "assistant", content: [],
+            }));
+            kept[1] = { id: reportId, role: "assistant", content: [] };
+            const report = { id: reportId, role: "user", content: [] };
+            const messages = [report, ...kept.slice(0, 125_000), report, ...kept.slice(125_000), report];
+            const event = { sessionID: "ses_long_report", messages };
+            await fake.contextHooks.get(name)!(event);
+            assert.strictEqual(event.messages, messages);
+            assert.deepStrictEqual(messages, kept);
+            assert.strictEqual(messages[0], kept[0]);
+            assert.strictEqual(messages.at(-1), kept.at(-1));
+        } finally {
+            cleanup();
+        }
+    });
+}
+
+test("v2 reports: unsupported context hooks retain the inert body", async () => {
+    const fake = makeFakeCtx();
+    const hook = fake.ctx.session.hook;
+    fake.ctx.session.hook = async (name, cb) => {
+        if (name === "context") throw new Error("unsupported hook");
+        return hook(name, cb);
+    };
+    const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+    try {
+        await fake.addedCommands.find((c) => c.name === "acp")!.execute({ sessionID: "ses_old" });
+        assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+        assert.equal(fake.syntheticCalls[0].id, undefined);
+    } finally {
+        cleanup();
+    }
+});
 
 test("object export: .id/.setup for V2 and .server for V1 >= 1.18.29", () => {
     assert.equal(typeof biliOpencodePlugin, "object");
@@ -272,6 +352,35 @@ test("v2 setup: kill switch stays inert even with /bili/ URL + proxy env", async
                 const out = await fake.addedTools.find((t) => t.name === "compress")!.execute({ content: [] }, { sessionID: "s1" });
                 assert.match(out.content, /disabled \(BILLION_CONTEXT_PLUGIN=0\)/);
                 assert.equal(proxy.toolCalls.length, 0);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#7478: v2 tool executor forwards the host's tool-call id (ctx.id) and omits it when the host passes none", async () => {
+    const proxy = await startFakeProxyV2();
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const compress = fake.addedTools.find((t) => t.name === "compress")!;
+                // opencode 2.x hands execute `{ sessionID, agent, messageID, id, progress }`;
+                // `id` is the model stream's tool-call id (what the host resends as tool_calls[].id).
+                await compress.execute({ content: "m00001–m00002 topic\nsummary" }, { sessionID: "ses_v2_id", id: "call_v2_1" });
+                await compress.execute({ content: "m00003–m00004 topic\nsummary" }, { sessionID: "ses_v2_id" });
+                // direction 1: the host's id arrives on the wire
+                assert.equal(proxy.toolCalls.at(-2)?.toolCallId, "call_v2_1");
+                assert.equal(proxy.toolCalls.at(-2)?.conversationId, "ses_v2_id");
+                assert.equal(proxy.toolCalls.at(-2)?.tool, "compress");
+                assert.equal(proxy.toolCalls.at(-2)?.nativeCaller, true);
+                // direction 2: no id in the ctx → no toolCallId key (no empty-string noise)
+                assert.equal(proxy.toolCalls.at(-1)?.tool, "compress");
+                assert.equal("toolCallId" in (proxy.toolCalls.at(-1) ?? {}), false);
             } finally {
                 cleanup();
             }
@@ -396,8 +505,8 @@ test("v2 setup: /acp command registered and renders proxy status panel via synth
                 await until(() => fake.syntheticCalls.length === 1);
                 assert.equal(fake.syntheticCalls[0].sessionID, "ses_acp_1");
                 assert.match(fake.syntheticCalls[0].description!, /ACP-PANEL-OK/);
-                assert.match(fake.syntheticCalls[0].text, /displayed in your terminal/);
-                assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+                assert.equal(fake.syntheticCalls[0].text, "```text\nACP-PANEL-OK\n```");
+                assert.match(fake.syntheticCalls[0].id!, /^msg_bili_report_[0-9a-f]{32}$/);
                 assert.equal(fake.syntheticCalls[0].resume, false);
             } finally {
                 cleanup();
@@ -417,7 +526,7 @@ test("v2 setup: /acp reports no proxy detected via synthetic when no proxy", asy
             await acp.execute({ sessionID: "s_nopx" });
             await until(() => fake.syntheticCalls.length === 1);
             assert.match(fake.syntheticCalls[0].description!, /no proxy detected/);
-            assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+            assert.match(fake.syntheticCalls[0].text, /no proxy detected/);
             assert.equal(fake.syntheticCalls[0].resume, false);
         } finally {
             cleanup();
@@ -436,7 +545,7 @@ test("v2 setup: first /acp before any model request shows the idle notice (proxy
                 await acp.execute({ sessionID: "ses_acp_idle" });
                 await until(() => fake.syntheticCalls.length === 1);
                 assert.match(fake.syntheticCalls[0].description!, /billion-context@9\.9\.9-test \u2014 proxy connected via http:\/\/127\.0\.0\.1:\d+, no ACP session yet/);
-                assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+                assert.match(fake.syntheticCalls[0].text, /no ACP session yet/);
                 assert.equal(fake.syntheticCalls[0].resume, false);
             } finally {
                 cleanup();
@@ -459,7 +568,7 @@ test("v2 setup: /acp long panels lead with the Web UI link and keep whole leadin
                 await acp.execute({ sessionID: "ses_acp_long" });
                 await until(() => fake.syntheticCalls.length === 1);
                 const desc = fake.syntheticCalls[0].description ?? "";
-                assert.ok(desc.length > 0 && desc.length <= 1024, `notice fits the TUI cap (${desc.length})`);
+                assert.ok(desc.length > 0 && desc.length <= 16384, `notice fits the 16 KiB visible cap (${desc.length})`);
                 const webLine = "Web UI: http://127.0.0.1:9/__bili/#/session/ses_acp_long";
                 assert.ok(desc.startsWith(`${webLine}\n`), "Web UI deep link is the first line");
                 assert.equal(desc.match(/^Web UI: .+$/gm)!.length, 1, "link appears exactly once (deduped out of the panel body)");
@@ -472,7 +581,7 @@ test("v2 setup: /acp long panels lead with the Web UI link and keep whole leadin
                 const m = desc.match(/\[panel truncated\] (\d+) more lines?$/);
                 assert.ok(m, "marker carries the dropped count");
                 assert.equal(Number(m![1]), lines.length - (keptLines.length - 1), "dropped count is exact");
-                assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+                assert.ok(fake.syntheticCalls[0].text.length > desc.length);
             } finally {
                 cleanup();
             }
@@ -502,6 +611,28 @@ test("v2 setup: /acp short panels render verbatim (#1602)", async () => {
     }
 });
 
+test("v2 setup: /acp panels over the old 1 KB cap render verbatim on stable 2.4.x (#8171)", async () => {
+    const proxy = await startFakeProxyV2();
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const acp = fake.addedCommands.find((c) => c.name === "acp")!;
+                await acp.execute({ sessionID: "ses_acp_mid" });
+                await until(() => fake.syntheticCalls.length === 1);
+                const desc = fake.syntheticCalls[0].description ?? "";
+                assert.equal(desc, `${MID_PANEL}\nWeb UI: http://127.0.0.1:9/__bili/#/session/ses_acp_mid`, "1.6 KB panel is under the 16 KiB cap and renders verbatim");
+                assert.ok(!desc.includes("[panel truncated]"), "no truncation marker under the cap");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("v2 setup: /acp without a webUrl (older proxy) truncates plainly and still renders (#1602)", async () => {
     const proxy = await startFakeProxyV2();
     const fake = makeFakeCtx();
@@ -513,7 +644,7 @@ test("v2 setup: /acp without a webUrl (older proxy) truncates plainly and still 
                 await acp.execute({ sessionID: "ses_acp_noweb" });
                 await until(() => fake.syntheticCalls.length === 1);
                 const desc = fake.syntheticCalls[0].description ?? "";
-                assert.ok(desc.length > 0 && desc.length <= 1024, `notice fits the TUI cap (${desc.length})`);
+                assert.ok(desc.length > 0 && desc.length <= 16384, `notice fits the 16 KiB visible cap (${desc.length})`);
                 assert.ok(!/^Web UI: /m.test(desc), "no fabricated link when the proxy sent none");
                 assert.match(desc, /\[panel truncated\] \d+ more lines$/);
             } finally {
@@ -579,7 +710,7 @@ test("v2 setup: /acp-cache registered and renders the cache report via synthetic
                 await until(() => fake.syntheticCalls.length === 1);
                 assert.equal(fake.syntheticCalls[0].sessionID, "ses_cache_1");
                 assert.match(fake.syntheticCalls[0].description!, /CACHE-REPORT-OK/);
-                assert.match(fake.syntheticCalls[0].text, /not an instruction/);
+                assert.match(fake.syntheticCalls[0].text, /CACHE-REPORT-OK/);
                 assert.equal(fake.syntheticCalls[0].resume, false);
                 // #2072: host-native callers stamp their machine-minted id — the wire body carries the flag.
                 assert.deepEqual(proxy.toolCalls, [{ conversationId: "ses_cache_1", tool: "acp_cache", args: {}, nativeCaller: true }]);

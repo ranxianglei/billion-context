@@ -94,6 +94,8 @@ export {
   leanPack,
   LEAN_HOW_TO_COMPRESS,
   leanHowToCompress,
+  LEAN_HOW_TO_COMPRESS_TIMESTAMPED,
+  TIMELINE_RULE_LINE,
   builtinSource,
   createDirPackSource,
   createPackResolver,
@@ -124,6 +126,12 @@ export type {
   CollectContentOptions,
   InlineRestoreResult,
 } from "./decompress.js";
+export {
+  retireBlocks,
+  restoreBlocks,
+  rewriteBlockSummary,
+} from "./block-ops.js";
+export type { BlockOpOutcome } from "./block-ops.js";
 export { buildStatusReport, buildRecap } from "./report.js";
 export type { StatusReportOptions, StatusReportMeta } from "./report.js";
 export { segmentGroups } from "./segment.js";
@@ -254,32 +262,6 @@ export type {
   RemoveRuleResult,
   ClearRulesResult,
 } from "./rules.js";
-export {
-  DEFAULT_CRUSH_CONFIG,
-  classifyCrushText,
-  crushText,
-  evaluateToolResult,
-  applyCrushToMessages,
-  resolveCrushConfig,
-  registerCrushPlugin,
-  unregisterCrushPlugin,
-  listCrushPlugins,
-  resetCrushPlugins,
-  jsonFoldPlugin,
-  codeTrimPlugin,
-  logSelectPlugin,
-} from "./crush.js";
-export type {
-  CrushKind,
-  CrushMeta,
-  CrushOutput,
-  CrushOptions,
-  CrushPluginDef,
-  CrushDecisionKind,
-  CrushEvaluation,
-  EvaluateCrushInput,
-  ApplyCrushResult,
-} from "./crush.js";
 export { rebuildCompressionState } from "./rebuild.js";
 export type { RebuildResult, RebuildPorts } from "./rebuild.js";
 export { parseCompressArgs } from "./parse-compress-input.js";
@@ -292,6 +274,7 @@ export {
   renderVisibleRefs,
   renderRefsNode,
   createRenderRefsNode,
+  formatTagTime,
 } from "./render-refs.js";
 export type { RenderStrategy } from "./render-refs.js";
 export { resolveTransformChannel } from "./transform-channel.js";

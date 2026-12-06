@@ -23,12 +23,14 @@ import { log as loggerLog, muteStderrLeg } from "./logger.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
 
 /** Pseudo-origin of the inline lane. Never DNS-resolved: any request reaching
- *  this host is served in-process by installInlineTransport before egress. */
-export const INLINE_ORIGIN = "http://billion-context.inline";
-const INLINE_HOSTNAME = new URL(INLINE_ORIGIN).hostname;
+ *  this host is served in-process by installInlineTransport before egress.
+ *  Defined in ./agent/inline-origin.js so light modules can read the marker
+ *  without importing this file (which bundles the whole server graph);
+ *  re-exported here for callers and tests that import it directly. */
+import { INLINE_ORIGIN, INLINE_HOSTNAME } from "./agent/inline-origin.js";
+export { INLINE_ORIGIN, INLINE_HOSTNAME };
 
 type FetchInput = string | URL | Request;
-type BodyLike = string | URLSearchParams | Blob | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
 
 export interface InlineEngine {
     origin: string;
@@ -68,22 +70,6 @@ function normalizeHeaderPairs(value: Record<string, string | number | string[]> 
 /** Hop-by-hop / framing headers that must not ride a reconstructed Response:
  *  undici recomputes length and framing from the actual stream. */
 const HOP_HEADERS = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"]);
-
-async function bodyToBuffer(body: BodyLike | null | undefined): Promise<Buffer> {
-    if (body === null || body === undefined) return Buffer.alloc(0);
-    if (typeof body === "string") return Buffer.from(body);
-    if (body instanceof URLSearchParams) return Buffer.from(body.toString());
-    if (body instanceof Blob) return Buffer.from(await body.arrayBuffer());
-    if (body instanceof ArrayBuffer) return Buffer.from(body);
-    if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
-    const iterator = (body as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator];
-    if (typeof iterator === "function") {
-        const parts: Buffer[] = [];
-        for await (const chunk of body as AsyncIterable<Uint8Array>) parts.push(Buffer.from(chunk));
-        return Buffer.concat(parts);
-    }
-    throw new Error(`inline engine: unsupported request body type ${Object.prototype.toString.call(body)}`);
-}
 
 /** Minimal duck-type of http.IncomingMessage covering everything the pipeline
  *  reads: url/method/headers/socket identity plus the readBody event surface.
@@ -148,12 +134,34 @@ class InlineRes extends EventEmitter {
     readonly bodyStream: ReadableStream<Uint8Array>;
     headHeaders: HeaderPair[] = [];
     private controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    private committed = false;
+    private committedCb: (() => void) | undefined;
 
     constructor() {
         super();
         this.bodyStream = new ReadableStream<Uint8Array>({
             start: (c) => { this.controller = c; },
+            // Cancelling a response body is a client disconnect even when
+            // the caller did not supply or abort an AbortSignal.
+            cancel: () => { this.destroy(); },
         });
+    }
+
+    /** Fires once at the moment this response COMMITS — the first writeHead,
+     *  or the implicit 200 of the first write/end. The dispatcher hands its
+     *  caller the Response here (#4985); register before driving the pipeline
+     *  so no commit can outrun the registration. */
+    onCommitted(cb: () => void): void {
+        if (this.committed) cb();
+        else this.committedCb = cb;
+    }
+
+    private markCommitted(): void {
+        if (this.committed) return;
+        this.committed = true;
+        const cb = this.committedCb;
+        this.committedCb = undefined;
+        cb?.();
     }
 
     writeHead(status: number, reasonOrHeaders?: string | Record<string, string | number | string[]> | [string, string][]): this {
@@ -162,6 +170,7 @@ class InlineRes extends EventEmitter {
         if (typeof reasonOrHeaders === "string") this.statusMessage = reasonOrHeaders;
         else if (reasonOrHeaders !== undefined) this.headHeaders.push(...normalizeHeaderPairs(reasonOrHeaders));
         this.headersSent = true;
+        this.markCommitted();
         return this;
     }
 
@@ -170,6 +179,7 @@ class InlineRes extends EventEmitter {
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk);
         this.socket.bytesWritten += buf.length;
         this.controller?.enqueue(buf);
+        this.markCommitted();
         cb?.();
         return true;
     }
@@ -179,6 +189,7 @@ class InlineRes extends EventEmitter {
         if (chunk !== undefined) this.write(chunk);
         if (!this.writableEnded) {
             this.writableEnded = true;
+            this.markCommitted();
             try { this.controller?.close(); } catch { /* stream already errored */ }
             this.emit("finish");
             this.emit("close");
@@ -202,52 +213,45 @@ class InlineRes extends EventEmitter {
 }
 
 async function toInlineReq(input: FetchInput, init?: RequestInit): Promise<InlineReq> {
-    let url: string;
-    let baseHeaders: Headers | [string, string][] | Record<string, string> | undefined;
-    let requestMethod: string | undefined;
-    let requestBody: BodyLike | null | undefined;
-    if (typeof input === "string") url = input;
-    else if (input instanceof URL) url = input.href;
-    else {
-        url = input.url;
-        baseHeaders = input.headers;
-        requestMethod = input.method;
-        requestBody = await input.arrayBuffer().catch(() => null);
-    }
-    const headers = new Headers(baseHeaders);
-    if (init?.headers !== undefined) new Headers(init.headers).forEach((v, k) => headers.set(k, v));
+    // Only normalize body/header semantics here; the dispatcher owns and
+    // detaches the caller's cancellation listener. A dependent Request signal
+    // would leave a second listener behind. Inherit dictionary members so
+    // prototype and non-enumerable RequestInit fields retain Fetch semantics.
+    const request = new Request(input, Object.create(init ?? null, { signal: { value: null } }) as RequestInit);
     const headerMap: Record<string, string | string[] | undefined> = {};
-    headers.forEach((value, key) => {
+    request.headers.forEach((value, key) => {
         const existing = headerMap[key];
         headerMap[key] = existing === undefined ? value : Array.isArray(existing) ? [...existing, value] : [existing, value];
     });
-    const method = (init?.method ?? requestMethod ?? "GET").toUpperCase();
-    const bodySource = init?.body !== undefined ? init.body as BodyLike | null : requestBody;
-    const body = await bodyToBuffer(bodySource);
+    const body = Buffer.from(await request.arrayBuffer());
     // The pipeline reads req.url as an ORIGIN-FORM request target ("/bili/…" —
     // what node:http hands a server for a normal connection). An absolute-form
     // URL would fall into resolveUpstream's forward-proxy branch and be routed
     // to its own authority — the pseudo-origin — instead of the embedded host.
-    const parsed = new URL(url);
+    const parsed = new URL(request.url);
     // Pseudo-origin traffic is same-process by definition — present the
     // loopback identity so the admin surface's DNS-rebinding Host gate passes
     // without weakening the gate itself. Other origins keep their real host.
     if (headerMap["host"] === undefined) headerMap["host"] = parsed.hostname === INLINE_HOSTNAME ? "127.0.0.1" : parsed.host;
-    return new InlineReq(parsed.pathname + parsed.search, method, headerMap, body);
+    return new InlineReq(parsed.pathname + parsed.search, request.method, headerMap, body);
 }
 
-function responseFrom(res: InlineRes): Response {
+function responseFrom(res: InlineRes, method: string): Response {
     const headers = new Headers();
     for (const [k, v] of res.headHeaders) {
         if (HOP_HEADERS.has(k.toLowerCase())) continue;
         headers.append(k, v);
     }
-    return new Response(res.bodyStream, { status: res.statusCode, statusText: res.statusMessage || undefined, headers });
+    const body = method === "HEAD" || res.statusCode === 204 || res.statusCode === 205 || res.statusCode === 304 ? null : res.bodyStream;
+    return new Response(body, { status: res.statusCode, statusText: res.statusMessage || undefined, headers });
 }
 
 function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
     return async (input, init, rawFetch) => {
+        const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+        signal?.throwIfAborted();
         const req = await toInlineReq(input, init);
+        signal?.throwIfAborted();
         const res = new InlineRes();
         // Spawn-mode cancel parity (#3278 review): honor the caller's
         // AbortSignal. Destroying res drives the pipeline's own close plumbing
@@ -255,7 +259,6 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
         // socket close does over HTTP, stopping the upstream round trip; the
         // raced promise makes the caller reject with the abort reason like
         // undici would instead of running to completion and burning tokens.
-        const signal = init?.signal;
         let onAbort: (() => void) | undefined;
         let abortPromise: Promise<never> | undefined;
         if (signal != null) {
@@ -267,54 +270,97 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
                 if (signal.aborted) onAbort();
                 else signal.addEventListener("abort", onAbort, { once: true });
             });
-            void abortPromise.catch(() => { /* consumed by the race below when the abort wins */ });
+            // Pre-commit the race consumes this rejection; post-commit it must
+            // not become an unhandledRejection — the caller sees the abort
+            // through the body stream instead (undici mid-stream semantics).
+            void abortPromise.catch(() => {});
         }
+        // #4985: the commit point. Hand the caller its Response the moment the
+        // pipeline sends response headers (upstream's first byte) instead of
+        // after the LAST relayed byte — awaiting full completion is what made
+        // pi-inline deliver a finished generation in one burst. Register
+        // BEFORE driving the pipeline so no commit can outrun us.
+        const committed = new Promise<void>((resolveCommit) => res.onCommitted(resolveCommit));
+        // The whole dispatch runs under the host's PRE-PATCH fetch: every
+        // upstream call the pipeline makes (forward, count-tokens,
+        // registry…) takes this transport instead of globalThis.fetch,
+        // which in the inline lane is bili's own patch chain — following
+        // it would rewrite the upstream URL back onto the pseudo-origin
+        // and loop forever.
+        const transport = (url: string, options: FetchOptions): Promise<Response> => (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
+        const pipeline = withFetchTransport(
+            transport,
+            () => handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, ctx.opts, ctx.core, ctx.config, ctx.log, ctx.instanceId, ctx.instanceStartedAt, ctx.proxyWatchers, ctx.initialWatcherPid, ctx.adminCtx),
+        );
+        // Out-of-band outcome handling: by the time these settle the response
+        // is already committed (or being committed), so failures land on the
+        // wire exactly like startServer()'s dispatch catch — error frame
+        // pre-header, clean end post-header — without ever rejecting a
+        // promise the caller already holds. No hang path: both handlers end
+        // the response unless it was destroyed, and a destroyed res means the
+        // abort leg rejected the race below.
+        let abortSurfaced = false;
+        void pipeline.then(
+            () => {
+                if (!res.writableEnded && !res.destroyed) res.end();
+            },
+            (err: unknown) => {
+                const msg = String(err);
+                const e = err as { name?: string; message?: string };
+                const clientAbort = (e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && (res.destroyed || res.writableEnded);
+                if (clientAbort && !abortSurfaced) ctx.log("info", `client aborted mid-stream: ${msg}`);
+                // #2465/#5663: classified transport deaths are already fully described on
+                // one line (kind/code/errno/syscall/address/hint) — stack frames add no signal.
+                else if (err instanceof Error && (err as Error & { biliTransportFailure?: boolean }).biliTransportFailure === true) ctx.log("error", msg);
+                // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
+                // throttled [warn] at the throw site is the canonical record.
+                else if (!isExpectedFailFast(err)) {
+                    if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
+                    else ctx.log("error", msg);
+                }
+                // A destroyed res belongs to an aborted caller whose stream
+                // carries the abort reason — writing there would throw on the
+                // dead controller; leave it alone.
+                if (res.destroyed) return;
+                if (!res.headersSent) {
+                    // #4254: shared egress builder — renders identically to startServer
+                    // (this lane now also emits the structured upstreamFailure diag).
+                    const { status, headers, body } = buildProxyFailureResponse(msg, err);
+                    res.writeHead(status, headers);
+                    res.end(body);
+                } else {
+                    res.end();
+                }
+            },
+        );
         try {
-            // The whole dispatch runs under the host's PRE-PATCH fetch: every
-            // upstream call the pipeline makes (forward, count-tokens,
-            // registry…) takes this transport instead of globalThis.fetch,
-            // which in the inline lane is bili's own patch chain — following
-            // it would rewrite the upstream URL back onto the pseudo-origin
-            // and loop forever.
-            const transport = (url: string, options: FetchOptions): Promise<Response> => (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
-            const pipeline = withFetchTransport(
-                transport,
-                () => handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, ctx.opts, ctx.core, ctx.config, ctx.log, ctx.instanceId, ctx.instanceStartedAt, ctx.proxyWatchers, ctx.initialWatcherPid, ctx.adminCtx),
-            );
-            if (abortPromise !== undefined) await Promise.race([pipeline, abortPromise]);
-            else await pipeline;
+            if (abortPromise !== undefined) await Promise.race([committed, abortPromise]);
+            else await committed;
         } catch (err) {
-            // Mirror of startServer()'s dispatch catch (server.ts): same
-            // client-abort classification, same error shape on the wire.
-            const msg = String(err);
+            // Only the abort leg rejects here — a pre-header cancel. Mirror the
+            // spawn-mode log line, then surface the caller's own reason.
             const e = err as { name?: string; message?: string };
-            const clientAbort = (e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && (res.destroyed || res.writableEnded);
-            if (clientAbort) ctx.log("info", `client aborted mid-stream: ${msg}`);
-            // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
-            // throttled [warn] at the throw site is the canonical record.
-            else if (!isExpectedFailFast(err)) {
-                if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
-                else ctx.log("error", msg);
+            if ((e?.name === "AbortError" || /abort/i.test(String(e?.message ?? ""))) && res.destroyed) {
+                abortSurfaced = true;
+                ctx.log("info", `client aborted mid-stream: ${String(err)}`);
             }
-            // A destroyed res belongs to an aborted caller whose promise
-            // carries the abort reason — the body stream is errored, so writing
-            // an error frame here would throw on the dead controller; rethrow
-            // so the caller sees the abort instead of a phantom response.
-            if (res.destroyed) throw err;
-            if (!res.headersSent) {
-                // #4254: shared egress builder — renders identically to startServer
-                // (this lane now also emits the structured upstreamFailure diag).
-                const { status, headers, body } = buildProxyFailureResponse(msg, err);
-                res.writeHead(status, headers);
-                res.end(body);
-            } else {
-                res.end();
-            }
+            throw err;
         } finally {
-            if (signal != null && onAbort != null) signal.removeEventListener("abort", onAbort);
+            // Post-commit the listener must OUTLIVE this function: a mid-body
+            // cancel has to error the stream the caller is reading. It detaches
+            // itself on abort (once:true) or when the response terminates.
+            if (signal != null && onAbort != null) {
+                const detach = (): void => signal.removeEventListener("abort", onAbort!);
+                // A synchronous admin/error response can finish before the
+                // committed promise resumes; its terminal events already ran.
+                if (res.writableEnded || res.destroyed) detach();
+                else {
+                    res.once("finish", detach);
+                    res.once("close", detach);
+                }
+            }
         }
-        if (!res.writableEnded) res.end();
-        return responseFrom(res);
+        return responseFrom(res, req.method);
     };
 }
 

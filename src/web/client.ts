@@ -1,4 +1,5 @@
 import { MESSAGES } from "./i18n.js";
+import { makeMdRender } from "./mdrender.js";
 
 // #3572 (client half): the server accepts JSONC config files (comments +
 // trailing commas) since the parseBiliConfig fix, but the web editor still
@@ -125,12 +126,34 @@ export function adminRelayActiveInDraft(text: string): boolean {
     return (sec as Record<string, unknown>).adminRelay === true;
 }
 
+// #4906 P3: i18n bl.sub promises the feed turns over "约 1 小时一次", but the
+// panel kept its ONE fetch for the whole tab lifetime — pure staleness gate
+// for loadBlog's cache, inlined into the browser IIFE below via toString()
+// (same single-implementation discipline as the JSONC helpers above). The 1h
+// matches the server's hourly pull cadence (web/blog-refresh.ts ROUND_TTL_MS).
+export function blogCacheStale(cachedAt: number, now: number): boolean {
+    return now - cachedAt >= 60 * 60 * 1000;
+}
+
 export const WEB_CLIENT = `(function () {
     "use strict";
     const stripJsoncComments = ${stripJsoncComments.toString()};
     const stripJsoncTrailingCommas = ${stripJsoncTrailingCommas.toString()};
     const parseConfigDraft = ${parseConfigDraft.toString()};
     const adminRelayActiveInDraft = ${adminRelayActiveInDraft.toString()};
+    const blogCacheStale = ${blogCacheStale.toString()};
+    // Markdown + syntax-highlight core — the same single implementation the
+    // server uses (web/mdrender.ts), inlined like the JSONC helpers above.
+    // The factory is fully self-contained, so its (minified) source runs
+    // verbatim inside this IIFE.
+    // Dev/transpile note: tsx's esbuild keepNames pass rewrites every NESTED
+    // function inside the factory to call a __name(fn, "name") helper
+    // (name preservation), which only exists at module scope of the dev
+    // bundle. The production tsup/minify output never emits those calls, but
+    // tests run this template through tsx — this one-line shim keeps the
+    // dev-transpiled inlining runnable. It is a no-op in production.
+    var __name = function (fn) { return fn; };
+    const mdApi = (${makeMdRender.toString()})();
     const MESSAGES=${JSON.stringify(MESSAGES)};
     let locale = "zh-CN";
     try {
@@ -143,11 +166,12 @@ export const WEB_CLIENT = `(function () {
         const pinMatch = /[?&]lang=([^&]*)/i.exec(search);
         const pinned = pinMatch && pinMatch[1] ? pinMatch[1] : null;
         if (pinned === "zh" || pinned === "zh-CN") locale = "zh-CN";
-        else if (pinned === "en") locale = "en";
+        else if (pinned === "en" || pinned === "ko") locale = pinned;
         else {
             const saved = localStorage.getItem("bili-language");
-            if (saved === "en" || saved === "zh-CN") locale = saved;
+            if (saved === "en" || saved === "zh-CN" || saved === "ko") locale = saved;
             else if (/^en([-_]|$)/i.test(navigator.language || "")) locale = "en";
+            else if (/^ko([-_]|$)/i.test(navigator.language || "")) locale = "ko";
         }
     } catch (e) {}
     // #3373: when the panel is served through a host relay under a path
@@ -162,8 +186,41 @@ export const WEB_CLIENT = `(function () {
             if (m && m[1] !== undefined) API_ROOT = m[1] + "__bili";
         }
     } catch (e) {}
+    // #5319 (web half): resolved pack names from GET /__bili/packs — filled by
+    // loadConfig(); empty until then and the picker falls back to default+lean.
+    // #5328: per-name provenance + the user-pack dir (server authority) so the
+    // panel knows which entries 新建/编辑/删除 may touch.
+    let packNames = [];
+    let packSources = {};
+    let packUserDir = "";
+    // #5328: indirections so the inventory refresher lives at panel scope
+    // (loadConfig can call it before/after the quick-config block is built)
+    // while DOM and selection handling stay where the elements exist.
+    let packSelEl = null;
+    let rerenderQuick = null;
+    async function refreshPackInventory() {
+        try {
+            const p = await json(API_ROOT + "/packs");
+            if (!p || !Array.isArray(p.packs)) return;
+            packNames = p.packs.map((x) => String(x.name));
+            packSources = {};
+            for (const x of p.packs) packSources[String(x.name)] = String(x.source || "");
+            if (p.userDir) packUserDir = String(p.userDir) + "/";
+        } catch (e) { }
+        const prev = packSelEl ? packSelEl.value : "";
+        // Option reconstruction never fires the change listener — restore a
+        // still-present custom selection manually.
+        if (packSelEl && prev && packNames.includes(prev)) packSelEl.value = prev;
+        if (rerenderQuick) rerenderQuick();
+    }
+    const LOCALE_CYCLE = ["zh-CN", "en", "ko"];
+    const LOCALE_NAMES = { "zh-CN": "中文", en: "English", ko: "한국어" };
+    function nextLocale() {
+        return LOCALE_CYCLE[(LOCALE_CYCLE.indexOf(locale) + 1) % LOCALE_CYCLE.length];
+    }
     function t(key, vars) {
         let text = MESSAGES[locale][key];
+        if (text === undefined && locale === "ko") text = MESSAGES.en[key];
         if (text === undefined) text = MESSAGES["zh-CN"][key];
         if (text === undefined) text = key;
         if (vars) for (const name of Object.keys(vars)) text = text.split("{" + name + "}").join(String(vars[name]));
@@ -382,6 +439,34 @@ export const WEB_CLIENT = `(function () {
         return html;
     }
     window.bili_hostPluginBanner = bili_hostPluginBanner;
+    // #5548: single renderer for every built-in notice — tone carries the
+    // color (banner ok|warn); adding a notice never adds a builder again.
+    // #5548 P2: local announcements ship their own localized copy on the wire
+    // ({"zh-CN": …, "en": …} or a plain string) — pick the UI locale with the
+    // same fallback chain t() uses.
+    function bili_pickLoc(v) {
+        if (typeof v === "string") return v;
+        if (v && typeof v === "object") {
+            if (v[locale] !== undefined && typeof v[locale] === "string") return v[locale];
+            if (locale === "ko" && typeof v.en === "string") return v.en;
+            if (v["zh-CN"] !== undefined && typeof v["zh-CN"] === "string") return v["zh-CN"];
+            if (v.en !== undefined && typeof v.en === "string") return v.en;
+            const vals = Object.values(v);
+            const first = vals.find((x) => typeof x === "string");
+            if (first !== undefined) return first;
+        }
+        return "";
+    }
+    function bili_noticeBanner(s) {
+        let html = '<div class="banner-title">' + escapeHtml(s.on) + "</div>";
+        let row = '<div class="alert-row"><span>' + escapeHtml(s.desc) + "</span>";
+        if (s.cta && s.cta.url) row += '<a class="btn sm notice-cta" href="' + escapeHtml(s.cta.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(s.cta.label) + "</a>";
+        if (!s.hideDismiss) row += '<button class="btn sm notice-dismiss">' + escapeHtml(s.dismiss) + "</button>";
+        html += row + "</div>";
+        html += '<div class="dim small" style="margin-top:6px">' + escapeHtml(s.hint) + "</div>";
+        return html;
+    }
+    window.bili_noticeBanner = bili_noticeBanner;
     function $(id) { return document.getElementById(id); }
     function toast(message, kind) {
         const host = $("toast-host");
@@ -419,8 +504,10 @@ export const WEB_CLIENT = `(function () {
             await json(API_ROOT + "/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
             toast(t("cfg.saved"), "ok");
             loadConfig();
+            return true;
         } catch (e) {
             toast(e.message, "err");
+            return false;
         } finally {
             busy(btn, false);
         }
@@ -443,6 +530,13 @@ export const WEB_CLIENT = `(function () {
         let i = 0;
         while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
         return (i > 0 ? n.toFixed(1) : String(Math.round(n))) + " " + units[i];
+    }
+    // #4899: USD display — 4 decimals under $1 (per-turn pennies stay visible),
+    // 2 above; negatives keep the sign (unpaid-back folds are honest).
+    function fmtUsd(n) {
+        if (n === null || n === undefined || isNaN(n)) return "—";
+        const abs = Math.abs(Number(n));
+        return (n < 0 ? "−" : "") + "$" + (abs >= 1 ? abs.toFixed(2) : abs.toFixed(4));
     }
     function timeAgo(iso) {
         if (!iso) return t("common.none");
@@ -470,13 +564,88 @@ export const WEB_CLIENT = `(function () {
         if (!p || p === "unknown") return '<span class="dim small">' + escapeHtml(t("protocol.unmarked")) + "</span>";
         return '<span class="badge proto">' + escapeHtml(p) + "</span>";
     }
+    function bindSessionColumns() {
+        document.querySelectorAll(".twide table.data").forEach((table) => {
+            const cols = Array.from(table.querySelectorAll("col"));
+            const headers = Array.from(table.querySelectorAll("thead th"));
+            headers.forEach((header, index) => {
+                if (index === headers.length - 1) return;
+                const label = () => t("ses.resize_column") + ": " + header.textContent;
+                const existing = header.querySelector(".col-resize");
+                if (existing) {
+                    existing.title = t("ses.resize_column");
+                    existing.setAttribute("aria-label", label());
+                    return;
+                }
+                const handle = document.createElement("button");
+                handle.type = "button";
+                handle.className = "col-resize";
+                handle.title = t("ses.resize_column");
+                handle.setAttribute("aria-label", label());
+                const start = () => {
+                    const widths = headers.map((cell) => cell.getBoundingClientRect().width);
+                    const total = table.getBoundingClientRect().width;
+                    table.style.width = total + "px";
+                    table.style.minWidth = "100%";
+                    widths.forEach((width, i) => { if (width > 0) cols[i].style.width = width + "px"; });
+                    table.classList.add("columns-resized");
+                    return widths;
+                };
+                const resize = (initial, delta) => {
+                    const widths = initial.slice();
+                    const direction = delta >= 0 ? 1 : -1;
+                    const receiver = direction > 0 ? index : initial.findIndex((width, i) => i > index && width > 0);
+                    if (receiver < 0 || initial[receiver] <= 0) return;
+                    let remaining = Math.abs(delta);
+                    let transferred = 0;
+                    for (let i = direction > 0 ? index + 1 : index; i >= 0 && i < widths.length; i += direction) {
+                        const available = Math.max(0, initial[i] - (i === 0 ? 120 : 48));
+                        const amount = Math.min(remaining, available);
+                        widths[i] -= amount;
+                        transferred += amount;
+                        remaining -= amount;
+                        if (remaining === 0) break;
+                    }
+                    widths[receiver] += transferred;
+                    widths.forEach((width, i) => { if (initial[i] > 0) cols[i].style.width = width + "px"; });
+                };
+                handle.addEventListener("pointerdown", (ev) => {
+                    if (ev.button !== 0) return;
+                    ev.preventDefault();
+                    try { handle.setPointerCapture(ev.pointerId); } catch (err) {}
+                    let initial = null;
+                    const move = (e) => {
+                        if (!initial) initial = start();
+                        resize(initial, e.clientX - ev.clientX);
+                    };
+                    const stop = () => {
+                        handle.removeEventListener("pointermove", move);
+                        handle.removeEventListener("pointerup", stop);
+                        handle.removeEventListener("pointercancel", stop);
+                        handle.removeEventListener("lostpointercapture", stop);
+                    };
+                    handle.addEventListener("pointermove", move);
+                    handle.addEventListener("pointerup", stop);
+                    handle.addEventListener("pointercancel", stop);
+                    handle.addEventListener("lostpointercapture", stop);
+                });
+                handle.addEventListener("keydown", (ev) => {
+                    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+                    ev.preventDefault();
+                    resize(start(), ev.key === "ArrowRight" ? 20 : -20);
+                });
+                header.appendChild(handle);
+            });
+        });
+    }
     function hydrate() {
         document.documentElement.lang = locale;
         document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
         document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-ph"))); });
         document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.setAttribute("title", t(el.getAttribute("data-i18n-title"))); });
         const tog = $("language-toggle");
-        if (tog) tog.textContent = locale === "zh-CN" ? "English" : "中文";
+        if (tog) tog.textContent = LOCALE_NAMES[nextLocale()];
+        bindSessionColumns();
     }
 
     const PAGES = ["overview", "sessions", "config", "updates", "connect", "logs", "blog"];
@@ -569,9 +738,12 @@ export const WEB_CLIENT = `(function () {
         const href = "#/session/" + encodeURIComponent(s.id);
         return '<a class="slink" href="' + href + '"><span class="row-title clip w-title' + (named ? "" : " faint") + '">' + escapeHtml(name) + "</span>"
             + (live ? ' <span class="badge live" title="' + escapeHtml(t("ses.badge_live_tip")) + '">' + t("common.live") + "</span>" : "")
+            + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
 + (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + (s.keepalive.cadenceMs >= 60_000 ? Math.round(s.keepalive.cadenceMs / 60_000) + "min" : Math.round(s.keepalive.cadenceMs / 1000) + "s") + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
+            // #5796: long-running session — host-side history only grows, per-step cost climbs; badge points at the actionable exit.
+            + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
             + '<span class="row-id">' + escapeHtml(s.id) + "</span></a>";
     }
     // SAVED column prefers ledger-derived net savings; pre-tagging sessions fall back
@@ -583,9 +755,15 @@ export const WEB_CLIENT = `(function () {
         const clTip = x.coverageLostFolds
             ? ' title="' + escapeHtml(t("ses.covlost_tip", { n: x.coverageLostFolds, x: fmtW(x.coverageLostFrozenTokens || 0) })) + '"'
             : "";
-        if (v > 0) return '<td class="num good-num"' + clTip + ">" + fmtW(v) + "</td>";
-        if (v) return '<td class="num"' + (clTip || ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"') + ">" + fmtW(v) + "</td>";
+        if (v > 0) return '<td class="num good-num"' + clTip + ">" + fmtW(v) + moneySub(x) + "</td>";
+        if (v) return '<td class="num"' + (clTip || ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"') + ">" + fmtW(v) + moneySub(x) + "</td>";
         return '<td class="num dim">' + t("common.none") + "</td>";
+    }
+    // #4899: small $ line under the saved-tokens number — priced folds only
+    // (undefined when the session has no price profile: tokens only, no fake $).
+    function moneySub(x) {
+        if (x.savedUsd == null) return "";
+        return '<div class="dim small">' + (x.savedUsd >= 0 ? "≈ " : "") + "" + escapeHtml(fmtUsd(x.savedUsd)) + "</div>";
     }
     // Compact single-line hit cell: (97.0%/−1.3%/−0.9%/−1.1%) = hit/new/compress/TTL.
     function hitTd(s) {
@@ -780,7 +958,7 @@ function changelogCatOf(rawLine) {
     let upBusyAction = false;
     let upReleases = [];
     function upSetButtons(on) {
-        [$("up-check"), $("up-upgrade-now"), $("up-install")].forEach((b) => {
+        [$("up-check"), $("up-upgrade-now"), $("up-install"), $("up-install-input"), $("up-pin"), $("up-unpin")].forEach((b) => {
             if (!b) return;
             b.classList.toggle("busy", on);
             b.disabled = on;
@@ -866,6 +1044,37 @@ function changelogCatOf(rawLine) {
             if (cur) sel.value = cur;
         }
         applyUpdateButtons(st);
+        // #6804: local pin state line (+ the temp-build hint — a prerelease
+        // install is check-only for auto-upgrade even without a pin) and the
+        // duration select (rebuilt like up-select, preserving the selection).
+        const pstate = $("up-pin-state");
+        if (pstate) {
+            const p = (st && typeof st.pin === "object") ? st.pin : {};
+            let txt;
+            if (p.active) {
+                txt = p.until ? t("up.pin_active_until", { v: String(p.version || ""), until: new Date(p.until).toLocaleString() }) : t("up.pin_active_indef", { v: String(p.version || "") });
+            } else {
+                txt = t("up.pin_none");
+            }
+            if (p.tempBuild) txt += " " + t("up.pin_tempbuild");
+            // #7806: dev-install provenance (bili install <ref> pins carry the
+            // git ref + sha) — say WHAT is installed, not just that it is held.
+            if (p.source && p.source.kind === "git") txt += " " + t("up.pin_git", { ref: String(p.source.ref), sha: String(p.source.sha).slice(0, 8) });
+            pstate.textContent = txt;
+        }
+        const pdur = $("up-pin-duration");
+        if (pdur) {
+            const cur = pdur.value;
+            // #6804 follow-up: the DEFAULT duration is 7d — "forever" means
+            // "never auto-update", which must be an explicit choice, so it is
+            // kept as the last option but no longer the default selection.
+            const fresh = pdur.options.length === 0;
+            let opt = "";
+            ["1h", "12h", "1d", "7d", "30d"].forEach((d) => { opt += '<option value="' + d + '">' + d + "</option>"; });
+            opt += '<option value="">' + escapeHtml(t("up.pin_forever")) + "</option>";
+            pdur.innerHTML = opt;
+            pdur.value = fresh ? "7d" : cur;
+        }
         // A check/install started from another tab of this process shows in
         // the snapshot — keep the buttons held down until it settles.
         if (st.checking || st.installing) upSetButtons(true);
@@ -874,22 +1083,54 @@ function changelogCatOf(rawLine) {
     // markdown with web/markdown.ts (escaped by construction), so this side only
     // lays out cards and expands bodies. Language rides the page-level locale;
     // switching languages reloads the page, so no incremental re-render hook.
-    let blogCache = null;
+    // #4906 P3: the cache carries a timestamp and goes stale after ~1h (the
+    // cadence bl.sub promises), so a long-lived tab re-pulls instead of pinning
+    // one fetch forever. A stale hit still paints instantly from cache; the
+    // re-pull runs silently in the background and re-renders only if the blog
+    // view is still on screen — the overview poll's discipline (no blocked
+    // first paint, no toasts from background refreshes).
+    let blogCache = null; // { data, at }
+    let blogSub = null;
+    let blogRefreshBusy = false;
+    function refreshBlogInBackground() {
+        if (blogRefreshBusy) return;
+        blogRefreshBusy = true;
+        json(API_ROOT + "/blog").then(function (feed) {
+            blogCache = { data: feed, at: Date.now() };
+            if (current === "blog") loadBlog(blogSub); // cache is fresh now — no refresh loop
+        }, function () {
+            // keep the stale paint; the cache keeps its old timestamp, so the next visit retries
+        }).then(function () { blogRefreshBusy = false; });
+    }
+    // Per-post discussion thread: the thread number is data, not inference — it reaches
+    // the client as item.discussion once the server-side passthrough lands (separate PR,
+    // see PR body) and the pipeline records a number for the post. Exact direct link only;
+    // a post without a recorded number simply shows no button (no guessed search URL).
+    function blogDiscussionUrl(item) {
+        return (typeof item.discussion === "number" && item.discussion > 0)
+            ? "https://github.com/ranxianglei/billion-context/discussions/" + item.discussion
+            : null;
+    }
     async function loadBlog(sub) {
         const host = $("bl-list");
         if (!host) return;
-        let data = blogCache;
+        blogSub = sub || null;
+        let data = blogCache ? blogCache.data : null;
         if (!data) {
             try {
-                data = blogCache = await json(API_ROOT + "/blog");
+                data = await json(API_ROOT + "/blog");
+                blogCache = { data: data, at: Date.now() };
             } catch (e) {
                 host.innerHTML = "";
                 toast(t("toast.failed", { msg: e.message }), "err");
                 return;
             }
+        } else if (blogCacheStale(blogCache.at, Date.now())) {
+            refreshBlogInBackground();
         }
         const items = (data && Array.isArray(data.items)) ? data.items : [];
         const zhOn = locale === "zh-CN";
+        const offlineNote = data && data.error ? '<div class="card"><div class="card-b">' + escapeHtml(t("bl.offline")) + '</div></div>' : "";
         if (sub) {
             const item = items.find((x) => String(x.id) === String(sub)) || null;
             if (!item) {
@@ -899,7 +1140,13 @@ function changelogCatOf(rawLine) {
             const kindLabel = item.kind === "post" ? t("bl.kind_post") : t("bl.kind_article");
             const title = zhOn && item.titleZh ? item.titleZh : (item.title || "");
             const html = zhOn ? (item.htmlZh || item.html || "") : (item.html || "");
-            host.innerHTML = '<div class="card"><div class="card-b"><span class="mono bl-date">' + escapeHtml(item.date || "\u2014") + '</span><span class="badge">' + escapeHtml(kindLabel) + '</span><a href="#/blog" class="bl-back">' + escapeHtml(t("bl.back")) + "</a></div>"
+            const dUrl = blogDiscussionUrl(item);
+            const commentLink = dUrl ? '<a class="bl-back" href="' + dUrl + '" target="_blank" rel="noopener">' + escapeHtml(t("bl.comment")) + "</a>" : "";
+            // Per-article language pin: ?lang= outranks the saved UI language (#2321), so plain
+            // links double as an in-page EN|中文 toggle. Labels stay self-describing on purpose.
+            const subHref = "#/blog/" + encodeURIComponent(String(item.id));
+            const langToggle = '<a class="bl-back" href="?lang=en' + subHref + '">EN</a> <a class="bl-back" href="?lang=zh' + subHref + '">\u4e2d\u6587</a>';
+            host.innerHTML = offlineNote + '<div class="card"><div class="card-b"><span class="mono bl-date">' + escapeHtml(item.date || "\u2014") + '</span><span class="badge">' + escapeHtml(kindLabel) + '</span><a href="#/blog" class="bl-back">' + escapeHtml(t("bl.back")) + "</a> " + langToggle + " " + commentLink + "</div>"
                 + '<h3 class="bl-h">' + escapeHtml(title) + "</h3>"
                 + '<div class="card-b post-body">' + html + "</div></div>";
             return;
@@ -911,11 +1158,11 @@ function changelogCatOf(rawLine) {
             box.className = "card-b";
             box.textContent = t("bl.empty");
             wrap.appendChild(box);
-            host.innerHTML = "";
+            host.innerHTML = offlineNote;
             host.appendChild(wrap);
             return;
         }
-        host.innerHTML = '<div class="card">' + items.map((it) => {
+        host.innerHTML = offlineNote + '<div class="card">' + items.map((it) => {
             const title = zhOn && it.titleZh ? it.titleZh : (it.title || "");
             const alt = zhOn ? (it.title || "") : (it.titleZh || "");
             let kindLabel;
@@ -960,6 +1207,57 @@ function changelogCatOf(rawLine) {
     }
     function upUpgradeNow() { upInstall(upNewestVersion(null).replace(/^v/, "")); }
     function upInstallSelected() { const sel = $("up-select"); if (sel && sel.value) upInstall(String(sel.value).replace(/^v/, "")); }
+    // #6804: free-text install — any published version (master temp builds
+    // included). Same upInstall path as the dropdown (rollback confirm, busy
+    // flag, result line); the server rejects anything outside semver chars.
+    function upInstallInput() {
+        const el = $("up-version-input");
+        if (!el) return;
+        const v = String(el.value || "").trim().replace(/^v/, "");
+        if (v) upInstall(v);
+    }
+    function showPinResult(msg, ok) {
+        const el = $("up-pin-result");
+        if (!el || !msg) return;
+        el.hidden = false;
+        el.textContent = msg;
+        el.style.color = ok ? "var(--green)" : "var(--red)";
+    }
+    async function upPin() {
+        if (upBusyAction) return;
+        const pdur = $("up-pin-duration");
+        const duration = pdur && pdur.value ? String(pdur.value) : undefined;
+        upBusyAction = true;
+        upSetButtons(true);
+        showPinResult(t("up.installing", {}), true);
+        try {
+            const r = await json(API_ROOT + "/update/pin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(duration ? { duration } : {}) });
+            if (r.ok) showPinResult(t("up.pin_ok", { v: String(r.version || "") }), true);
+            else showPinResult(String(r.error || t("toast.failed", { msg: "pin failed" })), false);
+        } catch (e) {
+            showPinResult(e.message, false);
+        } finally {
+            upBusyAction = false;
+            upSetButtons(false);
+            loadUpdates();
+        }
+    }
+    async function upUnpin() {
+        if (upBusyAction) return;
+        upBusyAction = true;
+        upSetButtons(true);
+        try {
+            const r = await json(API_ROOT + "/update/pin/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+            if (r.ok) showPinResult(t("up.unpin_ok"), true);
+            else showPinResult(String(r.error || t("toast.failed", { msg: "unpin failed" })), false);
+        } catch (e) {
+            showPinResult(e.message, false);
+        } finally {
+            upBusyAction = false;
+            upSetButtons(false);
+            loadUpdates();
+        }
+    }
     async function upCheckNow() {
         if (upBusyAction) return;
         upBusyAction = true;
@@ -967,8 +1265,13 @@ function changelogCatOf(rawLine) {
         try {
             const r = await json(API_ROOT + "/update/check", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
             if (r.already) showUpdateResult(t("up.already_in_flight"), true);
-            else if (r.ok) showUpdateResult(t("up.check_ok"), true);
-            else showUpdateResult(String(r.error || t("toast.failed", { msg: "check failed" })), false);
+            else if (!r.ok) showUpdateResult(String(r.error || t("toast.failed", { msg: "check failed" })), false);
+            else if (r.status === "update-available") showUpdateResult(t("up.check_available", { v: String(r.candidate || r.latest || "") }) + (r.note ? " · " + String(r.note) : ""), true);
+            else if (r.status === "up-to-date") showUpdateResult(t("up.check_up_to_date"), true);
+            else if (r.status === "blocked-advisory") showUpdateResult(t("up.check_blocked", { v: String(r.latest || "") }), true);
+            else if (r.status === "deferred-advisory") showUpdateResult(t("up.check_deferred"), true);
+            else if (r.note) showUpdateResult(String(r.note), true);
+            else showUpdateResult(t("up.check_ok"), true);
         } catch (e) {
             showUpdateResult(e.message, false);
         } finally {
@@ -993,29 +1296,83 @@ function changelogCatOf(rawLine) {
             const grossEl = $("st-gross");
             grossEl.textContent = o.grossSavedTotal ? fmtW(o.grossSavedTotal) : t("common.none");
             grossEl.title = o.grossSavedTotal ? String(Math.round(Number(o.grossSavedTotal))) : "";
-            $("st-gross-sub").textContent = t("ov.gross_note") + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.saved_from_legacy", { n: fmtW(o.savedEstimated) }) : "");
+            // #4899 v5: print THE prices inside the formula lines — only when
+            // every priced session resolves identical rates; mixed fleets keep
+            // plain ≈$ amounts (never a misleading single rate).
+            const r6 = (x) => String(Math.round(x * 1e6) / 1e6);
+            const mra = o.moneyRates ? { w: r6(o.moneyRates.w), r: r6(o.moneyRates.r), q: r6(o.moneyRates.q) } : null;
+            $("st-gross-sub").textContent = t("ov.gross_note") + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.saved_from_legacy", { n: fmtW(o.savedEstimated) }) : "")
+                + (o.savedUsdGrossTotal
+                    ? " · " + (mra ? t("ov.gross_formula", { f: o.foldsTotal, g: fmtW(o.grossSavedTotal), r: mra.r, n: fmtUsd(o.savedUsdGrossTotal) }) : t("ov.money_eq", { n: fmtUsd(o.savedUsdGrossTotal) }))
+                    : "");
             const netEl = $("st-netsaved");
             netEl.textContent = o.hasFoldData ? ((o.netSavedTotal || 0) < 0 ? "-" : "") + fmtW(Math.abs(o.netSavedTotal || 0)) : t("common.none");
             netEl.title = o.hasFoldData && o.netSavedTotal ? String(Math.round(Number(o.netSavedTotal))) : "";
             $("st-net-sub").textContent = o.hasFoldData ? t("ov.sub_repay", { r: fmtW(o.repayTotal || 0), s: fmtW(o.summaryCostTotal || 0) }) + ((o.savedEstimated || 0) > 0 ? " · " + t("ov.net_excl") : "") + ((o.coverageLostFrozenTotal || 0) > 0 ? " · " + t("ov.covlost_note", { n: o.coverageLostFoldTotal || 0, x: fmtW(o.coverageLostFrozenTotal) }) : "") : "";
+            if (o.hasFoldData && o.savedUsdTotal) $("st-net-sub").textContent += " · " + t("ov.money_eq", { n: fmtUsd(o.savedUsdTotal) }) + (mra ? " " + t("ov.net_rates", mra) : "");
             $("st-hitpct").textContent = o.hitPct == null ? t("common.none") : o.hitPct.toFixed(1) + "%";
+            // #4899: fleet money totals — only priced sessions contribute; no
+            // price data anywhere => dash, never $0.00 (honest-output rule).
+            const spendEl = $("st-spend");
+            if (spendEl) {
+                spendEl.textContent = o.hasMoneyData ? fmtUsd(o.costUsdTotal || 0) : t("common.none");
+                $("st-spend-sub").textContent = o.hasMoneyData && (o.savedUsdTotal || 0) !== 0
+                    ? t("ov.money_saved", { n: fmtUsd(o.savedUsdTotal) })
+                    : (o.hasMoneyData ? t("ov.money_none") : "");
+            }
             const hs = $("st-hit-split");
+            // #4899 v3: compression payback — colored net plus a break-even
+            // line (green when avoided turns outrun the fold cost, red while
+            // they haven't; turns here are the fleet Σ post-fold requests).
+            const pbEl = $("st-payback");
+            if (pbEl) {
+                const pbCard = $("st-payback-card");
+                if (o.paybackUsdTotal) {
+                    const pbNet = (o.paybackUsdTotal.saved || 0) - (o.paybackUsdTotal.spent || 0);
+                    pbEl.textContent = "\u2248 " + fmtUsd(pbNet);
+                    pbEl.title = String(Math.round(pbNet * 1e4) / 1e4);
+                    pbCard.classList.remove("good", "bad");
+                    if (pbNet !== 0) pbCard.classList.add(pbNet >= 0 ? "good" : "bad");
+                    const turns = o.paybackUsdTotal.turns || 0;
+                    const avgPerTurn = turns > 0 ? (o.paybackUsdTotal.saved || 0) / turns : 0;
+                    let sub = t("ov.payback_sub", { v: fmtUsd(o.paybackUsdTotal.saved || 0), s: fmtUsd(o.paybackUsdTotal.spent || 0) });
+                    if (avgPerTurn > 0 && (o.paybackUsdTotal.spent || 0) > 0) {
+                        const be = o.paybackUsdTotal.spent / avgPerTurn;
+                        sub += " · " + (turns >= be ? t("ov.payback_ok") : t("ov.payback_wait", { k: Math.max(1, Math.ceil(be - turns)) }));
+                    } else if (pbNet >= 0) sub += " · " + t("ov.payback_ok");
+                    if (mra) sub += " · " + t("ov.payback_rates", mra);
+                    $("st-payback-sub").textContent = sub;
+                } else {
+                    pbEl.textContent = t("common.none");
+                    pbCard.classList.remove("good", "bad");
+                    $("st-payback-sub").textContent = "";
+                }
+            }
             if (hs) {
                 const missSum = (o.missNewTotal || 0) + (o.missCompTotal || 0) + (o.missTtlTotal || 0);
                 const mi = o.missInputTotal || 0;
                 const f = (v) => fmtW(v) + (mi > 0 ? " (−" + ((v / mi) * 100).toFixed(1) + "%)" : "");
                 hs.textContent = missSum > 0 ? t("ov.miss_split", { n: f(o.missNewTotal || 0), c: f(o.missCompTotal || 0), x: f(o.missTtlTotal || 0) }) : t("common.none");
+                if (o.missSplitUsdTotal)
+                    hs.textContent += " · " + t("ov.miss_split_usd", { n: fmtUsd(o.missSplitUsdTotal.n), c: fmtUsd(o.missSplitUsdTotal.c), x: fmtUsd(o.missSplitUsdTotal.x) }) + (mra ? " " + t("ov.miss_rates", mra) : "");
             }
             $("st-input").textContent = o.inputTokens ? fmtW(o.inputTokens) : t("common.none");
             $("st-cached").textContent = o.cachedTokens ? fmtW(o.cachedTokens) : t("common.none");
             $("st-output").textContent = o.outputTokens ? fmtW(o.outputTokens) : t("common.none");
+            // #4899 v3: each token card carries its own ≈$ tier — together they
+            // reconcile with the 花费 card (i + r + w + o == costUsdTotal), so
+            // every displayed token figure has a money face next to it.
+            const cu = o.costUsdSplitTotal;
+            $("st-input-sub").textContent = cu ? t("ov.tier_unhit", { n: fmtUsd(cu.i) }) + (mra ? " · " + t("ov.at_input", { v: mra.w }) : "") : "";
+            $("st-cached-sub").textContent = cu ? t("ov.money_eq", { n: fmtUsd(cu.r) }) + (mra ? " · " + t("ov.at_read", { v: mra.r }) : "") : "";
+            $("st-output-sub").textContent = cu ? t("ov.money_eq", { n: fmtUsd(cu.o) }) + (mra ? " · " + t("ov.at_output", { v: mra.q }) : "") : "";
             const pb = $("protocol-body");
             pb.innerHTML = "";
             const rows = (o.byProtocol || []).slice().sort((a, b) => b.sessions - a.sessions || b.requests - a.requests);
             if (!rows.length) pb.innerHTML = '<tr><td colspan="8" class="dim">' + t("common.empty") + "</td></tr>";
             rows.forEach((r) => {
                 const tr = document.createElement("tr");
-                tr.innerHTML = '<td>' + protoBadge(r.protocol) + '</td><td class="num">' + r.sessions + '</td><td class="num">' + (r.requests ? fmtW(r.requests) : t("common.none")) + '</td><td class="num">' + (r.inputTokens ? fmtW(r.inputTokens) : t("common.none")) + '</td><td class="num">' + (r.cachedTokens ? fmtW(r.cachedTokens) : t("common.none")) + '</td>' + hitTd({ cacheHitPct: r.hitPct, missDropNew: r.missDropNew, missDropComp: r.missDropComp, missDropTtl: r.missDropTtl }) + '<td class="' + (r.savedNet > 0 ? "num good-num" : "num") + '"' + (r.savedNet < 0 ? ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"' : "") + '">' + (r.savedNet ? fmtW(r.savedNet) : t("common.none")) + '</td><td class="num">' + (r.folds ? fmtW(r.folds) : t("common.none")) + "</td>";
+                tr.innerHTML = '<td>' + protoBadge(r.protocol) + '</td><td class="num">' + r.sessions + '</td><td class="num">' + (r.requests ? fmtW(r.requests) : t("common.none")) + '</td><td class="num">' + (r.inputTokens ? fmtW(r.inputTokens) : t("common.none")) + '</td><td class="num">' + (r.cachedTokens ? fmtW(r.cachedTokens) : t("common.none")) + '</td>' + hitTd({ cacheHitPct: r.hitPct, missDropNew: r.missDropNew, missDropComp: r.missDropComp, missDropTtl: r.missDropTtl }) + '<td class="' + (r.savedNet > 0 ? "num good-num" : "num") + '"' + (r.savedNet < 0 ? ' title="' + escapeHtml(t("ov.saved_neg_tip")) + '"' : "") + '">' + (r.savedNet ? fmtW(r.savedNet) : t("common.none")) + moneySub({ savedUsd: r.savedUsd }) + '</td><td class="num">' + (r.folds ? fmtW(r.folds) : t("common.none")) + "</td>";
                 pb.appendChild(tr);
             });
             $("sys-version").textContent = d.version ? (d.commit ? d.version + " (" + d.commit + ")" : d.version) : "?";
@@ -1196,18 +1553,14 @@ function changelogCatOf(rawLine) {
             if (sp && typeof sp.pid === "number") {
                 spb.hidden = false;
                 spb.classList.add("show");
-                // #3923/#3959: a known bili instance of a DIFFERENT lane sharing
-                // the machine-global sessions dir is the supported topology —
-                // informational styling, not a corruption alarm.
-                if (sp.benign === true) {
-                    spb.classList.remove("warn");
-                    spb.classList.add("info");
-                    spb.innerHTML = "<strong>" + escapeHtml(t("sys.storage_second_process_cross_lane_title")) + "</strong> " + escapeHtml(t("sys.storage_second_process_cross_lane", { pid: String(sp.pid), lane: typeof sp.lane === "string" && sp.lane ? sp.lane : t("sys.split_brain_lane_undeclared") }));
-                } else {
-                    spb.classList.remove("info");
-                    spb.classList.add("warn");
-                    spb.innerHTML = "<strong>" + escapeHtml(t("sys.storage_second_process_title")) + "</strong> " + escapeHtml(t("sys.storage_second_process", { pid: String(sp.pid) }));
-                }
+                // #5082: several instances opening one index.db is the
+                // supported topology — informational styling, never a
+                // corruption alarm. The real hazard (two instances writing
+                // the SAME session) has its own banner via the #3923
+                // split-brain contest.
+                spb.classList.remove("warn");
+                spb.classList.add("info");
+                spb.innerHTML = "<strong>" + escapeHtml(t("sys.storage_second_process_shared_title")) + "</strong> " + escapeHtml(t("sys.storage_second_process_shared", { pid: String(sp.pid), lane: typeof sp.lane === "string" && sp.lane ? sp.lane : t("sys.split_brain_lane_undeclared") }));
             } else {
                 spb.hidden = true;
                 spb.classList.remove("show");
@@ -1223,10 +1576,12 @@ function changelogCatOf(rawLine) {
                 sbb.hidden = false;
                 sbb.classList.add("show");
                 const laneOf = (x) => (x && typeof x.lane === "string" && x.lane ? x.lane : t("sys.split_brain_lane_undeclared"));
+                // #4626: .slice(0, 8) of "session-…" is literally "session-" — show enough to tell sessions apart
+                const shortSid = sb.sessionId.length > 24 ? sb.sessionId.slice(0, 24) + "…" : sb.sessionId;
                 sbb.innerHTML = "<strong>" + escapeHtml(t("sys.split_brain_title")) + "</strong> "
                     + escapeHtml(t("sys.split_brain", {
-                        title: typeof sb.title === "string" && sb.title ? sb.title : sb.sessionId.slice(0, 8),
-                        sid: sb.sessionId.slice(0, 8),
+                        title: typeof sb.title === "string" && sb.title ? sb.title : shortSid,
+                        sid: shortSid,
                         selfPid: String(sb.self.pid),
                         selfLane: laneOf(sb.self),
                         peerPid: String(sb.peer.pid),
@@ -1343,6 +1698,21 @@ function changelogCatOf(rawLine) {
                 ab.innerHTML = "";
             }
         }
+        // #5221 phase 2 (owner ruling 2026-10-31): persistent local-resolver
+        // wedge — detection-only alarm banner beside the defect advisory.
+        const wb = $("resolver-wedge-banner");
+        if (wb) {
+            const w = d.resolverWedge;
+            if (w && w.tripped) {
+                wb.hidden = false;
+                wb.classList.add("show");
+                wb.innerHTML = '<strong>' + t("wedge.on") + '</strong> <span class="mono">' + w.hosts.join(", ") + '</span>' + t("wedge.desc") + t("wedge.hint");
+            } else {
+                wb.hidden = true;
+                wb.classList.remove("show");
+                wb.innerHTML = "";
+            }
+        }
         const pb = $("plugin-advisory-banner");
         if (pb) {
             const advs = Array.isArray(d.pluginAdvisories) ? d.pluginAdvisories : [];
@@ -1404,6 +1774,46 @@ function changelogCatOf(rawLine) {
                 hb.innerHTML = "";
             }
         }
+        // #5548: built-in notices — one region, one loop; per-notice activity
+        // is decided server-side (src/notices.ts registry), dismissal stays
+        // server-side (POST /__bili/notices/dismiss) so one close silences
+        // every browser. Tone + i18n keys come from the payload.
+        const nr = $("notices-banner-region");
+        if (nr) {
+            const list = Array.isArray(d.notices) ? d.notices : [];
+            nr.innerHTML = "";
+            for (const n of list) {
+                if (!n || typeof n !== "object" || typeof n.id !== "string") continue;
+                const el = document.createElement("div");
+                el.className = "banner " + (n.tone === "ok" ? "ok" : n.tone === "warn" ? "warn" : "");
+                // .banner is display:none until .show — #5548's loop never added it,
+                // so every merged notice (builtin + file + feed) rendered invisibly.
+                el.classList.add("show");
+                el.dataset.id = n.id;
+                nr.appendChild(el);
+                if (n.source !== "builtin") {
+                    el.innerHTML = bili_noticeBanner({ on: bili_pickLoc(n.title), desc: bili_pickLoc(n.desc), hint: bili_pickLoc(n.hint), dismiss: t("notices.dismiss_btn"), cta: n.ctaUrl ? { label: n.ctaLabel ?? "", url: n.ctaUrl } : null, hideDismiss: !!n.suppressDismiss });
+                } else {
+                    const k = n.keys && typeof n.keys === "object" ? n.keys : {};
+                    el.innerHTML = bili_noticeBanner({ on: t(String(k.on)), desc: t(String(k.desc)), hint: t(String(k.hint)), dismiss: k.dismiss ? t(String(k.dismiss)) : t("notices.dismiss_btn"), cta: null, hideDismiss: false });
+                }
+            }
+            for (const btn of Array.from(nr.querySelectorAll(".notice-dismiss"))) {
+                btn.addEventListener("click", async () => {
+                    busy(btn, true);
+                    const holder = btn.closest(".banner");
+                    try {
+                        await json(API_ROOT + "/notices/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: holder ? holder.dataset.id : "" }) });
+                        toast(t("notices.dismissed"), "ok");
+                        await loadOverview(true);
+                    } catch (e) {
+                        toast(e.message, "err");
+                    } finally {
+                        busy(btn, false);
+                    }
+                });
+            }
+        }
         // #1682: global upstream-connection alert banner — visible on every view,
         // one row per active alert (no stacking), dismiss per alert instance.
         latestAlerts = Array.isArray(d.alerts) ? d.alerts : [];
@@ -1420,6 +1830,7 @@ function changelogCatOf(rawLine) {
     function alertHint(kind) {
         switch (kind) {
             case "connect-timeout": return t("alert.hint.connect_timeout");
+            case "upstream-unreachable": return t("alert.hint.upstream_unreachable");
             case "connect-refused": return t("alert.hint.connect_refused");
             case "proxy-reset": return t("alert.hint.proxy_reset");
             case "upstream-reset": return t("alert.hint.upstream_reset");
@@ -1527,11 +1938,13 @@ function changelogCatOf(rawLine) {
         const protocol = filterValue("ses-protocol");
         const client = filterValue("ses-client");
         const state = filterValue("ses-state");
+        const kind = filterValue("ses-kind");
         return API_ROOT + "/sessions?page=" + page + "&pageSize=" + SES_PAGE_SIZE +
             (q ? "&q=" + encodeURIComponent(q) : "") +
             (protocol ? "&protocol=" + encodeURIComponent(protocol) : "") +
             (client ? "&client=" + encodeURIComponent(client) : "") +
-            (state ? "&state=" + encodeURIComponent(state) : "");
+            (state ? "&state=" + encodeURIComponent(state) : "") +
+            (kind ? "&kind=" + encodeURIComponent(kind) : "");
     }
     function filterValue(id) {
         const el = $(id);
@@ -1573,7 +1986,7 @@ function changelogCatOf(rawLine) {
     }
     function hasActiveFilters() {
         const q = (($("ses-search") && $("ses-search").value) || "").trim();
-        return Boolean(q || filterValue("ses-protocol") || filterValue("ses-client") || filterValue("ses-state"));
+        return Boolean(q || filterValue("ses-protocol") || filterValue("ses-client") || filterValue("ses-state") || filterValue("ses-kind"));
     }
     function updatePager() {
         const prev = $("ses-prev");
@@ -1601,7 +2014,7 @@ function changelogCatOf(rawLine) {
     function resetSessionFilters() {
         const search = $("ses-search");
         if (search) search.value = "";
-        ["ses-protocol", "ses-client", "ses-state"].forEach((id) => { const el = $(id); if (el) el.value = ""; });
+        ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => { const el = $(id); if (el) el.value = ""; });
         return refreshSessions(false, 1);
     }
     function renderSessionTable() {
@@ -1747,6 +2160,324 @@ function changelogCatOf(rawLine) {
             + (lines.length > 1 && lines[lines.length - 1].at ? '<text x="' + (W - PR) + '" y="' + (H - 8) + '" text-anchor="end" font-size="9.5" fill="var(--text-faint)">' + fmtDT(lines[lines.length - 1].at) + "</text>" : "");
         return xt + xtTime;
     }
+    // #6729/#6720 follow-up: the recovery view lives in ONE self-contained
+    // time-based chart (the trajectory chart no longer mixes in recovery
+    // marks — they overlapped the existing fold lines and could not be told
+    // apart). Top-down layers, all on a shared time axis:
+    //   • nudge flags (▼ + tier/amount label) — when bili recommended a fold
+    //   • per-call bars — every compress() call; height ∝ folded tokens
+    //     (vs the biggest call), color = its ROUND's recovery (green ≥80 /
+    //     yellow 40–80 / red <40) or blue when the call was active (no nudge)
+    //   • round points — one per nudge round (nudge → next nudge), y = the
+    //     round's recovery clamped to the 0–100 axis, TRUE value labeled
+    //     above the point so >100% rounds (folded older stock too) read
+    //     honestly; purple dashed = running average
+    //   • round brackets under the bars — span, call count, Σfolded/pending
+    //   • header — honest totals: nudges / compressions (split nudge-follows
+    //     vs active) / recommended vs folded, never a blended “recovery %”
+    // #6729: episodes are recomputed HERE from whatever event window is handed in, so the
+    // linked zoom can pass a filtered slice and get correct per-round aggregates for it.
+    // The session-wide summary is always carried through untouched — the header never lies
+    // about a zoomed window.
+    function recoveryEpisodesFromEvents(events) {
+        const nudges = events.filter((ev) => ev.kind === "n");
+        const folds = events.filter((ev) => ev.kind === "f");
+        const roundOf = (ev) => {
+            let r = -1;
+            for (let i = 0; i < nudges.length; i++) { if (nudges[i].at <= ev.at) r = i; else break; }
+            return r;
+        };
+        const eps = [];
+        // #6729 outstanding recommended pool: each nudge adds its pending, and the nudge-mode
+        // folds consume it (floor 0). Anything consumed beyond the pool is older stock the model
+        // cleared on its own (extra) — the true pct is kept, but the two parts are separated so
+        // ">100%" reads as over-compression, never as inflated recovery.
+        let pool = 0;
+        nudges.forEach((nv, i) => {
+            let folded = 0, active = 0;
+            folds.forEach((f) => {
+                if (f.at < nv.at || (i + 1 < nudges.length && f.at >= nudges[i + 1].at)) return;
+                if (f.mode === "a") { active++; return; }
+                folded += f.folded || 0;
+            });
+            pool += nv.pending || 0;
+            const credited = Math.min(folded, pool);
+            const extra = folded - credited;
+            pool -= credited;
+            eps.push({ at: nv.at, tier: nv.tier ?? null, pending: nv.pending || 0, folded, pct: (nv.pending || 0) > 0 ? Math.round((folded / (nv.pending || 0)) * 1000) / 10 : null, credited, extra, activeFolds: active });
+        });
+        return { eps, nudges, folds, roundOf };
+    }
+    // Windowed rendering: when the visible slice starts MIDDLE of a round, the pre-nudge
+    // mode-n folds belong to a round whose nudge is off-screen. Group them into one
+    // synthetic open round so their bars are not mislabeled as "round -1". The open round
+    // has no recommendation (pending 0 → pct null → grey, "?" in tooltips), never a fake %.
+    function recoveryWindowMeta(events) {
+        const built = recoveryEpisodesFromEvents(events);
+        const firstN = built.nudges.length ? built.nudges[0].at : Infinity;
+        let preFolded = 0, preActive = 0;
+        built.folds.forEach((f) => { if (f.at < firstN) { if (f.mode === "a") preActive++; else preFolded += f.folded || 0; } });
+        const open = (preFolded > 0 || preActive > 0) ? { open: { at: Math.min.apply(null, events.map((e) => e.at)), tier: null, pending: 0, folded: preFolded, pct: null, activeFolds: preActive, openRound: true } } : { open: null };
+        return Object.assign({}, built, open);
+    }
+    function recoveryHeadHtml(rec) {
+        const s = rec.summary || {};
+        let head = t("det.rec_head2", { n: s.nudges || 0, f: s.folds || 0, nf: s.nudgeFolds || 0, a: s.activeFolds || 0, p: fmtW(s.totalPending || 0), s: fmtW(s.totalFolded || 0) });
+        if ((s.totalFolded || 0) > (s.totalPending || 0)) head += " · " + t("det.rec_over_stock");
+        return '<div class="hint mono" style="margin:2px 0 4px 2px;font-size:12px">' + escapeHtml(head) + "</div>";
+    }
+    function recoveryRoundSvg(events, lines) {
+  if (!events || !events.length) return "";
+  // Normalize both shapes: the server report carries {pending, folded}, the internal
+  // fixtures {p, S}. Everything below speaks the internal shape.
+  var norm = [];
+  for (var n0 = 0; n0 < events.length; n0++) {
+    var e0 = events[n0];
+    if (!e0 || !(e0.at > 0)) continue;
+    var g = {};
+    for (var kk in e0) g[kk] = e0[kk];
+    if (e0.kind === "n") g.p = e0.pending || 0;
+    else if (e0.kind === "f") {
+      g.S = e0.folded != null ? e0.folded : (e0.S || 0);
+      g.p = e0.p != null ? e0.p : (e0.pending || 0);
+      if (g.mode !== "a") g.mode = "n";
+    }
+    norm.push(g);
+  }
+  var evs0 = norm;
+  if (!evs0.length) return "";
+  // #6729 v7: the line is the COMPRESSIONS — one point per compress() call, y = that
+  // call's recovery (folded ÷ the nudge recommendation outstanding for it). Consecutive
+  // points connect in time order, so every compression sits on the line (「每个压缩都不放过」).
+  // A round's point values sum to that round's recovery (brackets carry the round sums).
+  // >100% = the call also folded older stock beyond the list (true value; axis extends).
+  // Nudges are demoted to ▼ flags (where a list was offered, not data points).
+  // Active compressions have no recommendation → blue ticks on the axis (visible + counted).
+  var W = TRAJ_W, H = 252, PL = 46, PR = 14, PT = 46, PB = 46;
+  var ih = H - PT - PB;
+  var evs = evs0;
+  // A fold whose nudge fell outside a zoom window (the fold stayed inside) is still
+  // inside its round: derive an open round from the preceding visible folds.
+  var openRound = { folded: 0, pending: 0, active: 0, at: null };
+  var openPset = {};
+  for (var o = 0; o < evs.length; o++) {
+    var oe = evs[o];
+    if (oe.kind === "n") break;
+    if (oe.mode === "a") openRound.active++;
+    else {
+      openRound.folded += oe.S;
+      // Each fold's p is the LATEST nudge's list — a burst folding the same list must not
+      // count that list N times: sum only DISTINCT recommendation amounts.
+      if ((oe.p || 0) > 0 && openPset[oe.p] !== true) { openPset[oe.p] = true; openRound.pending += oe.p; }
+      if (oe.at < (openRound.at || oe.at)) openRound.at = oe.at;
+    }
+  }
+  var built = recoveryWindowMeta(evs);
+  var episodes = built.eps || [];
+  var hasOpen = false;
+  if (openRound.folded > 0 || openRound.active > 0) {
+    openRound.at = openRound.at || evs[0].at;
+    hasOpen = true;
+    episodes = [{ at: openRound.at, tier: null, pending: openRound.pending, folded: openRound.folded, activeFolds: openRound.active, credited: openRound.pending, extra: Math.max(0, openRound.folded - openRound.pending), pct: openRound.pending > 0 ? Math.round(1000 * openRound.folded / openRound.pending) / 10 : null, open: true }].concat(episodes);
+  }
+  var t0 = evs[0].at, t1 = evs[evs.length - 1].at;
+  function xx(a) {
+    var frac = (t1 - t0) > 0 ? (a - t0) / (t1 - t0) : 0.5;
+    return PL + frac * (W - PL - PR);
+  }
+  // Per-fold points (need maxPct before yAt can be built).
+  var fPts = [];
+  for (var q0 = 0; q0 < evs.length; q0++) {
+    var qe = evs[q0];
+    if (qe.kind === "f") fPts.push({ at: qe.at, S: qe.S, p: qe.p || 0, mode: qe.mode, pct: (qe.p || 0) > 0 ? Math.round(1000 * qe.S / qe.p) / 10 : null });
+  }
+  // Growth recovery (one point per round): folded ÷ context growth since the previous
+  // round's last fold. The recommendation line answers "did it fold what it was told to";
+  // this answers "did the context actually come back down" — the ratchet meter (#6720).
+  // Needs the request-usage samples (the shared brush window); without them it is off.
+  var uLines = (lines || []).filter(function (l) { return Boolean(l) && l.at > 0; }).sort(function (a, b) { return a.at - b.at; });
+  var gPts = [];
+  var gPrevEnd = null; // previous round's last fold — the floor is measured after it
+  for (var gi = 0; gi < episodes.length; gi++) {
+    var gep = episodes[gi];
+    if (!gep || !(gep.folded || 0)) continue;
+    var gs = gep.at;
+    var nextNud = null;
+    for (var gn = 0; gn < evs.length; gn++) if (evs[gn].kind === "n" && evs[gn].at > gs) { nextNud = evs[gn].at; break; }
+    var ge = null;
+    for (var gf = 0; gf < evs.length; gf++) {
+      var gfe = evs[gf];
+      if (gfe.kind === "f" && gfe.mode === "n" && gfe.at >= gs && (nextNud === null || gfe.at < nextNud) && (ge === null || gfe.at > ge)) ge = gfe.at;
+    }
+    if (ge === null || !uLines.length) continue;
+    // growth = pre-round floor → round peak. The FLOOR is the lowest input BEFORE this
+    // round's nudge, not any in-round sample: a fold is itself a drop, so the min inside
+    // the window can sit right after an earlier fold and make "growth" look 10× larger.
+    // Peak window = [round start, last fold + 2 min]. Two conversations can share one
+    // session UUID (dsh-client #5792): sub-25%-of-peak samples are a different stream
+    // and are dropped before taking the min (applied to both floor and peak sets).
+    var preMin = null;
+    for (var gp = 0; gp < uLines.length; gp++) {
+      var pln = uLines[gp];
+      if (pln.at >= gs) break;
+      if (gPrevEnd !== null && pln.at <= gPrevEnd) continue;
+      var pin = pln.input || 0;
+      if (preMin === null || pin < preMin) preMin = pin;
+    }
+    var wSamples = [];
+    for (var gu = 0; gu < uLines.length; gu++) {
+      var gln = uLines[gu];
+      if (gln.at < gs || gln.at > ge + 120000) continue;
+      wSamples.push(gln.input || 0);
+    }
+    if (!wSamples.length) continue;
+    var gPeakAll = Math.max.apply(null, wSamples);
+    var gPeak = Math.max.apply(null, wSamples.filter(function (v) { return v >= 0.25 * gPeakAll; }));
+    var gBase;
+    if (preMin !== null && preMin >= 0.25 * gPeak) gBase = preMin;
+    else gBase = Math.min.apply(null, wSamples.filter(function (v) { return v >= 0.25 * gPeak; }));
+    var gGrow = Math.max(0, gPeak - gBase);
+    gPts.push({ at: ge, s: gep.folded || 0, g: gGrow, pct: gGrow > 0 ? Math.round(1000 * (gep.folded || 0) / gGrow) / 10 : null });
+    gPrevEnd = ge;
+  }
+  var maxPct = 100;
+  for (var q1 = 0; q1 < fPts.length; q1++) if (fPts[q1].pct !== null && fPts[q1].pct > maxPct) maxPct = fPts[q1].pct;
+  for (var qg = 0; qg < gPts.length; qg++) if (gPts[qg].pct !== null && gPts[qg].pct > maxPct) maxPct = gPts[qg].pct;
+  var axisMax = maxPct <= 100 ? 150 : Math.min(400, Math.ceil((maxPct * 1.1) / 50) * 50);
+  function yAt(pct) {
+    var c = Math.max(0, Math.min(axisMax, pct));
+    return (H - PB) - (c / axisMax) * ih;
+  }
+  function colFor(pct) {
+    if (pct >= 80) return "#2da44e";
+    if (pct >= 40) return "#bf8700";
+    return "#cf222e";
+  }
+  // Round/call numbering for tooltips: round r = folds after nudge r until nudge r+1
+  // (r=0 = open round before the first visible nudge; +1 label offset when hasOpen).
+  var nIn = {}, roundOf = [], kIn = [];
+  var r = 0;
+  for (var m = 0; m < evs.length; m++) {
+    var me = evs[m];
+    if (me.kind === "n") { r++; nIn[r] = 0; continue; }
+    nIn[r] = (nIn[r] || 0) + 1;
+    roundOf.push(r);
+    kIn.push(nIn[r]);
+  }
+  function roundLbl(rnd) { return rnd + (hasOpen ? 1 : 0); }
+  var parts = [];
+  // Grid + y labels
+  var gStep = axisMax > 200 ? 50 : 25;
+  for (var g = 0; g <= axisMax; g += gStep) {
+    var gy = yAt(g);
+    parts.push('<line x1="' + PL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + gy.toFixed(1) + '" stroke="' + (g === 0 ? "#d0d7de" : "#eaeef2") + '"/>');
+    parts.push('<text x="' + (PL - 6) + '" y="' + (gy + 3).toFixed(1) + '" text-anchor="end" font-size="10" fill="#6e7781">' + g + "%</text>");
+  }
+  // The 100% baseline (exactly-recovered) — the center reference
+  var baseY = yAt(100);
+  parts.push('<line x1="' + PL + '" y1="' + baseY.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + baseY.toFixed(1) + '" stroke="#57606a" stroke-width="1.3"/>');
+  parts.push('<text x="' + (W - PR) + '" y="' + (baseY - 5).toFixed(1) + '" text-anchor="end" font-size="10" fill="#57606a">' + t("det.rec_line_base") + "</text>");
+  // ① nudge flags (top): ▼ = a list was offered here (marker, not a data point)
+  var nIdx = 0;
+  for (var i = 0; i < evs.length; i++) {
+    var ev = evs[i];
+    if (ev.kind !== "n") continue;
+    nIdx++;
+    var tx = xx(ev.at);
+    var tierL = (ev.tier && ev.tier > 0) ? "T" + ev.tier : "nudge";
+    parts.push('<path d="M' + tx.toFixed(1) + "," + (PT - 8).toFixed(1) + " L" + (tx - 6).toFixed(1) + "," + (PT - 18).toFixed(1) + " L" + (tx + 6).toFixed(1) + "," + (PT - 18).toFixed(1) + ' Z" fill="#d29922"><title>' + escapeHtml(t("det.rec_flag_tip", { tier: tierL, at: fmtDT(ev.at), p: fmtW(ev.p || 0) })) + "</title></path>");
+    parts.push('<text x="' + tx.toFixed(1) + '" y="' + (PT - 22).toFixed(1) + '" text-anchor="middle" font-size="10" fill="#9a6700">' + escapeHtml(tierL + " · " + fmtW(ev.p || 0)) + "</text>");
+  }
+  // ② the main line: every measurable compression, connected in time order
+  var linePts = [];
+  for (var l = 0; l < fPts.length; l++) if (fPts[l].pct !== null) linePts.push(xx(fPts[l].at).toFixed(1) + "," + yAt(fPts[l].pct).toFixed(1));
+  if (linePts.length >= 2) parts.push('<path d="M' + linePts.join(" L") + '" fill="none" stroke="#57606a" stroke-width="1.5"/>');
+  // ③ cumulative recovery (mass-weighted: running Σfolded ÷ Σrecommended)
+  var cumS = 0, cumP = 0, cumPts = [];
+  for (var c = 0; c < fPts.length; c++) {
+    var cp = fPts[c];
+    if (cp.pct === null) continue;
+    cumS += cp.S;
+    cumP += cp.p;
+    cumPts.push(xx(cp.at).toFixed(1) + "," + yAt(100 * cumS / cumP).toFixed(1));
+  }
+  if (cumPts.length >= 2) parts.push('<path d="M' + cumPts.join(" L") + '" fill="none" stroke="#8250df" stroke-width="1.2" stroke-dasharray="5 3"/>');
+  // ④ the points themselves (one per compression; non-measurable ones stay axis ticks)
+  var lastLblX = -1e9;
+  for (var p = 0; p < fPts.length; p++) {
+    var f = fPts[p];
+    var fx = xx(f.at);
+    if (f.pct === null) {
+      // 每个压缩都不放过: no measurable recommendation (active, or a non-T1 nudge with
+      // no pending) → keep it visible on the axis with its own tick + tooltip.
+      var noRec = f.mode !== "a";
+      var atip = noRec ? t("det.rec_norec", { at: fmtDT(f.at), s: fmtW(f.S) }) : t("det.rec_tick_a_tip", { at: fmtDT(f.at), s: fmtW(f.S) });
+      parts.push('<rect x="' + (fx - 2).toFixed(1) + '" y="' + (baseY + 1).toFixed(1) + '" width="4" height="13" rx="1" fill="' + (noRec ? "#6e7781" : "#0969da") + '"><title>' + escapeHtml(atip) + "</title></rect>");
+      continue;
+    }
+    var fy = yAt(f.pct);
+    var tip = t("det.rec_tick_n_tip", { n: roundLbl(roundOf[p]), k: kIn[p], nn: nIn[roundOf[p]], at: fmtDT(f.at), s: fmtW(f.S), p: fmtW(f.p), pct: f.pct });
+    if (f.S > f.p) tip += t("det.rec_line_over_note");
+    var pc = f.pct > 100 ? "#0969da" : colFor(f.pct);
+    if (f.pct > 100) parts.push('<circle cx="' + fx.toFixed(1) + '" cy="' + fy.toFixed(1) + '" r="7" fill="none" stroke="#0969da"/>');
+    parts.push('<circle cx="' + fx.toFixed(1) + '" cy="' + fy.toFixed(1) + '" r="4.5" fill="' + pc + '"><title>' + escapeHtml(tip) + "</title></circle>");
+    var labX = fx;
+    if (labX - lastLblX < 44) labX = lastLblX + 44;
+    if (labX > W - PR - 30) labX = W - PR - 30;
+    lastLblX = labX;
+    parts.push('<text x="' + labX.toFixed(1) + '" y="' + (fy - 9).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="600" fill="' + pc + '">' + f.pct + "%</text>");
+  }
+  // ④b the growth line: thick TEAL (#1b7c83), one point per round (folded ÷ growth
+  // since last fold). Teal + hollow dots on purpose — blue #0969da belongs to the
+  // active-fold ticks / over-100 fold dots, and a lone blue growth dot read as an
+  // "active compression" on a single-round session (user report, 2026-11-16).
+  if (!uLines.length && episodes.some(function (ep) { return (ep.folded || 0) > 0; })) {
+    parts.push('<text x="' + (W - PR) + '" y="' + (PT - 22) + '" text-anchor="end" font-size="10" fill="#6e7781">' + escapeHtml(t("det.rec_growth_noline")) + "</text>");
+  }
+  var gLine = [];
+  for (var gl = 0; gl < gPts.length; gl++) if (gPts[gl].pct !== null) gLine.push(xx(gPts[gl].at).toFixed(1) + "," + yAt(gPts[gl].pct).toFixed(1));
+  if (gLine.length >= 2) parts.push('<path d="M' + gLine.join(" L") + '" fill="none" stroke="#1b7c83" stroke-width="2"/>');
+  for (var gr = 0; gr < gPts.length; gr++) {
+    var gq = gPts[gr];
+    var gx2 = xx(gq.at);
+    if (gq.pct === null) {
+      // No new growth in the round → pure older-stock cleanup; mark on the 0% axis.
+      parts.push('<circle cx="' + gx2.toFixed(1) + '" cy="' + (H - PB).toFixed(1) + '" r="5" fill="none" stroke="#1b7c83"><title>' + escapeHtml(t("det.rec_growth_flat", { s: fmtW(gq.s) })) + "</title></circle>");
+      continue;
+    }
+    var gy2 = yAt(gq.pct);
+    if (gq.pct > 100) parts.push('<circle cx="' + gx2.toFixed(1) + '" cy="' + gy2.toFixed(1) + '" r="8" fill="none" stroke="#1b7c83"/>');
+    parts.push('<circle cx="' + gx2.toFixed(1) + '" cy="' + gy2.toFixed(1) + '" r="5" fill="#ffffff" stroke="#1b7c83" stroke-width="2"><title>' + escapeHtml(t("det.rec_growth_tip", { at: fmtDT(gq.at), g: fmtW(gq.g), s: fmtW(gq.s), pct: gq.pct })) + "</title></circle>");
+    var glx = gx2 + 10, ganchor = "start";
+    if (glx > W - PR - 40) { glx = gx2 - 10; ganchor = "end"; }
+    parts.push('<text x="' + glx.toFixed(1) + '" y="' + (gy2 + 3).toFixed(1) + '" text-anchor="' + ganchor + '" font-size="10" font-weight="700" fill="#1b7c83">' + gq.pct + "%</text>");
+  }
+  // ⑤ round brackets (bottom): the per-nudge-round sums
+  for (var bi = 0; bi < episodes.length; bi++) {
+    var ep = episodes[bi];
+    var x0 = xx(ep.at);
+    var yb = H - PB + 12 + (bi % 2) * 16;
+    var bx = x0, k = 0;
+    for (var j = 0; j < evs.length; j++) {
+      var e2 = evs[j];
+      if (e2.kind === "f" && e2.mode === "n" && e2.at >= ep.at) {
+        var nextN = null;
+        for (var h = 0; h < evs.length; h++) if (evs[h].kind === "n" && evs[h].at > ep.at) { nextN = evs[h].at; break; }
+        if (nextN === null || e2.at < nextN) {
+          k++;
+          if (xx(e2.at) > bx) bx = xx(e2.at);
+        }
+      }
+    }
+    if (k === 0) bx = x0;
+    var bcol = ep.pct != null ? colFor(ep.pct) : "#6e7781";
+    var epF = ep.folded || 0, epP = ep.pending || 0, extra = ep.extra > 0 ? ep.extra : 0;
+    parts.push('<path d="M' + x0.toFixed(1) + "," + (yb - 4).toFixed(1) + " L" + x0.toFixed(1) + "," + yb.toFixed(1) + " L" + bx.toFixed(1) + "," + yb.toFixed(1) + " L" + bx.toFixed(1) + "," + (yb - 4).toFixed(1) + '" fill="none" stroke="' + bcol + '" stroke-width="1"/>');
+    parts.push('<text x="' + ((x0 + bx) / 2).toFixed(1) + '" y="' + (yb + 10).toFixed(1) + '" text-anchor="middle" font-size="10" fill="' + bcol + '">' + escapeHtml((ep.open || ep.openRound) ? t("det.rec_bracket_open", { k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" }) : t("det.rec_bracket", { i: bi + 1, k, s: fmtW(epF), p: fmtW(epP), pct: ep.pct != null ? ep.pct + "%" : "-" })) + (extra > 0 ? t("det.rec_bracket_over", { s: fmtW(extra) }) : "") + "</text>");
+  }
+  return '<svg viewBox="0 0 ' + W + " " + H + '" xmlns="http://www.w3.org/2000/svg" role="img">' + parts.join("") + "</svg>";
+}
+
     function trajectorySvg(lines, folds, win, baseIn, seamEvents) {
         lines = (lines || []).filter((l) => Boolean(l));
         if (!lines.length) return "";
@@ -1919,6 +2650,7 @@ function changelogCatOf(rawLine) {
         return Math.max(0, Math.min(n - 1, Math.round(((x - TRAJ_PL) / iw) * (n - 1))));
     }
     const chartZooms = [];   // live instances — Esc resets any zoomed chart (#2489 behavior)
+
     function makeChartZoom(cfg) {
         // cfg: { elId, statusId, resetId, render(lines, folds, seams) -> svg, link?: { members } }
         const z = { range: null, drag: null, state: null, cfg };
@@ -1935,13 +2667,18 @@ function changelogCatOf(rawLine) {
             // out-of-sample-range marks to the nearest edge (the pre-#2489 behavior, which
             // the byte-parity acceptance criterion pins). Time-filtering only applies to a
             // ZOOMED window, where a foreign mark would land on the wrong sample.
-            if (!z.range) return { lines, folds: z.state.folds || [], seams: z.state.seams || [], offset: a };
+            if (!z.range) return { lines, folds: z.state.folds || [], seams: z.state.seams || [], recovery: z.state.recovery || null, offset: a };
             const t0 = lines[0] ? (lines[0].at || 0) : 0;
             const t1 = lines.length ? (lines[lines.length - 1].at || 0) : 0;
             return {
                 lines,
                 folds: (z.state.folds || []).filter((f) => (f.at || 0) >= t0 && (f.at || 0) <= t1),
                 seams: (z.state.seams || []).filter((e) => e && e.at > 0 && e.at >= t0 && e.at <= t1),
+                // #6729: recovery events follow the zoom window; the session-wide summary
+                // stays global so the header never lies about a zoomed window.
+                recovery: (z.state.recovery && z.state.recovery.events.length)
+                    ? { events: z.state.recovery.events.filter((e) => e && e.at > 0 && e.at >= t0 && e.at <= t1), summary: z.state.recovery.summary }
+                    : null,
                 offset: a,
             };
         };
@@ -1964,7 +2701,7 @@ function changelogCatOf(rawLine) {
             const wrap = $(cfg.elId);
             const v = z.visible();
             if (!wrap || !v) return;
-            wrap.innerHTML = v.lines.length ? cfg.render(v.lines, v.folds, v.seams) : "";
+            wrap.innerHTML = v.lines.length ? cfg.render(v.lines, v.folds, v.seams, v.recovery) : "";
             updateStatus(v);
         };
         z.setRange = function setRange(r) {
@@ -2051,6 +2788,10 @@ function changelogCatOf(rawLine) {
     const detailChartLink = { members: [] };
     const trajZoom = makeChartZoom({ elId: "traj-chart", statusId: "traj-status", resetId: "traj-reset", link: detailChartLink, render: (lines, folds, seams) => trajectorySvg(lines, folds, trajAux.win, trajAux.baseIn, seams) });
     const hitZoom = makeChartZoom({ elId: "hit-chart", statusId: "hit-status", resetId: "hit-reset", link: detailChartLink, render: (lines, folds, seams) => hitRateSvg(lines, folds, seams) });
+    // #6729: the recovery chart joins the same brush link. makeChartZoom's visible()
+    // filters recovery events to the zoomed [t0, t1]; this render callback re-derives the
+    // per-round aggregates for whatever window it is given.
+    const recZoom = makeChartZoom({ elId: "rec-chart", statusId: "rec-status", resetId: "rec-reset", link: detailChartLink, render: (lines, folds, seams, recovery) => (recovery && recovery.events && recovery.events.length) ? recoveryRoundSvg(recovery.events, lines) : "" });
     function bindTrajectoryBrush(d) {
         const ledger = d.ledger || {};
         const lines = (ledger.lines || []).filter((l) => Boolean(l));
@@ -2065,11 +2806,20 @@ function changelogCatOf(rawLine) {
         const seam = detailSeam(ledger);
         hitZoom.bind({ lines, folds: ledger.folds || [], seams: detailSeamActive(seam) && seam ? seam.events : [] });
     }
+    function bindRecoveryChart(d) {
+        const ledger = d.ledger || {};
+        const lines = (ledger.lines || []).filter((l) => Boolean(l));
+        const rec = ledger.recovery && ledger.recovery.events && ledger.recovery.events.length ? ledger.recovery : null;
+        recZoom.bind({ lines, folds: ledger.folds || [], seams: [], recovery: rec });
+    }
     window.bili_trajSvg = trajectorySvg;
     window.bili_hitSvg = hitRateSvg;
+    window.bili_recoveryRoundSvg = recoveryRoundSvg;
+    window.bili_recoveryEpisodes = recoveryEpisodesFromEvents;
     window.bili_causes = classifyLineCauses;
     window.bili_trajZoom = { minSamples: TRAJ_MIN_SAMPLES, idxFromX: chartIdxFromX, visible: () => trajZoom.visible(), range: () => trajZoom.range };
     window.bili_hitZoom = { minSamples: TRAJ_MIN_SAMPLES, idxFromX: chartIdxFromX, visible: () => hitZoom.visible(), range: () => hitZoom.range };
+    window.bili_recZoom = { minSamples: TRAJ_MIN_SAMPLES, idxFromX: chartIdxFromX, visible: () => recZoom.visible(), range: () => recZoom.range };
     function blockTopic(b) {
         // #1426: untitled blocks fall back to the lead line of their summary
         if (b.topic && String(b.topic).trim()) return String(b.topic).trim();
@@ -2090,7 +2840,7 @@ function changelogCatOf(rawLine) {
         if (name === "bash" || name === "shell" || name === "run_command") return "t-shell";
         if (name === "read" || name === "write" || name === "edit" || name === "ls" || name === "glob" || name === "note") return "t-file";
         if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_retrieve") return "t-seek";
-        if (name === "compress" || name === "acp_status" || name === "acp_cache") return "t-fold";
+        if (name === "compress" || name === "acp_status" || name === "acp_cache" || name === "acp_retire" || name === "acp_restore" || name === "acp_rewrite") return "t-fold";
         return "";
     }
     function parseToolLine(line) {
@@ -2111,12 +2861,16 @@ function changelogCatOf(rawLine) {
     // marker, so the handoff renderer would otherwise fold the answer that
     // follows into the collapsed thinking box. Mirrored in HANDOFF_THINK_END.
     const HANDOFF_THINK_END = "<!-- /reasoning -->";
-    function splitHandoffBody(bodyLines) {
+    function splitHandoffBody(bodyLines, role) {
         const segs = [];
         let thinkClosed = false;
+        // Tool-role blocks carry whole tool messages; multi-line payloads
+        // (results, multi-line call arguments) must stay attached to the tool
+        // segment so the card renders one highlighted input/output block.
+        const inToolBlock = role === "tool";
         for (let i = 0; i < bodyLines.length; i++) {
             const raw = bodyLines[i];
-            if (raw.trim() === "" && !(segs.length && segs[segs.length - 1].type === "out")) continue;
+            if (raw.trim() === "" && !(segs.length && (segs[segs.length - 1].type === "out" || (inToolBlock && segs[segs.length - 1].type === "tool")))) continue;
             const activeThink = segs[segs.length - 1];
             if (raw.trim() === HANDOFF_THINK_END && activeThink && activeThink.type === "think" && !thinkClosed) {
                 if (bodyLines[i + 1] === raw) { activeThink.lines.push(raw); i++; }
@@ -2133,7 +2887,7 @@ function changelogCatOf(rawLine) {
                 continue;
             }
             const last = segs[segs.length - 1];
-            if (last && (last.type === "out" || (last.type === "think" && !thinkClosed))) last.lines.push(raw);
+            if (last && (last.type === "out" || (inToolBlock && last.type === "tool") || (last.type === "think" && !thinkClosed))) last.lines.push(raw);
             else segs.push({ type: "out", lines: [raw] });
         }
         return segs;
@@ -2198,17 +2952,84 @@ function changelogCatOf(rawLine) {
         fP(); fL(); fQ(); fPr();
         return html.join("");
     }
+    // eWork-grade handoff rendering (2026-11-11): role cards instead of bare
+    // divider lines, Markdown bodies from the shared mdrender core, hand-
+    // highlighted code, and structured tool input/output with language
+    // detection and per-block copy. The old version escaped everything to
+    // plain text — raw backticks, no tables, no highlighting anywhere.
+    const handoffCopyBlobs = [];
+    const HC_ROLE_ICON = { user: "\ud83d\udc64", assistant: "\ud83e\udd16", tool: "\ud83d\udee0" };
+    function hcDetectLang(payload) {
+        const t2 = payload.trim();
+        if (!t2) return "text";
+        const first = t2.charAt(0);
+        const lastCh = t2.charAt(t2.length - 1);
+        if (first === "{" || first === "[") {
+            try { JSON.parse(t2); return "json"; } catch (e) { /* truncated / pretty-printed */ }
+            if (lastCh === "}" || lastCh === "]") return "json";
+        }
+        const ls = t2.split("\\n");
+        let nonempty = 0, mark = 0;
+        for (const l of ls) {
+            const c = l.trim();
+            if (!c) continue;
+            nonempty++;
+            if (c.charAt(0) === "+" || c.charAt(0) === "-" || c.charAt(0) === "@") mark++;
+        }
+        if (nonempty >= 3 && mark / nonempty > 0.5) return "diff";
+        return "text";
+    }
+    function renderHcTool(s) {
+        const payload = s.lines.join("\\n");
+        const lang = hcDetectLang(payload);
+        let shown = payload;
+        if (s.kind === "call" && lang === "json") { try { shown = JSON.stringify(JSON.parse(payload), null, 2); } catch (e) {} }
+        handoffCopyBlobs.push(payload);
+        const idx = handoffCopyBlobs.length - 1;
+        const isRes = s.kind === "res";
+        const open = payload.split("\\n").length <= 20;
+        return '<details class="hc-tool"' + (open ? " open" : "") + '><summary class="hc-tool-sum">'
+            + '<span class="tool-chip ' + toolChipCls(s.name) + '">' + escapeHtml(s.name) + "</span>"
+            + '<span class="tool-cid">' + escapeHtml(s.cid) + "</span>"
+            + (isRes ? '<span class="hc-res">\u2192</span>' : "")
+            + '</summary><div class="hc-tool-body">'
+            + '<div class="hc-io-head"><span class="hc-io-label">' + (isRes ? t("det.io_out") : t("det.io_in")) + (lang !== "text" ? " \u00b7 " + lang : "") + '</span><button type="button" class="hc-copy btn sm" data-hc="' + idx + '">' + t("common.copy") + "</button></div>"
+            + '<pre class="hc-io"><code' + (lang !== "text" ? ' class="hl"' : "") + ">" + mdApi.highlight(shown, lang) + "</code></pre>"
+            + "</div></details>";
+    }
     function renderHandoffMd(md) {
+        handoffCopyBlobs.length = 0; // re-render replaces every .hc-copy button — drop the previous session's payloads
         const lines = md.split("\\n");
         let start = 0;
         for (let i = 0; i < lines.length; i++) if (lines[i].indexOf("## ") === 0 && lines[i].indexOf("Conversation") > -1) { start = i + 1; break; }
         const blocks = [];
+        const sections = []; // post-Conversation ## sections (#845 appends "## Compressed block summaries")
         let cur = null;
+        let section = null;
+        let entry = null;
         // #2065: only known roles open a block — an in-body Markdown heading
         // ("### 7.1 …" inside a user's rules blob) is content, not a divider.
         const KNOWN_ROLE = { user: 1, assistant: 1, tool: 1 };
         for (let i = start; i < lines.length; i++) {
             const l = lines[i];
+            if (start > 0 && l.indexOf("## ") === 0) {
+                // A new ## section closes the role cards. Without this the whole
+                // "## Compressed block summaries" appendix (80+ block entries on
+                // long sessions) lands inside the last assistant card.
+                cur = null;
+                section = { title: l.slice(3).trim(), prologue: [], entries: [] };
+                sections.push(section);
+                entry = null;
+                continue;
+            }
+            if (section) {
+                if (l.indexOf("### Block ") === 0) {
+                    entry = { head: l.slice(10).trim(), lines: [] };
+                    section.entries.push(entry);
+                } else if (entry) entry.lines.push(l);
+                else section.prologue.push(l);
+                continue;
+            }
             let divider = null;
             if (l.indexOf("### ") === 0) { const r = l.slice(4).trim(); if (KNOWN_ROLE[r]) divider = r; }
             if (divider) { cur = { role: divider, lines: [] }; blocks.push(cur); continue; }
@@ -2216,23 +3037,60 @@ function changelogCatOf(rawLine) {
         }
         const html = [];
         if (!blocks.length) return '<span class="dim small">' + escapeHtml(String(md).slice(0, 200)) + "</span>";
+        // Document meta (title, session id, token stats…) sits before the
+        // Conversation heading — the old client skipped it; render it as a
+        // compact key/value box so the handoff keeps its header context.
+        const meta = [];
+        for (let i = 0; i < start - 1; i++) {
+            const l = lines[i];
+            if (l.trim() === "") continue;
+            if (l.indexOf("# ") === 0) meta.push('<div class="hdoc-title">' + escapeHtml(l.slice(2).trim()) + "</div>");
+            else if (l.indexOf("- ") === 0) {
+                const item = l.slice(2);
+                const c = item.indexOf(": ");
+                if (c > -1) meta.push('<div class="hdoc-meta-row"><span class="hdoc-meta-k">' + escapeHtml(item.slice(0, c)) + '</span><span class="hdoc-meta-v">' + escapeHtml(item.slice(c + 2)) + "</span></div>");
+                else meta.push('<div class="hdoc-meta-row"><span class="hdoc-meta-v">' + escapeHtml(item) + "</span></div>");
+            } else meta.push('<div class="hdoc-meta-row"><span class="hdoc-meta-v">' + escapeHtml(l) + "</span></div>");
+        }
+        if (meta.length) html.push('<div class="hdoc-meta">' + meta.join("") + "</div>");
+        if (start > 0 && lines[start - 1] && lines[start - 1].indexOf("## ") === 0) html.push('<div class="hdoc-sub">' + escapeHtml(lines[start - 1].slice(3).trim()) + "</div>");
         for (const b of blocks) {
             const role = b.role === "user" || b.role === "assistant" || b.role === "tool" ? b.role : "assistant";
-            html.push('<h3 class="msg-role ' + role + '">' + role + "</h3>");
-            const segs = splitHandoffBody(b.lines);
-            if (!segs.length) { html.push('<div class="dim small">_(empty)_</div>'); continue; }
+            const segs = splitHandoffBody(b.lines, role);
+            const body = [];
+            if (!segs.length) body.push('<div class="dim small">_(empty)_</div>');
             for (const s of segs) {
                 if (s.type === "think") {
                     const n = s.lines.filter((x) => x.trim() !== "").length;
-                    html.push('<details class="msg-think"><summary>' + t("det.thinking") + " \u00b7 " + n + '</summary><div class="think-box">' + s.lines.map(escapeHtml).join("<br/>") + "</div></details>");
+                    body.push('<details class="hc-think"><summary>\ud83d\udcad ' + t("det.thinking") + " \u00b7 " + n + '</summary><div class="hc-think-body">' + mdApi.render(s.lines.join("\\n")) + "</div></details>");
                 } else if (s.type === "out") {
-                    html.push('<p class="msg-out">' + s.lines.map(escapeHtml).join("<br/>") + "</p>");
+                    body.push('<div class="hc-out">' + mdApi.render(s.lines.join("\\n")) + "</div>");
                 } else {
-                    const txt = s.lines.join("\\n");
-                    let shown = txt;
-                    if (s.kind === "call") { try { shown = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {} }
-                    html.push('<div class="' + (s.kind === "call" ? "msg-tool" : "msg-result") + '"><span class="tool-chip ' + toolChipCls(s.name) + '">' + escapeHtml(s.name) + '</span><span class="tool-cid">' + escapeHtml(s.cid) + "</span>" + (s.kind === "res" ? '<span class="dim"> \u2192 </span>' : "") + '<pre class="' + (s.kind === "call" ? "tool-args" : "tool-out") + '">' + escapeHtml(shown) + "</pre></div>");
+                    body.push(renderHcTool(s));
                 }
+            }
+            html.push('<div class="hcard hc-' + role + '"><div class="hc-head"><span class="hc-badge hc-badge-' + role + '">' + (HC_ROLE_ICON[role] || "") + " " + role.charAt(0).toUpperCase() + role.slice(1) + '</span></div><div class="hc-body">' + body.join("") + "</div></div>");
+        }
+        for (const sec of sections) {
+            html.push('<div class="hdoc-sub">' + escapeHtml(sec.title) + "</div>");
+            if (sec.prologue.some((x) => x.trim() !== "")) html.push('<div class="hc-section-pro">' + mdApi.render(sec.prologue.join("\\n")) + "</div>");
+            for (const e of sec.entries) {
+                const dash = e.head.indexOf(" \u2014 ");
+                const id = dash > -1 ? e.head.slice(0, dash) : e.head;
+                const topic = dash > -1 ? e.head.slice(dash + 3) : "";
+                let tier = "";
+                let tierAt = -1;
+                for (let k = 0; k < e.lines.length; k++) {
+                    const c = e.lines[k].trim();
+                    if (c === "") continue;
+                    if (c.indexOf("tier ") === 0 && c.indexOf(" tokens compressed") > -1) { tier = c; tierAt = k; }
+                    break;
+                }
+                const bodyLines = tierAt > -1 ? e.lines.slice(tierAt + 1) : e.lines;
+                const card = '<div class="hblock"><div class="hblock-head"><span class="hblock-id">' + escapeHtml(id) + "</span>" + (topic ? '<span class="hblock-topic">' + escapeHtml(topic) + "</span>" : "") + "</div>"
+                    + (tier ? '<div class="hblock-tier">' + escapeHtml(tier) + "</div>" : "")
+                    + '<div class="hblock-body">' + mdApi.render(bodyLines.join("\\n")) + "</div></div>";
+                html.push(card);
             }
         }
         return html.join("");
@@ -2349,8 +3207,8 @@ function changelogCatOf(rawLine) {
             const maxCh = Math.floor((TREE_W - 52) / 7);
             if (topic.length > maxCh) topic = topic.slice(0, Math.max(1, maxCh - 1)) + "...";
             const rr = refRangeOf(b);
-            p.push('<g class="' + cls + '" data-bid="' + escapeHtml(b.blockId) + '" transform="translate(' + (n.x * colW + 12).toFixed(1) + "," + (n.y + 6).toFixed(1) + ')">');
-            p.push('<rect width="' + TREE_W + '" height="' + TREE_H + '" rx="9"><title>' + escapeHtml(b.blockId + " \u00b7 T" + tierNum + (rr ? " \u00b7 " + rr : "") + " \u00b7 " + blockTopic(b)) + "</title></rect>");
+            p.push('<g class="' + cls + '" data-bid="' + escapeHtml(b.blockId) + '" aria-label="' + escapeHtml(b.blockId + " \u00b7 T" + tierNum + (rr ? " \u00b7 " + rr : "") + " \u00b7 " + blockTopic(b)) + '" transform="translate(' + (n.x * colW + 12).toFixed(1) + "," + (n.y + 6).toFixed(1) + ')">');
+            p.push('<rect width="' + TREE_W + '" height="' + TREE_H + '" rx="9"></rect>');
             p.push('<text class="g-id" x="10" y="17">' + escapeHtml(b.blockId + " \u00b7 T" + tierNum + (rr ? " \u00b7 " + rr : "")) + "</text>");
             p.push('<text class="g-topic" x="10" y="34">' + escapeHtml(topic) + "</text>");
             if (hidden > 0)
@@ -2571,7 +3429,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // as legacy rather than a dash. Literal t() branches (not concat) keep
         // every catalog key statically referenceable for the #1024 dead-key gate.
         const sm = d.storageMode || "legacy";
-        const smLabel = sm === "full" ? t("det.storage_mode_full") : sm === "shadow" ? t("det.storage_mode_shadow") : t("det.storage_mode_legacy");
+        const smLabel = sm === "full" ? t("det.storage_mode_full") : sm === "shadow" ? t("det.storage_mode_shadow") : sm === "egress" ? t("det.storage_mode_egress") : t("det.storage_mode_legacy");
         kv(parts, t("det.storage_mode"), smLabel || sm, true);
         kv(parts, t("det.active_pack"), d.activePack || null, true);
         parts.push('<div class="k">' + t("det.log") + '</div><div class="v"><a href="#/logs?q=' + encodeURIComponent(d.id) + '">' + t("det.log_view") + "</a></div>");
@@ -2579,8 +3437,19 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.usage") + '</span></div><div class="card-b">');
         parts.push('<div class="grid cols-4">');
         mini(parts, t("common.requests"), d.requests ? fmtW(d.requests) : null);
-        mini(parts, t("ov.input_tokens"), d.inputTokens ? fmtW(d.inputTokens) : null);
-        mini(parts, t("ov.cached_tokens"), d.cachedTokens ? fmtW(d.cachedTokens) : null);
+        // #4899 v4: every token figure gets its own ≈$ face even without folds
+        // (priced sessions carry a live-estimated costUsd) — same tiers as the
+        // overview cards; unpriced sessions stay bare.
+        // #4899 v5: per-session rate args — show THE price inside each formula,
+        // same rule as the overview (only when one price actually applies).
+        const d6 = (x) => String(Math.round(x * 1e6) / 1e6);
+        const drates = d.rates ? { w: d6(d.rates.w), r: d6(d.rates.r), q: d6(d.rates.q) } : null;
+        const inSub = (d.costUsd ? t("ov.tier_unhit", { n: fmtUsd(d.costUsd.input) }) : "")
+            + (drates ? " · " + t("ov.at_input", { v: drates.w }) : "")
+            + (d.payback != null && d.savedUsdGross != null ? " · " + t("det.in_counterfactual", { n: fmtUsd(d.savedUsdGross) }) : "");
+        mini(parts, t("ov.input_tokens"), d.inputTokens ? fmtW(d.inputTokens) : null, false, inSub);
+        mini(parts, t("ov.cached_tokens"), d.cachedTokens ? fmtW(d.cachedTokens) : null, false,
+            d.costUsd && d.cachedTokens > 0 ? t("ov.money_eq", { n: fmtUsd(d.costUsd.cacheRead) }) + (drates ? " · " + t("ov.at_read", { v: drates.r }) : "") : "");
         const mt = d.ledger && d.ledger.totals;
         const missArgs = mt && mt.input > 0 ? { n: fmtW(mt.newContent || 0), c: fmtW(mt.compRepay || 0), x: fmtW(mt.ttlRepay || 0), pn: (((mt.newContent || 0) / mt.input) * 100).toFixed(1), pc: (((mt.compRepay || 0) / mt.input) * 100).toFixed(1), px: (((mt.ttlRepay || 0) / mt.input) * 100).toFixed(1) } : null;
         // #2929: the headline hit-rate subline stays the three-bucket split only —
@@ -2601,12 +3470,51 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (rdRaw && (Number(rdRaw.count) > 0)) {
             hitSub += " · " + '<span style="color:#8250df" title="' + escapeHtml(t("det.attr_restart_tip")) + '">' + escapeHtml(t("det.attr_restart")) + " ×" + Number(rdRaw.count) + "</span>";
         }
-        mini(parts, t("det.hit_pct"), d.cacheHitPct == null ? null : d.cacheHitPct.toFixed(1) + "%", false, hitSub, missArgs ? t("det.miss_split_line", missArgs) : "");
-        mini(parts, t("ov.output_tokens"), d.outputTokens ? fmtW(d.outputTokens) : null);
+        // #4899: $ face under the missed-tokens split (current price table); tokens
+        // only when no price resolves.
+        const missLine = missArgs
+            ? t("det.miss_split_line", missArgs) + (d.missSplitUsd ? "<br>≈ " + escapeHtml(t("ov.miss_split_usd", { n: fmtUsd(d.missSplitUsd.n), c: fmtUsd(d.missSplitUsd.c), x: fmtUsd(d.missSplitUsd.x) })) + (drates ? " " + escapeHtml(t("ov.miss_rates", drates)) : "") : "")
+            : "";
+        mini(parts, t("det.hit_pct"), d.cacheHitPct == null ? null : d.cacheHitPct.toFixed(1) + "%", false, hitSub, missLine);
+        mini(parts, t("ov.output_tokens"), d.outputTokens ? fmtW(d.outputTokens) : null, false,
+            (d.costUsd ? t("ov.money_eq", { n: fmtUsd(d.costUsd.output) }) : "")
+            + (drates ? " · " + t("ov.at_output", { v: drates.q }) : "")
+            + (d.payback != null && d.summaryCost ? " · " + t("det.out_split", { n: fmtW(Math.max(0, d.outputTokens - d.summaryCost)), nn: fmtUsd(d.payback.normalOutputUsd), s: fmtW(d.summaryCost), ss: fmtUsd(d.payback.sigmaUsd) }) : ""));
         const dSavedV = d.netSaved != null ? d.netSaved : d.tokensSaved;
+        // #4899: money faces — saved-$ rides the saved-tokens card as the sub
+        // line; spend gets its own card with the input/cache/output breakdown.
+        const savedUsdSub = d.savedUsd != null ? t("ov.money_saved", { n: fmtUsd(d.savedUsd) }) : "";
         mini(parts, t("ov.tokens_saved"), dSavedV ? fmtW(dSavedV) : null, dSavedV > 0,
-            d.coverageLostFolds ? t("det.covlost_sub", { n: d.coverageLostFolds, x: fmtW(d.coverageLostFrozenTokens || 0) }) : "");
+            d.coverageLostFolds ? t("det.covlost_sub", { n: d.coverageLostFolds, x: fmtW(d.coverageLostFrozenTokens || 0) }) : savedUsdSub);
+        // #4899 v3: the honest question — did this session's folding pay back?
+        // The net reuses the same rounded faces rendered next door
+        // (gross − spent, exactly the canonical savedUsd arithmetic), so the
+        // numbers on screen reconcile by construction.
+        if (d.payback != null && d.savedUsdGross != null) {
+            const pnet = d.savedUsdGross - d.payback.spentUsd;
+            let brk = t("det.payback_brk_base", { r: fmtUsd(d.payback.replayUsd), g: fmtUsd(d.payback.sigmaUsd) });
+            if ((d.payback.creditUsd || 0) > 0) brk += " · " + t("det.payback_brk_credit", { c: fmtUsd(d.payback.creditUsd) });
+            if (d.rates) brk += " · " + escapeHtml(t("ov.payback_rates", { w: d6(d.rates.w), r: d6(d.rates.r), q: d6(d.rates.q) }));
+            let badge = "";
+            if (d.payback.breakevenTurns != null) {
+                const done = d.payback.actualTurns >= d.payback.breakevenTurns;
+                badge = ' <span style="color:' + (done ? "#1a7f37" : "#cf222e") + '">' + (done ? t("ov.payback_ok") : t("ov.payback_wait", { k: Math.max(1, Math.ceil(d.payback.breakevenTurns - d.payback.actualTurns)) })) + "</span>";
+            } else if (pnet >= 0) {
+                badge = ' <span style="color:#1a7f37">' + t("ov.payback_ok") + "</span>";
+            }
+            mini(parts, t("det.payback"), "\u2248 " + fmtUsd(pnet), pnet >= 0,
+                t("det.payback_split", { s: fmtUsd(d.payback.spentUsd), brk, v: fmtUsd(d.savedUsdGross) }) + badge);
+        }
+        if (d.costUsd != null) {
+            // #4899: derived-from-price-table spend carries the same ≈ mark
+            // every other money face uses; a persisted ledger reads exact.
+            mini(parts, t("ov.spend"), (d.costUsd.estimated ? "\u2248 " : "") + fmtUsd(d.costUsd.total), false,
+                t("det.spend_sub", { i: fmtUsd(d.costUsd.input), r: fmtUsd(d.costUsd.cacheRead), w: fmtUsd(d.costUsd.cacheWrite), o: fmtUsd(d.costUsd.output) }));
+        }
         mini(parts, t("det.last_input"), (d.lastInputTokens || 0) > 0 ? fmtW(d.lastInputTokens) : null);
+        // #4899 v3: money faces are live estimates at current list prices — say so where they appear.
+        if (d.costUsd != null || d.savedUsd != null)
+            parts.push('<div class="dim small" style="margin-top:8px">' + escapeHtml(t("common.price_est_note")) + "</div>");
         parts.push("</div>");
         // #1839: mark estimate-grade context numbers so a bounded local estimate
         // is never read as a measured value (the ghost-denominator incident).
@@ -2715,6 +3623,32 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if ((ledger.linesOmitted || 0) > 0) parts.push('<div class="dim small" style="margin-top:6px">' + t("det.omitted", { n: ledger.linesOmitted }) + "</div>");
         }
         parts.push("</div></div>");
+        // #6729: self-contained recovery view (nudge flags + per-call bars +
+        // round points/brackets). The trajectory chart above stays clean —
+        // its fold lines alone were already busy, and mixing recovery marks
+        // in made them untellable apart.
+        const recLine = ledger.recovery;
+        if (recLine && recLine.events && recLine.events.length) {
+            parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.rec_line_title") + '</span><span class="hint">' + t("det.rec_line_sub") + '</span></div><div class="card-b">');
+            // #6729: the honest header is HTML above the chart (never overlaps the flags),
+            // and the chart is a linked zoom member — drag-select on the trajectory or
+            // hit-rate chart re-renders this one over the same window.
+            parts.push(recoveryHeadHtml(recLine));
+            parts.push('<div id="rec-status" class="chart-status" style="min-height:0"></div>');
+            parts.push('<div id="rec-chart" class="chart-wrap"></div>');
+            parts.push('<div class="chart-legend">');
+            parts.push(legendItem("background:#d29922", t("det.rec_leg_nudge")));
+            parts.push(legendItem("background:#2da44e", t("det.rec_line_g")));
+            parts.push(legendItem("background:#bf8700", t("det.rec_line_y")));
+            parts.push(legendItem("background:#cf222e", t("det.rec_line_r")));
+            parts.push(legendItem("background:#0969da", t("det.rec_leg_active")));
+            parts.push('<span><span class="dot" style="background:none;border-top:2px dashed #8250df;height:0;border-radius:0;width:14px"></span>' + t("det.rec_leg_cum") + "</span>");
+            parts.push(legendItem("background:#57606a", t("det.rec_leg_pt")));
+            parts.push('<span><span class="dot" style="background:none;border-top:3px solid #1b7c83;height:0;border-radius:0;width:14px"></span>' + t("det.rec_leg_growth") + "</span>");
+            parts.push("</div>");
+            parts.push('<div class="hint" style="margin-top:6px">' + escapeHtml(t("det.rec_note_t1")) + "<br>" + escapeHtml(t("det.rec_note_burst")) + "</div>");
+            parts.push("</div></div>");
+        }
         if (seamActive && seam.events.length > 0) {
             const evHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.seam_col_hit") + '</th><th class="num">' + t("det.seam_col_input") + '</th><th>' + t("det.seam_col_div") + "</th></tr>";
             parts.push('<details open class="seam-ev"><summary title="' + escapeHtml(t("det.seam_events_tip")) + '"><b>' + t("det.seam_events", { n: seam.events.length }) + "</b></summary>"
@@ -2842,8 +3776,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         else {
             // All folds in one scrollable panel (same pattern as the compression blocks):
             // numeric headers align with their columns; long lists just scroll.
-            const foldHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.fold_s") + '</th><th class="num">' + t("det.fold_sigma") + '</th><th class="num">' + t("det.fold_h") + '</th><th class="num">' + t("det.fold_t") + "</th></tr>";
-            const foldRow = (f, i) => '<tr><td class="num">' + (f.seq != null ? f.seq : i + 1) + '</td><td class="num">' + (f.at ? fmtDT(f.at) : t("common.none")) + '</td><td class="num">' + fmtW(f.S) + '</td><td class="num">' + fmtW(f.sigma) + '</td><td class="num">' + (f.hPct == null ? t("common.none") : f.hPct.toFixed(1) + "%") + '</td><td class="num">' + fmtW(f.T) + "</td></tr>";
+            const foldHead = '<tr><th class="num">#</th><th>' + t("det.fold_time") + '</th><th class="num">' + t("det.fold_s") + '</th><th class="num">' + t("det.fold_sigma") + '</th><th class="num">' + t("det.fold_h") + '</th><th class="num">' + t("det.fold_t") + '</th><th class="num">' + t("det.fold_ra") + '</th><th class="num">' + t("det.fold_saved") + "</th>" + (d.rates ? '<th class="num">' + t("det.fold_usd") + "</th>" : "") + "</tr>";
+            const foldRow = (f, i) => {
+                // #4899 v5: make "how much × how much" concrete per fold — the
+                // later-request multiplier, its token credit, and the ≈$ when a
+                // read rate resolves.
+                const credit = ((f.S ?? 0) - (f.sigma ?? 0)) * (f.requestsAfter ?? 0);
+                return '<tr><td class="num">' + (f.seq != null ? f.seq : i + 1) + '</td><td class="num">' + (f.at ? fmtDT(f.at) : t("common.none")) + '</td><td class="num">' + fmtW(f.S) + '</td><td class="num">' + fmtW(f.sigma) + '</td><td class="num">' + (f.hPct == null ? t("common.none") : f.hPct.toFixed(1) + "%") + '</td><td class="num">' + fmtW(f.T) + '</td><td class="num">' + fmtW(f.requestsAfter ?? 0) + '</td><td class="num">' + fmtW(credit) + "</td>" + (d.rates ? '<td class="num">' + fmtUsd((credit * d.rates.r) / 1e6) + "</td>" : "") + "</tr>";
+};
             parts.push('<div class="fold-scroll"><table class="data fold-table"><thead>' + foldHead + '</thead><tbody>');
             folds.forEach((f, i) => parts.push(foldRow(f, i)));
             parts.push("</tbody></table></div>");
@@ -2852,6 +3792,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // #2904: no-ceiling output-budget pin — surface at the top of the detail
         // so GUI users see WHY long turns truncate (the /acp twin).
         if (d.outputBudgetDegraded) parts.push('<div class="banner warn show" style="margin-bottom:12px">' + escapeHtml(t("det.obudget_degraded", { model: d.outputBudgetDegraded.model, value: d.outputBudgetDegraded.value })) + "</div>");
+        if (d.contextAnalysis && d.contextAnalysis.text) {
+            // Context analysis: init size / nudge cadence / harvest acceptance /
+            // plain-language verdict — the question that used to take hours of
+            // manual log forensics (session-aedc188c investigation, 2026-11-08).
+            const ca = d.contextAnalysis;
+            const lines = ca.text.split("\\n").map((l) => "<div>" + escapeHtml(l) + "</div>");
+            parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.context_analysis") + '</span><span class="hint">' + t("det.context_analysis_hint") + '</span></div><div class="card-b"><div class="mono small" style="line-height:1.8">' + lines.join("") + '</div></div></div>');
+        }
         if (Array.isArray(d.conflicts) && d.conflicts.length > 0) {
             // #2102: per-session evidence rows — the banner aggregates across sessions,
             // so this page is where its detail pointer lands.
@@ -2903,6 +3851,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             bindSessionReportActions(d);
             bindTrajectoryBrush(d);
             bindHitRateChart(d);
+            bindRecoveryChart(d);
             const cc = $("session-conflicts-clear");
             if (cc) {
                 cc.addEventListener("click", async () => {
@@ -3045,7 +3994,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         if (!mdBtn && !pngBtn) return;
         var safeId = String(d.id).replace(/[^A-Za-z0-9._-]/g, "_");
         var base = "billion-context-report-" + safeId;
-        var q = "session=" + encodeURIComponent(d.id) + "&mask=on&lang=" + (locale === "en" ? "en" : "zh-CN");
+        var q = "session=" + encodeURIComponent(d.id) + "&mask=on&lang=" + locale;
         if (mdBtn) mdBtn.addEventListener("click", async function () {
             busy(mdBtn, true);
             try {
@@ -3209,6 +4158,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     // innerHTML under a pressed finger (same trick as the #4173 live map).
     let treeViewState = null;
     let treeViewRender = null;
+    let treeTipRedraw = null;
     function bindTreeModeActions() {
         const graphView = $("tree-graph");
         const listView = $("tree-list");
@@ -3223,10 +4173,100 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         let mode = "tree";
         try { mode = sessionStorage.getItem("bili-tree-mode") === "list" ? "list" : "tree"; } catch (e) {}
         const st = { mode: mode, selected: "", expanded: {} };
+        st.blocks = blocks;
         treeViewState = st;
+        // Stable hover card — the native SVG <title> tooltip dies the moment
+        // any repaint (expand/collapse, Esc, the #4173 live tick) swaps the
+        // drawing under a stationary cursor, so the tree keeps its own.
+        const tip = document.createElement("div");
+        tip.className = "g-tip";
+        tip.hidden = true;
+        graphView.appendChild(tip);
+        const tipState = { x: 0, y: 0 };
+        function blockAt(x, y) {
+            let el = null;
+            try { el = document.elementFromPoint(x, y); } catch (err) {}
+            if (!el || !el.closest) return null;
+            const n = el.closest("[data-bid]");
+            if (!n || !graphView.contains(n)) return null;
+            const bid = n.getAttribute("data-bid");
+            const srcB = st.blocks || [];
+            for (let i = 0; i < srcB.length; i++) if (srcB[i].blockId === bid) return { b: srcB[i], g: n };
+            return null;
+        }
+        // The box only fits ~20 CJK chars at most, so the on-node label is
+        // truncated hard; hovering widens it in place (the float card beside
+        // the pointer still carries the full topic).
+        const TOPIC_LONG_CH = 20;
+        let tipNodeG = null;
+        let tipNodeB = null;
+        function setNodeTopic(g, b, long) {
+            if (!g || !b) return;
+            const t = g.querySelector("text.g-topic");
+            if (!t) return;
+            let topic = blockTopic(b);
+            const maxCh = long ? TOPIC_LONG_CH : Math.floor((TREE_W - 52) / 7);
+            if (topic.length > maxCh) topic = topic.slice(0, Math.max(1, maxCh - 1)) + "\u2026";
+            t.textContent = topic;
+        }
+        function showTipAt(x, y) {
+            if (st.mode !== "tree" || graphView.hidden) { hideTip(); return; }
+            const hit = blockAt(x, y);
+            const b = hit ? hit.b : null;
+            const g = hit ? hit.g : null;
+            if (g !== tipNodeG) {
+                setNodeTopic(tipNodeG, tipNodeB, false);
+                tipNodeG = g;
+                tipNodeB = b;
+                if (tipNodeG) setNodeTopic(tipNodeG, tipNodeB, true);
+            }
+            if (!b) { tip.hidden = true; return; }
+            tipState.x = x; tipState.y = y;
+            const tierNum = Number(b.tier) || 1;
+            const rr = refRangeOf(b);
+            let html = '<div class="gt-id">' + escapeHtml(b.blockId + " \u00b7 T" + tierNum + (rr ? " \u00b7 " + rr : "")) + '</div>';
+            const topic = blockTopic(b);
+            if (topic) html += '<div class="gt-topic">' + escapeHtml(topic) + '</div>';
+            const bits = [];
+            if (b.compressedTokens) bits.push(fmtW(b.compressedTokens) + " \u2192 " + fmtW(b.summaryTokens));
+            if (b.effectiveMessageCount) bits.push(t("det.tree_msgs", { n: b.effectiveMessageCount }));
+            if (bits.length) html += '<div class="gt-meta">' + escapeHtml(bits.join(" \u00b7 ")) + '</div>';
+            tip.innerHTML = html;
+            tip.hidden = false;
+            const box = graphView.getBoundingClientRect();
+            let lx = x - box.left + 14;
+            let ly = y - box.top + 16;
+            const tw = tip.offsetWidth;
+            const th = tip.offsetHeight;
+            if (lx + tw > box.width - 4) lx = x - box.left - tw - 14;
+            if (ly + th > box.height - 4) ly = y - box.top - th - 16;
+            if (lx < 4) lx = 4;
+            if (ly < 4) ly = 4;
+            tip.style.left = lx + "px";
+            tip.style.top = ly + "px";
+        }
+        function hideTip() {
+            setNodeTopic(tipNodeG, tipNodeB, false);
+            tipNodeG = null;
+            tipNodeB = null;
+            tip.hidden = true;
+        }
+        // After a repaint the node under a stationary pointer may have moved
+        // or been replaced — re-resolve it so the tip neither dangles over the
+        // wrong node nor vanishes while the cursor is still hovering.
+        treeTipRedraw = function () {
+            if (tip.hidden) return;
+            showTipAt(tipState.x, tipState.y);
+        };
+        graphView.addEventListener("pointermove", function (e) { showTipAt(e.clientX, e.clientY); });
+        graphView.addEventListener("pointerleave", hideTip);
         function renderTree() {
             const inner = graphView.querySelector(".tm-inner");
             if (inner) inner.innerHTML = renderCollapSvg(blocks, st.expanded, st.selected).html;
+            // the redraw replaced the drawing — the widened label died with it
+            tipNodeG = null;
+            tipNodeB = null;
+            if (treeTipRedraw) treeTipRedraw();
         }
         treeViewRender = renderTree;
         function select(bid) {
@@ -3347,6 +4387,18 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
     }
     function bindHandoffActions(d) {
+        // Per-tool copy buttons (data-hc indexes handoffCopyBlobs, filled by
+        // renderHandoffMd at render time). Bound before the !handoffMd early
+        // return: the server-rendered fallback pane has no such buttons, so
+        // this is a harmless no-op there.
+        const hcPane = document.querySelector('#session-detail-view .det-pane[data-pane="handoff"]');
+        if (hcPane) hcPane.querySelectorAll(".hc-copy").forEach((btn) => {
+            btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                const i = Number(btn.getAttribute("data-hc") || 0);
+                copyText(handoffCopyBlobs[i] || "", btn);
+            });
+        });
         const copyBtn = $("handoff-copy-md");
         const dlBtn = $("handoff-dl");
         if (!d.handoffMd) {
@@ -3422,7 +4474,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
 
     async function loadConfig() {
         try {
-            const cfg = await json(API_ROOT + "/config");
+                        const cfg = await json(API_ROOT + "/config");
+            // #5319/#5328: refresh the resolved pack inventory (+ per-name
+            // source + user-pack dir) so the picker and the editor stay in
+            // sync with what is actually on disk.
+            refreshPackInventory();
             const cfgPathEl = $("cfg-path");
             if (cfgPathEl) cfgPathEl.textContent = cfg.path || t("common.empty");
             const fileBtn = $("copy-cfg-file");
@@ -3455,7 +4511,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             hydrateSummaryConfig(cfg);
             refreshDirtyFlag();
             const broken = Boolean(cfg.parseError);
-            ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-summary"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
+            ["cfg-file-edit", "save-file", "save-upstream", "save-quick", "save-summary", "save-pricing"].forEach((id) => { const el = $(id); if (el) el.disabled = broken; });
             const ptState = $("pt-state");
             const ptSource = $("pt-source");
             const clearPt = $("clear-passthrough");
@@ -3474,8 +4530,54 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             }
             loadUpstream(cfg);
             void loadResign();
+            void loadPricing();
         } catch (e) {
             toast(t("toast.failed", { msg: e.message }), "err");
+        }
+    }
+    // #4899: per-model billing price editor — GET /__bili/pricing renders one
+    // row per model the panel has seen (plus existing override keys); the
+    // models.dev registry defaults prefill the placeholders; Save PUTs
+    // {billing:{prices}} through the structured config section (hot-applied).
+    let pricingModels = [];
+    function priceBadge(m) {
+        if (m.override) return '<span class="badge ok">' + t("cfg.pricing_src_config") + "</span>";
+        if (m.price) return '<span class="badge disk">' + t("cfg.pricing_src_registry") + "</span>";
+        return '<span class="badge warn">' + t("cfg.pricing_src_none") + "</span>";
+    }
+    function priceInput(m, f, label) {
+        const ov = m.override && m.override[f] != null ? m.override[f] : "";
+        const def = m.price && m.price[f] != null ? m.price[f] : "";
+        return '<label style="flex:1;min-width:110px"><span class="dim small">' + label + '</span>'
+            + '<input class="field-input mono" data-f="' + f + '" value="' + ov + '" placeholder="' + (def !== "" ? def : "—")
+            + '" inputmode="decimal" spellcheck="false"></label>';
+    }
+    function renderPricing() {
+        const host = $("pricing-fields");
+        if (!host) return;
+        if (!pricingModels.length) { host.innerHTML = '<span class="dim small">' + t("cfg.pricing_empty") + "</span>"; return; }
+        host.innerHTML = pricingModels.map((m) =>
+            '<div class="price-row" data-model="' + escapeHtml(m.model) + '" style="display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border,#e1e4e8)">'
+            + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="mono small">' + escapeHtml(m.model) + "</span>" + priceBadge(m)
+            + '<button class="btn sm" data-del="1" title="' + escapeHtml(t("cfg.pricing_del")) + '">✕</button></div>'
+            + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+            + priceInput(m, "input", t("cfg.pricing_input"))
+            + priceInput(m, "output", t("cfg.pricing_output"))
+            + priceInput(m, "cacheRead", t("cfg.pricing_cacheread"))
+            + priceInput(m, "cacheWrite", t("cfg.pricing_cachewrite"))
+            + "</div></div>").join("");
+        const note = host.parentElement ? host.parentElement.querySelector(".cfg-dirty-note") : null;
+        if (note) note.hidden = true;
+    }
+    async function loadPricing() {
+        const host = $("pricing-fields");
+        if (!host) return;
+        try {
+            const data = await json(API_ROOT + "/pricing");
+            pricingModels = Array.isArray(data.models) ? data.models : [];
+            renderPricing();
+        } catch (e) {
+            host.innerHTML = '<span class="dim small">' + escapeHtml(t("toast.failed", { msg: e.message })) + "</span>";
         }
     }
     // #2090 plan A: read-only "Signed upstreams" card — every known/observed
@@ -3559,6 +4661,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         function compressOf(d) { return (d.compress && typeof d.compress === "object" && !Array.isArray(d.compress)) ? d.compress : null; }
         const NUDGE_DEFAULT = 50000, NUDGE_STEP = 5000, NUDGE_LOW = 20000, NUDGE_HIGH = 100000;
         const PRM_KERNEL_DEFAULT = 3;
+        const SUMFLOOR_DEFAULT = 50;
         const brokenNote = document.createElement("div");
         brokenNote.style.cssText = "min-height:16px;font-size:12px;color:#cf222e";
         box.appendChild(brokenNote);
@@ -3579,11 +4682,18 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             dbg.inp.checked = draft.debug === true;
             ptRow.inp.checked = draft.passthrough === true;
             imgRow.inp.checked = draft.imageRescale !== false;
+            tsRow.inp.checked = cp ? cp.messageTimestamps !== false : true;
             const ab = (cp && cp.absorb && typeof cp.absorb === "object" && !Array.isArray(cp.absorb)) ? cp.absorb : null;
             abRow.inp.checked = ab ? ab.enabled === true : false;
+            // #7666: degenerate-retry budget + nudge sentences.
+            const dr = (cp && cp.degenerateRetry && typeof cp.degenerateRetry === "object" && !Array.isArray(cp.degenerateRetry)) ? cp.degenerateRetry : null;
+            degenMax.value = dr && typeof dr.maxAttempts === "number" ? String(dr.maxAttempts) : "";
+            degenNudges.value = dr && Array.isArray(dr.nudges) ? dr.nudges.join("\\n") : "";
+            rnRow.inp.checked = cp ? cp.requireNudge === true : false;
+            rrRow.inp.checked = cp ? cp.requireRecommendation === true : false;
             const pv = (cp && typeof cp.promptPack === "string") ? cp.promptPack : "default";
             while (packSel.options.length > 0) packSel.removeChild(packSel.lastChild);
-            ["default", "lean"].forEach((name) => {
+            (packNames.length ? packNames : ["default", "lean"]).forEach((name) => {
                 const o = document.createElement("option");
                 o.value = name;
                 o.textContent = name;
@@ -3597,10 +4707,46 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             }
             packSel.value = pv;
             updatePackNote();
+            const pcv = (draft.promptCache && typeof draft.promptCache === "object" && !Array.isArray(draft.promptCache) && typeof draft.promptCache.routing === "string") ? draft.promptCache.routing : "disabled";
+            while (pckSel.options.length > 0) pckSel.removeChild(pckSel.lastChild);
+            PCK_VALUES.forEach((name) => {
+                const o = document.createElement("option");
+                o.value = name;
+                o.textContent = name;
+                pckSel.appendChild(o);
+            });
+            if (!PCK_VALUES.includes(pcv)) {
+                const o = document.createElement("option");
+                o.value = pcv;
+                o.textContent = pcv + " *";
+                pckSel.appendChild(o);
+            }
+            pckSel.value = pcv;
+            updatePckNote();
+            const wf = draft.rollout && typeof draft.rollout === "object" && !Array.isArray(draft.rollout) && draft.rollout.features && typeof draft.rollout.features === "object" && !Array.isArray(draft.rollout.features) ? draft.rollout.features.pluginFullResendWatermark : undefined;
+            let wmv = "default";
+            if (wf === true) wmv = "on"; else if (wf === false) wmv = "off";
+            while (wmSel.options.length > 0) wmSel.removeChild(wmSel.lastChild);
+            WM_VALUES.forEach((name) => {
+                const o = document.createElement("option");
+                o.value = name;
+                o.textContent = name;
+                wmSel.appendChild(o);
+            });
+            if (wf !== undefined && !WM_VALUES.includes(wmv)) {
+                const o = document.createElement("option");
+                o.value = String(wf);
+                o.textContent = String(wf) + " *";
+                wmSel.appendChild(o);
+                wmv = String(wf);
+            }
+            wmSel.value = wmv;
+            updateWmNote();
             nudge.value = String(cp && typeof cp.nudgeGrowthTokens === "number" ? cp.nudgeGrowthTokens : NUDGE_DEFAULT);
             updateNudgeNote();
             refreshTierInputs();
             prm.value = String(cp && typeof cp.preserveRecentMessages === "number" ? cp.preserveRecentMessages : PRM_KERNEL_DEFAULT);
+            sumfloor.value = String(cp && typeof cp.minSummaryLength === "number" ? cp.minSummaryLength : SUMFLOOR_DEFAULT);
             ptInp.value = (cp && Array.isArray(cp.protectedTools)) ? cp.protectedTools.join(", ") : "";
             const nv = (cp && Array.isArray(cp.neverPreserveRecentTools)) ? cp.neverPreserveRecentTools : null;
             neInp.value = nv ? nv.filter((x) => typeof x === "string").join(", ") : "";
@@ -3709,9 +4855,126 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         abHint.className = "dim small";
         abHint.textContent = t("cfg.q_absorb_hint");
         abRow.ctl.appendChild(abHint);
+        // #5683: unprompted/out-of-bounds compression gates (compress.* booleans).
+        const rnRow = row("quick-require-nudge", t("cfg.q_require_nudge"));
+        qCtrls.push(rnRow.inp);
+        rnRow.inp.addEventListener("change", () => commit((d) => {
+            if (rnRow.inp.checked) {
+                if (!compressOf(d)) d.compress = {};
+                d.compress.requireNudge = true;
+            } else {
+                const c = compressOf(d);
+                if (c) {
+                    delete c.requireNudge;
+                    if (Object.keys(c).length === 0) delete d.compress;
+                }
+            }
+        }));
+        const rnHint = document.createElement("span");
+        rnHint.className = "dim small";
+        rnHint.textContent = t("cfg.q_require_nudge_hint");
+        rnRow.ctl.appendChild(rnHint);
+        const rrRow = row("quick-require-rec", t("cfg.q_require_rec"));
+        qCtrls.push(rrRow.inp);
+        rrRow.inp.addEventListener("change", () => commit((d) => {
+            if (rrRow.inp.checked) {
+                if (!compressOf(d)) d.compress = {};
+                d.compress.requireRecommendation = true;
+            } else {
+                const c = compressOf(d);
+                if (c) {
+                    delete c.requireRecommendation;
+                    if (Object.keys(c).length === 0) delete d.compress;
+                }
+            }
+        }));
+        const rrHint = document.createElement("span");
+        rrHint.className = "dim small";
+        rrHint.textContent = t("cfg.q_require_rec_hint");
+        rrRow.ctl.appendChild(rrHint);
+        // #7666: degenerate-terminal retry — attempt count + custom nudge
+        // sentences (compress.degenerateRetry; resolved global→provider→model
+        // server-side). The nudge rides the retry request only, never context.
+        const degenMax = textRow("quick-degen-max", t("cfg.q_degen_retry_max"), t("cfg.q_degen_retry_max_ph"));
+        degenMax.type = "number";
+        degenMax.min = "0";
+        degenMax.max = "5";
+        degenMax.style.flex = "0 0 140px";
+        qCtrls.push(degenMax);
+        degenMax.addEventListener("change", () => commit((d) => {
+            const v = degenMax.value.trim();
+            const c = compressOf(d);
+            if (v === "" || v === "1") {
+                if (c) {
+                    const dr = (c.degenerateRetry && typeof c.degenerateRetry === "object" && !Array.isArray(c.degenerateRetry)) ? c.degenerateRetry : null;
+                    if (dr) { delete dr.maxAttempts; if (Object.keys(dr).length === 0) delete c.degenerateRetry; }
+                    if (Object.keys(c).length === 0) delete d.compress;
+                }
+                return;
+            }
+            const n = Number(v);
+            if (!Number.isInteger(n) || n < 0 || n > 5) { degenMax.value = ""; return; }
+            if (!c) d.compress = {};
+            const dr = (d.compress.degenerateRetry && typeof d.compress.degenerateRetry === "object" && !Array.isArray(d.compress.degenerateRetry)) ? d.compress.degenerateRetry : {};
+            dr.maxAttempts = n;
+            d.compress.degenerateRetry = dr;
+        }));
+        const degenNudgesRow = document.createElement("div");
+        degenNudgesRow.style.cssText = "display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap";
+        const degenNudgesLab = document.createElement("label");
+        degenNudgesLab.htmlFor = "quick-degen-nudges";
+        degenNudgesLab.style.cssText = "flex:0 1 auto;max-width:520px;align-self:center";
+        degenNudgesLab.textContent = t("cfg.q_degen_retry_nudges");
+        const degenNudges = document.createElement("textarea");
+        degenNudges.id = "quick-degen-nudges";
+        degenNudges.className = "editor mono";
+        degenNudges.spellcheck = false;
+        degenNudges.rows = 3;
+        degenNudges.placeholder = t("cfg.q_degen_retry_nudges_ph");
+        degenNudges.style.cssText = "flex:1 1 480px;max-width:720px";
+        degenNudgesRow.appendChild(degenNudgesLab);
+        degenNudgesRow.appendChild(degenNudges);
+        box.appendChild(degenNudgesRow);
+        qCtrls.push(degenNudges);
+        degenNudges.addEventListener("change", () => commit((d) => {
+            const lines = degenNudges.value.split("\\n").map((s) => s.trim()).filter((s) => s.length > 0);
+            const c = compressOf(d);
+            if (lines.length === 0) {
+                if (c) {
+                    const dr = (c.degenerateRetry && typeof c.degenerateRetry === "object" && !Array.isArray(c.degenerateRetry)) ? c.degenerateRetry : null;
+                    if (dr) { delete dr.nudges; if (Object.keys(dr).length === 0) delete c.degenerateRetry; }
+                    if (Object.keys(c).length === 0) delete d.compress;
+                }
+                return;
+            }
+            if (!c) d.compress = {};
+            const dr = (d.compress.degenerateRetry && typeof d.compress.degenerateRetry === "object" && !Array.isArray(d.compress.degenerateRetry)) ? d.compress.degenerateRetry : {};
+            dr.nudges = lines.slice(0, 8);
+            d.compress.degenerateRetry = dr;
+        }));
         const packSel = document.createElement("select");
         packSel.className = "field-input mono";
         qCtrls.push(packSel);
+        // #4313 display gate — default ON since the leak-audit follow-up;
+        // unchecking writes an EXPLICIT false (deleting the key would
+        // silently resolve back to on). Sits ABOVE the prompt-pack row.
+        const tsRow = row("quick-message-ts", t("cfg.q_message_ts"));
+        qCtrls.push(tsRow.inp);
+        tsRow.inp.addEventListener("change", () => commit((d) => {
+            const c = compressOf(d);
+            if (tsRow.inp.checked) {
+                if (!c) return;
+                delete c.messageTimestamps;
+                // never leave a phantom empty container: an uncheck→recheck
+                // cycle must round-trip byte-identical to the saved config,
+                // or the dirty flag lints forever on a no-op
+                if (Object.keys(c).length === 0) delete d.compress;
+            } else {
+                if (typeof c !== "object" || c === null || Array.isArray(c)) d.compress = {};
+                d.compress.messageTimestamps = false;
+            }
+        }));
+        void tsRow.ctl;
         const pw = document.createElement("div");
         pw.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
         const plab = document.createElement("label");
@@ -3720,18 +4983,441 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         plab.textContent = t("cfg.q_pack");
         pw.appendChild(plab);
         pw.appendChild(packSel);
+        packSelEl = packSel;
+        rerenderQuick = () => syncAll();
         box.appendChild(pw);
         const packNote = document.createElement("div");
         packNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
         function updatePackNote() {
             if (packSel.value === "lean") packNote.textContent = t("cfg.q_pack_lean_desc");
             else if (packSel.value === "default") packNote.textContent = t("cfg.q_pack_default_desc");
+            else if (packSel.value === "chat") packNote.textContent = t("cfg.q_pack_chat_desc");
             else packNote.textContent = t("cfg.q_pack_custom");
         }
         box.appendChild(packNote);
+        // #5328: user-dir pack management — 新建/编辑/删除 under the dir the
+        // server reported via GET /__bili/packs (userDir). Builtin/shipped
+        // packs are read-only here; guidance says "override with a same-named
+        // file" instead of pretending they can be edited in place.
+        const pmRow = document.createElement("div");
+        pmRow.style.cssText = "margin:4px 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap";
+        const pmName = document.createElement("input");
+        pmName.type = "text";
+        pmName.className = "field-input mono";
+        pmName.placeholder = t("cfg.q_pack_name_ph");
+        pmName.style.cssText = "width:200px";
+        const pmNew = document.createElement("button");
+        pmNew.className = "btn sm";
+        pmNew.textContent = t("cfg.q_pack_new");
+        const pmEdit = document.createElement("button");
+        pmEdit.className = "btn sm";
+        pmEdit.textContent = t("cfg.q_pack_edit");
+        const pmDel = document.createElement("button");
+        pmDel.className = "btn sm";
+        pmDel.textContent = t("cfg.q_pack_del");
+        const pmStatus = document.createElement("span");
+        pmStatus.style.cssText = "flex-basis:100%;font-size:12px;color:#57606a";
+        pmRow.append(pmName, pmNew, pmEdit, pmDel, pmStatus);
+        const peBox = document.createElement("div");
+        peBox.hidden = true;
+        peBox.style.cssText = "margin:4px 0";
+        // #5344: the editor is a three-tab panel (guided form / AI assist /
+        // raw JSON); the bare-JSON box below becomes the third tab.
+        // WEB_CLIENT embedding rules: no backtick literals; runtime \n
+        // escapes are written \\n in this source file.
+        const peTabs = document.createElement("div");
+        peTabs.style.cssText = "display:flex;gap:8px;margin-bottom:6px";
+        const PE_TAB_DEFS = [
+            { key: "form", label: t("cfg.q_pack_tab_form") },
+            { key: "ai", label: t("cfg.q_pack_tab_ai") },
+            { key: "json", label: t("cfg.q_pack_tab_json") },
+        ];
+        const peTabBtns = {};
+        for (const def of PE_TAB_DEFS) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn sm";
+            btn.textContent = def.label;
+            btn.style.borderBottom = "2px solid transparent";
+            (function (key) { btn.addEventListener("click", () => showPeTab(key)); })(def.key);
+            peTabBtns[def.key] = btn;
+            peTabs.appendChild(btn);
+        }
+        function showPeTab(key) {
+            for (const def of PE_TAB_DEFS) {
+                const btn = peTabBtns[def.key];
+                btn.style.fontWeight = def.key === key ? "700" : "400";
+                btn.style.borderBottom = def.key === key ? "2px solid #0969da" : "2px solid transparent";
+            }
+            peFormPane.hidden = key !== "form";
+            peAiPane.hidden = key !== "ai";
+            peJsonPane.hidden = key !== "json";
+        }
+        const peTa = document.createElement("textarea");
+        peTa.className = "editor mono codebox";
+        peTa.spellcheck = false;
+        peTa.rows = 10;
+        peTa.placeholder = '{\\n  "promptSections": {\\n    "philosophy": "…"\\n  }\\n}';
+        const peBtns = document.createElement("div");
+        peBtns.style.cssText = "margin-top:6px;display:flex;gap:8px";
+        const peSave = document.createElement("button");
+        peSave.className = "btn sm";
+        peSave.textContent = t("cfg.q_pack_save");
+        const peCancel = document.createElement("button");
+        peCancel.className = "btn sm";
+        peCancel.textContent = t("cfg.q_pack_cancel");
+        peBtns.append(peSave, peCancel);
+        // #5344 tab 1: guided form — start from a base text, tweak, save.
+        const peFormPane = document.createElement("div");
+        const peAiPane = document.createElement("div");
+        const peJsonPane = document.createElement("div");
+        peFormPane.hidden = false;
+        peAiPane.hidden = true;
+        peJsonPane.hidden = true;
+        peJsonPane.append(peTa, peBtns);
+        const baseRow = document.createElement("div");
+        baseRow.style.cssText = "display:flex;gap:8px;align-items:center;margin:2px 0 8px;flex-wrap:wrap";
+        const baseLab = document.createElement("label");
+        baseLab.htmlFor = "pack-base-sel";
+        baseLab.textContent = t("cfg.q_pack_base_label");
+        baseLab.style.cssText = "font-size:12px;color:#57606a";
+        const baseSel = document.createElement("select");
+        baseSel.id = "pack-base-sel";
+        baseSel.className = "field-input";
+        // #5345 follow-up: keep labels as literal t("…") calls — the #1024
+        // dead-key guard only counts string-literal arguments, so the old
+        // array + variable-lookup shape hid all four keys (CI red on master).
+        [["", t("cfg.q_pack_base_blank")], ["default", t("cfg.q_pack_base_default")], ["chat", t("cfg.q_pack_base_chat")], ["lean", t("cfg.q_pack_base_lean")]].forEach(([value, label]) => {
+            const opt = document.createElement("option");
+            opt.value = value;
+            opt.textContent = label;
+            baseSel.appendChild(opt);
+        });
+        const btnBaseLoad = document.createElement("button");
+        btnBaseLoad.type = "button";
+        btnBaseLoad.className = "btn sm";
+        btnBaseLoad.textContent = t("cfg.q_pack_base_load");
+        baseRow.append(baseLab, baseSel, btnBaseLoad);
+        const descWrap = document.createElement("div");
+        descWrap.style.cssText = "margin:8px 0";
+        const descLab = document.createElement("div");
+        descLab.textContent = t("cfg.q_pack_desc");
+        descLab.style.cssText = "font-size:13px;font-weight:600;margin-bottom:2px";
+        const descIn = document.createElement("input");
+        descIn.type = "text";
+        descIn.className = "field-input";
+        descIn.placeholder = t("cfg.q_pack_desc_ph");
+        descIn.style.cssText = "width:100%;box-sizing:border-box";
+        descWrap.append(descLab, descIn);
+        function packSectionField(label, helpText, rows) {
+            const wrap = document.createElement("div");
+            wrap.style.cssText = "margin:8px 0";
+            const lab = document.createElement("div");
+            lab.textContent = label;
+            lab.style.cssText = "font-size:13px;font-weight:600;margin-bottom:2px";
+            const help = document.createElement("div");
+            help.textContent = helpText;
+            help.style.cssText = "font-size:12px;color:#57606a;margin-bottom:4px";
+            const ta = document.createElement("textarea");
+            ta.className = "field-input mono";
+            ta.spellcheck = false;
+            ta.rows = rows;
+            ta.style.cssText = "width:100%;box-sizing:border-box";
+            wrap.append(lab, help, ta);
+            return { wrap, ta };
+        }
+        const phF = packSectionField(t("cfg.q_pack_phil"), t("cfg.q_pack_phil_help"), 5);
+        const hcF = packSectionField(t("cfg.q_pack_hc"), t("cfg.q_pack_hc_help"), 8);
+        const taPh = phF.ta;
+        const taHc = hcF.ta;
+        const formHint = document.createElement("div");
+        formHint.textContent = t("cfg.q_pack_form_hint");
+        formHint.style.cssText = "font-size:12px;color:#57606a;margin:8px 0";
+        const btnFormSave = document.createElement("button");
+        btnFormSave.type = "button";
+        btnFormSave.className = "btn sm";
+        btnFormSave.textContent = t("cfg.q_pack_form_save");
+        peFormPane.append(baseRow, descWrap, phF.wrap, hcF.wrap, formHint, btnFormSave);
+        // #5344 tab 2: AI assist — plain-language need -> self-contained
+        // prompt -> copy to any LLM -> paste its JSON back -> fills the form.
+        const aiNeedLab = document.createElement("div");
+        aiNeedLab.textContent = t("cfg.q_pack_ai_need");
+        aiNeedLab.style.cssText = "font-size:13px;font-weight:600;margin:2px 0";
+        const aiNeed = document.createElement("textarea");
+        aiNeed.className = "field-input";
+        aiNeed.rows = 3;
+        aiNeed.placeholder = t("cfg.q_pack_ai_need_ph");
+        aiNeed.style.cssText = "width:100%;box-sizing:border-box";
+        const aiBtnRow = document.createElement("div");
+        aiBtnRow.style.cssText = "display:flex;gap:8px;margin:6px 0";
+        const btnAiGen = document.createElement("button");
+        btnAiGen.type = "button";
+        btnAiGen.className = "btn sm";
+        btnAiGen.textContent = t("cfg.q_pack_ai_gen");
+        const btnAiCopy = document.createElement("button");
+        btnAiCopy.type = "button";
+        btnAiCopy.className = "btn sm";
+        btnAiCopy.textContent = t("cfg.q_pack_ai_copy");
+        aiBtnRow.append(btnAiGen, btnAiCopy);
+        const aiOut = document.createElement("textarea");
+        aiOut.className = "editor mono codebox";
+        aiOut.readOnly = true;
+        aiOut.rows = 8;
+        aiOut.spellcheck = false;
+        aiOut.style.cssText = "width:100%;box-sizing:border-box";
+        const aiHint = document.createElement("div");
+        aiHint.textContent = t("cfg.q_pack_ai_hint");
+        aiHint.style.cssText = "font-size:12px;color:#57606a;margin:8px 0 2px";
+        const aiIn = document.createElement("textarea");
+        aiIn.className = "editor mono codebox";
+        aiIn.rows = 8;
+        aiIn.spellcheck = false;
+        aiIn.placeholder = '{"promptSections": {"philosophy": "..."}}';
+        aiIn.style.cssText = "width:100%;box-sizing:border-box";
+        const btnAiApply = document.createElement("button");
+        btnAiApply.type = "button";
+        btnAiApply.className = "btn sm";
+        btnAiApply.textContent = t("cfg.q_pack_ai_apply");
+        const aiApplyRow = document.createElement("div");
+        aiApplyRow.style.cssText = "display:flex;gap:8px;margin-top:6px";
+        aiApplyRow.append(btnAiApply);
+        peAiPane.append(aiNeedLab, aiNeed, aiBtnRow, aiOut, aiHint, aiIn, aiApplyRow);
+        async function loadBaseText() {
+            const baseName = baseSel.value;
+            if (!baseName) { descIn.value = ""; taPh.value = ""; taHc.value = ""; return; }
+            try {
+                const r = await json(API_ROOT + "/packs/templates");
+                const pk = r && r.packs ? r.packs[baseName] : null;
+                if (!pk) { pmSet(t("cfg.q_pack_json_obj"), true); return; }
+                descIn.value = typeof pk.description === "string" ? pk.description : "";
+                taPh.value = typeof pk.philosophy === "string" ? pk.philosophy : "";
+                taHc.value = typeof pk.howToCompress === "string" ? pk.howToCompress : "";
+                pmSet("");
+            } catch (e) { pmSet(String(e), true); }
+        }
+        btnBaseLoad.addEventListener("click", () => loadBaseText());
+        // Shared pack-name normalizer (WEB_CLIENT rule: charCode, no regex
+        // with backslashes) for both save paths.
+        function packNameForSave() {
+            const rawName = (editingNew ? pmName.value.trim() : editingPack);
+            const first = rawName.charCodeAt(0);
+            return (first === 47 || first === 92 ? rawName.slice(1) : rawName).trim();
+        }
+        btnFormSave.addEventListener("click", async () => {
+            const name = packNameForSave();
+            if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.indexOf("..") !== -1) { pmSet(t("cfg.q_pack_bad_name"), true); return; }
+            const phil = taPh.value.trim();
+            const hc = taHc.value.trim();
+            if (!phil && !hc) { pmSet(t("cfg.q_pack_form_empty"), true); return; }
+            const obj = { promptSections: {} };
+            if (phil) obj.promptSections.philosophy = phil;
+            if (hc) obj.promptSections.howToCompress = hc;
+            const desc = descIn.value.trim();
+            if (desc) obj.description = desc;
+            try {
+                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), {
+                    method: "PUT",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ json: JSON.stringify(obj, null, 2) }),
+                });
+                pmSet(t("cfg.q_pack_saved", { name }));
+                peBox.hidden = true;
+                editingPack = "";
+                editingNew = false;
+                refreshPackInventory();
+                commit((d) => { if (!compressOf(d)) d.compress = {}; d.compress.promptPack = name; });
+            } catch (e) { pmSet(String(e), true); }
+        });
+        btnAiGen.addEventListener("click", () => {
+            const need = aiNeed.value.trim();
+            if (!need) { pmSet(t("cfg.q_pack_ai_need_empty"), true); return; }
+            aiOut.value = [t("cfg.q_pack_ai_p1", { need }), t("cfg.q_pack_ai_p2"), t("cfg.q_pack_ai_p3")].join("\\n\\n");
+            pmSet(t("cfg.q_pack_ai_gen_ok"));
+        });
+        btnAiCopy.addEventListener("click", async () => {
+            try { await navigator.clipboard.writeText(aiOut.value); pmSet(t("cfg.q_pack_ai_copied")); }
+            catch (e) { pmSet(String(e), true); }
+        });
+        btnAiApply.addEventListener("click", () => {
+            // Tolerate markdown fences around the model's reply (build the
+            // fence from charCodes — no backtick literals here).
+            const FENCE = String.fromCharCode(96) + String.fromCharCode(96) + String.fromCharCode(96);
+            let text = (aiIn.value || "").trim();
+            const lines = text.split("\\n");
+            if (lines.length > 0 && lines[0].trim().indexOf(FENCE) === 0) lines.shift();
+            if (lines.length > 0 && lines[lines.length - 1].trim() === FENCE) lines.pop();
+            text = lines.join("\\n").trim();
+            let obj = null;
+            try { obj = JSON.parse(text); } catch (e) { pmSet(t("cfg.q_pack_bad_json", { err: String(e) }), true); return; }
+            if (!obj || typeof obj !== "object" || Array.isArray(obj)) { pmSet(t("cfg.q_pack_json_obj"), true); return; }
+            const ps = (obj.promptSections && typeof obj.promptSections === "object") ? obj.promptSections : {};
+            descIn.value = typeof obj.description === "string" ? obj.description : "";
+            taPh.value = typeof ps.philosophy === "string" ? ps.philosophy : "";
+            taHc.value = typeof ps.howToCompress === "string" ? ps.howToCompress : "";
+            const extra = Object.keys(obj).filter((k) => k !== "name" && k !== "version" && k !== "description" && k !== "promptSections");
+            Object.keys(ps).forEach((k) => { if (k !== "philosophy" && k !== "howToCompress") extra.push("promptSections." + k); });
+            peTa.value = JSON.stringify(obj, null, 2);
+            showPeTab("form");
+            pmSet(extra.length ? t("cfg.q_pack_ai_extra", { names: extra.join(", ") }) : t("cfg.q_pack_ai_apply_ok"));
+        });
+        peBox.append(peTabs, peFormPane, peAiPane, peJsonPane);
+        box.append(pmRow, peBox);
+        showPeTab("form");
+        let editingPack = "";   // "" = closed; otherwise the name being edited
+        let editingNew = false;
+        function pmSet(text, isError) {
+            pmStatus.textContent = text || "";
+            pmStatus.style.color = isError ? "#cf222e" : "#57606a";
+        }
+        function selectedIsUserPack(name) {
+            return packUserDir !== "" && String(packSources[name] || "").startsWith(packUserDir);
+        }
+        pmNew.addEventListener("click", () => {
+            editingPack = "";
+            editingNew = true;
+            pmName.value = "";
+            peTa.value = '{\\n  "promptSections": {\\n    "philosophy": ""\\n  }\\n}\\n';
+            baseSel.value = "";
+            descIn.value = "";
+            taPh.value = "";
+            taHc.value = "";
+            aiNeed.value = "";
+            aiOut.value = "";
+            aiIn.value = "";
+            peBox.hidden = false;
+            pmSet("");
+            showPeTab("form");
+        });
+        pmEdit.addEventListener("click", async () => {
+            const name = packSel.value;
+            if (!name || name === "default") { pmSet(t("cfg.q_pack_ro_default"), true); return; }
+            if (!selectedIsUserPack(name)) {
+                const src = String(packSources[name] || "");
+                pmSet(src.startsWith("file:") ? t("cfg.q_pack_ro_project") : t("cfg.q_pack_ro_builtin"), true);
+                return;
+            }
+            try {
+                const r = await json(API_ROOT + "/packs/user/" + encodeURIComponent(name));
+                peTa.value = r && typeof r.json === "string" && r.json ? r.json : "{}\\n";
+                let loadedObj = null;
+                try { loadedObj = peTa.value ? JSON.parse(peTa.value) : null; } catch (e) { loadedObj = null; }
+                const loadedPs = (loadedObj && loadedObj.promptSections && typeof loadedObj.promptSections === "object") ? loadedObj.promptSections : {};
+                descIn.value = (loadedObj && typeof loadedObj.description === "string") ? loadedObj.description : "";
+                taPh.value = (typeof loadedPs.philosophy === "string") ? loadedPs.philosophy : "";
+                taHc.value = (typeof loadedPs.howToCompress === "string") ? loadedPs.howToCompress : "";
+                editingPack = name;
+                editingNew = false;
+                pmName.value = name;
+                peBox.hidden = false;
+                pmSet("");
+                showPeTab("form");
+            } catch (e) { pmSet(String(e), true); }
+        });
+        pmDel.addEventListener("click", async () => {
+            const name = packSel.value;
+            if (!selectedIsUserPack(name)) { pmSet(t("cfg.q_pack_ro_del"), true); return; }
+            if (typeof confirm === "function" && !confirm(t("cfg.q_pack_confirm_del", { name }))) return;
+            try {
+                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), { method: "DELETE" });
+                pmSet(t("cfg.q_pack_deleted"));
+                refreshPackInventory();
+            } catch (e) { pmSet(String(e), true); }
+        });
+        peCancel.addEventListener("click", () => {
+            peBox.hidden = true;
+            editingPack = "";
+            editingNew = false;
+            pmSet("");
+        });
+        peSave.addEventListener("click", async () => {
+            const name = packNameForSave();
+            if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) || name.includes("..")) { pmSet(t("cfg.q_pack_bad_name"), true); return; }
+            let parsed;
+            try { parsed = JSON.parse(peTa.value); } catch (e) { pmSet(t("cfg.q_pack_bad_json", { err: String(e) }), true); return; }
+            try {
+                await json(API_ROOT + "/packs/user/" + encodeURIComponent(name), {
+                    method: "PUT",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ json: JSON.stringify(parsed, null, 2) }),
+                });
+                pmSet(t("cfg.q_pack_saved", { name }));
+                peBox.hidden = true;
+                editingPack = "";
+                editingNew = false;
+                refreshPackInventory();
+                commit((d) => { if (!compressOf(d)) d.compress = {}; d.compress.promptPack = name; });
+            } catch (e) { pmSet(String(e), true); }
+        });
         packSel.addEventListener("change", () => commit((d) => {
             if (!compressOf(d)) d.compress = {};
             if (packSel.value === "default") delete d.compress.promptPack; else d.compress.promptPack = packSel.value;
+        }));
+        // #5079: prompt_cache_key self-stamping switch — the single knob that
+        // decides whether bili writes its own prompt_cache_key on egress.
+        // Values map 1:1 onto the config file (promptCache.routing), so this
+        // control and the raw JSON editor below stay in sync through commit().
+        const PCK_VALUES = ["disabled", "auto", "enabled"];
+        const pckSel = document.createElement("select");
+        pckSel.className = "field-input mono";
+        qCtrls.push(pckSel);
+        const pkw = document.createElement("div");
+        pkw.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+        const pklab = document.createElement("label");
+        pklab.htmlFor = "quick-pck";
+        pklab.style.cssText = "flex:0 1 auto;max-width:520px";
+        pklab.textContent = t("cfg.q_pck");
+        pckSel.id = "quick-pck";
+        pkw.appendChild(pklab);
+        pkw.appendChild(pckSel);
+        box.appendChild(pkw);
+        const pckNote = document.createElement("div");
+        pckNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
+        function updatePckNote() {
+            if (pckSel.value === "disabled") pckNote.textContent = t("cfg.q_pck_disabled_desc");
+            else if (pckSel.value === "auto") pckNote.textContent = t("cfg.q_pck_auto_desc");
+            else if (pckSel.value === "enabled") pckNote.textContent = t("cfg.q_pck_enabled_desc");
+            else pckNote.textContent = t("cfg.q_pck_custom");
+        }
+        box.appendChild(pckNote);
+        pckSel.addEventListener("change", () => commit((d) => {
+            const pc = (d.promptCache && typeof d.promptCache === "object" && !Array.isArray(d.promptCache)) ? d.promptCache : {};
+            if (PCK_VALUES.includes(pckSel.value)) pc.routing = pckSel.value; else delete pc.routing;
+            if (Object.keys(pc).length === 0) delete d.promptCache; else d.promptCache = pc;
+        }));
+        // #5403: watermark fastpath grey-rollout switch — maps 1:1 onto
+        // rollout.features.pluginFullResendWatermark (default follows the
+        // baked percent; on/off pin it per install). salt/base untouched.
+        const WM_VALUES = ["default", "on", "off"];
+        const wmSel = document.createElement("select");
+        wmSel.className = "field-input mono";
+        qCtrls.push(wmSel);
+        const ww = document.createElement("div");
+        ww.style.cssText = "display:flex;gap:12px;align-items:center;flex-wrap:wrap";
+        const wlab = document.createElement("label");
+        wlab.htmlFor = "quick-wm";
+        wlab.style.cssText = "flex:0 1 auto;max-width:520px";
+        wlab.textContent = t("cfg.q_wm");
+        wmSel.id = "quick-wm";
+        ww.appendChild(wlab);
+        ww.appendChild(wmSel);
+        box.appendChild(ww);
+        const wmNote = document.createElement("div");
+        wmNote.style.cssText = "margin:-6px 0 4px;font-size:12px;color:#57606a";
+        function updateWmNote() {
+            if (wmSel.value === "on") wmNote.textContent = t("cfg.q_wm_on_desc");
+            else if (wmSel.value === "off") wmNote.textContent = t("cfg.q_wm_off_desc");
+            else if (wmSel.value !== "default") wmNote.textContent = t("cfg.q_wm_custom");
+            else wmNote.textContent = t("cfg.q_wm_default_desc");
+        }
+        box.appendChild(wmNote);
+        wmSel.addEventListener("change", () => commit((d) => {
+            let roll = (d.rollout && typeof d.rollout === "object" && !Array.isArray(d.rollout)) ? d.rollout : {};
+            const feats = (roll.features && typeof roll.features === "object" && !Array.isArray(roll.features)) ? roll.features : {};
+            if (wmSel.value === "on") feats.pluginFullResendWatermark = true;
+            else if (wmSel.value === "off") feats.pluginFullResendWatermark = false;
+            else delete feats.pluginFullResendWatermark;
+            if (Object.keys(feats).length === 0) delete roll.features; else roll.features = feats;
+            if (Object.keys(roll).length === 0) delete d.rollout; else d.rollout = roll;
         }));
         const nudge = document.createElement("input");
         nudge.type = "number";
@@ -3890,6 +5576,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const v = parseInt(prm.value, 10);
             if (!isNaN(v) && v > 0 && v !== PRM_KERNEL_DEFAULT) d.compress.preserveRecentMessages = v;
             else { delete d.compress.preserveRecentMessages; prm.value = String(PRM_KERNEL_DEFAULT); }
+        }));
+        const sumfloor = textRow("quick-sumfloor", t("cfg.q_sumfloor"), t("cfg.q_sumfloor_ph"));
+        sumfloor.type = "number";
+        sumfloor.min = "0";
+        sumfloor.style.flex = "0 0 140px";
+        qCtrls.push(sumfloor);
+        sumfloor.addEventListener("change", () => commit((d) => {
+            if (!compressOf(d)) d.compress = {};
+            const v = parseInt(sumfloor.value, 10);
+            if (!isNaN(v) && v >= 0 && v !== SUMFLOOR_DEFAULT) d.compress.minSummaryLength = v;
+            else { delete d.compress.minSummaryLength; sumfloor.value = String(SUMFLOOR_DEFAULT); }
         }));
         const NEVER_DEFAULT = ["decompress", "search_context", "read", "bash"];
         const neInp = textRow("quick-never", t("cfg.q_never"), t("cfg.q_never_ph"));
@@ -4114,6 +5811,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             $("log-count").textContent = d.total > 0
                 ? t("logs.count", { n: (d.lines || []).length, total: d.total }) + ((typeof d.omitted === "number" && d.omitted > 0) ? t("logs.omitted", { o: d.omitted }) : "")
                 : "";
+            if (Array.isArray(d.unreadable) && d.unreadable.length > 0) {
+                $("log-count").textContent += " · " + t("logs.incomplete", { n: d.unreadable.length });
+            }
             const bodyEl = $("log-body");
             const rows = d.lines || [];
             if (!rows.length) {
@@ -4148,7 +5848,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             if (name === "logs" && hq) applyLogFilter(hq);
         } else {
             const ses = hash.match(new RegExp("^#/sessions(?:/(.+))?$")) || hash.match(new RegExp("^#/session/(.+)$"));
-            const blg = hash.match(new RegExp("^#/blog/([A-Za-z0-9_-]+)$"));
+            const blg = hash.match(new RegExp("^#/blog/(.+)$"));
             if (ses) {
                 name = "sessions";
                 if (ses[1]) detailId = decodeURIComponent(ses[1]);
@@ -4177,7 +5877,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     function initStaticHandlers() {
         const tog = $("language-toggle");
         if (tog) tog.addEventListener("click", () => {
-            locale = locale === "zh-CN" ? "en" : "zh-CN";
+            locale = nextLocale();
             try { localStorage.setItem("bili-language", locale); } catch (e) {}
             // #2321: a ?lang= pin would silently re-force the old language on a
             // plain reload — drop it so the manual choice sticks.
@@ -4196,7 +5896,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         }
         const sref = $("ses-refresh");
         if (sref) sref.addEventListener("click", () => refreshSessions(true, sesPage));
-        ["ses-protocol", "ses-client", "ses-state"].forEach((id) => {
+        ["ses-protocol", "ses-client", "ses-state", "ses-kind"].forEach((id) => {
             const el = $(id);
             if (el) el.addEventListener("change", () => refreshSessions(false, 1));
         });
@@ -4216,52 +5916,50 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const unins = $("up-install");
         if (usel) usel.addEventListener("change", () => { if (unins) unins.disabled = upBusyAction || !usel.value; focusChangelogRelease(usel.value); });
         if (unins) unins.addEventListener("click", () => upInstallSelected());
+        // #6804: free-text install + local version pin controls.
+        const uinsInp = $("up-install-input");
+        if (uinsInp) uinsInp.addEventListener("click", () => upInstallInput());
+        const uvinp = $("up-version-input");
+        if (uvinp) uvinp.addEventListener("keydown", (e) => { if (e.key === "Enter") upInstallInput(); });
+        const upin = $("up-pin");
+        if (upin) upin.addEventListener("click", () => upPin());
+        const uunpin = $("up-unpin");
+        if (uunpin) uunpin.addEventListener("click", () => upUnpin());
         let logTimer = null;
         const lsearch = $("log-search");
         if (lsearch) lsearch.addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLogs, 400); });
         const llines = $("log-lines");
         if (llines) llines.addEventListener("change", loadLogs);
-        const ldl = $("log-dl");
-        if (ldl) ldl.addEventListener("click", async () => {
-            busy(ldl, true);
-            try {
-                const q = ($("log-search").value || "").trim();
-                const r = await fetch(API_ROOT + "/logs?raw=1&q=" + encodeURIComponent(q) + "&lines=2000" + logViewExtras());
-                const blob = await r.blob();
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "billion-context-log.txt";
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-            } catch (e) {
-                toast(t("toast.failed", { msg: e.message }), "err");
-            } finally {
-                busy(ldl, false);
-            }
-        });
-        const ldlAll = $("log-dl-all");
-        if (ldlAll) ldlAll.addEventListener("click", async () => {
-            busy(ldlAll, true);
-            try {
-                // Full unfiltered log (rotated .old + current) regardless of the
-                // search box — the honest "download everything" path.
-                const r = await fetch(API_ROOT + "/logs?raw=1&all=1");
-                const blob = await r.blob();
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "billion-context-full-log.txt";
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-            } catch (e) {
-                toast(t("toast.failed", { msg: e.message }), "err");
-            } finally {
-                busy(ldlAll, false);
-            }
-        });
+        for (const id of ["log-ctx", "log-win"]) {
+            const control = $(id);
+            if (control) control.addEventListener("change", loadLogs);
+        }
+        for (const [buttonId, all] of [["log-dl", false], ["log-dl-all", true]]) {
+            const button = $(buttonId);
+            if (button) button.addEventListener("click", async () => {
+                busy(button, true);
+                try {
+                    const q = ($("log-search").value || "").trim();
+                    const query = all ? "raw=1&all=1" : "raw=1&q=" + encodeURIComponent(q) + "&lines=2000" + logViewExtras();
+                    const response = await fetch(API_ROOT + "/logs?" + query);
+                    if (!response.ok) throw new Error("HTTP " + response.status);
+                    const unreadable = response.headers.get("x-bili-log-incomplete");
+                    if (unreadable) toast(t("logs.incomplete", { n: unreadable }), "err");
+                    const blob = await response.blob();
+                    const a = document.createElement("a");
+                    a.href = URL.createObjectURL(blob);
+                    a.download = all ? "billion-context-full-log.txt" : "billion-context-log.txt";
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+                } catch (e) {
+                    toast(t("toast.failed", { msg: e.message }), "err");
+                } finally {
+                    busy(button, false);
+                }
+            });
+        }
         const testBtn = $("test-upstream");
         if (testBtn) testBtn.addEventListener("click", async () => {
             busy(testBtn, true);
@@ -4306,6 +6004,66 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const sf = $("save-file");
         const ss = $("save-summary");
         if (ss) ss.addEventListener("click", () => putCfg(ss, { file: $("cfg-file-edit").value }));
+        // #4899: billing price editor events — add-model, per-row delete, and
+        // Save (validates every filled field, PUTs {billing:{prices}}).
+        const addBtn = $("pricing-add-btn");
+        if (addBtn) addBtn.addEventListener("click", () => {
+            const inp = $("pricing-add-model");
+            const model = inp ? inp.value.trim() : "";
+            if (!model) { toast(t("cfg.pricing_add_ph"), "err"); return; }
+            if (pricingModels.some((m) => m.model === model)) { toast(t("cfg.pricing_dup"), "err"); return; }
+            pricingModels.push({ model, price: null, override: null });
+            inp.value = "";
+            renderPricing();
+            const note = $("pricing-fields").parentElement.querySelector(".cfg-dirty-note");
+            if (note) note.hidden = false;
+        });
+        const pf = $("pricing-fields");
+        if (pf) pf.addEventListener("click", (ev) => {
+            const del = ev.target && ev.target.closest ? ev.target.closest("[data-del]") : null;
+            if (!del) return;
+            const row = del.closest(".price-row");
+            if (!row) return;
+            const model = row.getAttribute("data-model") || "";
+            pricingModels = pricingModels.filter((m) => m.model !== model);
+            renderPricing();
+        });
+        if (pf) pf.addEventListener("input", () => {
+            const note = pf.parentElement.querySelector(".cfg-dirty-note");
+            if (note) note.hidden = false;
+        });
+        const spr = $("save-pricing");
+        if (spr) spr.addEventListener("click", async () => {
+            const prices = {};
+            try {
+                pf.querySelectorAll(".price-row").forEach((row) => {
+                    const model = row.getAttribute("data-model") || "";
+                    if (!model) return;
+                    const read = (f) => {
+                        const el = row.querySelector('[data-f="' + f + '"]');
+                        const v = el ? String(el.value || "").trim() : "";
+                        if (v === "") return undefined;
+                        const n = Number(v);
+                        if (!isFinite(n) || n < 0) throw new Error(model + ": " + f);
+                        return n;
+                    };
+                    const input = read("input");
+                    if (input == null) return;
+                    const entry = { input };
+                    const output = read("output");
+                    if (output != null) entry.output = output;
+                    const cacheRead = read("cacheRead");
+                    if (cacheRead != null) entry.cacheRead = cacheRead;
+                    const cacheWrite = read("cacheWrite");
+                    if (cacheWrite != null) entry.cacheWrite = cacheWrite;
+                    prices[model] = entry;
+                });
+            } catch (e) {
+                toast(t("cfg.pricing_invalid", { msg: e.message }), "err");
+                return;
+            }
+            if (await putCfg(spr, { billing: { prices } })) loadPricing();
+        });
         if (sf) sf.addEventListener("click", async () => {
             const el = $("cfg-file-edit");
             const raw = el ? el.value : "";
@@ -4379,7 +6137,30 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     // selection survive the tick (the list is static DOM).
                     const inner = view.querySelector(".tm-inner");
                     const stv = treeViewState || { expanded: {}, selected: "" };
-                    if (inner) inner.innerHTML = renderCollapSvg(r.blocks, stv.expanded, stv.selected).html;
+                    // The /tree tick ships lean nodes (no topic/summary/token
+                    // counts) — merge each over the rich detail block so the
+                    // 5s repaint keeps node titles, tip meta and counts.
+                    const rich = (stv && stv.blocks) || window.__biliDetailBlocks || [];
+                    const richById = {};
+                    for (let ri = 0; ri < rich.length; ri++) {
+                        const rb = rich[ri];
+                        if (rb && rb.blockId) richById[rb.blockId] = rb;
+                    }
+                    const merged = r.blocks.map(function (x) {
+                        const base = richById[x.blockId];
+                        if (!base) return x;
+                        const out = {};
+                        for (const k in base) out[k] = base[k]; // rich: topic/summary/tokens/counts
+                        out.blockId = x.blockId; out.tier = x.tier; out.active = x.active; // tick wins
+                        out.directBlockIds = (x.directBlockIds || []).slice();
+                        if (x.startRef !== undefined) out.startRef = x.startRef;
+                        if (x.endRef !== undefined) out.endRef = x.endRef;
+                        if (x.parentBlockId !== undefined) out.parentBlockId = x.parentBlockId;
+                        return out;
+                    });
+                    if (stv) stv.blocks = merged;
+                    if (inner) inner.innerHTML = renderCollapSvg(merged, stv.expanded, stv.selected).html;
+                    if (treeTipRedraw) treeTipRedraw();
                 }
             }
         } catch (e) {

@@ -1,17 +1,25 @@
-import { defaultCountTokens, orderedRefPair } from "acp-kernel";
-import { listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
+import { defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
+import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
 import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdparty-scan.js";
-import { SessionStore, fileNameMatchesId, isValidRecord, relPathFor } from "../persist.js";
+import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
+import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing.js";
+
+/** Shape of a resolved price row — taken via ReturnType so this module never
+ *  couples to billing.ts's internal export surface (see #4916 unused-export
+ *  gate: ResolvedBillingPrice itself stays module-private there). */
+type LivePrice = NonNullable<ReturnType<typeof resolveBillingPrice>>;
 import { keepaliveStatusFor, type KeepaliveStatus } from "../cache-keepalive.js";
 import { METADATA_FOLD_COVERAGE } from "../fold-reconcile.js";
 import { markdownToHtml } from "./markdown.js";
+import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
+import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
-import { dataDir } from "../paths.js";
+import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { isExternalSummaryBlock } from "../external-summary-marker.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
@@ -20,11 +28,21 @@ import * as path from "node:path";
 /** #1420/#1937: read-only session browsing for the web UI. Merges the LIVE
  *  in-memory pool (bounded — evicted sessions are gone) with the on-disk
  *  corpus. #1937: the disk side is a BOUNDED SUMMARY INDEX — a directory walk
- *  over metadata only, per-file summaries cached by (mtime,size), and
+ *  over metadata only, per-file summaries cached by (mtime,size,price), and
  *  sequential decode of changed/new files whose parsed records are discarded
  *  right after extraction. List/overview paths never construct or retain full
  *  Session objects, so resident memory stays O(#sessions × ~1KB) regardless of
  *  total corpus bytes; a single admin request's peak is one decoded file. */
+
+// #5796: the host-side conversation surface (dsh session file, agent
+// transcripts) grows without bound — bili compression shrinks what is SENT to
+// the model, not the host's own history — so per-step cost climbs with it. On
+// plugin lanes (~2 host messages per request, dsh-measured) that becomes
+// visible around 10k messages ≈ 5k requests. The server log warns much earlier
+// (SLOW_SESSION_MS_WARN = 1000ms local-processing budget, src/server/request-cost.ts); this display gate is
+// deliberately higher — the badge should mean "worth starting a new session",
+// not "notable".
+const SLOW_SESSION_REQUESTS_WARN = 5000;
 
 interface WebSessionSummary {
     id: string;
@@ -36,6 +54,10 @@ interface WebSessionSummary {
      *  false = disk-only (evicted or from before this process started). */
     live: boolean;
     requests: number;
+    /** #5796: set once requests reach SLOW_SESSION_REQUESTS_WARN — the host-side
+     *  history only grows and per-step cost is climbing; the panel badges the row
+     *  so starting a fresh session reads as the actionable exit. */
+    slowSession?: { requests: number };
     contextTokens: number;
     /** #1839: provenance of contextTokens — "usage" = last real usage report,
      *  "estimate" = bounded local estimate (display should mark it as such). */
@@ -61,8 +83,12 @@ interface WebSessionSummary {
     /** true when the per-request cache ledger holds samples — the token
      *  fields above then include ledger-measured usage (max with stats). */
     hasLedger?: boolean;
+    hasEgress?: boolean; // #B4 (KDD#25): egress op-log records present — a single-turn egress session is not an empty stub
     /** Display-name fallback: collapsed lead of the first compression block's topic/summary. */
     firstBlockHint?: string;
+    /** Parent session for a subagent/derived session, when the host stamped
+     *  metadata.derivedFromSessionId (or the legacy derivedFrom key). */
+    parentSessionId?: string;
     /** Which client produced this session: plugin agents stamp metadata.pluginAgent,
      *  non-plugin clients get a sniffed/UA-derived metadata.clientHint (server.ts #1426). */
     clientHint?: string;
@@ -98,6 +124,51 @@ interface WebSessionSummary {
     grossSaved?: number;
     /** Per-session net: Σ ((S−σ)×requestsAfter − T − σ); may be negative. */
     netSaved?: number;
+    /** #4899: model id the session last ran on (metadata.lastModel) — the key
+     *  the pricing editor resolves against. */
+    model?: string;
+    /** #4899: cumulative USD spend billed at the per-request stamped price
+     *  (session.stats.costUsd). When that ledger is absent/zero, falls back to
+     *  a LIVE-derived estimate (`estimated: true`) — displayed tokens × the
+     *  currently resolved tier rates — so pre-upgrade sessions show dollars
+     *  too. Absent only when no price resolves at all. */
+    costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number; total: number; estimated?: boolean };
+    /** #4899 v2: money mirror of netSaved — the folds priced with the CURRENTLY
+     *  resolved tier rates (live price table); stamped profiles are only a
+     *  fallback when the model resolves nowhere today; fold-less sessions
+     *  estimate flat at the input rate. Can be negative while a fold has not
+     *  paid back (honest, like the token display). */
+    savedUsd?: number;
+    /** #4899 v2: money mirror of grossSaved — avoided turns priced at the read rate. */
+    savedUsdGross?: number;
+    /** #4899 v2: hit-rate miss buckets in dollars — genuinely-new content at the
+     *  input rate, compression/TTL repays at the read rate. Only ledgered
+     *  sessions with a resolvable price. */
+    missSplitUsd?: { n: number; c: number; x: number };
+    /** #4899 v3: compression PAYBACK at current prices — where is this session's
+     *  fold money now? `spentUsd` is the effective one-time cost of folding
+     *  (full-price replay of re-sent tokens + summary output − credit for the
+     *  previously-cached content the fold replaced; it is exactly
+     *  savedUsdGross − savedUsd, so on-screen numbers reconcile); the split
+     *  fields show which part each term contributed. `breakevenTurns` is the
+     *  turn count at which avoided turns outrun the cost (absent when not
+     *  computable — zero gross savings, or already broken even from turn 0);
+     *  compare against `actualTurns` to read paid-back / not-yet. */
+    payback?: {
+        spentUsd: number;
+        replayUsd: number;
+        sigmaUsd: number;
+        creditUsd: number;
+        /** Σ σ output priced at the output rate — the compression side of the output bill. */
+        normalOutputUsd: number;
+        breakevenTurns?: number;
+        actualTurns: number;
+    };
+    /** #4899 v4: the exact tier rates (USD/Mtok) this session's dollar figures
+     *  were computed with — live price tiers when resolvable, else the stamped
+     *  profile. Exposed so panel formula lines can print the prices themselves.
+     *  Absent when no price resolves (tokens-only session). */
+    rates?: { w: number; r: number; q: number };
     /** Σ T — measured compression re-pay tokens. */
     repayCost?: number;
     /** Σ σ — summary generation cost (output tokens). */
@@ -143,6 +214,33 @@ interface WebOverview {
     coverageLostFrozenTotal: number;
     /** Σ genuinely-new missed tokens across ledger sessions (decomposeSample). */
     missNewTotal: number;
+    /** #4899: Σ per-session USD spend (only priced sessions contribute). */
+    costUsdTotal: number;
+    /** #4899 v3: per-tier split of costUsdTotal so each overview token card can
+     *  carry its own ≈$ line. i = fresh (uncached) input, r = cache reads,
+     *  w = cache writes, o = output — i+r+w+o == costUsdTotal. */
+    costUsdSplitTotal?: { i: number; r: number; w: number; o: number };
+    /** #4899 v4: fold count across all sessions — makes "how many × how many"
+     *  concrete next to grossSavedTotal. */
+    foldsTotal: number;
+    /** #4899 v4: single rate triple (USD/Mtok) when every priced session
+     *  resolves identical rates — lets formula lines name THE price. Absent
+     *  when several models bill differently (totals stay per-session then). */
+    moneyRates?: { w: number; r: number; q: number };
+    /** #4899: Σ money-mirrored net savings (only priced sessions contribute). */
+    savedUsdTotal: number;
+    /** #4899 v2: Σ money-mirrored GROSS savings (avoided turns @ read rate).
+     *  Only priced sessions contribute. */
+    savedUsdGrossTotal: number;
+    /** #4899 v3: fleet payback aggregation over sessions that HAVE fold USD
+     *  data — spent/saved in dollars plus Σ actual post-fold turns so the
+     *  client can render one break-even line. Absent when no session has it. */
+    paybackUsdTotal?: { spent: number; saved: number; turns: number };
+    /** #4899 v2: Σ hit-rate miss buckets in dollars across priced ledgered sessions. */
+    missSplitUsdTotal?: { n: number; c: number; x: number };
+    /** #4899: true when at least one session had a USD ledger or priced folds
+     *  (else the money totals are meaningless — hide them, don't fake $0). */
+    hasMoneyData: boolean;
     /** Σ compression re-read missed tokens across ledger sessions. */
     missCompTotal: number;
     /** Σ upstream-TTL-expiry / other-prefix-invalidation missed tokens across ledger sessions. */
@@ -153,7 +251,7 @@ interface WebOverview {
     hiddenEmpty: number;
     hitPct: number | null;
     blocks: number;
-    byProtocol: Array<{ protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; hitPct: number | null; missDropNew?: number; missDropComp?: number; missDropTtl?: number }>;
+    byProtocol: Array<{ protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; hitPct: number | null; missDropNew?: number; missDropComp?: number; missDropTtl?: number; savedUsd?: number }>;
     recent: WebSessionSummary[];
 }
 
@@ -210,6 +308,11 @@ interface WebSessionDetail extends WebSessionSummary {
      *  resolution as the banner's clients[]); absent when unresolvable or when
      *  there are no conflicts. */
     conflictClient?: string;
+    /** Context analysis: init size, nudge cadence, compression acceptance
+     *  (harvest) rate, and the plain-language verdict — this process's live
+     *  view (in-memory only; absent for sessions this bili process has not
+     *  observed at least twice yet). */
+    contextAnalysis?: ContextAnalysisView;
     /** #2904: no-ceiling output-budget degraded state for this session's last
      *  starved model ({model,value,ts}); absent when none holds. */
     outputBudgetDegraded?: { model: string; value: number; ts: number };
@@ -263,13 +366,13 @@ type DiskEntry = {
     savedAt: number;
     /** null = undecodable/corrupt or renamed file — skipped (logged), never fatal. */
     summary: WebSessionSummary | null;
+    /** Resolved rates used to derive this summary's dollar fields. */
+    priceKey?: string;
 };
 
-let diskStore: SessionStore | null = null;
-function getDiskStore(): SessionStore {
-    if (!diskStore) diskStore = new SessionStore({ enabled: true });
-    return diskStore;
-}
+// #4990: read surface rides the persist process singleton (getStore) — a
+// locally-constructed SessionStore re-ran the open-time path (integrity
+// check, lockfile, migration, checkpoint) on the live main thread.
 
 let byFile: Map<string, DiskEntry> | null = null;
 let byId: Map<string, string> | null = null;
@@ -383,14 +486,14 @@ const DATA_DIR_INFRA_ENTRIES = new Set(["ca"]);
 
 /** #2180: a top-level ENOENT means "pristine" — no session file can exist
  *  anywhere — only when the DEFAULT layout is in effect: BILI_SESSIONS_DIR
- *  unset AND the XDG data root either absent or holding ONLY bili's own infra
+ *  unset AND no `sessions.dir` config key AND the XDG data root either absent or holding ONLY bili's own infra
  *  dirs (a fresh install where ensureRootCA() already ran). An explicit
  *  override pointing nowhere, or a data root containing anything else, stays
  *  loud (#1937): silence there would hide a moved/misconfigured path while
  *  real sessions sit elsewhere. */
 function isPristineSessionsRoot(error: unknown): boolean {
     if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") return false;
-    if (process.env.BILI_SESSIONS_DIR) return false;
+    if (sessionsDirRelocated()) return false;
     let entries: string[];
     try {
         statSync(dataDir());
@@ -401,8 +504,9 @@ function isPristineSessionsRoot(error: unknown): boolean {
     return entries.every((entry) => DATA_DIR_INFRA_ENTRIES.has(entry));
 }
 
-/** Single-flight index refresh. Steady-state cost is one stat per file; only
- *  new/changed files (mtime OR size moved) are decoded, one at a time with a
+/** Single-flight index refresh. Steady-state cost is one stat per file and
+ *  one price lookup per distinct model/origin; new/changed files or summaries
+ *  whose resolved prices changed are decoded, one at a time with a
  *  GC checkpoint between files, and the parsed record is dropped immediately
  *  after summary extraction. Top-level walk failure: serve the previous
  *  snapshot when one exists, else propagate (→ HTTP 500, visible in UI) —
@@ -411,7 +515,7 @@ function isPristineSessionsRoot(error: unknown): boolean {
 async function refreshIndex(): Promise<void> {
     if (scanInFlight) return scanInFlight;
     const run = (async () => {
-        const store = getDiskStore();
+        const store = getStore();
         const dir = store.dir;
         let files: Array<{ abs: string; mtimeMs: number; size: number }>;
         try {
@@ -428,6 +532,17 @@ async function refreshIndex(): Promise<void> {
         }
         const prev = byFile ?? new Map<string, DiskEntry>();
         const next = new Map<string, DiskEntry>();
+        const prices = new Map<string, string>();
+        const priceKey = (summary: WebSessionSummary, fresh = false): string => {
+            const modelKey = JSON.stringify([summary.model, summary.upstreamOrigin]);
+            let key = prices.get(modelKey);
+            if (fresh || key === undefined) {
+                const price = livePriceForModel(summary.model, summary.upstreamOrigin);
+                key = JSON.stringify(price ? [price.input, price.output, price.cacheRead, price.cacheWrite] : null);
+                prices.set(modelKey, key);
+            }
+            return key;
+        };
         const covered = liveCoveredPaths(dir);
         // #3199: shadow mode adopts fresh unified rows instead of decoding the
         // files they describe — cold-start cost drops from "decode the whole
@@ -442,13 +557,14 @@ async function refreshIndex(): Promise<void> {
         for (const f of files) {
             if (covered.has(f.abs)) continue;
             const p = prev.get(f.abs);
-            if (p && p.mtimeMs === f.mtimeMs && p.size === f.size) {
+            if (p && p.mtimeMs === f.mtimeMs && p.size === f.size && (!p.summary || p.priceKey === priceKey(p.summary))) {
                 next.set(f.abs, p);
                 continue;
             }
             const claim = claims?.get(path.basename(f.abs));
             if (claim && f.mtimeMs - claim.updatedAt <= SHADOW_ROW_STALE_WINDOW_MS) {
-                next.set(f.abs, { abs: f.abs, mtimeMs: f.mtimeMs, size: f.size, savedAt: claim.updatedAt, summary: summaryFromRow(claim) });
+                const summary = summaryFromRow(claim);
+                next.set(f.abs, { abs: f.abs, mtimeMs: f.mtimeMs, size: f.size, savedAt: claim.updatedAt, summary, priceKey: priceKey(summary, true) });
                 continue;
             }
             decodeCount++;
@@ -465,6 +581,9 @@ async function refreshIndex(): Promise<void> {
                     if (fileNameMatchesId(path.basename(f.abs), rec.id, proto, origin)) {
                         entry.savedAt = typeof rec.savedAt === "number" ? rec.savedAt : Date.now();
                         entry.summary = summaryFromRecord(rec);
+                        // A config reload can run during the file read. Stamp the
+                        // rates used now, not a memo from before that await.
+                        entry.priceKey = priceKey(entry.summary, true);
                     } else {
                         log("warn", `[acp-web] skipping ${relName}: filename does not match record id`);
                     }
@@ -507,20 +626,20 @@ function ensureIndex(): Promise<Map<string, DiskEntry>> {
     return refreshIndex().then(() => byFile!);
 }
 
-/** Test hooks: reset the index (memo + store singleton — its dir was resolved
- *  at construction, so a changed BILI_SESSIONS_DIR needs a fresh one) and read
- *  decode accounting (decodedTotal = index-scan decodes, detailDecodes = lazy
- *  single-file detail loads — together the structural proof that steady-state
- *  scans cost zero decodes and a detail never re-scans, #1937). */
+/** Test hooks: reset the index (memo + the persist store singleton it rides —
+ *  its dir was resolved at construction, so a changed BILI_SESSIONS_DIR needs a
+ *  fresh one, #4990) and read decode accounting (decodedTotal = index-scan
+ *  decodes, detailDecodes = lazy single-file detail loads — together the
+ *  structural proof that steady-state scans cost zero decodes and a detail
+ *  never re-scans, #1937). */
 export function _resetDiskCacheForTest(): void {
-    // Close before nulling — in unified modes the singleton holds an index.db
-    // handle that would leak past rmSync on Windows (the #2690 review-4 class).
-    diskStore?.closeQuietly();
+    // Closes the store before nulling it — in unified modes the singleton holds
+    // an index.db handle that would leak past rmSync on Windows (#2690 review-4).
+    _resetStoreForTest();
     byFile = null;
     byId = null;
     resolvedPristine = false;
     scanInFlight = null;
-    diskStore = null;
     decodeCount = 0;
     detailDecodes = 0;
     detailInFlight.clear();
@@ -542,7 +661,7 @@ export function _diskScanStatsForTest(): { files: number; decodedTotal: number; 
 interface SummarySource {
     id: string;
     meta: { protocol?: string; upstreamOrigin?: string; label?: string; title?: string; hostTitle?: string };
-    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean };
+    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
     metadata: Record<string, unknown>;
     state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }> };
     lastSeen: number;
@@ -555,6 +674,53 @@ function num(v: unknown, fallback = 0): number {
 
 function str(v: unknown): string | undefined {
     return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** #4899 v2 (owner design): the dollar faces of the panel are a DERIVED VIEW.
+ *  They recompute on every fetch from the CURRENTLY resolved price table
+ *  (`billing.prices` overrides > models.dev snapshot) — never gated on
+ *  request-time stamps. A session created yesterday shows dollars as soon as
+ *  its model resolves a price; editing a price re-prices every token number
+ *  instantly. Purpose: see whether compression saves MONEY given the model's
+ *  differing input/output/cache rates — an estimate by design, not an invoice.
+ *  Host-aware like the pricing editor (`handlePricingGet`). */
+function livePriceForSummary(s: SummarySource): LivePrice | undefined {
+    const model = typeof s.metadata.lastModel === "string" && s.metadata.lastModel.length > 0 ? s.metadata.lastModel : undefined;
+    return livePriceForModel(model, s.meta.upstreamOrigin);
+}
+
+function livePriceForModel(model: string | undefined, upstreamOrigin: string | undefined): LivePrice | undefined {
+    if (!model) return undefined;
+    let host: string | undefined;
+    if (upstreamOrigin) {
+        try { host = new URL(upstreamOrigin).host; } catch { host = undefined; }
+    }
+    return resolveBillingPrice(model, host);
+}
+
+/** Absolute $/Mtok profile {w,r,q} for the fold economics mirror, newest
+ *  source first: (1) the live-resolved tier prices (input / cacheRead /
+ *  output) — always fresh, so price edits propagate; (2) a stamped ABSOLUTE
+ *  profile (model no longer in any price table); (3) legacy dimensionless
+ *  ratio profiles anchored against the stamped billing price (kernel defaults
+ *  1/0.1/4 fill partial profiles, as before). Nothing usable → undefined:
+ *  tokens only, never fabricated dollars. */
+function savedUsdProfileForSummary(s: SummarySource, live?: LivePrice): { w: number; r: number; q: number } | undefined {
+    if (live !== undefined) return { w: live.cacheWrite, r: live.cacheRead, q: live.output };
+    const o = s.metadata["cachePriceProfile"];
+    if (!o || typeof o !== "object" || Array.isArray(o)) return undefined;
+    const rec = o as Record<string, unknown>;
+    const f = (x: unknown): number | undefined => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : undefined);
+    const w = f(rec.w), r = f(rec.r), q = f(rec.q);
+    if (w === undefined && r === undefined && q === undefined) return undefined;
+    const filled = { w: w ?? 1, r: r ?? 0.1, q: q ?? 4 };
+    if (s.metadata["cachePriceProfileAbs"] === true) return filled;
+    // Legacy dimensionless ratios: anchor against the stamped billing price's
+    // input rate when present — kept as a last resort for models that resolve
+    // nowhere today but were priced at request time.
+    const bp = s.metadata["billingPrice"];
+    const input = bp && typeof bp === "object" ? f((bp as Record<string, unknown>).input) : undefined;
+    return input === undefined ? undefined : { w: filled.w * input, r: filled.r * input, q: filled.q * input };
 }
 
 /** Normalizer mirroring buildSession's v1-flat → grouped fallback for exactly
@@ -591,6 +757,7 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
             lastInputTokensSource: stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "estimate" || stats.lastInputTokensSource === "overflow-arm" ? stats.lastInputTokensSource : undefined,
             contextEstimateTokens: num(stats.contextEstimateTokens) > 0 ? num(stats.contextEstimateTokens) : undefined,
             contextEstimateCalibrated: typeof stats.contextEstimateCalibrated === "boolean" ? stats.contextEstimateCalibrated : undefined,
+            costUsd: validCostUsd(stats.costUsd),
         },
         metadata: (r.metadata && typeof r.metadata === "object" ? r.metadata : {}) as Record<string, unknown>,
         state: { blocks: blocksRaw.filter((b) => !!b && typeof b === "object") as Array<{ topic?: string; summary: string }> },
@@ -639,13 +806,16 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
             lastInputTokensSource: stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "estimate" || stats.lastInputTokensSource === "overflow-arm" ? stats.lastInputTokensSource : undefined,
             contextEstimateTokens: num(stats.contextEstimateTokens) > 0 ? num(stats.contextEstimateTokens) : undefined,
             contextEstimateCalibrated: typeof stats.contextEstimateCalibrated === "boolean" ? stats.contextEstimateCalibrated : undefined,
+            costUsd: validCostUsd(stats.costUsd),
         },
         metadata,
         state: { blocks },
         lastSeen: row.updatedAt,
         restored: true,
     };
-    return summaryOf(source, false);
+    const s = summaryOf(source, false);
+    if ((row.egressRecords ?? 0) > 0) s.hasEgress = true;
+    return s;
 }
 
 function hitPct(input: number, cached: number): number | null {
@@ -671,6 +841,10 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // engine's health across the fleet before the rollout flip.
     const shadowBlob = s.metadata["snapshotShadow"] as { turns?: number; errors?: number; lastClass?: string; lastReason?: string } | undefined;
     const agg = led;
+    // #4899 v2: resolve THIS session's price live, once per fetch (see the
+    // helpers' docs). Drives every dollar face below — old or new session alike.
+    const livePrice = livePriceForSummary(s);
+    const usdProf = savedUsdProfileForSummary(s, livePrice);
     const requests = Math.max(s.stats.requests ?? 0, agg?.agg?.requests ?? 0);
     const inputTokens = Math.max(s.stats.inputTokens ?? 0, agg?.agg?.input ?? 0);
     const cachedTokens = Math.max(s.stats.cachedTokens ?? 0, agg?.agg?.cached ?? 0);
@@ -706,15 +880,92 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     let blocksSaved = 0;
     for (const b of s.state.blocks) if (b.active !== false) blocksSaved += b.compressedTokens ?? 0;
     const tokensSaved = Math.max(s.stats.tokensSaved ?? 0, blocksSaved);
-    // Untitled sessions: fall back to the first compression block's topic/summary lead.
-    let firstBlockHint = "";
-    const fb = s.state.blocks.find((b) => b.topic || b.summary);
-    if (fb && (fb.topic || fb.summary)) {
-        firstBlockHint = String(fb.topic || fb.summary).replace(/\s+/g, " ").trim();
-        if (firstBlockHint.length > 48) firstBlockHint = firstBlockHint.slice(0, 48) + "…";
+    // #4899 v2: spend — the persisted per-request ledger wins when present
+    // (exact beats estimated); otherwise derive from the displayed tokens ×
+    // the live tier rates (fresh input @ input rate, cached @ read rate,
+    // output @ output rate). Unpriced model → undefined: tokens only, never
+    // fabricated dollars.
+    const costLedger = validCostUsd(s.stats.costUsd);
+    const persistedSum = costLedger === undefined ? 0 : costLedger.input + costLedger.cacheRead + costLedger.cacheWrite + costLedger.output;
+    const costUsd: { input: number; cacheRead: number; cacheWrite: number; output: number; total: number; estimated?: boolean } | undefined =
+        costLedger !== undefined && persistedSum > 0
+            ? { input: costLedger.input, cacheRead: costLedger.cacheRead, cacheWrite: costLedger.cacheWrite, output: costLedger.output, total: persistedSum }
+            : (() => {
+                  if (livePrice === undefined) return undefined;
+                  const cachedPart = Math.min(Math.max(0, cachedTokens), Math.max(0, inputTokens));
+                  const freshPart = Math.max(0, inputTokens) - cachedPart;
+                  const inputSide = (freshPart * livePrice.input) / 1e6;
+                  const cacheSide = (cachedPart * livePrice.cacheRead) / 1e6;
+                  const outputSide = (outputTokens * livePrice.output) / 1e6;
+                  const total = inputSide + cacheSide + outputSide;
+                  return total > 0
+                      ? { input: inputSide, cacheRead: cacheSide, cacheWrite: 0, output: outputSide, total, estimated: true }
+                      : undefined;
+              })();
+    // Savings — net-$ mirror through the canonical fold formula (validated in
+    // billing.ts + tests/billing-prices.test.ts), gross-$ = avoided turns at
+    // the read rate; fold-less sessions estimate flat at the live INPUT rate
+    // (uncompressed, those tokens would have been re-sent as input; nothing
+    // repayable is known, so gross == net here).
+    const foldsArr = led?.folds ?? [];
+    let savedUsd: number | undefined;
+    let savedUsdGross: number | undefined;
+    let payback: WebSessionSummary["payback"];
+    if (hasFolds && usdProf !== undefined) {
+        const net = savedUsdFromFolds(foldsArr, usdProf);
+        if (net !== undefined) {
+            savedUsd = net;
+            // #4899 v3: payback decomposition — same canonical formula as
+            // savedUsdFromFolds (net = gross − oneTime), with the one-time
+            // terms separated on screen: full-price replay (w−r)·T, summary
+            // output q·σ, and the r·S credit for content that was cached
+            // before the fold (hence net == gross − spent holds by
+            // construction — no second arithmetic the user can't reconcile).
+            let gross = 0, replayUsd = 0, sigmaUsd = 0, creditUsd = 0, actualTurns = 0;
+            for (const f of foldsArr) {
+                const S = f.S ?? 0, sig = f.sigma ?? 0, T = f.T ?? 0, ra = f.requestsAfter ?? 0;
+                gross += ((S - sig) * ra * usdProf.r) / 1e6;
+                replayUsd += ((usdProf.w - usdProf.r) * T) / 1e6;
+                sigmaUsd += (usdProf.q * sig) / 1e6;
+                creditUsd += (usdProf.r * S) / 1e6;
+                actualTurns += ra;
+            }
+            savedUsdGross = gross;
+            const spentUsd = replayUsd + sigmaUsd - creditUsd;
+            const avgPerTurn = actualTurns > 0 ? gross / actualTurns : 0;
+            payback = {
+                spentUsd: Math.round(spentUsd * 1e4) / 1e4,
+                replayUsd: Math.round(replayUsd * 1e4) / 1e4,
+                sigmaUsd: Math.round(sigmaUsd * 1e4) / 1e4,
+                creditUsd: Math.round(creditUsd * 1e4) / 1e4,
+                normalOutputUsd: Math.round((Math.max(0, outputTokens - summaryCost) * usdProf.q) / 1e6 * 1e4) / 1e4,
+                ...(spentUsd > 0 && avgPerTurn > 0 ? { breakevenTurns: Math.round((spentUsd / avgPerTurn) * 100) / 100 } : {}),
+                actualTurns,
+            };
+        }
+    } else if (!hasFolds && livePrice !== undefined && tokensSaved > 0) {
+        savedUsd = savedUsdGross = (tokensSaved * livePrice.input) / 1e6;
     }
+    // Dollar face of the hit-rate miss buckets: genuinely-new content bills at
+    // the input rate; compression/TTL repays are cache reads.
+    const missUsd = hasLedger && livePrice !== undefined && ((agg?.agg?.nc ?? 0) + (agg?.agg?.cr ?? 0) + (agg?.agg?.tr ?? 0)) > 0
+        ? { n: ((agg?.agg?.nc ?? 0) * livePrice.input) / 1e6, c: ((agg?.agg?.cr ?? 0) * livePrice.cacheRead) / 1e6, x: ((agg?.agg?.tr ?? 0) * livePrice.cacheRead) / 1e6 }
+        : undefined;
+    // #4899 v4: publish the unit rates this session's dollars were computed
+    // with so the panel can print them INSIDE the formulas (fold math uses
+    // usdProf; spend/miss mirrors use livePrice — same tiers whenever both).
+    const rates = usdProf !== undefined
+        ? { w: usdProf.w, r: usdProf.r, q: usdProf.q }
+        : livePrice !== undefined
+            ? { w: livePrice.cacheWrite, r: livePrice.cacheRead, q: livePrice.output }
+            : undefined;
+    // Untitled sessions: fall back to the first compression block's topic/summary lead.
+    const firstBlockHint = firstBlockTopicLead(s.state.blocks) ?? "";
     // #1426: which client this session came from (plugin stamp wins, then sniff/UA hint).
     const metaRec = s.metadata as Record<string, unknown>;
+    // Host-stamped parent for a subagent/derived session. New sessions
+    // stamp derivedFromSessionId; keep derivedFrom as the legacy fallback.
+    const parentSessionId = str(metaRec["derivedFromSessionId"]) ?? str(metaRec["derivedFrom"]);
     // #2155: active self-heal state (zombie plugin degrade / nudge
     // suppression) — surface it so the web list can badge the session.
     const shRaw = metaRec["selfHeal"];
@@ -741,12 +992,16 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     // #3376: idle cache-keepalive state — memory-only, so live rows only.
     const keepalive = live ? keepaliveStatusFor(s.id) : undefined;
     const best = displayContextBest(s);
+    // Subagent dispatch prompts are identical across children, so an old
+    // set-once title may be pure boilerplate. displaySessionTitle falls back
+    // to the first block topic for display; a real host-provided title wins.
+    const displayTitle = displaySessionTitle(s.meta.hostTitle, s.meta.title, firstBlockHint);
     return {
         id: s.id,
         ...(best ? { contextBest: best } : {}),
         // #2322: a host-provided name (pi /name) outranks the derived
         // first-message title everywhere the row feeds (list, search, export).
-        ...((s.meta.hostTitle || s.meta.title) ? { title: s.meta.hostTitle || s.meta.title } : {}),
+        ...(displayTitle ? { title: displayTitle } : {}),
         // #1426: meta.label is auto-stamped with the session id on many clients —
         // treat label === id as "no title" so lists/details show 无标题 + block hint.
         ...(s.meta.label && s.meta.label !== s.id ? { label: s.meta.label } : {}),
@@ -757,6 +1012,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             : {}),
         live,
         requests,
+        ...(requests >= SLOW_SESSION_REQUESTS_WARN ? { slowSession: { requests } } : {}),
         contextTokens: s.stats.contextTokens,
         ...(s.stats.contextTokensSource ? { contextTokensSource: s.stats.contextTokensSource } : {}),
         tokensSaved,
@@ -773,7 +1029,17 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
         ...(s.restored ? { restored: true } : {}),
         ...(hasLedger ? { hasLedger: true } : {}),
         ...(firstBlockHint ? { firstBlockHint } : {}),
+        ...(parentSessionId ? { parentSessionId } : {}),
         ...(hasFolds ? { grossSaved, netSaved, repayCost, summaryCost, foldCount } : {}),
+        ...(typeof s.metadata.lastModel === "string" && s.metadata.lastModel.length > 0 ? { model: s.metadata.lastModel } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(savedUsd !== undefined ? { savedUsd: Math.round(savedUsd * 1e4) / 1e4 } : {}),
+        ...(savedUsdGross !== undefined ? { savedUsdGross: Math.round(savedUsdGross * 1e4) / 1e4 } : {}),
+        ...(payback !== undefined ? { payback } : {}),
+        ...(rates !== undefined ? { rates } : {}),
+        ...(missUsd !== undefined
+            ? { missSplitUsd: { n: Math.round(missUsd.n * 1e4) / 1e4, c: Math.round(missUsd.c * 1e4) / 1e4, x: Math.round(missUsd.x * 1e4) / 1e4 } }
+            : {}),
         ...(hasFolds && coverageLostFolds > 0 ? { coverageLostFolds, coverageLostFrozenTokens } : {}),
         ...(hasLedger ? { newContent: agg?.agg?.nc ?? 0, compRepay: agg?.agg?.cr ?? 0, ttlRepay: agg?.agg?.tr ?? 0 } : {}),
         ...(typeof agg?.agg?.input === "number" && agg.agg.input > 0
@@ -800,7 +1066,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
  *  compression blocks, no cache ledger (startup & test stubs). Hidden from every
  *  list (#1426 user ask); still reachable through a direct detail link. */
 function isEmptyStub(s: WebSessionSummary): boolean {
-    return (s.requests ?? 0) <= 1 && (s.contextTokens ?? 0) === 0 && (s.blocks ?? 0) === 0 && !s.hasLedger;
+    return (s.requests ?? 0) <= 1 && (s.contextTokens ?? 0) === 0 && (s.blocks ?? 0) === 0 && !s.hasLedger && !(s.hasEgress ?? false);
 }
 
 let lastHiddenEmpty = 0;
@@ -815,8 +1081,8 @@ async function mergedSummaries(): Promise<WebSessionSummary[]> {
     // decoded; ghost rows dropped because only files produce entries). Legacy
     // keeps the plain bounded file walk.
     let fromRows = false;
-    if (getDiskStore().webSummaryBaseline() === "authoritative") {
-        const rows = getDiskStore().unifiedWebSummaries();
+    if (getStore().webSummaryBaseline() === "authoritative") {
+        const rows = getStore().unifiedWebSummaries();
         if (rows !== null) {
             for (const r of rows) out.set(r.sessionId, summaryFromRow(r));
             fromRows = true;
@@ -824,7 +1090,12 @@ async function mergedSummaries(): Promise<WebSessionSummary[]> {
     }
     if (!fromRows) {
         const files = await ensureIndex();
-        for (const e of files.values()) if (e.summary) out.set(e.summary.id, e.summary);
+        // The index already chooses each id's freshest savedAt, then mtime.
+        // Replaying every file here would let directory order pick a stale twin.
+        for (const abs of byId?.values() ?? []) {
+            const summary = files.get(abs)?.summary;
+            if (summary) out.set(summary.id, summary);
+        }
     }
     for (const s of listSessions()) out.set(s.id, summaryOf(s, true));
     return [...out.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
@@ -844,6 +1115,9 @@ interface SessionPageQuery {
     protocol?: string;
     client?: string;
     state?: SessionPageState;
+    /** "top" excludes derived sessions; "child" keeps only sessions with a
+     *  parentSessionId. Unknown values are ignored, like the other facets. */
+    kind?: "top" | "child";
     page?: number;
     pageSize: number;
 }
@@ -881,6 +1155,8 @@ export async function buildSessionPage(query: SessionPageQuery): Promise<Session
         }
         if (protocol && (s.protocol ?? "unknown").toLowerCase() !== protocol) return false;
         if (client && (s.clientHint ?? "").toLowerCase() !== client) return false;
+        if (query.kind === "top" && s.parentSessionId) return false;
+        if (query.kind === "child" && !s.parentSessionId) return false;
         if (query.state === "live" && (!s.live || s.restored)) return false;
         if (query.state === "history" && s.live && !s.restored) return false;
         return true;
@@ -906,9 +1182,18 @@ export async function buildOverview(): Promise<WebOverview> {
     const all = allAll.filter((s) => !isEmptyStub(s));
     let requests = 0, input = 0, cached = 0, output = 0, saved = 0, savedEstimated = 0, blocks = 0, live = 0;
     let grossSavedTotal = 0, netSavedTotal = 0, repayTotal = 0, summaryCostTotal = 0, hasFoldData = false;
+    // #4899 v2: fleet USD totals — now live-derived per session (see
+    // summaryOf), so OLD sessions contribute too; unresolvable models still
+    // contribute nothing (never $0 fake).
+    let costUsdTotal = 0, savedUsdTotal = 0, savedUsdGrossTotal = 0, hasMoneyData = false;
+    let cuI = 0, cuR = 0, cuW = 0, cuO = 0;
+    // #4899 v4: fold count + fleet-wide rate uniformity (see WebOverview.rates).
+    let foldsTotal = 0, mrSeen = false, mrMulti = false, mW = 0, mR = 0, mQ = 0;
+    let missUsdN = 0, missUsdC = 0, missUsdX = 0, hasMissUsd = false;
     let coverageLostFoldTotal = 0, coverageLostFrozenTotal = 0;
+    let pbSpent = 0, pbSaved = 0, pbTurns = 0, hasPayback = false;
     let missNewTotal = 0, missCompTotal = 0, missTtlTotal = 0, missInputTotal = 0;
-    const protoMap = new Map<string, { protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; missNew: number; missComp: number; missTtl: number; missInput: number }>();
+    const protoMap = new Map<string, { protocol: string; sessions: number; requests: number; inputTokens: number; cachedTokens: number; savedNet: number; folds: number; missNew: number; missComp: number; missTtl: number; missInput: number; savedUsd: number; hasSavedUsd: boolean }>();
     for (const s of all) {
         requests += s.requests;
         input += s.inputTokens;
@@ -922,7 +1207,7 @@ export async function buildOverview(): Promise<WebOverview> {
         // tokensSaved is a local estimate (upstream never reports it); flag
         // the share coming from sessions without usage samples (ledger).
         const key = s.protocol ?? "unknown";
-        const row = protoMap.get(key) ?? { protocol: key, sessions: 0, requests: 0, inputTokens: 0, cachedTokens: 0, savedNet: 0, folds: 0, missNew: 0, missComp: 0, missTtl: 0, missInput: 0 };
+        const row = protoMap.get(key) ?? { protocol: key, sessions: 0, requests: 0, inputTokens: 0, cachedTokens: 0, savedNet: 0, folds: 0, missNew: 0, missComp: 0, missTtl: 0, missInput: 0, savedUsd: 0, hasSavedUsd: false };
         row.sessions += 1;
         row.requests += s.requests;
         row.inputTokens += s.inputTokens;
@@ -940,6 +1225,42 @@ export async function buildOverview(): Promise<WebOverview> {
             row.missComp += s.compRepay ?? 0;
             row.missTtl += s.ttlRepay ?? 0;
             row.missInput += s.inputTokens;
+        }
+        if (s.costUsd !== undefined) {
+            hasMoneyData = true;
+            costUsdTotal += s.costUsd.total;
+            cuI += s.costUsd.input;
+            cuR += s.costUsd.cacheRead;
+            cuW += s.costUsd.cacheWrite;
+            cuO += s.costUsd.output;
+        }
+        foldsTotal += s.foldCount ?? 0;
+        if (s.rates !== undefined) {
+            if (!mrSeen) {
+                mrSeen = true;
+                mW = s.rates.w;
+                mR = s.rates.r;
+                mQ = s.rates.q;
+            } else if (s.rates.w !== mW || s.rates.r !== mR || s.rates.q !== mQ) mrMulti = true;
+        }
+        if (s.savedUsd !== undefined) {
+            hasMoneyData = true;
+            savedUsdTotal += s.savedUsd;
+            row.hasSavedUsd = true;
+            row.savedUsd += s.savedUsd;
+        }
+        if (s.savedUsdGross !== undefined) savedUsdGrossTotal += s.savedUsdGross;
+        if (s.payback !== undefined) {
+            hasPayback = true;
+            pbSpent += s.payback.spentUsd;
+            pbSaved += s.savedUsdGross ?? 0;
+            pbTurns += s.payback.actualTurns;
+        }
+        if (s.missSplitUsd !== undefined) {
+            hasMissUsd = true;
+            missUsdN += s.missSplitUsd.n;
+            missUsdC += s.missSplitUsd.c;
+            missUsdX += s.missSplitUsd.x;
         }
         if (s.hasLedger && s.grossSaved != null) {
             hasFoldData = true;
@@ -970,6 +1291,21 @@ export async function buildOverview(): Promise<WebOverview> {
         summaryCostTotal,
         coverageLostFoldTotal,
         coverageLostFrozenTotal,
+        costUsdTotal,
+        ...(hasMoneyData && costUsdTotal > 0
+            ? { costUsdSplitTotal: { i: Math.round(cuI * 1e4) / 1e4, r: Math.round(cuR * 1e4) / 1e4, w: Math.round(cuW * 1e4) / 1e4, o: Math.round(cuO * 1e4) / 1e4 } }
+            : {}),
+        savedUsdTotal,
+        savedUsdGrossTotal,
+        foldsTotal,
+        ...(mrSeen && !mrMulti ? { moneyRates: { w: mW, r: mR, q: mQ } } : {}),
+        ...(hasPayback
+            ? { paybackUsdTotal: { spent: Math.round(pbSpent * 1e4) / 1e4, saved: Math.round(pbSaved * 1e4) / 1e4, turns: pbTurns } }
+            : {}),
+        ...(hasMissUsd
+            ? { missSplitUsdTotal: { n: Math.round(missUsdN * 1e4) / 1e4, c: Math.round(missUsdC * 1e4) / 1e4, x: Math.round(missUsdX * 1e4) / 1e4 } }
+            : {}),
+        hasMoneyData,
         missNewTotal,
         missCompTotal,
         missTtlTotal,
@@ -989,6 +1325,7 @@ export async function buildOverview(): Promise<WebOverview> {
                 folds: r.folds,
                 hitPct: hitPct(r.inputTokens, r.cachedTokens),
                 ...(base > 0 ? { missDropNew: drop(r.missNew), missDropComp: drop(r.missComp), missDropTtl: drop(r.missTtl) } : {}),
+                ...(r.hasSavedUsd ? { savedUsd: Math.round(r.savedUsd * 1e4) / 1e4 } : {}),
             };
         }),
         recent: all.slice(0, 8),
@@ -1010,13 +1347,14 @@ const detailInFlight = new Map<string, Promise<WebSessionDetail | null>>();
 async function loadSessionById(id: string): Promise<{ session: Session; live: boolean } | null> {
     const live = listSessions().find((s) => s.id === id);
     if (live) return { session: live, live: true };
-    const synced = getDiskStore().loadSync(id);
+    // #4942: async seam — DB-only sessions are invisible to the sync facade.
+    const synced = await getStore().loadAsync(id);
     if (synced) return { session: synced, live: false };
     const files = await ensureIndex();
     const abs = byId?.get(id);
     if (abs && files.has(abs)) {
         detailDecodes++;
-        const decoded = await getDiskStore().loadSessionFromFile(abs, id);
+        const decoded = await getStore().loadSessionFromFile(abs, id);
         if (decoded) return { session: decoded, live: false };
     }
     return null;
@@ -1145,29 +1483,48 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     // absent from BOTH keep the honest missing marker.
     // `directMessageCount` still tells the UI how many were folded either way.
     const messageById = new Map((session.lastMessages || []).map((m) => [m.id, m]));
-    const hydratedByRefNum = new Map<number, { role: string; content: string }>();
+    // #6029: hydrate pruned leaves by their STABLE msg_id (the content-derived
+    // identity), never by the live ref number. restampRefsToLedger renumbers the
+    // live refs at cold load — the #5196 parked band lands on fresh high numbers
+    // while messages.ref_num stays frozen at index time — so a ref-number join
+    // silently misses every renumbered row (~37% of a long session's block-detail
+    // leaves read as "gone"). msg_id never moves under a restamp, so it is the
+    // correct join key; the ref below stays display-only.
+    const hydratedByMsgId = new Map<string, { role: string; content: string }>();
     try {
-        const pending: number[] = [];
+        const pending: string[] = [];
         for (const b of session.state.blocks) {
             for (const raw of b.directMessageIds || []) {
                 if (!messageById.has(raw)) {
                     const r = byRaw[raw];
                     const num = typeof r === "string" ? /^m(\d+)$/.exec(r) : undefined;
-                    if (num) pending.push(Number(num[1]));
+                    if (num) pending.push(raw);
                 }
             }
         }
         if (pending.length > 0) {
-            const rows = getDiskStore().unifiedMessageContentByRefs(session.id, pending);
+            const rows = getStore().unifiedMessageContentByIds(session.id, pending);
             for (const row of rows ?? []) {
                 const text = storedMessageText(row.content);
-                if (text !== null) hydratedByRefNum.set(row.refNum, { role: row.role, content: text });
+                if (text !== null) hydratedByMsgId.set(row.msgId, { role: row.role, content: text });
             }
         }
     } catch {
         // sidecar unavailable/degraded: fall through to legacy missing leaves
     }
-    const messageLeaves = (rawIds: string[]): Array<{ ref: string; role?: string; toolName?: string; preview?: string; missing?: boolean }> => {
+    // Frozen-snapshot hydration for THIS detail build, memoized per block —
+    // a block's rows all come from one call, so at most one snapshot parse
+    // per block, and only when a row actually misses window + store.
+    const snapIndexMemo = new Map<string, Map<string, BlockSnapItem> | null>();
+    const snapshotRefIndex = (block: CompressionBlock): Map<string, BlockSnapItem> | null => {
+        let idx = snapIndexMemo.get(block.blockId);
+        if (idx === undefined) {
+            idx = snapshotRefIndexFor(session, block);
+            snapIndexMemo.set(block.blockId, idx);
+        }
+        return idx;
+    };
+    const messageLeaves = (rawIds: string[], block?: CompressionBlock): Array<{ ref: string; role?: string; toolName?: string; preview?: string; missing?: boolean }> => {
         const out: Array<{ ref: string; role?: string; toolName?: string; preview?: string; missing?: boolean }> = [];
         for (const raw of rawIds) {
             const ref = byRaw[raw];
@@ -1176,11 +1533,28 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
             // #3917: a folded message whose bytes are gone from the resident
             // window still gets a row — the ref is the identity the user asked
             // for. #4738: bytes gone from the window but stored are hydrated,
-            // never missed; nothing invented either way.
+            // never missed; nothing invented either way. #6029: the lookup keys
+            // off the stable msg_id (raw), not the possibly-restamped ref number.
             if (!msg) {
                 const num = /^m(\d+)$/.exec(ref);
-                const stored = num ? hydratedByRefNum.get(Number(num[1])) : undefined;
-                out.push(stored ? { ref, role: stored.role, preview: messagePreview(stored.content) } : { ref, missing: true });
+                const stored = num ? hydratedByMsgId.get(raw) : undefined;
+                if (stored) {
+                    out.push({ ref, role: stored.role, preview: messagePreview(stored.content) });
+                    continue;
+                }
+                // Window and store are both empty, but the bytes may live on in
+                // the block's frozen content snapshot — leaf blocks re-align by
+                // position (marker-validated); every other case stays an
+                // honest miss.
+                const item = block ? (snapshotRefIndex(block)?.get(ref) ?? undefined) : undefined;
+                out.push(item
+                    ? {
+                          ref,
+                          role: item.role,
+                          ...(item.toolName !== undefined ? { toolName: item.toolName } : {}),
+                          preview: messagePreview(item.text),
+                      }
+                    : { ref, missing: true });
                 continue;
             }
             out.push({
@@ -1209,7 +1583,15 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
         ...(typeof session.metadata["biliVersion"] === "string" ? { biliVersion: session.metadata["biliVersion"] as string } : {}),
-        ...(typeof session.metadata["storageMode"] === "string" ? { storageMode: session.metadata["storageMode"] as string } : {}),
+        // Egress-on sessions have no file/DB copy at all — the per-turn unified
+        // ingest is frozen (KDD #23) and the identity row's metadata whitelist
+        // (KDD #25) drops the storageMode stamp, so the stamp is structurally
+        // absent. Surface the REAL carrier instead of letting the client's
+        // "legacy" fallback lie (#155 honest-output class).
+        ...(() => {
+            if (session.metadata["egressAuthority"] === true) return { storageMode: "egress" as const };
+            return typeof session.metadata["storageMode"] === "string" ? { storageMode: session.metadata["storageMode"] as string } : {};
+        })(),
         // #3756 follow-up: snapshot-render shadow observability (compute the
         // view, never emit it) — surfaced so the panel can prove the render
         // engine healthy across the fleet before the rollout flip.
@@ -1246,6 +1628,10 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         handoffTruncated,
         ...(conflicts.length > 0 ? { conflicts } : {}),
         ...(conflictClient ? { conflictClient } : {}),
+        ...(() => {
+            const ca = contextAnalysisView(session.id);
+            return ca ? { contextAnalysis: ca } : {};
+        })(),
         blockDetails: session.state.blocks.map((b) => {
             // Display data: canonicalize to ascending labels so non-monotonic-
             // ref spans don't render reversed in the UI (#2168).
@@ -1270,7 +1656,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 effectiveMessageCount: (b.effectiveMessageIds || []).length,
                 directMessageCount: (b.directMessageIds || []).length,
                 directMessageRefs: refsOf(b.directMessageIds || []),
-                directMessages: messageLeaves(b.directMessageIds || []),
+                directMessages: messageLeaves(b.directMessageIds || [], b),
                 summaryTokens: defaultCountTokens(b.summary),
                 summaryBytes: utf8Bytes(b.summary),
             };
@@ -1299,8 +1685,172 @@ const MESSAGE_PREVIEW_CHARS = 110;
 
 function messagePreview(text: string): string {
     const flat = text.replace(/\s+/g, " ").trim();
-    const chars = Array.from(flat);
-    return chars.length > MESSAGE_PREVIEW_CHARS ? chars.slice(0, MESSAGE_PREVIEW_CHARS).join("") + "…" : flat;
+    // A tool result can be megabytes long; only walk the displayed code points
+    // instead of allocating an array containing every character of the result.
+    let end = 0;
+    let count = 0;
+    for (const char of flat) {
+        if (count === MESSAGE_PREVIEW_CHARS) return flat.slice(0, end) + "…";
+        end += char.length;
+        count++;
+    }
+    return flat;
+}
+
+/** A frozen full-view snapshot (collectBlockContent) renders each original
+ *  message as a `[role]` (or `[role • toolName]`) header line followed by its
+ *  text; a pi-host user message additionally opens its body with an ACP ref
+ *  marker, which pins one exact ref→position alignment. */
+const BLOCK_ROLE_LINE_RE = /^\[([a-zA-Z]+)(?: • ([^\]]+))?\]$/;
+const ACP_REF_MARK_RE = /^<acp [^>]*>(m\d+)<\/acp>$/;
+
+type BlockSnapItem = { role: string; toolName?: string; text: string; ref?: string };
+
+/** Re-parse a frozen full-view snapshot into its ordered message fragments.
+ *  A body line that merely LOOKS like a role header splits the message — the
+ *  count/marker validation in snapshotRefIndexFor is what keeps a bad parse from
+ *  ever being served. Only the empty line before another header belongs to
+ *  the \n\n separator; leading and trailing body lines remain verbatim. */
+function parseBlockContentMessages(text: string): BlockSnapItem[] {
+    const items: BlockSnapItem[] = [];
+    let cur: BlockSnapItem | null = null;
+    let bodyLines = 0;
+    let hasText = false;
+    const close = (nextHeader: boolean) => {
+        if (!cur) return;
+        if (nextHeader && cur.text.endsWith("\n")) cur.text = cur.text.slice(0, -1);
+        items.push(cur);
+        cur = null;
+    };
+    for (const line of text.split("\n")) {
+        const roleM = BLOCK_ROLE_LINE_RE.exec(line);
+        if (roleM) {
+            close(true);
+            bodyLines = 0;
+            hasText = false;
+            cur = {
+                role: roleM[1],
+                ...(roleM[2] !== undefined ? { toolName: roleM[2] } : {}),
+                text: "",
+            };
+            continue;
+        }
+        if (!cur) continue; // one-view summary preamble — never hydrated
+        const markM = ACP_REF_MARK_RE.exec(line);
+        if (markM && cur.ref === undefined && !hasText) {
+            cur.ref = markM[1];
+            continue;
+        }
+        cur.text += (bodyLines++ === 0 ? "" : "\n") + line;
+        if (line.length > 0) hasText = true;
+    }
+    close(false);
+    return items;
+}
+
+/** ref → snapshot fragment for ONE block, or null when no alignment can be
+ *  proven. The frozen full view is an ordered subsequence of the block's
+ *  direct messages (host native compaction may have pruned some of them
+ *  before the snapshot was taken), so alignment is anchored on the ACP ref
+ *  markers the pi host stamps into user-message bodies. Each marker must be
+ *  anchored by at least one of two independent proofs — otherwise the whole
+ *  block is rejected:
+ *
+ *  · IDENTITY: the marker names the CURRENT ref sitting at the marker's own
+ *    snapshot position (marker number never restamped since creation);
+ *  · ARITHMETIC: the marker's FROZEN number falls inside the block's frozen
+ *    span and `frozenNumber − frozenSpanStart === snapshot position` (the
+ *    span and the markers were written together, so this is immune to the
+ *    cold-load ref RESTAMP — #5196 parked bands take fresh numbers, which
+ *    invalidates the identity proof for exactly the blocks that were
+ *    renumbered). A marker proving neither (foreign content, or a span that
+ *    does not start where the block's messages do) aborts the block.
+ *
+ *  With no markers at all the block degrades to the strict whole-block zip
+ *  (leaf span, exact counts), which is the only unanchored case that can be
+ *  proven; a pinless NON-leaf block can never be aligned (its frozen view
+ *  spans the effective messages, a superset of the direct list).
+ *
+ *  A marker proving neither anchor is rejected for the whole block; between
+ *  anchors, a segment zips positionally ONLY when its fragment count equals
+ *  its ref count — unbalanced segments stay missing. Never serve shifted
+ *  bytes under a ref. */
+function snapshotRefIndexFor(session: Session, block: CompressionBlock): Map<string, BlockSnapItem> | null {
+    const direct = block.directMessageIds || [];
+    const effective = block.effectiveMessageIds || [];
+    if (direct.length === 0) return null;
+    let content: BlockContent | undefined;
+    try {
+        content = blockContentSnapshot(session.blockContents, block);
+    } catch {
+        return null;
+    }
+    const full = content ? content.full : undefined;
+    if (!full || full.text.length === 0) return null;
+    const byRaw = session.state.messageRefs.byRaw;
+    const refs: string[] = [];
+    for (const raw of direct) {
+        const r = byRaw[raw];
+        if (typeof r !== "string" || r.length === 0) return null; // unaligned ledger — abort
+        refs.push(r);
+    }
+    const refPos = new Map<string, number>();
+    refs.forEach((r, i) => refPos.set(r, i));
+    const items = parseBlockContentMessages(full.text);
+    if (items.length === 0) return null;
+    const startN = refNumber(block.startRef);
+    const endN = refNumber(block.endRef);
+    const pins: Array<[number, number]> = []; // [snapshot position, ledger position]
+    for (let i = 0; i < items.length; i++) {
+        const mark = items[i].ref;
+        if (mark === undefined) continue;
+        if (refs[i] === mark) {
+            pins.push([i, i]); // identity — marker number never restamped
+            continue;
+        }
+        // arithmetic — frozen numbering vs the frozen span. Restamp-immune:
+        // the span and the markers were written together, so the offset still
+        // holds even after cold-load restamping renumbers the block's refs.
+        // Takes precedence over a coincidental current-ref match (a restamped
+        // number may equal some OTHER message's new ref).
+        const n = refNumber(mark);
+        if (n !== null && startN !== null && endN !== null && n >= startN && n <= endN && n - startN === i) {
+            pins.push([i, i]);
+            continue;
+        }
+        const p = refPos.get(mark);
+        if (p === undefined) return null; // foreign message in the frozen context — abort
+        pins.push([i, p]); // marker still names a current ref inside the block
+    }
+    if (pins.length === 0 && direct.length !== effective.length) return null; // pinless non-leaf — unprovable
+    for (let k = 1; k < pins.length; k++) {
+        if (pins[k][0] <= pins[k - 1][0] || pins[k][1] <= pins[k - 1][1]) return null; // order disagreement — abort
+    }
+    const map = new Map<string, BlockSnapItem>();
+    const bounds: Array<[number, number]> = [[-1, -1], ...pins, [items.length, refs.length]];
+    for (let s = 0; s < bounds.length - 1; s++) {
+        const [i0, p0] = bounds[s];
+        const [i1, p1] = bounds[s + 1];
+        if (i1 - i0 !== p1 - p0) continue; // segment not balanced — unprovable, stays missing
+        for (let i = i0 + 1; i < i1; i++) {
+            const p = p0 + (i - i0);
+            if (p >= 0 && p < refs.length) map.set(refs[p], items[i]);
+        }
+    }
+    for (const [i, p] of pins) map.set(refs[p], items[i]);
+    return map;
+}
+
+/** mNNNNN → N, or null when not a well-formed message ref. */
+function refNumber(ref: string | undefined): number | null {
+    if (typeof ref !== "string" || ref.length < 2 || ref[0] !== "m") return null;
+    let n = 0;
+    for (let i = 1; i < ref.length; i++) {
+        const c = ref.charCodeAt(i);
+        if (c < 48 || c > 57) return null;
+        n = n * 10 + (c - 48);
+    }
+    return n;
 }
 
 function utf8Bytes(s: string): number {
@@ -1385,7 +1935,7 @@ export async function buildBlockContent(id: string, blockId: string, view: Block
     if (!block) return { ok: false, reason: "unknown-block" };
     let content: BlockContent | undefined;
     try {
-        content = session.blockContents.get(blockId);
+        content = blockContentSnapshot(session.blockContents, block);
     } catch (error) {
         // #3917: a corrupt/unreadable content store must not 500 the panel —
         // report it as "no snapshot" and let the UI explain.
@@ -1437,7 +1987,10 @@ export async function buildMessageContent(id: string, ref: string): Promise<Mess
         const num = /^m(\d+)$/.exec(ref);
         if (typeof raw === "string" && num) {
             try {
-                const rows = getDiskStore().unifiedMessageContentByRefs(id, [Number(num[1])]);
+                // #6029: query by the stable msg_id — the live ref may have been
+                // restamped onto a fresh high number while messages.ref_num stays
+                // frozen at index time, so a ref-number join misses the row.
+                const rows = getStore().unifiedMessageContentByIds(id, [raw]);
                 const row = rows && rows.length > 0 ? rows[0] : undefined;
                 const stored = row ? storedMessageText(row.content) : null;
                 if (row && stored !== null) {
@@ -1455,6 +2008,31 @@ export async function buildMessageContent(id: string, ref: string): Promise<Mess
                 }
             } catch {
                 // sidecar degraded mid-request: report the miss, never 500
+            }
+        }
+        // Last resort: the bytes only survive in the frozen block-content
+        // snapshot (marker-anchored alignment). The ledger still owns
+        // identity — the ref we were asked for must be the one the block's
+        // alignment produced for this raw id; a shifted parse yields null,
+        // never wrong bytes.
+        if (typeof raw === "string") {
+            for (const b of session.state.blocks) {
+                const direct = b.directMessageIds || [];
+                if (direct.indexOf(raw) === -1) continue;
+                const item = snapshotRefIndexFor(session, b)?.get(ref);
+                if (!item) continue;
+                const totalBytes = utf8Bytes(item.text);
+                const truncated = totalBytes > BLOCK_CONTENT_MAX_BYTES;
+                return {
+                    ok: true,
+                    ref,
+                    role: item.role,
+                    ...(item.toolName !== undefined ? { toolName: item.toolName } : {}),
+                    bytes: truncated ? BLOCK_CONTENT_MAX_BYTES : totalBytes,
+                    totalBytes,
+                    truncated,
+                    text: truncated ? sliceUtf8(item.text, BLOCK_CONTENT_MAX_BYTES) : item.text,
+                };
             }
         }
         return { ok: false, reason: "unknown-message" };

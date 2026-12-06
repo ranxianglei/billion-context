@@ -44,7 +44,7 @@ import type { Session } from "./session.js";
  */
 
 /** Consecutive idle/zombie rounds before a remedy arms. Constant by design
- * (#2155: no new config knobs); recorded in TECHNICAL-NOTES.md. */
+ * (#2155: no new config knobs); recorded in docs/technical-notes.md. */
 export const SELF_HEAL_WINDOW = 5;
 
 /** #3004: wall-clock cap on the suppress-nudge remedy. Release is
@@ -195,8 +195,9 @@ type LogFn = (level: "info" | "warn", message: string) => void;
 
 /** Evaluate one prepared round. Pure w.r.t. inputs; mutates only the WeakMap
  * counters and (on transitions) session.metadata.selfHeal. Called once per
- * HTTP request after prepare (nudge-carrying rounds only — bypass lanes
- * never reach it). */
+ * HTTP request after prepare, on EVERY main round — the kernel emits a
+ * NudgeDecision whether it injects or not (#4578); bypass lanes leave nudge
+ * undefined and never reach it. */
 export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInputs, log: LogFn): void {
     const st = counters.get(session) ?? { lastReductionKey: undefined, zombieStreak: 0, idleStreak: 0 };
     counters.set(session, st);
@@ -237,18 +238,23 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
     }
 
     const pluginBound = typeof session.metadata["pluginAgent"] === "string";
-    // Streaks advance only on rounds that actually carried a nudge — an idle
-    // session (no traffic, side requests) must not accumulate zombie credit,
-    // and a reduction or an agent-side tool use always resets both streaks.
-    if (inputs.nudgeActive) {
-        const zombieSignal = pluginBound && !inputs.pluginHeaderPresent && !inputs.biliToolsDeclared;
-        if (reduction || inputs.biliToolUses > 0) {
-            st.zombieStreak = 0;
-            st.idleStreak = 0;
-        } else {
-            st.idleStreak += 1;
-            st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
-        }
+    // #4578: the IDLE streak counts IGNORED nudges, so its reset is NOT
+    // gated on the nudge — this hook runs on every main round (the kernel
+    // emits a NudgeDecision whether it injects or not), and a fold lands
+    // BETWEEN injections, first observed by an ordinary round. Old code
+    // consumed that reduction without resetting, so every 5th INJECTED
+    // nudge armed suppression regardless of intervening compressions.
+    // Evidence resets whenever seen; only nudge-carrying rounds earn idle
+    // credit (an idle session must not accrue it). Zombie credit stays
+    // nudge-gated: a dead lane surviving on preflight refolds must still
+    // degrade.
+    const zombieSignal = pluginBound && !inputs.pluginHeaderPresent && !inputs.biliToolsDeclared;
+    if (reduction || inputs.biliToolUses > 0) {
+        st.idleStreak = 0;
+        if (inputs.nudgeActive) st.zombieStreak = 0;
+    } else if (inputs.nudgeActive) {
+        st.idleStreak += 1;
+        st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 
     if (selfHealOf(session) !== undefined) return;
@@ -272,26 +278,55 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
     }
 }
 
+/** #5527: every location on the wire where a host may declare tools —
+ *  ① the top-level `tools` array (all four protocols), AND
+ *  ② on the Responses wire, the nested `tools` arrays of
+ *     `input[].type === "additional_tools"` preamble items. Codex-shaped
+ *     hosts (the DSH pi-ai codex path, #5527) declare the model-visible
+ *     tools there and send NO top-level `tools`; top-level-only observation
+ *     read that as "no tools at all" (`surface=off(no-tools)` on a lane
+ *     whose model can in fact call compress). Same family as the
+ *     #3600/#3884 omnibus-name misses: the declaration exists, the observer
+ *     just wasn't looking where it lives. Single source of truth for both
+ *     consumers (#3417 discipline: biliToolsDeclaredOnWire +
+ *     observeDeclaredTools). */
+export function declaredToolEntries(parsed: unknown, protocol: string): Array<Record<string, unknown>> {
+    if (parsed === null || typeof parsed !== "object") return [];
+    const body = parsed as Record<string, unknown>;
+    const out: Array<Record<string, unknown>> = [];
+    const pushList = (tools: unknown): void => {
+        if (!Array.isArray(tools)) return;
+        for (const t of tools) if (t !== null && typeof t === "object") out.push(t as Record<string, unknown>);
+    };
+    pushList(body["tools"]);
+    if (protocol === "responses") {
+        const input = body["input"];
+        if (Array.isArray(input)) {
+            for (const item of input) {
+                if (item !== null && typeof item === "object" && (item as Record<string, unknown>)["type"] === "additional_tools") {
+                    pushList((item as Record<string, unknown>)["tools"]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 /** Live-lane evidence on the request's own tool declarations. In plugin mode
  * the CLIENT declares the bili tools (MCP-registered: mcp__bili__* for
  * zcode/claude-code lanes, bare ACP names for pi/omp extensions) — a healthy
  * bound session re-declares them on every main request, while a zombie (the
  * MCP subprocess removed mid-session) stops declaring them. Tolerant by
  * design: unknown shapes answer false and the header signal still carries
- * the healthy-plugin case. */
+ * the healthy-plugin case. Declarations are read from EVERY wire location
+ * (#5527: declaredToolEntries), not only the top-level `tools` array. */
 export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string): boolean {
-    if (parsed === null || typeof parsed !== "object") return false;
-    const body = parsed as Record<string, unknown>;
-    const tools = body["tools"];
     // #3417: with `named`, reachability is judged for the SPECIFIC tool the
     // caller is about to advertise (e.g. the nudge names "compress") — a lane
     // that only exposes acp_status must not arm the compress surface
     // (#3403 review follow-up). Without it, any bili tool counts (legacy use).
     const wanted = (name: string): boolean => named === undefined ? isBiliToolName(name) : name === named;
-    if (!Array.isArray(tools)) return false;
-    for (const t of tools) {
-        if (t === null || typeof t !== "object") continue;
-        const rec = t as Record<string, unknown>;
+    for (const rec of declaredToolEntries(parsed, protocol)) {
         // anthropic / responses: flat { name }.
         const flat = typeof rec["name"] === "string" ? (rec["name"] as string) : undefined;
         if (flat !== undefined && wanted(flat)) return true;
@@ -312,6 +347,5 @@ export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named
             }
         }
     }
-    void protocol;
     return false;
 }

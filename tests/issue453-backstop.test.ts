@@ -23,12 +23,16 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
 test("clampOutputBudget: reduces an oversized request so input+output fits", () => {
     // window 262144, input ~130k, requested 131072 (the #453 repro shape).
+    // #5278: judged on the safety-inflated estimate (x1.12) so an understating
+    // estimator cannot eat the margin.
     const capped = clampOutputBudget(131_072, 130_000, 262_144);
     assert.ok(capped !== undefined, "must clamp");
-    const margin = Math.max(2048, Math.ceil(130_000 * 0.05));
-    assert.equal(capped, 262_144 - 130_000 - margin, "cap = window - input - margin");
+    const safeEst = Math.ceil(130_000 * 1.12);
+    const margin = Math.max(2048, Math.ceil(safeEst * 0.05));
+    assert.equal(capped, 262_144 - safeEst - margin, "cap = window - safe estimate - margin");
     assert.ok(capped < 131_072, "clamped below the requested budget");
-    assert.ok((capped ?? 0) + 130_000 <= 262_144, "input + clamped output never exceeds the window");
+    // teeth for the #5278 failure mode: even a 5%-understated real input fits.
+    assert.ok((capped ?? 0) + Math.ceil(130_000 * 1.05) <= 262_144, "understated input + clamped output never exceeds the window");
 });
 
 test("clampOutputBudget: no-op when the request already fits", () => {
@@ -293,11 +297,13 @@ test("#453 clamp: oversized max_tokens is reduced when input+system nearly fills
 });
 
 test("#453 escalation: nudge injected at the escalation line though the kernel cadence-stays silent", async () => {
-    // window 100k, max_tokens 20k -> reserved 80k. Usage = lastInputTokens/80k.
-    // 57.6k -> 72% (>= 0.70 escalation line, < 0.75 over-limit) vs 48k -> 60%.
-    // Fresh session: growth not ready, so the kernel arms nothing at either
-    // point; only the host-side escalation adds the trailing nudge at 72%.
-    const escalated = await drive({ sessionId: "esc-on", window: 100_000, turn1PromptTokens: 57_600, turn2Body: { model: "m", max_tokens: 20_000, messages: turn2Compressible() } });
+    // window 100k, max_tokens 20k -> reserved 80k. Since #8153 the escalation
+    // line judges the FULL window (bandBaseLimit 100k), not the reserved 80k.
+    // 72k -> 72% of 100k (>= 0.70 escalation line, < 0.75 over-limit) vs
+    // 48k -> 48%. Fresh session: growth not ready, so the kernel arms nothing
+    // at either point; only the host-side escalation adds the trailing nudge
+    // at 72%.
+    const escalated = await drive({ sessionId: "esc-on", window: 100_000, turn1PromptTokens: 72_000, turn2Body: { model: "m", max_tokens: 20_000, messages: turn2Compressible() } });
     const quiet = await drive({ sessionId: "esc-off", window: 100_000, turn1PromptTokens: 48_000, turn2Body: { model: "m", max_tokens: 20_000, messages: turn2Compressible() } });
     assert.equal(escalated.turn2MessageCount, quiet.turn2MessageCount + 1, "escalation adds exactly the trailing nudge message");
 });
