@@ -3,21 +3,25 @@
 // tracks: the OpenAI lane carried the full mechanism inline in
 // prepare-openai.ts while the other wires got a reduced
 // `authorityLaneTurn` (no probe, no latch). Both are gone; every lane now
-// calls resolveEgressAuthority + recordAuthorityTurn below.
+// calls resolveEgressAuthority + a record step below.
 //
 // Ruling 7439-5: for egress-on sessions the server flow is the SOLE
 // content authority. The client's resend is — after turn 1 — an
 // identity/order channel (the probe) and the byte source for NEW
 // messages only.
 //
-// Two phases (matching where each lane sits in the pipeline):
-//   1. resolveEgressAuthority — at the lane's seam position (OpenAI:
-//      pre-kernel, so the swap becomes kernel input; Anthropic/
-//      Responses/Google: post-kernel, so the swap becomes the outbound
-//      core + the recorded bytes). Sets the `egressAuthority` latch
-//      (KDD#23 benefit chain), hard-fails (EgressAuthorityRejectError +
-//      `egressFlowUnreadable` latch) when there is NO healthy flow point,
-//      and classifies the turn:
+// #8312 (the table-as-input-domain flip): ALL FOUR LANES now resolve
+// PRE-kernel — the kernel's INPUT is the flow's bytes for existing rows
+// plus the client's fresh tail (the swap below), and the kernel's OUTPUT
+// is what gets recorded. Anthropic/Responses/Google used to sit
+// post-kernel (the kernel ate client bytes and the swap only shaped the
+// outbound); that asymmetry is gone.
+//
+// Two phases:
+//   1. resolveEgressAuthority — pre-kernel in every lane. Sets the
+//      `egressAuthority` latch (KDD#23 benefit chain), hard-fails
+//      (EgressAuthorityRejectError + `egressFlowUnreadable` latch) when
+//      there is NO healthy flow point, and classifies the turn:
 //        bootstrapping — empty flow (turn-1 cold start): client bytes are
 //                        the content source EXACTLY ONCE;
 //        swapped       — existing rows carry flow bytes, fresh rows stay
@@ -26,14 +30,15 @@
 //                        conversation) or the view did not rebuild: the
 //                        flow is NOT advanced this turn, client bytes
 //                        ride outbound, re-attempt next turn.
-//   2. recordAuthorityTurn — records per the outcome (ORDER MATTERS:
-//      record BEFORE any serve-from-log — the served view must contain
-//      THIS turn's row; serving before recording hands back last turn's
-//      view and the flow freezes on a zero-op diff, review
-//      7439-deviations P1-1). legacy skips the record entirely (never
-//      advance the flow with untrusted bytes). Returns the core the lane
-//      serves (swapped / client-on-bootstrap), or null = keep the legacy
-//      client core.
+//   2. record — recordEgressTurnSafely for the four lanes (records the
+//      kernel's OUTPUT, returns the stamped view for serve-from-log;
+//      ORDER MATTERS: record BEFORE any serve-from-log — the served view
+//      must contain THIS turn's row; serving before recording hands back
+//      last turn's view and the flow freezes on a zero-op diff, review
+//      7439-deviations P1-1). recordAuthorityTurn stays for the
+//      record-only callers (the responses fast path in handle.ts: never
+//      swaps, only lands the fresh tail, armed=false). legacy skips the
+//      record entirely (never advance the flow with untrusted bytes).
 //
 // The system row lives INSIDE the recorded view (type "system") but is
 // excluded from the served core — each lane builds its own system block
@@ -53,6 +58,7 @@ import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
+import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
@@ -102,7 +108,7 @@ export function egressAuthorityProbe(
     return true;
 }
 
-interface EgressAuthorityOutcome {
+export interface EgressAuthorityOutcome {
     /** This turn's flow point (possibly empty = bootstrap) — passed to
      * recordAuthorityTurn as the diff `prev`. */
     base: EgressViewRow[];
@@ -133,6 +139,40 @@ interface EgressAuthorityOutcome {
  * not armed is still recorded (the log doubles as the pin ledger). */
 export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
     return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+}
+
+/** #8351: structural identity key for a WIRE message (BiliMessage). Positional
+ *  wire ids (`m2#p1`) are a display detail: dropping a volatile reasoning part
+ *  re-numbers its siblings and made the old id map bind a text row to a tool
+ *  row. Tool rows use their unique toolCallId; non-tool rows use the element,
+ *  whether it is currently split into parts, and its contentType. Rows in one
+ *  group pair by arrival order, preferring a byte-identical row in the diff.
+ *  A removed reasoning part therefore leaves every text and tool key unchanged,
+ *  while a single row becoming parts changes shape and remains D+I as required
+ *  by #8098-13. Split means an explicit `#pN` marker, not merely multiple rows
+ *  colliding on one element id. */
+function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
+    const elements = new Map<string, BiliMessage[]>();
+    for (const message of msgs) {
+        const element = elementOfCore(message.id).element;
+        const existing = elements.get(element);
+        if (existing) existing.push(message);
+        else elements.set(element, [message]);
+    }
+    const shapeByElement = new Map<string, string>();
+    for (const [element, messages] of elements) {
+        shapeByElement.set(element, messages.some((message) => elementOfCore(message.id).ordinal > 0) ? "split" : "single");
+    }
+    return msgs.map((message) => {
+        const element = elementOfCore(message.id).element;
+        const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
+            ? message.toolCallId
+            : null;
+        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        const contentType = message.contentType ?? "text";
+        const shape = shapeByElement.get(element) ?? "single";
+        return `${element}\u0000${shape}\u0000ct:${contentType}`;
+    });
 }
 
 /** The side-request signal the seam understands on every wire: an output
@@ -307,8 +347,18 @@ export function resolveEgressAuthority(args: {
         }
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
-    const baseById = new Map(base.map((m) => [m.id, m] as const));
-    const swapped = core.map((c) => baseById.get(c.id) ?? c);
+    // #8351: match on STRUCTURAL identity, not the positional wire id. Key both
+    // sides on toolCallId / element shape + contentType and serve the op-log
+    // bytes by that; an unmatched client row keeps its bytes. The diff below uses
+    // the same identity definition in egress-state.ts.
+    const baseKeys = biliStructKeys(base);
+    const coreKeys = biliStructKeys(core);
+    const baseByKey = new Map<string, BiliMessage>();
+    for (let i = 0; i < base.length; i++) {
+        const k = baseKeys[i];
+        if (!baseByKey.has(k)) baseByKey.set(k, base[i]);
+    }
+    const swapped = core.map((c, i) => baseByKey.get(coreKeys[i]) ?? c);
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
@@ -329,6 +379,19 @@ export function recordAuthorityTurn(
     log: LaneLog,
     blockLedger?: EgressBlockLedgerInput,
     armed = false,
+    // #8349 review (Finding A): the envelope `create` command is the
+    // client's fresh truth — the D gate's designed reanchor exemption
+    // (assertEgressOpsInvariants' `if (reanchor) return`). The openai lane
+    // passes `reanchor: envDebug?.cmd === "create"` on its two direct
+    // recordEgressTurn calls; without the same passthrough here, an armed
+    // anthropic/google/responses session whose create view structurally
+    // diverges from the ledger (rows retiring with no fold carrier) hits
+    // EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault → the client
+    // drops its ack → the next create replays the SAME diff → a permanent,
+    // deterministic 500 loop on exactly the recovery path the protocol
+    // exists for. The identity-twin check still runs (it precedes the
+    // reanchor return), so 400-class identity faults are unaffected.
+    reanchor = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -342,6 +405,7 @@ export function recordAuthorityTurn(
             nowMs: Date.now(),
             blockLedger,
             armed,
+            reanchor,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -362,6 +426,74 @@ export function recordAuthorityTurn(
     }
     if (outcome.bootstrapping) return outcome.recordCore;
     return outcome.swappedCore;
+}
+
+/** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
+ *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
+ * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
+ * return is the stamped view the tables now hold (the lane serves it back
+ * through rebuildCoreFromLog), not a core. Same ladder as recordAuthority
+ * Turn: identity fault → 400 envelope reject (the client lost its ids);
+ * invariant fault → loud 500 (server-side regression); concurrent write /
+ * corrupt point → warn + skip this turn (null = the lane keeps its own
+ * core; the flow does not advance). ORDER MATTERS: record BEFORE any
+ * serve-from-log — the served view must contain THIS turn's row.
+ *
+ *  recordAuthorityTurn stays for the record-only callers (the responses
+ *  fast path in handle.ts, which never swaps and only lands the fresh
+ *  tail) and its tests. */
+export function recordEgressTurnSafely(
+    st: EgressOpLogStore,
+    sessionId: string,
+    args: {
+        /** The pre-kernel resolve's base view; empty flow = undefined
+          *  (recordEgressTurn then reads the cursor itself). */
+        prev: EgressViewRow[] | undefined;
+        /** The op_seq `prev` was read at (moved-log guard). */
+        baseSeq: number;
+        /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
+        conversation: readonly BiliMessage[];
+        systemText: string;
+        log: LaneLog;
+        blockLedger?: EgressBlockLedgerInput;
+        armed?: boolean;
+        /** #8349 review (Finding A): envelope cmd=create is the client's fresh
+          *  truth — forward it so the D gate's reanchor exemption applies (the
+          *  openai lane passes the same; recordAuthorityTurn forwards it too). */
+        reanchor?: boolean;
+    },
+): EgressViewRow[] | null {
+    try {
+        return recordEgressTurn({
+            store: st,
+            sessionId,
+            prev: args.prev,
+            baseSeq: args.baseSeq,
+            conversation: args.conversation,
+            systemText: args.systemText,
+            nowMs: Date.now(),
+            blockLedger: args.blockLedger,
+            armed: args.armed,
+            reanchor: args.reanchor,
+        });
+    } catch (err) {
+        // #8098: the hard-assertion faults must NOT be swallowed. An identity
+        // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
+        // so the envelope client forgets its ack and reanchors next turn. An
+        // invariant fault is a server-side regression → loud 500.
+        if (err instanceof EgressIdentityFaultError) {
+            throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+        }
+        if (err instanceof EgressInvariantFaultError) {
+            throw err;
+        }
+        if (err instanceof EgressConcurrentWriteError) {
+            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
+        } else {
+            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn keeps the lane's own outbound): ${String(err)}`);
+        }
+        return null;
+    }
 }
 
 /**

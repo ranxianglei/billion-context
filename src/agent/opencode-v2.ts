@@ -473,10 +473,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             }
         };
 
-        /** Envelope ack bookkeeping from the http.response event: the server
-         *  stamps x-bili-ack ONLY on envelope turns, so non-envelope
-         *  responses drop out at the first check. A host without the seam
-         *  never records acks — every turn re-creates (the universal
+        /** Envelope ack bookkeeping from the http.response event: the
+         *  conversation header is stamped by the client on every envelope
+         *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
+         *  set is a second guard). ANY non-200 must reach the SDK too: its
+         *  contract (envelope-client.ts noteResponse) is "any failure →
+         *  forget the ack — create is the ONLY recovery path", so gating on
+         *  the ack header (stamped only on 200) kept a dead anchor after a
+         *  hard 400 and looped envelope_reanchor forever. A host without the
+         *  seam never records acks — every turn re-creates (the universal
          *  recovery, still correct, just no append anchors). */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
@@ -485,7 +490,6 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (req === undefined || typeof req.headers?.get !== "function") return;
             const sid = req.headers.get("x-bili-plugin-conversation");
             if (sid === null || sid.length === 0) return;
-            if (response.headers.get("x-bili-ack") === null) return;
             envelopeAttach.noteResponse(sid, response.status, response.headers);
             const err = envelopeAttach.client.lastError;
             if (err.length === 0) return;
