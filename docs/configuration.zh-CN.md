@@ -420,6 +420,7 @@
 | `BILI_ZCODE_ROUTE` | string | unset | — | zcode 车道的路由选择。 |
 | `BILI_ZCODE_PORT` | number | unset | — | zcode 车道的端口钉死。 |
 | `BILI_ZCODE_SIGNING_FIXED` | boolean-ish | off | — | zcode 凭据车道的固定签名模式。 |
+| `BILI_ZCODE_ALLOW_LOOPBACK` | boolean-ish | off | — | #809 的 opt-in：zcode store 中的 loopback 上游（本地网关/中转）也参与包装。 |
 | `BILI_CLAUDE_UPSTREAM` | string | unset | — | claude 车道的上游钉死。 |
 | `BILI_WORKBUDDY_PROXY` | string | unset | — | workbuddy 车道的 origin 钉死（默认：常驻 http://127.0.0.1:8787）。 |
 | `BILI_WORKBUDDY_UPSTREAM` | string | unset | — | workbuddy 车道的上游钉死（默认：https://www.workbuddy.ai）。 |

@@ -453,7 +453,10 @@ two small node scripts that do the work around the client:
     provider still routes.
   - **loopback targets (#809):** an http loopback `baseURL` (localhost /
     127.x.x.x / ::1) is never re-proxied — wrapping it would stack bili onto
-    itself or onto your own local relay.
+    itself or onto your own local relay. Stock desktop setups whose store
+    points at a local gateway (loopback) therefore get no native compression
+    by default; set `BILI_ZCODE_ALLOW_LOOPBACK=1` to opt those upstreams in
+    (the wrap is idempotent and re-applied at every session start).
   - **`direct` exemptions:** a provider route declaring `"direct": true` in
     the `providers` table (keyed by upstream URL — see configuration.md)
     stays direct; the same exemption any lane can honor.
