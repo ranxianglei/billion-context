@@ -22,7 +22,7 @@ import { applyCompatDropFields, dropCompatFieldsJson, resolveCompatDropFields } 
 import { applyCompatRoles, applyCompatRolesJson, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "../compat-roles.js";
 import { builtinCompatRoles, builtinRoleRestorePoints, withRestoredRoles } from "../kiro.js";
 import { compressLoopAnthropicJson } from "../compress-loop-anthropic.js";
-import { compressLoopResponsesJson } from "../compress-loop-responses.js";
+import { compressLoopResponsesFunctionsJson, compressLoopResponsesJson } from "../compress-loop-responses.js";
 import { resolveCompress } from "../compress-settings.js";
 import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
@@ -2856,13 +2856,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let text = Buffer.from(buf).toString("utf8");
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;
-                if (prepared.protocol === "responses" && prepared.responsesTextProtocol) {
-                    const requestBody = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
+                if (prepared.protocol === "responses") {
+                    // Reuse the prepared input on the plain function lane. A wire
+                    // transform mutates its argument, so give it a private graph.
+                    const requestBody = !prepared.responsesTextProtocol && !wireTransform && prepared.parsedBody && body === prepared.body ? { ...prepared.parsedBody }
+                        : JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
                     const requestHeaders = buildForwardHeaders(headers);
                     const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (requestBody as { model?: string }).model, opts.compress).visibilityMarkers ?? true;
-                    json = await compressLoopResponsesJson(
+                    const runLoop = prepared.responsesTextProtocol ? compressLoopResponsesJson : compressLoopResponsesFunctionsJson;
+                    json = await runLoop(
                         json,
-                        { core, config, messages: prepared.originalMessages, session: prepared.session, log: ctx.log, proxyUrl, textProtocol: true, visibilityMarkers, signal: clientAbort.signal },
+                        { ...ctx, proxyUrl, textProtocol: !!prepared.responsesTextProtocol, visibilityMarkers, signal: clientAbort.signal },
                         requestBody,
                         { url: upstreamUrl, headers: requestHeaders, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", requestHeaders) },
                     );
@@ -2935,7 +2939,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (prepared.protocol === "openai") {
                     await withSessionLock(prepared.session, () => rewriteOpenaiJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else if (prepared.protocol === "responses") {
-                    await withSessionLock(prepared.session, () => rewriteResponsesJsonResponseAsync(json, ctx, clientAbort.signal));
+                    // Function mode has already stripped echoes and executed each
+                    // owned call once, before inserting any proxy-authored marker.
+                    if (prepared.responsesTextProtocol) await withSessionLock(prepared.session, () => rewriteResponsesJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else if (prepared.protocol === "google") {
                     await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else {
