@@ -57,6 +57,13 @@ import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
 
+/** The rendered history tag the kernel puts ahead of a message body
+ *  (`<acp tokens=… type=…>mNNNNN</acp>` + one newline). Angle brackets are
+ *  hex-escaped per KDD #2 — literal tag sequences in source get mangled by
+ *  content sanitizers upstream of git push (same construction as
+ *  kernel/src/ccr.ts `LEADING_TAG_RE`). */
+const LEADING_ACP_TAG_RE = new RegExp("^\\x3cacp\\b[^>]*>m\\d+\\x3c/acp>\\n?");
+
 /** Ruling 7439-5 identity/order channel + divergence sampler.
  *
  * Part 1 ORDER: every client id that exists in the server view must appear
@@ -66,7 +73,10 @@ type LaneLog = (level: string, msg: string) => void;
  * contentType + text length + (short, ≤32KB) exact text. A mismatch does NOT
  * fail the probe — the seam keeps server bytes regardless of what the client
  * sent; sampling only LOGS the divergence event (ruling: 记日志 + 警告,
- * 内容跟服务端, 出站自然收敛). */
+ * 内容跟服务端, 出站自然收敛). Server rows hold kernel output, so the
+ * rendered `<acp …>mNNNNN</acp>` tag ahead of the body is stripped before
+ * comparing (#8316); the client resends the untagged body, and counting the
+ * tag as divergence warned on every clean turn. */
 export function egressAuthorityProbe(
     base: readonly BiliMessage[],
     client: readonly BiliMessage[],
@@ -92,7 +102,7 @@ export function egressAuthorityProbe(
         if (bi === undefined) continue;
         const b = base[bi];
         const ct = typeof c.text === "string" ? c.text : "";
-        const bt = typeof b.text === "string" ? b.text : "";
+        const bt = (typeof b.text === "string" ? b.text : "").replace(LEADING_ACP_TAG_RE, "");
         if (c.contentType !== b.contentType || ct.length !== bt.length || (ct.length <= 32768 && ct !== bt)) diverged++;
         if (diverged >= 4) break;
     }
