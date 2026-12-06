@@ -141,6 +141,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // anthropic clients go incremental with NO new server channel — they
     // just stop sending the full list in steady state (the client derives
     // the tail from its own previous full list, pfIdTailForm).
+    // RETIRE (#8279 §8.4, deferred): the length-discriminated two-form hack
+    // is the interim transport. Once the envelope is the id protocol (eg-on
+    // GA), this collapses to EXPLICIT incomingMsgIds (full) / incomingTailIds
+    // (tail) fields — no length guessing. Removal is deferred because the
+    // legacy biliMsgIds carriers (eg-on-off installs) still rely on the
+    // length form; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.4.
     const declaredIds = Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null;
     // #7439 follow-up (cross-lane switching): WIRE-granularity form — the
     // host stamps one id per wire ELEMENT even when the kernel splits an
