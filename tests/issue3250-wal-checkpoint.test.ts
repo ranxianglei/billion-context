@@ -351,11 +351,11 @@ test("#3250: a configured cap still flows open() → journal_size_limit (explici
     }
 });
 
-test("#6323: auto_vacuum precedes WAL so fresh databases honor INCREMENTAL", () => {
+test("#8215: fresh databases carry auto_vacuum=0 (pragma order per #6323 kept)", () => {
     const { db } = openSqliteDatabase(":memory:");
     for (const pragma of STORAGE_PRAGMAS) db.exec(pragma);
     migrateSchema(db);
     const row = db.prepare("PRAGMA auto_vacuum").get() as Record<string, unknown>;
-    assert.equal(Object.values(row)[0], 2, "auto_vacuum should be INCREMENTAL (2)");
+    assert.equal(Object.values(row)[0], 0, "#8215 default: auto_vacuum=0 (opencode-aligned layout; INCREMENTAL retired)");
     db.close();
 });

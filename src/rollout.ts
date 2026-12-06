@@ -53,17 +53,29 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // byte-identical full-resend behavior. Operators force it on with
     // `rollout.features.pluginIncrementalTurns: true` (or a percent), or
     // `BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS=1`.
+    // RETIRE (#8279 §8.2, deferred): C6 incremental-lane, 0% / no consumer —
+    // removal is scheduled for a follow-up PR (owner ruling 2026-12-05:
+    // retirement = delete, but defer so this PR does not entangle the live
+    // tail path). See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginIncrementalTurns: { percent: 0 },
     // #5403/#5418 full-resend watermark fastpath: plugin-lane turns re-send
     // the ENTIRE history each turn; on a verified hit (count watermark
     // stamped by the previous response) the server stops re-parsing and
     // re-materializing the identical prefix and decodes only head + new tail.
     // Every verification miss degrades to the legacy full-parse path
-    // byte-identically. GA: default ON (owner ruling 2026-11-22, PR #6785:
-    // ran the 5% grey since 2026-11-02 with no issues); opt out per install
-    // with `rollout.features.pluginFullResendWatermark: false` (or a percent)
-    // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=0`.
-    pluginFullResendWatermark: { percent: 100 },
+    // byte-identically. Default OFF again (owner ruling 2026-11-29, #7960:
+    // after the 2026-11-22 GA, one-shot host injections left a stale seed the
+    // 8-element head check cannot see -> orphaned tool 400s; PR #7962 fixes
+    // that shape only, and the count-preserving prefix-drift trust boundary
+    // stays unverified). Opt in per install with
+    // `rollout.features.pluginFullResendWatermark: true` (or a percent)
+    // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1`; pinned in
+    // tests/wm-fastpath-intro-notice.test.ts.
+    // RETIRE (#8279 §8.2, deferred): C3 watermark fastpath, 0% — removal is
+    // scheduled for a follow-up PR. It SHARES pf-channel.ts with the live
+    // tail form, so deleting it here would entangle the tail path; defer.
+    // See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
+    pluginFullResendWatermark: { percent: 0 },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
     // turn — the session augments the delta with the server-committed previous
@@ -73,6 +85,9 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // full replay (lossless). Requires storage.unified=full (reads); default
     // 0% — force on with `rollout.features.wsDeltaContinuation: true` or
     // `BILI_ROLLOUT_WS_DELTA_CONTINUATION=1`.
+    // RETIRE (#8279 §8.2, deferred): C7 WS delta continuation, 0% — removal is
+    // scheduled for a follow-up PR (entangled with the WS relay path). See
+    // docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     wsDeltaContinuation: { percent: 0 },
     // #2926 anthropic Threads reforge: when the mirrored thread history
     // crosses the window on a `continue`, swap it for a fresh `create`
@@ -115,19 +130,36 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL=0`. Requires
     // pluginLaneServerHistory.
     pluginMsgIdIncremental: { percent: 100 },
-    // #5403 family, delta arm: the client sends body.messages as the TAIL
-    // SLICE [T-L .. T-1] (anchor included) plus x-bili-pf-count = T and
-    // x-bili-pf-tail-ids (width L) — the server rebuilds the view from the
-    // stashed prefix cores + the small re-parsed slice. Inbound bytes drop
+    // Plugin envelope (discussions/7978): the single id protocol — the
+    // client sends its canonical branch (core entries + stable ids) in the
+    // body; the server aligns against the egress ledger and acks the tail.
+    // Gated under the egress plane: envelopeGateOn = egressPlaneGateOn() &&
+    // this feature. The egress plane STAYS opt-in (owner ruling 2026-12-05,
+    // #8279): eg-on off → the field is stripped and the legacy path runs
+    // byte-identically; eg-on on → the envelope is THE id protocol. GA:
+    // percent 100, so the gate reduces to eg-on (no second cohort to ramp).
+    pluginEnvelope: { percent: 100 },
+    // #5403 family, delta arm: the client sends body.messages as the NEW
+    // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
+    // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
+    // L new ids) — the server rebuilds the view from the stashed prefix
+    // cores + the small re-parsed slice. Inbound bytes drop
     // from O(history) to O(delta). Every unsatisfiable claim is a 400
     // re-anchor the client answers with a full-form resend (one-round
     // convergence); flipping the key back to 0 400s every delta turn, which
     // is the rollback path (clients converge to the full form within one
-    // turn). Default OFF until the shim send-sides ship — a delta body is
-    // unprocessable by older servers, so both ends must roll together.
-    // Force with `rollout.features.pluginDeltaResend: true` or
-    // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=1`.
-    pluginDeltaResend: { percent: 0 },
+    // turn). ON under eg-on (owner ruling 2026-11-28, regression-conservative): the
+    // delta arm is SCOPED to the egress plane - active only when the global
+    // egress gate is on; an eg-off instance 400-reanchors a delta claim so the
+    // client resends this turn in full form (no new code path touches a legacy
+    // deployment). The server handles the delta arm (direct-append) ALONGSIDE
+    // the full / incremental / tail / non-intersecting shapes; it is inert
+    // until a shim actually claims delta (x-bili-pf-delta: 1). Roll back with
+    // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0`.
+    // RETIRE (#8279 §8.2, deferred): C4 delta arm, 100% but NO emitter (no
+    // shim sends x-bili-pf-delta) — dead code. Removal is scheduled for a
+    // follow-up PR. See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
+    pluginDeltaResend: { percent: 100 },
     // #7398/#7439: the egress plane — ONE switch for the whole new path.
     // ON: every lane (OpenAI/Anthropic/Responses/Google) records its
     // outbound conversation view as sparse ops (I/D/U) into the
@@ -141,37 +173,39 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // partial swap, never client-as-authority). OFF = legacy chain, zero
     // rows, byte-identical to pre-feature.
     // Force with `rollout.features.egressPlane: true` or
-    // `BILI_ROLLOUT_EGRESS_PLANE=1`.
+    // `BILI_ROLLOUT_EGRESS_PLANE=1`. NOTE: this entry's percent is
+    // structurally inert — the plane has ONE side-effect-free gate
+    // (egressPlaneGateOn in knobs.ts) that reads env > config boolean only;
+    // install-id bucketing is unusable on the store-open path (KDD #25 wx
+    // race), and two disagreeing gates manufacture mixed states.
     egressPlane: { percent: 0 },
-    // #7658 PR-B (owner ruling 2026-11-25): the egress-on kstate retirement,
-    // two independent gates so the rollout (and the rollback) is staged.
-    // egressKstateRetireWrites: the sessions.kstate_json column stops
-    // carrying the FULL kernel state of egress-on sessions — only the
-    // bounded residual (the same field set the block-ledger sidecar carries);
-    // blocks/messageRefs/tsStamps/tokenSnapshot/lastPassIds are all
-    // reconstructable from the op log. 0 = legacy double-write.
-    // Force with BILI_ROLLOUT_EGRESS_KSTATE_RETIRE_WRITES=1.
-    egressKstateRetireWrites: { percent: 0 },
-    // egressKstateRebuild: at LOAD, the egress-on kstate is rebuilt from
-    // (message flow → messageRefs/tsStamps) + (block ledger → blocks +
-    // sidecar residual); any replay corruption keeps the stored column
-    // verbatim (no fuzzy guessing). 0 = legacy (read the column verbatim).
-    // Force with BILI_ROLLOUT_EGRESS_KSTATE_REBUILD=1.
-    // Rollback order matters: flip RetireWrites back to 0 FIRST (the next
-    // save re-fills the full column), only then Rebuild back to 0 — a
-    // residual-only column has nothing to read verbatim.
-    egressKstateRebuild: { percent: 0 },
     // #5825 identity-channel harvest seam (registry in identity-harvest.ts):
     // loopback clients without an explicit body channel get stable session+
     // message identity aligned from their OWN local transcript/sqlite
-    // (claude-code / codebuddy / mcode adapters). The per-install env switch
-    // BILI_IDENTITY_HARVEST alone already enables it; this key exists for a
+    // (claude-code / codebuddy / mcode / goose / qwen adapters). The per-install
+    // env switch BILI_IDENTITY_HARVEST alone already enables it; this key is the
     // COHORT-WIDE ramp that never touches anyone's env. Decoupled from
     // pluginLaneServerHistory on purpose (owner ruling 2026-11-07): that flag
     // governs whether stamped ids get PINNED to rows, this one governs where
-    // the seam may even read local files — coupling them made opting one's
-    // own install in require bumping an unrelated rollout. Default 0%.
-    identityChannelHarvest: { percent: 0 },
+    // the seam may even read local files. GA (#8279, owner ruling 2026-12-05):
+    // percent 100 — the seam is loopback-only, source-matched, and
+    // whole-turn-degrade (validateMsgIds + id-continuity guard), so a miss only
+    // costs that turn's pinning, never cross-session leakage. This is what
+    // gives claude-code (and the other harvested agents) exact per-message ids.
+    identityChannelHarvest: { percent: 100 },
+    // Mode 2 — responses-lane WIRE-NATIVE identity (#8276, proposal
+    // msgid-protocol-convergence §6.2). codex (and any native responses client)
+    // mints a stable id on every wire element it sends (`input[].id` —
+    // `msg_`/`fco_`/`rs_`/`fc_`…), byte-stable across turns AND process resumes
+    // (probe-verified). The server lifts those ids straight off the wire — zero
+    // client change — instead of falling back to content-derived h_ ids (content
+    // change ⇒ identity change ⇒ every prefix cache invalidated). GA (#8279,
+    // owner ruling 2026-12-05): percent 100. All-or-nothing + strict validation
+    // (validateWireMsgIds) — any element without a usable id degrades the whole
+    // turn to h_, never a partial pin, never an upstream-id rewrite (#242/#1474).
+    // This is what gives codex exact per-message ids (mode 3 harvest reads local
+    // files and is NOT done for codex — owner ruling 2026-12-05).
+    responsesWireIds: { percent: 100 },
     // #7168/#7439 DSH client-extension intercept: DSH (deepseek-harness) rides
     // top-level `dsh_*` fields on every request — `dsh_session_log` (the 8 MiB
     // lossless session-log upload for the official DeepSeek API; the model never
@@ -501,6 +535,14 @@ export function warnRolloutConfigProblems(): void {
         }
         if (raw.percent !== undefined && percentBp(raw.percent) === undefined) {
             problems.push(`${name}.percent (ignored: must be a number 0–100, got ${JSON.stringify(raw.percent)})`);
+        }
+        // egressPlane has a single side-effect-free gate (egressPlaneGateOn)
+        // that ignores install-id bucketing (KDD #25: featureEnabled's
+        // bootstrap races inside UnifiedStore.open) — a percent-only
+        // override for it does nothing at all; name it like every other
+        // inert entry instead of letting it silently no-op.
+        if (name === "egressPlane" && raw.percent !== undefined && raw.enabled !== true) {
+            problems.push(`${name}.percent (no effect: the egress plane's single gate ignores bucketing — use enabled: true or BILI_ROLLOUT_EGRESS_PLANE=1)`);
         }
     }
     if (problems.length === 0) return;

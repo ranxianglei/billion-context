@@ -10,6 +10,7 @@ import type { CompressionBlock } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { dataDir } from "../src/paths.ts";
 import { VERSION } from "../src/version.ts";
 import type { Session } from "../src/session.ts";
 import { getSession, _resetSessionsForTest } from "../src/session.ts";
@@ -386,6 +387,20 @@ withSessionsDir("#3093: live (never-persisted) sessions carry the provenance sta
     assert.ok(d && d.live, "detail resolves the resident session without touching disk");
     assert.equal(d.storageMode, "legacy", "live detail shows the real mode instead of the frontend legacy fallback");
     assert.equal(d.biliVersion, VERSION);
+});
+
+withSessionsDir("egress-on sessions report the op-log carrier, not the legacy fallback", async (_dir) => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetDiskCacheForTest();
+    // An egress-on session skips the per-turn unified ingest (KDD #23) and its
+    // identity-row metadata whitelist (KDD #25) carries no storageMode stamp,
+    // so the stamp is structurally absent — the detail must surface the real
+    // carrier (op log) instead of the frontend "legacy (json only)" fallback.
+    const s = getSession("eg-stamp", { protocol: "openai" });
+    s.metadata["egressAuthority"] = true;
+    const d = await buildSessionDetail("eg-stamp");
+    assert.ok(d && d.live, "detail resolves the resident session without touching disk");
+    assert.equal(d.storageMode, "egress");
 });
 
 withSessionsDir("buildSessionDetail flags externally-summarized blocks", async (dir) => {
@@ -1036,7 +1051,7 @@ withPristineEnv("#2180: fresh install (data root never created) serves empty dat
     assert.equal((await buildOverview()).sessions, 0, "overview aggregates zero sessions instead of 500ing");
     assert.equal(await buildSessionDetail("never-existed"), null, "detail 404s instead of 500ing");
 
-    const sessDir = path.join(xdg, "billion-context", "sessions");
+    const sessDir = path.join(dataDir(), "sessions");
     const store = new SessionStore({ dir: sessDir, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("first-1", { protocol: "openai" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
     _resetDiskCacheForTest();
@@ -1044,8 +1059,8 @@ withPristineEnv("#2180: fresh install (data root never created) serves empty dat
 });
 
 withPristineEnv("#2180/#1937: data root holding FOREIGN content stays loud", async (xdg) => {
-    mkdirSync(path.join(xdg, "billion-context"), { recursive: true });
-    writeFileSync(path.join(xdg, "billion-context", "stray-file.json"), "{}");
+    mkdirSync(dataDir(), { recursive: true });
+    writeFileSync(path.join(dataDir(), "stray-file.json"), "{}");
     _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
     await assert.rejects(buildSessionList(), "non-infra content under the data root must reject loudly (#1937)");
@@ -1055,7 +1070,7 @@ withPristineEnv("#2180/#1937: data root holding FOREIGN content stays loud", asy
 // start, so a fresh install's first web load found a data root WITHOUT its
 // sessions subdir and 500'd until the first session was persisted.
 withPristineEnv("#2260(F): fresh install after proxy start (data root holds only ca/) serves empty data, not 500", async (xdg) => {
-    mkdirSync(path.join(xdg, "billion-context", "ca"), { recursive: true });
+    mkdirSync(path.join(dataDir(), "ca"), { recursive: true });
     _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
     assert.deepEqual(await buildSessionList(), [], "ca/ alone is bili infra — pristine, empty list");
@@ -1065,12 +1080,12 @@ withPristineEnv("#2260(F): fresh install after proxy start (data root holds only
 withPristineEnv("#2180/#1937: data root deleted AFTER sessions existed serves stale snapshot, not empty", async (xdg) => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
-    const sessDir = path.join(xdg, "billion-context", "sessions");
+    const sessDir = path.join(dataDir(), "sessions");
     const store = new SessionStore({ dir: sessDir, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("seed-1", { protocol: "openai" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
     _resetDiskCacheForTest();
     assert.deepEqual((await buildSessionList()).map((s) => s.id), ["seed-1"], "session indexed while the data root exists");
-    rmrf(path.join(xdg, "billion-context"));
+    rmrf(dataDir());
     assert.deepEqual(
         (await buildSessionList()).map((s) => s.id),
         ["seed-1"],

@@ -1,0 +1,484 @@
+/**
+ * The plugin envelope (proposal discussions/7978) — the single id protocol.
+ *
+ * v5 (2026-11-30, owner critique: text-only entries made every REAL agent
+ * session 400 — tool_call/tool messages are the norm for pi/dsh/opencode,
+ * the 400 looped forever because the client had no legacy fallback).
+ * Entries are now OPENAI WIRE messages: the exact element the client would
+ * have shipped in `messages` (string content / parts arrays / tool_calls /
+ * tool_call_id / reasoning_content), each carrying its client-stable
+ * ELEMENT id. The id granularity is the wire element, not the core row —
+ * the kernel splits an element into N core rows and the stage-0 pin
+ * algebra derives the sibling `#pN` ids (applyWireMsgIdPin / tryEgressPin —
+ * the same scheme the legacy pinned lanes already use, so the server stores
+ * what openaiToCore canonicalizes and the client bytes never enter the
+ * ledger; the row bytes are server-owned and byte-stable across turns).
+ *
+ * The server is the ALIGNS-AND-AUTHORIZES side: on a minimal body the
+ * conversation is spliced into the wire (create = the entries themselves;
+ * append = the ledger's OWN rows up to and including the anchor, rebuilt
+ * byte-exact, + the new tail), then flows through the normal openaiToCore
+ * + stage-0 pin path. The response carries the ack
+ * (`x-bili-ack: <op_seq>,<element count>`).
+ *
+ * Two commands:
+ *   create — entries = the FULL branch (session bootstrap or re-anchor
+ *            recovery). No seq; the ledger converges to the client ids in
+ *            one turn (legacy rows retire by diff).
+ *   append — anchorId + entries = ONLY the elements since the last ack.
+ *            The anchor is the id of the last-acked element — an id,
+ *            NOT a re-sent element: the server already owns those rows in
+ *            the egress ledger, so re-shipping their bytes every turn
+ *            would be pure waste (owner ruling 2026-11-30). The server
+ *            looks the anchor id up in the ledger to establish the
+ *            position the new tail continues from (the 2×2 pin's overlap
+ *            contract — a pure-new list carries no proof of the prefix and
+ *            would not pin). Anchor not in the LIVE ledger (never
+ *            recorded, or retired by a fold) → 400 `envelope_reanchor`;
+ *            the client's recovery is one `create` (full branch), which
+ *            converges the ledger in a single turn. If the WHOLE append is
+ *            a replay (every entry id already in the ledger — lost ack /
+ *            retry) it is the same 400; the client falls back to `create`
+ *            after compaction/fork shrink the branch.
+ *
+ * Rulings this file exists to enforce:
+ *   P1 (owner 2026-11-29): a stamped session never silently degrades to
+ *      content-hash ids. An envelope turn whose entries lack a usable id
+ *      FAILS the turn (400) — there is no h_ fallback in this protocol.
+ *      (The client-side escape hatch is different: a 400
+ *      `envelope_malformed` PERMANENTLY disables the session in the
+ *      client's state machine, which then runs the legacy full-resend
+ *      lane — an explicit one-way degrade, never a silent h_.)
+ *   Ruling 7439-5: the envelope rides the SAME authority seam as the
+ *      pinned 2x2 lanes (egressPlane gate + stage-0 pin + op-log record).
+ *      It is a transport, not a third identity system — the ledger stores
+ *      the client ids exactly as the pinned lanes do today.
+ *
+ * GATE: egressPlane AND the `pluginEnvelope` rollout (default 0 — the
+ * envelope only exists once the egress plane is on; a gate-off server
+ * 400s loud on a present field so a drifting client resets to the legacy
+ * lane instead of leaking a message-less body upstream).
+ */
+
+import type { BiliMessage } from "acp-kernel/wire";
+import { log as loggerLog } from "../logger.js";
+import { validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
+import { getStore } from "../persist.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+
+const ENV_BODY_FIELD = "x_bili_env";
+export const ENV_ACK_HEADER = "x-bili-ack";
+export const ENV_FAULT_HEADER = "x-bili-env-fault";
+
+type EnvelopeCmd = "create" | "append";
+
+/** One entry: the client's stable ELEMENT id + the OpenAI WIRE message
+ *  (verbatim — the server never stores client bytes; openaiToCore
+ *  canonicalizes downstream and the ledger rows are server-owned). */
+interface EnvelopeEntry {
+    id: string;
+    msg: Record<string, unknown>;
+}
+
+export interface Envelope {
+    cmd: EnvelopeCmd;
+    /** append only: the id of the last-acked element — the server looks it
+     *  up in its own ledger (id, not bytes: the anchor rows are never
+     *  re-sent). Missing from the live ledger → 400 envelope_reanchor. */
+    anchorId?: string;
+    ids: string[];
+    /** The wire messages verbatim (element order = branch order). */
+    entries: EnvelopeEntry[];
+}
+
+const ENV_WIRE_ROLES = new Set(["user", "assistant", "tool"]);
+const ENV_MAX_ENTRIES = 8192;
+
+/** Validate an entry as an OpenAI WIRE message (v5). Loud on anything
+ *  uncarrable (P1: fail the turn, never record what the ledger cannot
+ *  serve back). A v4 core-shaped entry (no `content`) is a
+ *  client/server version skew → 400 malformed → the client disables the
+ *  session and the legacy lane takes over (self-healing skew). */
+function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: string): void {
+    const role = m.role;
+    if (role === "system" || role === "developer") {
+        // System/developer blocks are host runtime state the ledger never
+        // stores as a row — they ride the body field `x_bili_system`, never
+        // the entries (owner ruling 2026-11-30: entries = conversation rows).
+        reject(sessionId, "envelope_malformed", `entry ${i}: system rides x_bili_system, not entries`);
+    }
+    if (typeof role !== "string" || !ENV_WIRE_ROLES.has(role)) {
+        reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not an OpenAI wire role (user/assistant/tool)`);
+    }
+    const c = m.content;
+    const hasContent = typeof c === "string" || Array.isArray(c);
+    // An assistant element may carry ONLY tool_calls (content null/absent);
+    // every other element needs its content (string or parts array).
+    if (!hasContent && !(role === "assistant" && Array.isArray(m.tool_calls))) {
+        reject(sessionId, "envelope_malformed", `entry ${i}: msg must be an OpenAI wire message (content string/parts, or assistant tool_calls) — a core-shaped entry means a client/server version skew`);
+    }
+}
+
+/** The reject class the lane catch rethrows and the server funnel maps to
+ *  a hard 400 (x-bili-env-fault: malformed|reanchor|egress_identity).
+ *  `envelope_reanchor` recovery = one create; `envelope_malformed` recovery
+ *  = the client permanently disables the session (legacy lane) — see the v5
+ *  header. `egress_identity` (#8098: a content-derived id minted into a
+ *  host-id session, or a wire id reused for a different message) recovery =
+ *  forget the ack, next turn re-sends `create` — the ledger is untouched. */
+export class EnvelopeRejectError extends Error {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string) {
+        super(`${sessionId}: ${fault} — ${detail}`);
+        this.name = "EnvelopeRejectError";
+    }
+}
+
+/** The rollout gate: egress plane on AND the pluginEnvelope feature (by
+ *  sessionId — one cohort either speaks the envelope or it doesn't). */
+export function envelopeGateOn(sessionId: string): boolean {
+    void sessionId;
+    return egressPlaneGateOn() && featureEnabled("pluginEnvelope");
+}
+
+function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string): never {
+    throw new EnvelopeRejectError(sessionId, fault, detail);
+}
+
+/** Parse + validate the body field. Throws EnvelopeRejectError on any
+ *  malformed shape (P1: malformed is a fault, not a degrade). */
+export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) reject(sessionId, "envelope_malformed", "x_bili_env must be an object");
+    const o = raw as Record<string, unknown>;
+    if (o.v !== 1) reject(sessionId, "envelope_malformed", `unsupported envelope v=${String(o.v)}`);
+    if (o.cmd !== "create" && o.cmd !== "append") reject(sessionId, "envelope_malformed", `unsupported cmd=${String(o.cmd)}`);
+    if (!Array.isArray(o.entries)) reject(sessionId, "envelope_malformed", "entries must be an array");
+    const entries = o.entries;
+    if (entries.length === 0) reject(sessionId, "envelope_malformed", "entries must not be empty");
+    if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
+    // append carries the anchor id (id-only — the rows' bytes stay in the
+    // server's ledger; owner ruling 2026-11-30: never re-send them).
+    if (o.cmd === "append") {
+        if (typeof o.anchorId !== "string" || o.anchorId.length === 0) reject(sessionId, "envelope_malformed", "append requires a non-empty anchorId");
+    }
+    const ids: string[] = [];
+    const kept: EnvelopeEntry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i] as Record<string, unknown> | null;
+        if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
+        const id = e.id;
+        // P1: no content-hash fallback in this protocol — a missing/bad id
+        // fails the turn instead of minting an h_ the client can never
+        // align to.
+        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        const msg = e.msg;
+        if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
+        assertWireEntry(msg as Record<string, unknown>, i, sessionId);
+        ids.push(id);
+        kept.push({ id, msg: msg as Record<string, unknown> });
+    }
+    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
+}
+
+/** Anchor check (append): the anchor id must be a LIVE ledger row — the
+ *  positional proof the new tail continues from. Id lookup, no byte
+ *  reship (the server owns the rows). Not found (never recorded, or
+ *  retired by a fold) → 400 envelope_reanchor: one `create` re-sends the
+ *  full branch and the ledger converges in one turn. A corrupt/missing
+ *  store is the same fault — never guess a position. */
+export function checkAppendAnchor(env: Envelope, sessionId: string): void {
+    if (env.cmd !== "append" || env.anchorId === undefined) return;
+    const st = getStore()?.egressOpLogStore();
+    if (!st) reject(sessionId, "envelope_reanchor", "no egress store — the envelope needs the egress plane");
+    let view: readonly { msgid: string }[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch {
+        reject(sessionId, "envelope_reanchor", "ledger unreadable — re-anchor");
+        return;
+    }
+    const live = new Set(view.map((r) => r.msgid));
+    if (!live.has(env.anchorId)) {
+        loggerLog("warn", `[envelope][${sessionId}] anchor ${env.anchorId} not in the live ledger (${view.length} rows) — 400, client re-creates`);
+        reject(sessionId, "envelope_reanchor", `anchor id not in the live ledger`);
+    }
+}
+
+/** append's replay fence (the client echoes nothing since the seq was
+ *  dropped from the protocol, 2026-11-29): if EVERY entry id is already a
+ *  live ledger row, the whole append is a replay (lost ack / retry) —
+ *  400 envelope_reanchor, the client re-syncs (its next turn re-acks from
+ *  the ledger count or re-creates). Partial drift passes: the content
+ *  diff converges it in this turn. A missing store cannot serve the
+ *  envelope at all -> the same fault (never guess). */
+export function checkAppendReplay(env: Envelope, sessionId: string): void {
+    if (env.cmd !== "append") return;
+    const st = getStore()?.egressOpLogStore();
+    if (!st) reject(sessionId, "envelope_reanchor", "no egress store — the envelope needs the egress plane");
+    let view: readonly { msgid: string }[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch {
+        return; // corrupt view — the authority seam hard-fails downstream
+    }
+    if (view.length === 0) return;
+    const live = new Set(view.map((r) => r.msgid));
+    let known = 0;
+    for (const id of env.ids) if (live.has(id)) known++;
+    if (known === env.ids.length) {
+        loggerLog("warn", `[envelope][${sessionId}] replay: all ${env.ids.length} append id(s) already in the ledger — 400, client re-syncs`);
+        reject(sessionId, "envelope_reanchor", `append replayed: every entry id is already recorded`);
+    }
+}
+
+/** The ack the response carries: `<op_seq>,<non-system ELEMENT count>`.
+ *  The count is the element-granular view size (Path A part-rows share one
+ *  element msgid — wireElementIds collapses them) including the fold-
+ *  summary carrier; the client aligns by ANCHOR ID, not by count (the
+ *  current SDK reads only the seq — the count is a server observation). */
+export function buildAck(sessionId: string): string | undefined {
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return undefined;
+    const seq = st.egressStateMaxSeq(sessionId);
+    if (seq <= 0) return undefined;
+    const view = st.egressStateView(sessionId);
+    const rows = view.filter((r) => r.msgid !== "egress-system");
+    return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4-LANE EXTENSION (2026-12-04, owner ruling: 四个协议都接入 — the envelope is
+// the single id protocol and it rides ALL FOUR wire lanes, not only openai
+// v1; 接入就是接入 — a gate-on session never falls back to the legacy stamp,
+// there is no per-turn protocol mixing).
+//
+// The v5 codec is wire-agnostic by construction: the ledger stores
+// server-canonicalized CORES, ids are client-stable element ids, and each
+// lane re-canonicalizes its own wire elements through ITS converter
+// (openaiToCore / anthropicToCore / googleToCore / responsesToCore). What
+// was lane-specific in v1 is only (a) the entry shape check, (b) the
+// minimal-body splice, and (c) the pin handoff form — all shared here.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type EnvelopeLane = "openai" | "anthropic" | "google" | "responses";
+
+const ENV_LANE_ROLES: Record<"anthropic" | "google" | "responses", ReadonlySet<string>> = {
+    anthropic: new Set(["user", "assistant"]),
+    google: new Set(["user", "model"]),
+    responses: new Set(["user", "assistant", "system", "developer"]),
+};
+
+function isBlockArray(c: unknown): boolean {
+    return Array.isArray(c) && c.every((b) => typeof b === "object" && b !== null);
+}
+
+/** Lane-aware entry shape validation. openai = the v5 rules (assertWireEntry).
+ *  anthropic = the lane's wire message (role user/assistant, content string
+ *  OR content-block array — tool_use/thinking blocks ride inside content).
+ *  google = a contents item (role user/model, parts array). responses = an
+ *  input item — a role message (content string/null/block-array) or a
+ *  type-tagged item (function_call / function_call_output / ...); typed
+ *  items are accepted leniently because the responsesToCore conversion is
+ *  the real screen, and the element-COUNT check (below) is the drop safety
+ *  net — an entry that produces no cores 400s as malformed. System/
+ *  developer blocks ride `x_bili_system` on EVERY lane, never entries
+ *  (entries are conversation rows, owner ruling 2026-11-30). */
+function assertLaneWireEntry(m: Record<string, unknown>, lane: EnvelopeLane, i: number, sessionId: string): void {
+    if (lane === "openai") {
+        assertWireEntry(m, i, sessionId);
+        return;
+    }
+    const role = m.role;
+    if (role === "system" || role === "developer") {
+        reject(sessionId, "envelope_malformed", `entry ${i}: system rides x_bili_system, not entries`);
+    }
+    if (lane === "anthropic") {
+        if (typeof role !== "string" || !ENV_LANE_ROLES.anthropic.has(role)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not an Anthropic wire role (user/assistant)`);
+        }
+        const c = m.content;
+        if (!(typeof c === "string" || typeof c === "object" || isBlockArray(c))) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: msg.content must be a string or a content-block array (Anthropic wire)`);
+        }
+        return;
+    }
+    if (lane === "google") {
+        if (typeof role !== "string" || !ENV_LANE_ROLES.google.has(role)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}.msg.role is not a Google contents role (user/model)`);
+        }
+        if (!Array.isArray(m.parts)) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: msg.parts must be an array (a Google contents item)`);
+        }
+        return;
+    }
+    // responses
+    const typed = m.type;
+    if (typeof role === "string" && ENV_LANE_ROLES.responses.has(role)) {
+        const c = m.content;
+        if (!(typeof c === "string" || c === null || isBlockArray(c))) {
+            reject(sessionId, "envelope_malformed", `entry ${i}: role ${String(role)} items need string/null/block-array content (Responses wire)`);
+        }
+        return;
+    }
+    if (typeof typed === "string" && typed.length > 0 && typeof role !== "string") {
+        if (typed === "function_call" && typeof m.name !== "string") {
+            reject(sessionId, "envelope_malformed", `entry ${i}: a function_call item needs a string name`);
+        }
+        if (typed === "function_call_output" && typeof m.call_id !== "string") {
+            reject(sessionId, "envelope_malformed", `entry ${i}: a function_call_output item needs a string call_id`);
+        }
+        return; // other typed items pass — the count check is the drop guard
+    }
+    reject(sessionId, "envelope_malformed", `entry ${i} is not a recognizable Responses input item (role=${String(role)} type=${String(typed)})`);
+}
+
+/** Parse + validate on a SPECIFIC lane (the openai overload keeps the v5
+ *  behavior; the other three lanes 400'd "OpenAI lane only" in v1 — that
+ *  guard is gone, each lane now accepts its own wire's entries). */
+export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId: string): Envelope {
+    if (lane === "openai") return parseEnvelope(raw, sessionId);
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) reject(sessionId, "envelope_malformed", "x_bili_env must be an object");
+    const o = raw as Record<string, unknown>;
+    if (o.v !== 1) reject(sessionId, "envelope_malformed", `unsupported envelope v=${String(o.v)}`);
+    if (o.cmd !== "create" && o.cmd !== "append") reject(sessionId, "envelope_malformed", `unsupported cmd=${String(o.cmd)}`);
+    if (!Array.isArray(o.entries)) reject(sessionId, "envelope_malformed", "entries must be an array");
+    const entries = o.entries;
+    if (entries.length === 0) reject(sessionId, "envelope_malformed", "entries must not be empty");
+    if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
+    if (o.cmd === "append" && (typeof o.anchorId !== "string" || o.anchorId.length === 0)) {
+        reject(sessionId, "envelope_malformed", "append requires a non-empty anchorId");
+    }
+    const ids: string[] = [];
+    const kept: EnvelopeEntry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i] as Record<string, unknown> | null;
+        if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
+        const id = e.id;
+        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        const msg = e.msg;
+        if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
+        assertLaneWireEntry(msg as Record<string, unknown>, lane, i, sessionId);
+        ids.push(id);
+        kept.push({ id, msg: msg as Record<string, unknown> });
+    }
+    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
+}
+
+/** Strip BOTH bili keys from ANY lane body (4-lane): `x_bili_env` is
+ *  deleted UNCONDITIONALLY (upstream must never see the bili key — even the
+ *  passthrough lanes forward the body verbatim) and a PRESENT field with
+ *  the gate off is the same 400 drift fault as the openai lane (a gate-off
+ *  install never engages the envelope client, so a present field means
+ *  client/server config skew). `x_bili_system` is stripped unconditionally
+ *  as well — it is a bili-owned key on any lane in any body shape. Returns
+ *  the raw envelope (undefined = absent) + the system text (undefined =
+ *  absent/empty). */
+export function stripEnvelopeField(parsed: Record<string, unknown>, sessionId: string): { envRaw: unknown; sysText: string | undefined } {
+    const present = ENV_BODY_FIELD in parsed;
+    const raw = present ? parsed[ENV_BODY_FIELD] : undefined;
+    delete parsed[ENV_BODY_FIELD];
+    const sysRaw = parsed["x_bili_system"];
+    const sysText = typeof sysRaw === "string" && sysRaw.length > 0 ? sysRaw : undefined;
+    delete parsed["x_bili_system"];
+    if (present && !envelopeGateOn(sessionId)) {
+        reject(sessionId, "envelope_malformed", "x_bili_env present while the egress envelope gate is off for this session — the client must not send the envelope here (client/server rollout config drift); retry next turn without the envelope");
+    }
+    return { envRaw: raw, sysText };
+}
+
+/** Append's ledger prefix (the openai splice logic, extracted verbatim —
+ *  one source of truth for all four lanes): the anchor ELEMENT's rows are
+ *  CONSECUTIVE and share the element msgid (Path A part-rows), so the
+ *  prefix spans to its LAST occurrence; rebuild the cores byte-exact; a
+ *  folded + converged ledger may carry a non-clean wireIndex range
+ *  (converge-inserted summary carrier without index, one-round gap) so
+ *  re-stamp contiguously per element. Anchor missing / prefix not
+ *  byte-exact → 400 envelope_reanchor (one create re-sends the branch). */
+export function rebuildAppendPrefix(sessionId: string, anchorId: string): { prefix: BiliMessage[]; prefixEls: number } {
+    const st = getStore()?.egressOpLogStore();
+    const view = st?.egressStateView(sessionId);
+    let anchorLast = -1;
+    if (view !== undefined) {
+        for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) anchorLast = i;
+    }
+    if (view === undefined || anchorLast < 0) {
+        reject(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
+    }
+    let prefix = rebuildCoreFromLog(view.slice(0, anchorLast + 1));
+    if (prefix === null) {
+        reject(sessionId, "envelope_reanchor", "minimal-body append: ledger prefix not byte-exact — re-create the branch");
+    }
+    if (wirePinGroups(prefix) === null) {
+        const restampedPrefix: BiliMessage[] = [];
+        let idx = 0;
+        let prevKey: string | null = null;
+        let noneSeq = 0;
+        for (const m of prefix) {
+            const key = typeof m.wireIndex === "number" ? `w${m.wireIndex}` : `n${++noneSeq}`;
+            if (key !== prevKey) {
+                idx += 1;
+                prevKey = key;
+            }
+            restampedPrefix.push({ ...m, wireIndex: idx });
+        }
+        prefix = restampedPrefix;
+    }
+    const pg = wirePinGroups(prefix);
+    return { prefix, prefixEls: pg !== null ? pg.size : prefix.length };
+}
+
+/** Re-stamp a tail's wireIndex CONTIGUOUSLY starting at `base`, per ELEMENT
+ *  (the lane converter shares one wireIndex across a split element's
+ *  sibling cores — per-core stamping would fan one agentic entry out into
+ *  separate elements and break the tail count). Mutates + returns. */
+export function restampTailCores(tail: BiliMessage[], base: number): BiliMessage[] {
+    const restamped = new Map<number, number>();
+    for (const m of tail) {
+        const wi = typeof m.wireIndex === "number" ? m.wireIndex : 0;
+        if (!restamped.has(wi)) restamped.set(wi, base + restamped.size);
+        m.wireIndex = restamped.get(wi);
+    }
+    return tail;
+}
+
+/** Element-granular count of a core view (the openai check's rule:
+ *  wirePinGroups when the view has split elements, raw length otherwise). */
+function envelopeElementCount(msgs: readonly BiliMessage[]): number {
+    const g = wirePinGroups(msgs as BiliMessage[]);
+    return g !== null ? g.size : msgs.length;
+}
+
+/** Count checks + the stage-0 pin handoff for the runStage0 lanes (openai /
+ *  responses): create → full list; append → [anchor, ...tail].
+ *  prefixEls defined = minimal-body append (the tail count must match
+ *  EXACTLY — a mismatch is the branch/ledger structural divergence → 400
+ *  reanchor, in-protocol recovery = one create). prefixEls undefined =
+ *  full-body append (compat client, tail-ids align by id → ceiling). */
+export function envelopePinHandoff(
+    env: Envelope,
+    msgs: readonly BiliMessage[],
+    sessionId: string,
+    prefixEls?: number,
+): { incomingMsgIds?: string[]; incomingTailIds?: string[] } {
+    const elCount = envelopeElementCount(msgs);
+    if (env.cmd === "create") {
+        if (env.ids.length !== elCount) {
+            reject(sessionId, "envelope_malformed", `create: ${env.ids.length} entr(y/ies) != ${elCount} wire element(s) — an entry produced no cores`);
+        }
+        return { incomingMsgIds: env.ids };
+    }
+    if (prefixEls !== undefined) {
+        const tailEls = elCount - prefixEls;
+        if (env.ids.length !== tailEls) {
+            reject(sessionId, "envelope_reanchor", `append: ${env.ids.length} entr(y/ies) != ${tailEls} tail element(s) — branch/ledger element structure diverged; re-create the branch`);
+        }
+    } else if (env.ids.length > elCount) {
+        reject(sessionId, "envelope_malformed", `append: ${env.ids.length} entr(y/ies) > ${elCount} wire element(s)`);
+    }
+    return { incomingTailIds: [env.anchorId!, ...env.ids] };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────

@@ -5,7 +5,7 @@ import { currentFetchTransport } from "../fetch-transport.js";
 // its own processing and hands the request off (upstream forward, forged local
 // response, or fail-fast error) — see handle(). outbound is the final body value
 // actually handed to fetch (string OR Buffer), measured inside forwardCaptured
-// after compatibility rewriting, egress shedding, signing and V1 wrapping; wire
+// after compatibility rewriting, egress transforms, signing and V1 wrapping; wire
 // bytes are counted with Buffer.byteLength since undici sends UTF-8 bytes even
 // for string bodies (.length would count UTF-16 chars and undercount any
 // non-ASCII injection). Omitted where no body is handed to fetch (local forge,
