@@ -1,0 +1,16 @@
+{"t":"2026-11-30T18:50:35.375Z","kind":"install-check","realCopy":true,"version":"0.1.218"}
+{"t":"2026-11-30T18:50:35.375Z","kind":"config","window":262144,"egressWire":"AM","api":"anthropic-messages","egressPlane":false}
+{"t":"2026-11-30T18:50:36.423Z","kind":"turn-start","label":"t1","turn":1,"expectFold":false}
+{"t":"2026-11-30T18:51:17.389Z","kind":"final","label":"t1","text":"\n\nTITLE: GATE-MARK-S40-KYRATHE","expected":["KYRATHE"],"recalled":true}
+{"t":"2026-11-30T18:51:18.891Z","kind":"config","window":16384,"egressWire":"AM","api":"anthropic-messages","egressPlane":false}
+{"t":"2026-11-30T18:51:19.899Z","kind":"proxy-restart","window":16384}
+{"t":"2026-11-30T18:51:19.899Z","kind":"turn-start","label":"t2","turn":2,"expectFold":true}
+{"t":"2026-11-30T18:52:56.128Z","kind":"final","label":"t2","text":"\n\nGATE-MARK-S07-QUIMERA","expected":["QUIMERA"],"recalled":true}
+{"t":"2026-11-30T18:52:56.128Z","kind":"turn-start","label":"t2b","turn":"2b","expectFold":false}
+{"t":"2026-11-30T18:52:59.453Z","kind":"final","label":"t2b","text":"\n\n\nDONE","expected":[],"recalled":true}
+{"t":"2026-11-30T18:52:59.453Z","kind":"turn-start","label":"t5a","turn":5,"expectFold":true}
+{"t":"2026-11-30T18:54:30.025Z","kind":"final","label":"t5a","text":"\n\n\n📦 [ACP] Compressed m00074–m00081 → 1 block(s), ~7025 tokens saved.] folded at 2026-12-01 02:54:28\n\n\nDONE","expected":["DONE"],"recalled":true}
+{"t":"2026-11-30T18:54:30.025Z","kind":"turn-start","label":"t5b","turn":"5b","expectFold":false}
+{"t":"2026-11-30T18:54:33.269Z","kind":"final","label":"t5b","text":"\n\nGATE-MARK-S07-QUIMERA\nGATE-MARK-S40-KYRATHE","expected":["QUIMERA","KYRATHE"],"recalled":true}
+{"t":"2026-11-30T18:54:33.270Z","kind":"turn-start","label":"t6","turn":6,"expectFold":false}
+{"t":"2026-11-30T18:54:35.010Z","kind":"final","label":"t6","text":"\n\n\nOK","expected":["OK"],"recalled":true}

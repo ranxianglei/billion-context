@@ -128,17 +128,31 @@ export const WAL_JOURNAL_SIZE_LIMIT = 0;
  *  fast path) and tests apply. */
 export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
     const pragmas = [
-        // #3901/#3463: with auto_vacuum=INCREMENTAL, freed pages can be handed
-        // back to the filesystem by `PRAGMA incremental_vacuum`
-        // (gc({vacuum:"incremental"})) without the offline full rewrite.
-        // MUST stay FIRST: SQLite only honours auto_vacuum while the database
-        // file is still empty, and switching to WAL already writes page 1 —
-        // set after journal_mode, a brand-new index.db silently stays at
-        // auto_vacuum=0 and incremental_vacuum reclaims nothing. On an
-        // existing file the pragma only arms the mode for this connection's
-        // next full VACUUM: a database created with auto_vacuum=0 keeps that
-        // layout until a one-time gc({vacuum:"full"}) / ?vacuum=full.
-        "PRAGMA auto_vacuum = INCREMENTAL",
+        // #8215 (owner decision 2026-12-04): index.db files are created with
+        // auto_vacuum=0 — the opencode-aligned layout (same field record the
+        // WAL_JOURNAL_SIZE_LIMIT note above cites: 13 concurrent writers,
+        // 9.55 GB db, zero corruption). The INCREMENTAL layout (#3901/#3463,
+        // bought for online `incremental_vacuum` reclamation) makes SQLite
+        // move pages and rewrite the page map on every reclaim; #8210's
+        // corruption signature (bad page-map entries under hours of
+        // dual-writer load) is the field evidence for retiring it. Trade-off
+        // (accepted): on a 0-layout file `incremental_vacuum` reclaims
+        // nothing — freed pages are reused in place and the file only shrinks
+        // with the offline full VACUUM (#4612 discipline unchanged).
+        // The pragma is issued EXPLICITLY rather than dropped even though 0
+        // is the fresh-file default: on an EXISTING INCREMENTAL-layout file
+        // the pragma only arms the mode for THIS connection — arming does not
+        // cross connections. The conversion works because every current-build
+        // open re-arms 0 and the full VACUUM (gc --vacuum full / ?vacuum=full /
+        // `bili sessions rm`) runs on that same connection; that rewrite
+        // converts the header to 0 in one atomic pass — the one-time migration
+        // for existing databases (SOP: README "Storage maintenance CLI"). A
+        // full VACUUM run by a PRE-#8215 build (arms INCREMENTAL) converts a
+        // 0-layout file back to 2, so the SOP upgrades every copy first.
+        // Kept FIRST per #6323 (SQLite only honours
+        // auto_vacuum while the file is empty; WAL switch writes page 1) —
+        // harmless at 0, and it keeps the migration arming in one place.
+        "PRAGMA auto_vacuum = 0",
         "PRAGMA journal_mode = WAL",
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
@@ -490,12 +504,12 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
-const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_id is the wire/kernel message id when it differs from msgid (the #pN part suffix — "clearly flagged p1 p2", owner ruling 2026-11-29): the cold-load refs map must key the part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for single-part messages (wire id == element id).
+const EGRESS_STATE_DDL = `-- #6785 perf (proposals discussions/7398 + 7439, materialized at 7773): op-log outbound view (flow record + materialized live state), self-contained bytes. The rid IS the message number (2026-11-28 owner ruling, discussions/7903); the SYSTEM row takes the sentinel rid 0 so message numbers start at 1 in both the live stamp and the cold rebuild (2026-11-29). state.op_seq points at the flow op that produced each row's current content (its I, or the latest U applied to it) — "which op wrote what I am serving" is an index lookup, and a future checkpoint table may reference historical flow ops the same way (named op_seq by owner ruling, not last_op_seq). msgid is the ELEMENT identity (stable across parts); part_num is the INT part ordinal when the row is a #pN part of the element ("clearly flagged p1 p2", owner ruling 2026-11-29; INT not string, owner re-ruling 2026-12-02 — #8098: the loose string key was what the boundary-parse bug matched against). The wire id is RENDERED at read time (renderCoreId(msgid, part_num)); the cold-load refs map must key the rendered part id, or part-suffixed messages re-mint their number on every restart and each restart turns into a byte-changing U. NULL for head rows / single-part messages (wire id == element id).
 CREATE TABLE IF NOT EXISTS egress_state (
     session_id TEXT NOT NULL,
     rid INTEGER NOT NULL,
     msgid TEXT NOT NULL,
-    part_id TEXT,
+    part_num INTEGER,
     pos INTEGER NOT NULL,
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
@@ -513,7 +527,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     row_type TEXT NOT NULL CHECK (row_type IN ('I','D','U')),
     rid INTEGER,
     msgid TEXT,
-    part_id TEXT,
+    part_num INTEGER,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -528,7 +542,7 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msg
 // eg_debug→egress_debug 2026-11-30 owner ruling): ONE row per
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
-// `ids` records the id channels observed (body x-bili-msg-ids count, header
+// `ids` records the id channels observed (body biliMsgIds count, header
 // x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
 // Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
 // the header JSON (a body field is not a header); never folded into headers.
@@ -762,10 +776,14 @@ export function migrateSchema(db: {
     // latest U applied to it). A state table WITHOUT op_seq is old shape
     // now; the 7773-era probe line ("op_seq present = old op-mirror shape")
     // is retired with this reversal.
-    // 2026-11-29 (owner ruling): both tables gained part_id — the explicit
-    // wire (kernel) id for #pN-part messages, distinct from the element
-    // msgid. Missing = old shape, same one-step drop + recreate.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-11-29 (owner ruling): both tables gained the part column — the
+    // explicit wire (kernel) id for #pN-part messages, distinct from the
+    // element msgid. Missing = old shape, same one-step drop + recreate.
+    // 2026-12-02 (owner ruling, #8098): the column is part_num (INT part
+    // ordinal), not part_id (the full wire string). A table still carrying
+    // part_id (or lacking part_num) is old shape — egress is not GA, the
+    // same one-step drop + recreate applies.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
