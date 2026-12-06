@@ -237,6 +237,7 @@ function walkSlots(
     wire: Record<string, unknown>[],
     cands: Candidate[],
     classify: (el: Record<string, unknown>, i: number) => SlotSpec,
+    opts?: { elementAligned?: boolean },
 ): string[] | undefined {
     const slots: (string | null)[] = [];
     let p = 0;
@@ -280,10 +281,25 @@ function walkSlots(
             continue;
         }
         // k > 1: a merged element (anthropic tool_result parts) consumes k
-        // candidates and stamps each part with ITS OWN candidate's id.
+        // candidates. TWO stamping contracts, chosen by the caller:
+        //  - core-aligned (the #4491 pin lane, default): stamp each part with
+        //    ITS OWN candidate's id (K ids) — msgIds parallel to flattened cores.
+        //  - element-aligned (the #6525 envelope, opts.elementAligned): stamp the
+        //    GROUP HEAD only (1 id). The server dual-modes the pin (msgid-pin.ts
+        //    wirePinGroups/applyWireMsgIdPin): a split element's head core takes
+        //    the host id, siblings derive `<head>#p<k>` (#7439 follow-up). This is
+        //    the envelope's per-WIRE-ELEMENT contract — the K-id core form would
+        //    make coreAlignEnvelopeIds' element-count check bail (the dsh-anthropic
+        //    h_ re-mint 400-loop, #8098 twin guard).
         let ok = p + spec.k <= cands.length;
         if (ok) {
             for (let j = 0; j < spec.k; j++) if (cands[p + j].cls !== spec.cls) { ok = false; break; }
+        }
+        if (opts?.elementAligned) {
+            slots.push(ok ? cands[p].id : null);
+            if (ok) p += spec.k;
+            fcBudget = 0;
+            continue;
         }
         if (!ok) {
             for (let j = 0; j < spec.k; j++) slots.push(null);
@@ -317,8 +333,12 @@ function isSysdevRole(r: unknown): boolean {
  *  (1:1 with the FLATTENED core count: a user element whose content is all
  *  tool_result parts yields one id per part) or undefined → the caller
  *  ships the turn without ids. Positional since #8098: the only bails are
- *  structural (no candidate / empty id / alien element shape). */
-export function laneMsgIdsForWire(wire: unknown, branch: unknown): string[] | undefined {
+ *  structural (no candidate / empty id / alien element shape).
+ *  `opts.elementAligned` (the #6525 envelope) instead stamps a merged
+ *  tool_result element with its GROUP HEAD id only (1 per wire element);
+ *  the server's wire-groups pin derives the sibling ids (#7439 follow-up).
+ *  Default (core-aligned) is the #4491 pin-lane contract — unchanged. */
+export function laneMsgIdsForWire(wire: unknown, branch: unknown, opts?: { elementAligned?: boolean }): string[] | undefined {
     if (!Array.isArray(wire) || wire.length === 0) return undefined;
     // Anthropic converter (anthropic-messages.js): a thinking block survives
     // when (non-empty thinking) OR (signature) — even a thinking-only entry
@@ -340,7 +360,7 @@ export function laneMsgIdsForWire(wire: unknown, branch: unknown): string[] | un
             return { kind: "norm", cls: "user", k: 1 };
         }
         return { kind: "skip" }; // system role in the messages array, alien roles
-    });
+    }, opts);
 }
 
 /** #4491 lane contract: `msgIds` pins 1:1 onto the FLATTENED core messages

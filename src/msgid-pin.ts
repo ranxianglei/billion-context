@@ -7,6 +7,13 @@
 // with colliding or unstable keys. Reserved prefixes stay out: `acp_summary_`
 // is the kernel's synthetic-anchor namespace (rendered fold anchors carry
 // those ids; a client id claiming one would misattribute decompress lookups).
+//
+// RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
+// pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
+// envelope is the id protocol (eg-on GA), these carriers are removed and the
+// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// because deleting them now would yank identity out from under every default
+// (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
 
 import type { BiliMessage } from "acp-kernel/wire";
 
