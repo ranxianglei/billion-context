@@ -107,6 +107,14 @@ test("droppedOpenaiParts still reports a bare image part with no attachment (#68
     assert.deepEqual(droppedOpenaiParts(body), { count: 1, types: ["image"], firstIndex: 0 });
 });
 
+// The codec preserves the DSH attachment shape ONLY on tool results; on an
+// assistant message the part is reduced away, so the detector must count it.
+test("droppedOpenaiParts reports a DSH attachment part on a non-tool role (#6875)", () => {
+    const dshPart = { type: "image", attachment: { attachmentId: "sha256:abc", mediaType: "image/png", bytes: 123 } };
+    const body = openaiBody([{ role: "assistant", content: [dshPart] }]);
+    assert.deepEqual(droppedOpenaiParts(body), { count: 1, types: ["image"], firstIndex: 0 });
+});
+
 test("droppedOpenaiParts unions types across non-user messages and keeps the earliest index", () => {
     const body = openaiBody([
         { role: "user", content: [{ type: "input_audio", input_audio: {} }, { type: "text", text: "ok" }] },

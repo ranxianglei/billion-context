@@ -62,8 +62,11 @@ export function droppedOpenaiParts(body: unknown): DroppedOpenaiPartsReport | nu
         for (const p of m.content) {
             if (!isObj(p) || DEFAULT_PRESERVED.has(typeof p.type === "string" ? p.type : "<no-type>")) continue;
             // #6875: a DSH attachment part on a tool result is preserved by
-            // the codec (rawOpenaiContentParts sidecar) — not dropped.
-            if (isDshAttachmentPart(p)) continue;
+            // the codec (rawOpenaiContentParts sidecar) — not dropped. The
+            // codec keeps the shape ONLY on tool results, so the skip is
+            // scoped to that role; on any other role the part is still
+            // reduced away and must be counted.
+            if (m.role === "tool" && isDshAttachmentPart(p)) continue;
             count++;
             types.add(typeof p.type === "string" ? p.type : "<no-type>");
             if (firstIndex < 0) firstIndex = i;
