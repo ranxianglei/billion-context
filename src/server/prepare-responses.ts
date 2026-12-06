@@ -22,6 +22,7 @@ import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
+import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
@@ -329,6 +330,19 @@ export async function prepareResponses(
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+        }
+        // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
+        // identity arrived (no biliMsgIds body field, no envelope) — lift the
+        // stable ids codex mints on every wire element straight off the wire,
+        // aligned to the projection's wire groups, all-or-nothing. Feeds the
+        // SAME runStage0 consumer below (incomingMsgIds), so codex gets exact
+        // host ids instead of content-derived h_ with zero client change.
+        if (incomingMsgIds === undefined && featureEnabled("responsesWireIds")) {
+            const wireIds = extractResponsesWireIds(parsed.input, msgs);
+            if (wireIds !== undefined) {
+                incomingMsgIds = wireIds;
+                log("info", `[${sessionId}] responses wire-native: lifted ${wireIds.length} stable input[].id(s) — host identity, not content-hash`);
+            }
         }
         // #6181 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to input; malformed/absent → null → the M2 fast path is
