@@ -34,7 +34,7 @@ import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
 import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
-import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
+import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, countAnthropicUnharvestedMessageCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
@@ -639,7 +639,13 @@ export async function prepareAnthropic(
         // STABLE message — ephemeral tails (retrievals/sysNotes/nudge/id note)
         // never carry a breakpoint. Client-managed controls (message blocks,
         // tools entries — WC-010's combined budget) pass through untouched.
-        anthropicCacheMarks = cacheControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
+        // #7988: client marks on unharvested-but-verbatim-re-emitted block
+        // types (image / redacted_thinking / unknown) are invisible to the
+        // harvested map yet ride the outbound bytes — they suppress our
+        // stamps too, or a proxy 5m mark can precede a client 1h mark in
+        // tools→system→messages order and 400 the session (sticky).
+        const unharvestedMarks = countAnthropicUnharvestedMessageCacheControls(parsed.messages);
+        anthropicCacheMarks = cacheControls.size > 0 || unharvestedMarks > 0 || anthropicToolsCarryCacheControl(parsed.tools)
             ? undefined
             : computeAnthropicMessageMarks(processedMessages as { id?: string }[], attachedRetrievals.length, session);
         // #6861: a client-managed session's moving breakpoints are pinned
@@ -653,9 +659,12 @@ export async function prepareAnthropic(
         // host's latest-only discipline (opencode-rolling-cache-marks).
         const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
         if (clientManaged) {
-            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
-            const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-            clientCacheControls = pinClientMessageMarks(cacheControls, liveIds, session, messageCap);
+            // #7988: the unharvested marks are re-emitted verbatim (absent
+            // from the merged map) but still spend WC-010's 4-breakpoint
+            // budget — count them here.
+            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools) - unharvestedMarks);
+            const liveOrder = processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+            clientCacheControls = pinClientMessageMarks(cacheControls, new Set(liveOrder), session, messageCap, liveOrder);
         } else {
             clientCacheControls = cacheControls;
         }
