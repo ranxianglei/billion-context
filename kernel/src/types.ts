@@ -552,7 +552,7 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
-  // young→old promotion after N survivals (drives merge-blocks). Age-based
+  // young→old promotion after N survivals (display-only generation label). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
   truncate: TruncateConfig;
