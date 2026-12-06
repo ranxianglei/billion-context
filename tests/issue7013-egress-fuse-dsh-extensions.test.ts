@@ -155,7 +155,10 @@ test("e2e #7013: an 8 MiB top-level dsh_session_log does NOT trip the relay egre
         // small real prompt (the meter must stay dsh_-blind so the ~8 MiB
         // payload never reaches the fuse bar; and the wire no longer carries
         // the telemetry at all).
-        assert.ok(calls[0]!.bytes < 20_000, `upstream should receive only the small core prompt (got ${calls[0]!.bytes}B)`);
+        // #8218 re-pin: the bound tracks the standing compress prompt, which
+        // grew ~769B here (20k → 32k); the invariant is unchanged — the
+        // forwarded body is still ~1/250th of the 8 MiB extension.
+        assert.ok(calls[0]!.bytes < 32_000, `upstream should receive only the small core prompt (got ${calls[0]!.bytes}B)`);
         assert.ok(!calls[0]!.text.includes("dsh_session_log"), "the dsh_session_log extension must NOT ride upstream (#7470 intercept)");
     } finally {
         await close();
@@ -181,7 +184,7 @@ test("e2e #7189: same shape WITH model present — preflight's measured gate (th
 
         assert.equal(r.status, 200, `with model present, preflight's measured gate shares the dsh_-blind meter and must not 413 (got ${r.status}): ${body.slice(0, 300)}`);
         assert.equal(calls.length, 1, "the request reached the upstream");
-        assert.ok(calls[0]!.bytes < 20_000, `upstream should receive only the small core prompt (got ${calls[0]!.bytes}B)`);
+        assert.ok(calls[0]!.bytes < 32_000, `upstream should receive only the small core prompt (got ${calls[0]!.bytes}B)`); // #8218 re-pin, see the #7013 twin above
         assert.ok(!calls[0]!.text.includes("dsh_session_log"), "the dsh_session_log extension must NOT ride upstream (#7470 intercept)");
     } finally {
         await close();
