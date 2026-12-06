@@ -7,9 +7,12 @@
  * this suite pins their contracts:
  *   1. backup = online VACUUM INTO snapshot, quick_check-verified before it
  *      counts, retention prunes to the newest N;
- *   2. repair --from = backup verified (quick_check + sessions readable),
- *      broken index quarantined IN PLACE (evidence kept), backup COPIED in
- *      (never moved), re-verified after the swap;
+ *   2. repair --from = source verified (quick_check + sessions readable),
+ *      broken index quarantined IN PLACE (evidence kept), restored — a
+ *      sidecar-less source by plain byte copy (never moved), a source with
+ *      uncheckpointed WAL rows as a VACUUM INTO snapshot that is re-counted
+ *      BEFORE the swap and must match the source's logical count (#7979),
+ *      re-verified after the swap;
  *   3. repair without --from = no-backup salvage: row-by-row extraction
  *      from the corrupt file into a fresh schema — broken page ranges
  *      bisect to single rows, a corrupt cell nulls its own column, small
@@ -263,6 +266,93 @@ test("repair --from: verifies the backup, quarantines in place, copies (never mo
         assert.ok(q.length >= 1, "the corrupt original is quarantined in place");
         assert.ok(existsSync(backupPath), "the backup itself stays untouched");
         assert.equal(statSync(backupPath).size, backupSize, "copy, never move");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("repair --from: source with uncheckpointed WAL rows restores ALL rows via snapshot (issue #7979)", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const srcDir = tmpDir();
+    try {
+        // The #7979 shape: a WAL-mode source where the latest committed row
+        // is not yet in the main file (the previous one was checkpointed, the
+        // writer connection is still open) — a byte copy of the main file
+        // would lose that row while reporting the source's logical count.
+        const src = join(srcDir, "index.db");
+        const { db } = openSqliteDatabase(src);
+        migrateSchema(db);
+        const now = Date.now();
+        assert.equal((db.prepare("PRAGMA journal_mode = WAL").get() as { journal_mode: string }).journal_mode, "wal");
+        const ins = db.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, ?, 'active', ?, ?, '{}', ?)");
+        ins.run("s0-wal", "openai", now, now, "{}");
+        db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+        assert.equal(statSync(`${src}-wal`).size, 0, "precondition: row1 is checkpointed into the main file");
+        ins.run("s1-wal", "openai", now, now, "{}");
+        assert.ok(existsSync(`${src}-wal`) && statSync(`${src}-wal`).size > 0, "precondition: row2 must be sitting in the -wal");
+
+        const dbPath = buildSeedDb(dir);
+        corruptAtThird(dbPath);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the live index must be corrupt");
+
+        const r = await runStorageRepairCommand({ dir, from: src, json: true });
+        assert.equal(r.code, 0, r.text);
+        const data = JSON.parse(r.text) as { sessionsRestored: number; sessionsVerified: number; restorePath: string };
+        assert.match(data.restorePath, /VACUUM INTO snapshot/);
+        assert.equal(data.sessionsRestored, 2, "the source's logical count includes the WAL row");
+        assert.equal(data.sessionsVerified, 2, "the restored file is re-counted, not assumed");
+
+        // Measured, not claimed: the restored file really holds both rows.
+        const { db: roDb } = openSqliteDatabase(dbPath);
+        try {
+            const rows = roDb.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as Array<{ session_id: string }>;
+            assert.deepEqual(rows.map((x) => x.session_id), ["s0-wal", "s1-wal"]);
+        } finally {
+            roDb.close();
+        }
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "restored index must pass quick_check");
+        assert.ok(listQuarantined(dir).length >= 1, "the corrupt original is quarantined in place");
+
+        // The source files stay byte-untouched: still verifiable, and the
+        // writer connection's own view is intact.
+        assert.equal(quickCheckVerdict(src).ok, true, "the source must never be damaged by the repair");
+        assert.equal((db.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number }).n, 2);
+        db.close();
+
+        // No staging/pending debris left in the repair dir.
+        const debris = readdirSync(dir).filter((f) => /-staging$|\.pending$/.test(f));
+        assert.deepEqual(debris, [], "staging and pending artifacts are cleaned up");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(srcDir, { recursive: true, force: true });
+    }
+});
+
+test("repair --from gate: a sidecar-less source takes the plain byte-copy path (no -wal)", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        const bak = await runStorageBackupCommand({ dir, json: true });
+        assert.equal(bak.code, 0, bak.text);
+        const backupPath = (JSON.parse(bak.text) as { backup: string }).backup;
+        assert.ok(!existsSync(`${backupPath}-wal`), "precondition: the VACUUM INTO backup has no -wal sidecar");
+
+        corruptAtThird(dbPath);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the live index must be corrupt");
+
+        const r = await runStorageRepairCommand({ dir, from: backupPath, json: true });
+        assert.equal(r.code, 0, r.text);
+        const data = JSON.parse(r.text) as { restorePath: string; sessionsRestored: number; sessionsVerified: number };
+        assert.equal(data.restorePath, "byte copy", "no -wal sidecar => the plain byte copy is kept");
+        assert.equal(data.sessionsRestored, 3);
+        assert.equal(data.sessionsVerified, 3, "the restored file is re-counted on the byte path too");
+        const { db: roDb } = openSqliteDatabase(dbPath);
+        try {
+            const n = (roDb.prepare("SELECT count(*) AS n FROM sessions").get() as { n: number }).n;
+            assert.equal(n, 3);
+        } finally {
+            roDb.close();
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

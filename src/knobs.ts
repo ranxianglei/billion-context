@@ -852,8 +852,10 @@ export function dumpGcMaxTotalBytes(): number | null {
     return null;
 }
 
-/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > off (null). Age cap for debug dump
- *  dirs (#2412); floor 1 h; 0/negative/non-numeric = off. */
+/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > 3 days. Age cap for debug dump
+ *  dirs (#2412; default-on 3-day retention per owner ruling 2026-12-04 — active body
+ *  capture measured at ~63 GB/day can fill a disk in days, and write-only dirs have no
+ *  other rotation); floor 1 h; explicit 0/negative/non-numeric in EITHER tier = off. */
 export function dumpGcMaxAgeMs(): number | null {
     const envRaw = process.env.BILI_DUMP_MAX_AGE_DAYS;
     if (envRaw !== undefined) {
@@ -861,8 +863,14 @@ export function dumpGcMaxAgeMs(): number | null {
         return Number.isFinite(d) && d > 0 ? Math.max(1 / 24, d) * 86_400_000 : null;
     }
     const f = fileDiag().maxAgeDays;
-    if (typeof f === "number" && Number.isFinite(f) && f > 0) return Math.max(1 / 24, f) * 86_400_000;
-    return null;
+    if (typeof f === "number" && Number.isFinite(f)) {
+        // Explicit 0/negative in the file tier = deliberate off (same contract as the env tier).
+        return f > 0 ? Math.max(1 / 24, f) * 86_400_000 : null;
+    }
+    // A present-but-non-numeric file value kept the pre-#2412-default contract
+    // (treated as off) instead of silently upgrading to the 3-day default.
+    if (f !== undefined && f !== null) return null;
+    return 3 * 86_400_000;
 }
 
 /** ACP_RENDER_NONE > diagnostics.renderNone > false (any non-empty env value enables). */

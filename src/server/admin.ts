@@ -952,7 +952,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         try {
             const body = await readBody(req);
             const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
-            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true });
+            // #8146: the CALLER's cancellation must reach the tool execution.
+            // A host-side tool timeout (the OpenCode host gives up on a slow
+            // tool call) closes the request without a reply; without a signal
+            // the proxy keeps summarizing for a caller that is gone — the
+            // tokens are spent, the shared summary queue slot stays held, and
+            // the failure the caller never saw cannot count toward the
+            // consecutive-failure protection. The controller fires only on a
+            // PREMATURE close (a normal reply sets writableEnded first).
+            const caller = new AbortController();
+            res.on("close", () => {
+                if (!res.writableEnded) caller.abort();
+            });
+            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true, signal: caller.signal });
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: String(err) }));

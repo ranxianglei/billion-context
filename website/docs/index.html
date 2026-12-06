@@ -319,7 +319,7 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
           <li class="tg" data-i18n-html="tg.adv"><strong>Advanced scalars</strong></li>
           <li data-i18n-html="tt.ccx"><code>codexCompact</code> — intercept | pass (default intercept): handle Codex's compaction requests in bili or forward upstream — explicit forms plus the inline auto-compact transiting as an ordinary turn (prompt-form detection, #3008; overridden compact_prompt transits verbatim).</li>
           <li data-i18n-html="ttl.tmp"><code>decompressTmpCap</code> — size cap for temporary decompressed blocks (default 50).</li>
-          <li data-i18n-html="tt.nat"><code>native.attachExternal</code> — let launcher-less native plugins attach to an external daemon (off by default).</li>
+          <li data-i18n-html="tt.nat"><code>native.attachExternal</code> — let launcher-less native plugins attach to an external daemon (off by default). Attach-only: with no attachable instance the lane goes direct (uncompressed) and retries — it never spawns its own (#8002).</li>
 <!-- /bili:gen -->
         </ul>
         <p data-i18n="d.cf.env">Environment variables win over the config file — precedence: env &gt; file &gt; built-in default, and a set variable owns the knob even if its value looks invalid. Common ones:</p>

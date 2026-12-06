@@ -2346,9 +2346,22 @@ export class UnifiedStore {
             // reaped U (D6), not a DELETE + orphan_blocks copy.
             if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
+                    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
+                    // birth) — twin of the egress-leg carry-forward
+                    // (ledgerEgressBlocks): an existing block CARRIES its
+                    // stored coords forward. The covered rids are one-shot —
+                    // the first turn after a fold they D-retire and leave the
+                    // flow view, so re-resolving every turn collapses the
+                    // coords to 0/0, emits a spurious U per turn, and
+                    // clobbers the stored birth coords. Only a brand-new
+                    // block (I) uses the resolved cascade.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
-                        const coords = blockCoords.get(b.blockId);
+                        const carried = prevBlocks.get(b.blockId);
+                        const coords = carried !== undefined && !carried.reaped
+                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
+                            : blockCoords.get(b.blockId);
                         if (!coords) continue;
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
@@ -2363,7 +2376,6 @@ export class UnifiedStore {
                             full: b.summary,
                         });
                     }
-                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
                         const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
@@ -2985,7 +2997,7 @@ export class UnifiedStore {
     // ONE row per forwarded request: inc_headers = client→bili as received,
     // out_headers = bili→upstream actually forwarded, resp_headers + status =
     // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
-    // the header JSON — body x-bili-msg-ids is a body field, the pf-tail-ids /
+    // the header JSON — body biliMsgIds is a body field, the pf-tail-ids /
     // branch-ids headers are headers; never folded into the header columns).
     // Evidence table: NEVER pruned. Every method is fire-and-forget guarded —
     // debug logging must never break the request path.
@@ -3450,8 +3462,10 @@ export class UnifiedStore {
 
     /** #3248 lane-ownership probe for the message sweep (#3285): every ext
      *  key the incremental lane persists is "inc:"-prefixed, so any such key
-     *  marks a session whose messages table the lane consumes positionally. */
-    private hasLaneExt(sessionId: string): boolean {
+     *  marks a session whose messages table the lane consumes positionally.
+     *  Also used by the legacy-fork-adopt gate (#8212) to refuse adoption
+     *  onto a lane-owned raw key. */
+    hasLaneExt(sessionId: string): boolean {
         return this.db.prepare("SELECT 1 FROM session_ext WHERE session_id = ? AND key LIKE 'inc:%' LIMIT 1").get(sessionId) !== undefined;
     }
 
@@ -4234,10 +4248,13 @@ export class UnifiedStore {
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
      *  the retention cutoff are archived (export + sweep); zero-ref content
      *  rows left by any path are collected. `vacuum: 'full'` additionally
-     *  rebuilds the database file. `vacuum: 'incremental'` hands the
-     *  freelist back without the rewrite, but only on a file whose header
-     *  says auto_vacuum=INCREMENTAL (see storagePragmas); on a file created
-     *  with auto_vacuum=0 it is a no-op until one full VACUUM converts it. */
+     *  rebuilds the database file — and since #8215 every opener arms
+     *  auto_vacuum=0, so the full rewrite is also the one-time migration
+     *  that converts a legacy INCREMENTAL-layout header to 0. `vacuum:
+     *  'incremental'` hands the freelist back without the rewrite, but only
+     *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
+     *  default 0-layout it is a no-op — reclamation there is the offline
+     *  full rewrite only. */
     gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
@@ -4662,6 +4679,50 @@ export class UnifiedStore {
         return (this.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as { session_id: string }[]).map(
             (r) => r.session_id,
         );
+    }
+
+    /** #8206: indexed prefix scan for `|sub:` sibling rows updated strictly
+     *  after `afterUpdatedAt`. Uses PRIMARY KEY range bounds (`:` → `;`) so
+     *  sessions with no siblings touch one leaf page. */
+    listSubLanesAfter(rawId: string, afterUpdatedAt: number): { sessionId: string; updatedAt: number; blocks: number }[] {
+        const prefix = `${rawId}|sub:`;
+        const upper = `${rawId}|sub;`;
+        if (!this.legacyTablesPresent) {
+            const rows = this.db
+                .prepare(
+                    `SELECT session_id AS sessionId, updated_at AS updatedAt
+                       FROM sessions
+                      WHERE session_id >= ? AND session_id < ? AND updated_at > ?
+                      ORDER BY updated_at DESC`,
+                )
+                .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number }[];
+            return rows.map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: 0 }));
+        }
+        return this.db
+            .prepare(
+                `SELECT s.session_id AS sessionId, s.updated_at AS updatedAt,
+                        (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS blocks
+                   FROM sessions s
+                  WHERE s.session_id >= ? AND s.session_id < ? AND s.updated_at > ?
+                  ORDER BY s.updated_at DESC`,
+            )
+            .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number; blocks: number }[];
+    }
+
+    /** #8206: last `limit` live non-summary ingested message identities for a
+     *  session, oldest-to-newest. Reads only `messages` (no CAS hydration). */
+    tailMessageIdentities(sessionId: string, limit: number): { msgId: string; identity: string }[] {
+        if (!this.legacyTablesPresent || limit <= 0) return [];
+        const rows = this.db
+            .prepare(
+                `SELECT msg_id, identity
+                   FROM messages
+                  WHERE session_id = ? AND retired_at IS NULL AND msg_id NOT LIKE 'acp_summary_%'
+                  ORDER BY seq DESC
+                  LIMIT ?`,
+            )
+            .all(sessionId, limit) as { msg_id: string; identity: string }[];
+        return rows.reverse().map((r) => ({ msgId: r.msg_id, identity: r.identity }));
     }
 
     /** Identity lookup (#2960 R2.1): resolve the durable (namespace,
