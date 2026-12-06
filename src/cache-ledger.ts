@@ -22,11 +22,22 @@ import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import { cacheLedgerLinesMax } from "./knobs.js";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
 // listing shows so a marathon session cannot flood the caller's context.
 const FULL_DETAIL_LINES = 512;
+
+// The ledger's per-request `lines` live INSIDE session.metadata, which
+// the unified store rewrites as one `metadata_json` blob on EVERY save. Left
+// unbounded (the original comment above says so explicitly) one marathon
+// session reached 39,448 lines / 16.7 MiB, so every save wrote a ~29 MiB row
+// and blocked the event loop for 1-2s on every save. Keep a
+// bounded recent window: the text report shows at most FULL_DETAIL_LINES, and
+// `linesOmitted` is already computed as `sampleSeq - lines.length`, so a
+// truncated prefix reports itself correctly.
+const LEDGER_LINES_CAP = cacheLedgerLinesMax();
 
 // #1536: identity of this daemon process boot. A session's first KNOWN sample under a
 // NEW boot id (with prior history) marks a proxy-restart / re-fork boundary (#499): its
@@ -1802,6 +1813,10 @@ export function recordCacheSample(
         nb: noBaseline ? 1 : undefined,
         cause: known && cause !== null ? cause : undefined,
     });
+    // Bound the metadata-resident history (see LEDGER_LINES_CAP).
+    if (LEDGER_LINES_CAP > 0 && led.lines.length > LEDGER_LINES_CAP) {
+        led.lines.splice(0, led.lines.length - LEDGER_LINES_CAP);
+    }
     led.lastBoot = BOOT_ID;
     const agg = led.agg;
     agg.requests += 1;

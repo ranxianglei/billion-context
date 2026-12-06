@@ -12,6 +12,9 @@
 // Usage:
 //   node assert.mjs --ledger run.jsonl --cell <cellId> --baseline \
 //       gate-reports/baseline.json [--storage <dir>] [--scenario scenario.jsonl]
+//       [--stub]
+//   --stub: Tier-1 model-free run — model-behavior bits (D3/D6/G1/G2) are
+//   excluded instead of enforced (see STUB_EXCLUDED).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -740,6 +743,151 @@ function h8Eval(roots, cell) {
   return { status: "collect", value, detail: `no Envelope observed — no client msgid in storage, no [msgid]/[2x2] server signals (host ${host} does not send the msgid envelope in this cell)` };
 }
 
+// ------------------------------------- H9: block coord immutability (#8242)
+// 坐标结转门禁 — a block's coords (startMsgid/startSeq/endMsgid/endSeq) are a
+// BIRTH fact: resolved once at the I row, then carried forward from storage on
+// every later turn (#8242 owner ruling). In egress_block_flow that contract is
+// directly observable: ANY U (or terminal D) whose coord fields differ from the
+// block's I row means the derivation ran AGAIN against the (shrinking) view —
+// the covered rids are one-shot, so a re-derivation after a fold collapses the
+// coords (0/0, or a regression when the pinned head survives), emits a spurious
+// U per turn, and clobbers the stored birth value. C-A (legacy) cells: the
+// egress block ledger is not their storage → skip. Plane not armed (no
+// egress_block_flow table) → skip. Block table present but empty (lazy) →
+// collect. Unreadable → collect (never a false red).
+function h9Eval(roots, cell) {
+  const { c } = h6CellInfo(cell);
+  const value = { lane: c === "CB" ? "egress" : "legacy" };
+  if (c === "CA") return { status: "skip", value, detail: "C-A cell — legacy storage plane, egress block ledger out of scope" };
+  const dbPath = h6FindDb(roots);
+  if (!dbPath) return { status: "collect", value, detail: "no index.db under storage roots — block ledger unreadable" };
+  value.db = `${path.basename(path.dirname(dbPath))}/${path.basename(dbPath)}`;
+  const trows = h6Query(dbPath, "SELECT name FROM sqlite_master WHERE type='table'");
+  if (trows == null) return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
+  if (!trows.some((t) => t.name === "egress_block_flow"))
+    return { status: "skip", value, detail: "no egress_block_flow table — the egress block plane is not armed in this run" };
+  let rows = h6Query(dbPath,
+    "SELECT session_id, block_id, row_type, op_seq, flow_op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  // Older stores/fixtures without the watermark column: degrade to coord-only
+  // (never a false red — the watermark join simply cannot run).
+  let hasWm = true;
+  if (rows == null) {
+    rows = h6Query(dbPath,
+      "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+    hasWm = false;
+  }
+  if (rows == null) return { status: "collect", value, detail: "egress_block_flow unreadable" };
+  value.rows = rows.length;
+  const byBlock = new Map();
+  for (const r of rows) {
+    if (!r.block_id) continue; // schema allows NULL block_id; coord verdicts need a block
+    const k = `${r.session_id}\u0000${r.block_id}`;
+    let g = byBlock.get(k);
+    if (!g) { g = { session: r.session_id, block: r.block_id, birth: null, later: [] }; byBlock.set(k, g); }
+    if (r.row_type === "I") { if (!g.birth) g.birth = r; }
+    else g.later.push(r);
+  }
+  value.blocks = byBlock.size;
+  // ---- state<->flow reconciliation (#8312) -----------------------------------
+  // The materialized state must mirror the flow replay: per session, state row
+  // count == live blocks (last row per block is not D), every state row has flow
+  // rows, pos is dense 0..n-1 (a D delete packs the rows below it up), and every
+  // block watermark resolves to a real egress_flow row (cross-plane join — the
+  // fold wrote BOTH planes in ONE transaction, so a watermark pointing nowhere
+  // means the two planes were written apart: the exact split #8312 forbids).
+  const recon = [];
+  const hasState = trows.some((t) => t.name === "egress_block_state");
+  let srows = null;
+  if (hasState) {
+    srows = h6Query(dbPath, "SELECT session_id, block_id, pos FROM egress_block_state ORDER BY session_id, pos");
+    if (srows == null) recon.push("egress_block_state unreadable while egress_block_flow is readable — corruption");
+  }
+  const liveBySession = new Map();
+  let liveTotal = 0;
+  for (const [, g] of byBlock) {
+    const last = g.later.length ? g.later[g.later.length - 1] : g.birth;
+    if (last && last.row_type !== "D") {
+      liveTotal++;
+      liveBySession.set(g.session, (liveBySession.get(g.session) ?? 0) + 1);
+    }
+  }
+  if (!byBlock.size) {
+    if (srows && srows.length) {
+      recon.push(`egress_block_flow has no block rows but egress_block_state holds ${srows.length} row(s) — state without flow = orphaned corruption`);
+      return { status: "fail", value: { ...value, recon: recon.slice(0, 5) }, detail: `${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon[0]}` };
+    }
+    return { status: "collect", value, detail: "egress_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
+  }
+  if (srows) {
+    const stateBySession = new Map();
+    const posBySession = new Map();
+    for (const s of srows) {
+      stateBySession.set(s.session_id, (stateBySession.get(s.session_id) ?? 0) + 1);
+      const poss = posBySession.get(s.session_id) ?? [];
+      poss.push(Number(s.pos));
+      posBySession.set(s.session_id, poss);
+      if (!byBlock.has(`${s.session_id}\u0000${s.block_id}`))
+        recon.push(`state row (${s.session_id}, ${s.block_id}) has no rows in egress_block_flow — orphaned`);
+    }
+    for (const sess of new Set([...stateBySession.keys(), ...liveBySession.keys()])) {
+      const n = stateBySession.get(sess) ?? 0;
+      const live = liveBySession.get(sess) ?? 0;
+      if (n !== live)
+        recon.push(`state<->flow twin mismatch: session ${sess}: ${n} state row(s) vs ${live} live block(s) in the flow replay`);
+    }
+    for (const [sess, poss] of posBySession) {
+      const sorted = [...poss].sort((a, b) => a - b);
+      if (!sorted.every((p, i) => p === i))
+        recon.push(`pos not dense in session ${sess}: [${sorted.join(", ")}] — expected 0..${sorted.length - 1} (a D delete must pack the rows below it up)`);
+    }
+    value.stateRows = srows.length;
+    value.liveBlocks = liveTotal;
+  }
+  if (hasWm && trows.some((t) => t.name === "egress_flow")) {
+    const orphans = h6Query(dbPath,
+      "SELECT COUNT(*) AS n FROM egress_block_flow b WHERE b.flow_op_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM egress_flow f WHERE f.session_id = b.session_id AND f.op_seq = b.flow_op_seq)");
+    if (orphans != null && Number(orphans[0]?.n ?? 0) > 0)
+      recon.push(`${orphans[0].n} egress_block_flow row(s) point at a flow_op_seq that does not exist in egress_flow — cross-plane watermark broken`);
+  }
+  const coordsOf = (row) => {
+    let o = null;
+    try { o = JSON.parse(row.payload); } catch { return null; }
+    return o && typeof o === "object"
+      ? { startMsgid: o.startMsgid ?? null, startSeq: o.startSeq ?? null, endMsgid: o.endMsgid ?? null, endSeq: o.endSeq ?? null }
+      : null;
+  };
+  const same = (a, b) => a.startMsgid === b.startMsgid && a.startSeq === b.startSeq
+    && a.endMsgid === b.endMsgid && a.endSeq === b.endSeq;
+  const violations = [];
+  let uRows = 0, dRows = 0;
+  for (const g of byBlock.values()) {
+    if (!g.birth) continue; // an I-less group cannot exist (append validates) — defensive
+    const birth = coordsOf(g.birth);
+    for (const r of g.later) {
+      if (r.row_type === "U") uRows++;
+      if (r.row_type === "D") dRows++;
+      const now = coordsOf(r);
+      if (!birth || !now) continue; // unparseable payload — not a coord verdict
+      if (!same(birth, now))
+        violations.push({ session: g.session, block: g.block, op: r.row_type, op_seq: r.op_seq, birth, moved: now });
+    }
+  }
+  value.uRows = uRows;
+  value.dRows = dRows;
+  if (violations.length || recon.length) {
+    const parts = [];
+    if (violations.length)
+      parts.push(`${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}`);
+    if (recon.length)
+      parts.push(`${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon.slice(0, 3).join(" | ")}`);
+    return { status: "fail", value: { ...value, violations: violations.slice(0, 5), recon: recon.slice(0, 5) }, detail: parts.join(" — ") };
+  }
+  const reconNote = hasState
+    ? `state<->flow twin ok (${value.stateRows} state rows == ${value.liveBlocks} live blocks${hasWm ? ", watermarks join" : ""})`
+    : "state<->flow reconciliation skipped (no egress_block_state table)";
+  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable); ${reconNote}` };
+}
+
 function evalH(ledger, b, cell, storageDir) {
   const out = {};
   // storageDir is a comma-separated list of bili's storage roots (sessions,
@@ -748,7 +896,7 @@ function evalH(ledger, b, cell, storageDir) {
   const roots = String(storageDir ?? "").split(",").map((s) => s.trim()).filter(Boolean)
     .filter((d) => fs.existsSync(d));
   if (!roots.length) {
-    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
+    for (const id of ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9"]) out[id] = { status: "blocked", detail: "no storage dir supplied" };
     return out;
   }
   // H3: oversize field scan — every JSON line in storage files, and every
@@ -800,6 +948,9 @@ function evalH(ledger, b, cell, storageDir) {
   // judged, storage + bili.log evidence (#8117, two generations).
   out.H7 = h7Eval(roots, cell);
   out.H8 = h8Eval(roots, cell);
+  // H9 (block coord immutability, #8242) — always judged, storage evidence;
+  // runs before H5's early return like H6/H7/H8.
+  out.H9 = h9Eval(roots, cell);
   // H1/H2: fold blocks present + decompressable. In plugin mode (CA) the
   // storage seam is the sessions dir; judge "fold blocks exist in storage"
   // via block markers when the run folded. H5 (restart consistency) is S4-only.
@@ -1041,7 +1192,19 @@ const round = (x) => Math.round(x * 10) / 10;
 
 // -------------------------------------------------------------------- main ---
 
-export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
+// Tier-1 stub upstream (GATE_STUB=1): the model's MIND is canned. Bits that
+// assert on model BEHAVIOR — not mechanism — are excluded: they would measure
+// the stub, not the product. Mechanism bits (egress wire shape, storage,
+// fold/nudge/retry mechanics, budget, pck, msgid plane, envelope) stay owned
+// and enforce exactly as on a real-model run.
+const STUB_EXCLUDED = {
+  D3: "stub upstream — host tool-usage is model behavior, excluded from this run",
+  D6: "stub upstream — codeword recall is model behavior, excluded from this run",
+  G1: "stub upstream — latency not comparable to the real-model baseline, excluded from this run",
+  G2: "stub upstream — latency not comparable to the real-model baseline, excluded from this run",
+};
+
+export function evaluate({ ledger, cell, baseline, storageDir, scenario, stub = false }) {
   const b = baseline;
   let owned = null;
   try { owned = new Set(layersForCell(cell, loadMatrix())); } catch { owned = null; }
@@ -1062,6 +1225,12 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
       P2: p2Eval(p2Roots, cell),
     },
   };
+  if (stub) {
+    for (const [id, why] of Object.entries(STUB_EXCLUDED)) {
+      const bits = layers[id[0]];
+      if (bits?.[id]) bits[id] = { status: "skip", detail: why };
+    }
+  }
   const all = Object.entries(layers).flatMap(([ln, bits]) => Object.entries(bits))
     // Overall = aggregation over the bits this cell OWNS (layers.json
     // assignment). Bits from non-applicable scenarios are computed as
@@ -1074,6 +1243,7 @@ export function evaluate({ ledger, cell, baseline, storageDir, scenario }) {
     cell: cell.id,
     ts: new Date().toISOString(),
     overall,
+    stub,
     enforcedBits: owned?.size ?? null,
     layers,
     summary: {
@@ -1097,6 +1267,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     baseline: JSON.parse(fs.readFileSync(arg("baseline", ""), "utf8")),
     storageDir: arg("storage", null),
     scenario: scenarioEvents,
+    stub: process.argv.includes("--stub"),
   });
   // G0: carry the build provenance (tarball sha256 + version + gate commit)
   // into the verdict so reports can pin every run to its exact bili build.

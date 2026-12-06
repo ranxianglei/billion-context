@@ -1,7 +1,7 @@
 {
-  "version": 2,
+  "version": 3,
   "updated": "2026-12-01",
-  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。**",
+  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。** v3（2026-12-04，dsh GA 入站门移除）：dsh ingressWires 4→3（实测 cordis 0.2.0-rc.2 无 google-generative-ai 适配器，见 dsh 宿主 notes），主流 182→168（132 对角稳态 + 36 S6 非对角 CB）+ 扩展 50 = **218（raw 872 / N-A 654）**。**",
   "egressWires": [
     "IC",
     "IR",
@@ -38,8 +38,7 @@
       "ingressWires": [
         "IC",
         "IR",
-        "AM",
-        "GA"
+        "AM"
       ],
       "extraDoors": [
         {
@@ -48,7 +47,7 @@
           "activation": "proxy"
         }
       ],
-      "notes": "唯一 plugin+proxy 双激活宿主；4 wire 为 pi-ai 四种 api 形态，PRX = /bili/ 前缀 proxy 模式"
+      "notes": "唯一 plugin+proxy 双激活宿主；ingress wire 按实测能力 = IC/IR/AM（GA 入站门 2026-12-04 移除：dsh 0.2.0-rc.2 的 cordis SDK 无 google-generative-ai 适配器，dsh-GA 门 cell 实测崩于 'no adapter registered for provider'，此前 ENV-BLOCKED 记录系误诊，真因宿主不会说 GA 入站）；PRX = /bili/ 前缀 proxy 模式；GA 出站（ew=GA）保留在 IC/IR/AM/PRX 门的 S6 格"
     },
     {
       "id": "pi",
