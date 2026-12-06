@@ -18,12 +18,16 @@ process.env.XDG_STATE_HOME = dir;
 const { featureOverrideAbsent, ROLLOUT_FEATURES } = await import("../src/rollout.js");
 const { PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, dismissUpgradeNotice } = await import("../src/pck-notice.js");
 
-test("wm fastpath: baked plan stays EXPERIMENTAL grey at 5%", () => {
-    // GA flip was retracted (owner 2026-11-02): small cohort first, web
-    // switch + intro notice ship alongside. A regression to 100 would be
-    // shipping an unreviewed-by-users trust-model change.
+test("wm fastpath: baked plan defaults OFF after the #7960 rollback (owner ruling 2026-11-29)", () => {
+    // 2026-11-02: the GA flip was retracted (small cohort first). 2026-11-22
+    // (PR #6785): the owner re-ruled GA — "已经跑过很长时间 问题不大". 2026-11-29:
+    // #7960 (pi-lens one-shot injection + stale seed -> orphaned tool 400s) plus
+    // unconfirmed cache-collapse reports on the same §7.4 trust boundary led
+    // the owner to default the fastpath OFF again until the detection is
+    // widened past the tool-pairing shape (#7962 covers only that shape).
+    // An accidental flip back to a GA percent fails here.
     const plan = ROLLOUT_FEATURES["pluginFullResendWatermark"];
-    assert.equal(plan.percent, 5);
+    assert.equal(plan.percent, 0);
 });
 
 test("#5403 unit: featureOverrideAbsent — nags only users who never chose", () => {

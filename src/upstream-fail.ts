@@ -12,15 +12,33 @@
  *  neither imports the other just for this (they already form an import
  *  edge upstream-proxy → fetch-util; adding the reverse would be a cycle). */
 
+// #5807/#5917: the code fetchWithTimeout stamps on an error when its PHASE-1
+// (pre-first-byte) watchdog fires because the operator TIGHTENED the first-byte
+// budget below the idle budget. Carrying it as a string `code` (not a new
+// exception type) keeps the existing chainOf() walk working unchanged: the
+// classifier reads it off the error and returns "upstream-headers-timeout",
+// which isFailFastUpstreamKind() then replays. Unset knob ⇒ the marker is never
+// stamped ⇒ a first-byte timeout still classifies as "upstream-timeout" and
+// stays non-retried, byte-identical to the pre-#5807 default.
+export const UPSTREAM_FIRST_BYTE_TIMEOUT_CODE = "UPSTREAM_FIRST_BYTE_TIMEOUT";
+
 export type UpstreamFailureKind =
     /** Downstream client disconnected (external abort fired). Nothing bili
      *  did or can retry — the request is dead by definition. */
     | "client-abort"
-    /** Idle-budget / read-phase timeout expiry: our own watchdog aborted, or
-     *  OS/undici reported a headers/body timeout. NOT retried — the budget
-     *  already waited and the request may have reached the upstream. */
+    /** Timeout: our idle watchdog, an undici headers/body timeout, or an OS
+     *  ETIMEDOUT whose phase may be unknown. NOT retried — the request may
+     *  have reached the upstream. This category alone does not prove idle expiry. */
     | "upstream-timeout"
-    /** Connect-phase timeout (undici UND_ERR_CONNECT_TIMEOUT): the TCP
+    /** Phase-1 FIRST-BYTE timeout: the operator tightened the first-byte budget
+     *  (network.upstreamFirstByteMs / BILI_UPSTREAM_FIRST_BYTE_MS below the idle
+     *  budget) and the upstream still sent NO response byte within it. Zero
+     *  bytes were received, so a replay cannot double-deliver anything and each
+     *  attempt costs at most the (explicitly tightened) first-byte budget — it
+     *  replays within the retry budget (#5807/#5831). Distinct from
+     *  upstream-timeout: a mid-stream (body) idle expiry stays non-retried. */
+    | "upstream-headers-timeout"
+    /** Connect-phase timeout (undici or an OS timeout proven to be at connect): the TCP
      *  handshake never completed, so nothing reached the upstream and each
      *  attempt costs at most one connect timeout — replayed within the retry
      *  budget (#1453). */
@@ -69,6 +87,16 @@ function chainOf(error: unknown): Array<Record<string, unknown>> {
     return out;
 }
 
+function isConnectPhaseTimeout(entry: Record<string, unknown>): boolean {
+    if (entry.syscall !== undefined && entry.syscall !== "connect") return false;
+    if (!Array.isArray(entry.errors)) return entry.syscall === "connect";
+    if (entry.errors.length === 0) return false;
+    for (const attempt of entry.errors) {
+        if (!(attempt instanceof Error) || (attempt as Error & { syscall?: unknown }).syscall !== "connect") return false;
+    }
+    return true;
+}
+
 /** Classify a transport-level failure into the diagnostic taxonomy. Pure:
  *  no IO, no clock — safe to call from anywhere, including tests. */
 export function classifyUpstreamFailure(error: unknown, ctx: UpstreamFailCtx = {}): UpstreamFailureKind {
@@ -78,12 +106,18 @@ export function classifyUpstreamFailure(error: unknown, ctx: UpstreamFailCtx = {
     for (const entry of chain) {
         const code = typeof entry.code === "string" ? entry.code : undefined;
         const name = typeof entry.name === "string" ? entry.name : undefined;
+        // #5807: a TIGHTENED first-byte watchdog stamps this code before
+        // aborting — nothing reached the wire (zero response bytes), so it is a
+        // distinct, replayable kind. Checked first: it is the only code whose
+        // meaning is defined by bili itself, not by the OS/undici.
+        if (code === UPSTREAM_FIRST_BYTE_TIMEOUT_CODE) return "upstream-headers-timeout";
         if (code === undefined) {
             if (name === "AbortError") return "upstream-timeout";
             continue;
         }
         if (code === "UND_ERR_CONNECT_TIMEOUT") return "connect-timeout";
-        if (code === "ETIMEDOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || code === "UND_ERR_BODY_TIMEOUT") return "upstream-timeout";
+        if (code === "ETIMEDOUT") return isConnectPhaseTimeout(entry) ? "connect-timeout" : "upstream-timeout";
+        if (code === "UND_ERR_HEADERS_TIMEOUT" || code === "UND_ERR_BODY_TIMEOUT") return "upstream-timeout";
         if (code === "ECONNRESET" || code === "EPIPE" || code === "ECONNABORTED" || code === "UND_ERR_SOCKET") return ctx.viaProxy ? "proxy-reset" : "upstream-reset";
         if (code === "ECONNREFUSED") return "connect-refused";
         // #2465/#5663: ICMP no-route family — before this it fell through to
@@ -231,17 +265,20 @@ export function buildProxyFailureResponse(msg: string, err: unknown): { status: 
  *  replay cannot double-deliver anything. Per-attempt cost stays bounded —
  *  milliseconds for resets/refusals/DNS/no-route rejections, at most one
  *  connect timeout for connect-timeout — so retrying never stacks the 12-min
- *  idle budget across attempts the way a headers/body timeout would
- *  (#1263, #1453, #2465/#5663). */
+ *  idle budget across attempts the way a headers/body timeout would; a
+ *  first-byte timeout is bounded by the explicitly-tightened first-byte budget
+ *  (strictly under the idle budget by construction), so it is fail-fast too
+ *  (#5807/#5831, #1263, #1453, #2465/#5663). */
 export function isFailFastUpstreamKind(kind: UpstreamFailureKind): boolean {
-    return kind === "proxy-reset" || kind === "upstream-reset" || kind === "connect-refused" || kind === "connect-timeout" || kind === "dns" || kind === "upstream-unreachable";
+    return kind === "proxy-reset" || kind === "upstream-reset" || kind === "connect-refused" || kind === "connect-timeout" || kind === "dns" || kind === "upstream-unreachable" || kind === "upstream-headers-timeout";
 }
 
 /** One-line remediation hint per kind — used by logs and the docs so the
  *  taxonomy and the checklist never drift apart. */
 export const UPSTREAM_FAIL_HINTS: Record<UpstreamFailureKind, string> = {
     "client-abort": "downstream client disconnected — no bili-side action",
-    "upstream-timeout": "idle budget expired (headers/body) — check upstream health; not retried by design",
+    "upstream-timeout": "transport timeout — inspect code/syscall and nested causes to identify the phase; not retried by design",
+    "upstream-headers-timeout": "no first response byte within the explicitly-tightened first-byte budget (network.upstreamFirstByteMs / BILI_UPSTREAM_FIRST_BYTE_MS) — zero bytes were received, so a bounded transparent replay may be attempted (BILI_REPLAY_RETRY_MAX); the mid-stream (body) idle budget is unchanged",
     "connect-timeout": "TCP handshake never completed — upstream/proxy unreachable or blackholed; a bounded transparent replay may be attempted (BILI_REPLAY_RETRY_MAX)",
     "upstream-unreachable": "ICMP no-route rejection (EHOSTUNREACH/ENETUNREACH/EHOSTDOWN) — nothing reached the upstream; check routing/firewall/ACL (on macOS also the Local Network privacy grant for the app that owns the bili process, #5663); a bounded transparent replay may be attempted (BILI_REPLAY_RETRY_MAX)",
     "proxy-reset": "proxy dropped the connection before the response — check proxy idle-recycle/payload limits (BILI_PROXY_KEEPALIVE_MAX_MS can shorten our reuse window); a bounded transparent replay may be attempted (BILI_REPLAY_RETRY_MAX)",
@@ -289,13 +326,21 @@ export function redactedSkippedProxy(skipped: SkippedProxyInfo): string {
 
 /** #2809 dead-end: a fail-fast failure under UNSET proxy mode reads
  *  "unreachable/blackholed" while the machine's own env/system proxy could
- *  reach the host fine — and no channel ever named that proxy. This appends
- *  the conditional suffix naming it plus the opt-in paths. Only fail-fast
- *  kinds qualify: a post-connect failure may have run on a working path,
- *  where "skipped proxy" would mislead. Diagnostic text only — egress
+ *  reach the host fine — and no channel ever named that proxy. The conditional
+ *  suffix naming it plus the opt-in paths, shared by EVERY surface that renders
+ *  it (per-kind hint, circuit-open fail-fast, /__bili/upstreams — #8173) so the
+ *  actionable wording never drifts between them. Diagnostic text only — egress
  *  decisions never read it. */
+export function skippedProxySuffix(skipped: SkippedProxyInfo | undefined): string {
+    if (!skipped) return "";
+    return `; available proxy ${redactedSkippedProxy(skipped)} (${skipped.source}) was skipped because upstreamProxyMode is unset (direct is the default by design, #346/#357) — follow it with "upstreamProxyMode": "auto" or BILI_UPSTREAM_PROXY_MODE=auto, or give this provider a "proxy" lane`;
+}
+
+/** #2809: append the skipped-proxy suffix to a per-kind hint. Only fail-fast
+ *  kinds qualify: a post-connect failure may have run on a working path, where
+ *  "skipped proxy" would mislead. */
 export function hintWithSkippedProxy(kind: UpstreamFailureKind, skipped: SkippedProxyInfo | undefined): string {
     const base = UPSTREAM_FAIL_HINTS[kind];
     if (!skipped || !isFailFastUpstreamKind(kind)) return base;
-    return `${base}; available proxy ${redactedSkippedProxy(skipped)} (${skipped.source}) was skipped because upstreamProxyMode is unset (direct is the default by design, #346/#357) — follow it with "upstreamProxyMode": "auto" or BILI_UPSTREAM_PROXY_MODE=auto, or give this provider a "proxy" lane`;
+    return `${base}${skippedProxySuffix(skipped)}`;
 }

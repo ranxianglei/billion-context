@@ -76,17 +76,20 @@ import { ACP_TOOLS_OPENAI } from "../compress-tool.js";
 import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, unwrapUpstream, wrapUpstream } from "../launcher.js";
 import { createAcpCommandHooks, showAcpText } from "./opencode-acp-command.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
-import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, replaceRequestPayload, replaceRequestTarget, routedBiliModelUrl, type LiveOriginResolverDeps, type NativeInterceptState, type UnavailableReason } from "./native-intercept.js";
+import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, replaceRequestPayload, replaceRequestTarget, routedBiliModelUrl, setDeclaredModelEndpoints, type LiveOriginResolverDeps, type NativeInterceptState, type UnavailableReason } from "./native-intercept.js";
+import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouchEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
 import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
 import { logHostEvent } from "./host-log.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { loadConfigFile } from "../config.js";
-import { getInlineEngine, INLINE_ORIGIN } from "../inline-engine.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
 // request whose origin is INLINE_ORIGIN dispatches to the in-process engine.
 import { installInlineTransport } from "./pi-inline.js";
@@ -265,10 +268,140 @@ export function createNativeRoute(state: NativeInterceptState, deps: OpencodeNat
     };
 }
 
+// #5032 (the #5025 family): the shared guard measures an oversized body against
+// a window it takes from the stamped header OR this reader. The V1 header stamp
+// below only runs once an origin is known (`if (base === undefined) return;`),
+// so on the direct fallback both sources used to be empty and a history that had
+// outgrown the window egressed uncompressed into a guaranteed upstream 400.
+// Record the SAME client-declared number before that early return; unknown model
+// or window records undefined, so the guard keeps failing open (never a guess).
+let opencodeDeclaredWindow: number | undefined;
+
+/** Recorded window for the direct-send guard (#5032); undefined ⇒ fail open. */
+export function opencodeDeclaredWindowForDirect(): number | undefined {
+    return opencodeDeclaredWindow;
+}
+
+/** Test hook: drop the recorded window so suites start from a clean slate. */
+export function _resetOpencodeDeclaredWindowForTest(): void {
+    opencodeDeclaredWindow = undefined;
+}
+
+// #6525/#6539 (发) opencode V1: full-resend envelope. V1's host msgids only
+// arrive via the experimental.chat.messages.transform hook (harvested into
+// opencode-msgids' per-session store by harvestMsgIdsTransform); the wire
+// body only exists at fetch time. So the alignment runs HERE, at the shared
+// fetch chokepoint — proving the harvested turn POSITIONALLY against the
+// ACTUAL wire (alignedMsgIdsForWire), never a verbatim copy of the stored
+// list: two concurrent same-session LLM requests can interleave
+// (A-transform, B-transform, A-fetch), and only the fetch-time re-proof
+// converts that race from a mis-pin into a degrade. Anthropic-wire only
+// (opencode's LLM egress); a turn pins only when every message lowers 1:1 to
+// one core (pure-text user/assistant) — tool/reasoning parts or any
+// count/role/text drift drop the whole list to content-derived, exactly like
+// the incremental lane. The server re-proves count parity + canonical shape
+// and strips the field before any upstream forward (#2821).
+const V1_ENVELOPE_MSG_IDS_HEADER = "x-bili-msg-ids"; // == the server's header channel (handle.ts)
+const V1_ENVELOPE_MAX_IDS = 4096;      // == server parser budget (msgid-pin.ts)
+const V1_ENVELOPE_MAX_BYTES = 16 * 1024; // == stampedMsgIdsHeaderFromMessages budget
+
+// #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) client for
+// the V1 lane — the wire-level id protocol for egress-plane sessions (same
+// SDK instance-per-lane as pi/dsh/opencode-V2). ANTHROPIC WIRE ONLY: the
+// token-level pairing proof above (alignedMsgIdsForWire) is the only one
+// this lane has for V1 bodies; IC/IR/GA V1 turns keep the legacy header
+// lane (their V2 twins stamp the envelope — every wire is covered per mode).
+const v1Envelope = createEnvelopeAttach();
+const v1EnvelopeStampedSids = new Set<string>();
+const v1EnvelopeBailLogged = new Set<string>();
+const v1EnvelopeFaultLogged = new Set<string>();
+export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestInit | undefined): Promise<void> {
+    try {
+        if (init === undefined || typeof init.body !== "string" || init.body.length === 0) return;
+        // The incremental lane owns converted turns (delta body + its own
+        // msgIds channel) — never re-stamp a diverted request (same guard as
+        // dsh's envelope, review m2). Never clobber an already-present header
+        // either (a V2 request stamps its own).
+        const headers = new Headers(init.headers);
+        if (headers.has(INCREMENTAL_TURN_MARKER_HEADER) || headers.has(V1_ENVELOPE_MSG_IDS_HEADER)) return;
+        const parsed: unknown = JSON.parse(init.body);
+        if (parsed === null || typeof parsed !== "object") return;
+        const b = parsed as { model?: unknown; messages?: unknown };
+        if (typeof b.model !== "string" || !Array.isArray(b.messages)) return;
+        if (!wireMessagesLookAnthropic(b.messages)) return; // anthropic-wire only
+        const sid = headers.get("x-bili-plugin-conversation");
+        if (typeof sid !== "string" || sid.trim().length === 0) return;
+        const ids = alignedMsgIdsForWire(sid.trim(), b.messages);
+        // #5403/#5418: feed the shared watermark channel with the SAME proven
+        // list — undefined (any misalignment) CLEARS the slot; the chokepoint
+        // emitter degrades to count-only rather than riding a stale anchor.
+        // (This replaces the dead host-shaped pfCaptureIds call that sat in
+        // harvestMsgIdsTransform and could only ever clear the slot.)
+        pfChannel.pfCaptureIds(sid.trim(), ids);
+        // #8187 follow-up (owner 2026-12-05): Envelope (x_bili_env) — the
+        // wire-level id protocol for egress-plane sessions. The SAME proven
+        // list feeds the SDK zip (length + role hard checks; the server
+        // re-proves before pinning). Success ⇒ the minimal envelope body
+        // replaces the vendor body and the legacy header stamp below is
+        // skipped for this turn (dsh precedent: "legacy msg-id stamp
+        // disabled"); any doubt ⇒ whole-turn bail and the legacy header lane
+        // continues unchanged (it stays the pin fallback; gate-off installs
+        // are silent + byte-identical by SDK design). #3304 safety: the
+        // minimal body is lane-only (the proxy owns the conversation), so the
+        // swap stashes the original under a turn id stamped ATOMICALLY with
+        // it — a degraded direct-send fall-back restores or refuses instead
+        // of shipping lane-only bytes upstream. The turn id is pure
+        // host↔bili bookkeeping (stripped at egress, server/headers.ts);
+        // opencodeIncrementalOnResponse ignores unknown turn ids, so the
+        // incremental collector is unaffected.
+        const env = v1Envelope.attach(b as Record<string, unknown>, sid.trim(), () => envelopeWireEntries(b as Record<string, unknown>, ids));
+        if (env !== undefined) {
+            const turnId = newIncrementalTurnId();
+            rememberOriginalBody(turnId, init.body);
+            headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
+            init.headers = headers;
+            init.body = JSON.stringify(env);
+            if (!v1EnvelopeStampedSids.has(sid)) {
+                v1EnvelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+            }
+            return;
+        }
+        if (v1Envelope.lastBail.length > 0) {
+            const key = `${sid}\u0000${v1Envelope.lastBail}`;
+            if (!v1EnvelopeBailLogged.has(key)) {
+                if (v1EnvelopeBailLogged.size > 64) v1EnvelopeBailLogged.clear();
+                v1EnvelopeBailLogged.add(key);
+                logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${v1Envelope.lastBail} — this turn rides the legacy x-bili-msg-ids lane`);
+            }
+        }
+        // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns ride the
+        // TAIL form on this same header (anchor + new cores from the
+        // previous full list) — the server's two-form rule accepts it and
+        // pins the prefix from the ledger (anthropic lane); the mode
+        // signal on the response flips this switch on. Full form stays the
+        // bootstrap / reanchor / degraded shape.
+        const sendIds = pfChannel.pfIdTailForm(sid.trim(), ids) ?? ids;
+        if (sendIds === undefined || sendIds.length === 0 || sendIds.length > V1_ENVELOPE_MAX_IDS) return;
+        const joined = sendIds.join(",");
+        if (Buffer.byteLength(joined, "utf8") > V1_ENVELOPE_MAX_BYTES) return;
+        headers.set(V1_ENVELOPE_MSG_IDS_HEADER, joined);
+        init.headers = headers;
+    } catch {
+        // never break the host's request on adapter failure
+    }
+}
+
 const state: NativeInterceptState = { origin: undefined, ready: Promise.resolve(undefined) };
 // #3304: the opencode swap stamps the turn id atomically with the body, so the
 // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
 state.prepareDirectSend = createPrepareDirectSend();
+// #5032: arm the guard's second window source — the V1 header stamp never runs
+// on the no-proxy path, so without this arm the reader was always empty there.
+state.declaredWindowForDirect = opencodeDeclaredWindowForDirect;
+// #6525/#6539: full-resend envelope for the V1 lane — armed at the shared
+// chokepoint (fires for every routed V1 model request; see the function).
+state.beforeSend = opencodeV1EnvelopeBeforeSend;
 
 async function bootstrap(): Promise<string | undefined> {
     try {
@@ -374,6 +507,9 @@ const plan = planNativeOpencode(process.env, loadConfigFile().opencode?.inline);
 export function armNativeOpencode(p: typeof plan): void {
     if (p.mode === "off") return;
     markNativeHost(process.env, "opencode");
+    // #1295: declared custom-wire endpoints — same config source as the proxy;
+    // takes effect on the next host start (config is read once at arm time).
+    void loadDeclaredModelEndpoints().then(setDeclaredModelEndpoints);
     if (p.mode === "attach") {
         state.attach = true;
         const attachOrigin = p.attachOrigin;
@@ -460,6 +596,11 @@ export function _stateRespawnForTest(): (() => Promise<string | undefined>) | un
     return state.respawn;
 }
 
+/** Test hook (#5032): expose the armed direct-send window reader. */
+export function _declaredWindowHookForTest(): (() => number | undefined) | undefined {
+    return state.declaredWindowForDirect;
+}
+
 /** Test hook (#1365): record routed-channel evidence without the fetch patch. */
 export function _noteRoutedForTest(url: string): void {
     noteRoutedOrigin(state, url);
@@ -476,6 +617,7 @@ export function _resetNativeStateForTest(): void {
     state.onGiveUp = undefined;
     state.ready = Promise.resolve(undefined);
     _spawnForTest = undefined;
+    opencodeDeclaredWindow = undefined;
     delete process.env.BILLION_CONTEXT_PROXY;
 }
 
@@ -488,6 +630,13 @@ interface V1ToolContext {
     messageID?: string;
     agent?: string;
     abort?: AbortSignal;
+    // opencode 1.x hands the plugin the model's tool-call id as `callID`
+    // (Tool.Context, session/prompt.ts + session/tools.ts) — the id that rides
+    // the model wire and is resent verbatim; no 1.x build sets `id`. Forward it
+    // so the server can key the fold block on it and drop the redundant inline
+    // anchor (see dsh-native.ts ToolExec for the twin).
+    callID?: string;
+    id?: string;
 }
 
 interface V1Tool {
@@ -653,7 +802,7 @@ export interface V1NativeDeps {
     z?: ZodLike;
     /** Tool forwarder (tests inject; runtime POSTs /__bili/plugin/tool). #2204:
      *  carries the business outcome so failures surface as host errors. */
-    forward?: (origin: string, conversationId: string, tool: string, args: unknown, nativeCaller?: boolean) => Promise<ForwardedToolResult>;
+    forward?: (origin: string, conversationId: string, tool: string, args: unknown, nativeCaller?: boolean, toolCallId?: string) => Promise<ForwardedToolResult>;
     /** Absorbed opencode-acp for legacy sessions (#920); when present its DCP
      *  tool slots serve BOTH lanes (legacy → acp executor, new → forward). */
     legacy?: LegacyAcpModule;
@@ -679,17 +828,16 @@ function lastSessionFromMessages(messages: unknown): string | undefined {
 }
 
 /** #4491 host wiring: harvest host message ids per LLM request from the V1
- *  messages.transform hook — the only opencode seam that sees them (V2's
- *  http.request sees just the wire, so V2-shaped turns degrade to
- *  content-derived identities). Never mutates the host's messages. */
+ *  messages.transform hook (V2 hosts instead feed the same store from the
+ *  "context" seam registered in createOpencodeV2Setup). Never mutates the
+ *  host's messages. */
 const harvestMsgIdsTransform = async (input: unknown, output: { messages?: unknown }): Promise<void> => {
+    // #4491: record the latest messages.transform fire per session (the ONLY
+    // opencode seam carrying host ids). The wire-shape alignment + delivery
+    // happens at fetch time in opencodeV1EnvelopeBeforeSend — the host shape
+    // ({info, parts}) cannot be aligned here (that was a dead call: it fed
+    // host objects to a wire-shape proof that then always cleared the slot).
     harvestOpencodeMsgIds(lastSessionFromMessages(output?.messages), output?.messages);
-    // #5403/#5418 unified watermark channel: feed the ONE chokepoint emitter
-    // with the SAME validated 1:1 list the harvest just aligned — undefined
-    // (any misalignment) CLEARS the previous list; the emitter degrades to
-    // count-only rather than sending a stale anchor.
-    const sid = (input === null || typeof input !== "object" ? undefined : (input as { sessionID?: unknown }).sessionID);
-    if (typeof sid === "string" && sid.length > 0) pfChannel.pfCaptureIds(sid, alignedMsgIdsForWire(sid, output?.messages));
 };
 
 // #1135: dynamic origin getter instead of a captured constant — after a
@@ -727,7 +875,11 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
         void (async () => {
             try {
                 const res = await get({ path: { id: sid } });
-                const parent = res?.data?.parentID;
+                // #5509: UI user forks store parent_id NULL — their lineage rides
+                // data.fork.sessionID instead; prefer it, fall back to parentID.
+                const data = res?.data;
+                const forkParent = typeof data?.fork?.sessionID === "string" ? data.fork.sessionID : "";
+                const parent = forkParent.length > 0 ? forkParent : data?.parentID;
                 if (typeof parent === "string" && parent.length > 0 && parent !== sid) {
                     await postIdentityRegister(base, sid, "opencode", parent);
                     derivedReported.set(sid, "done");
@@ -817,6 +969,16 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                 output.headers["x-bili-plugin-bypass"] = "1";
                 return;
             }
+            // #5032: record the window BEFORE the no-origin return — the stamp
+            // below never runs on the direct fallback, which left the shared
+            // guard with nothing to measure an oversized history against.
+            const declaredModel = input.model;
+            if (declaredModel && typeof declaredModel.providerID === "string" && typeof declaredModel.id === "string") {
+                const declared = windows.get(`${declaredModel.providerID}/${declaredModel.id}`);
+                opencodeDeclaredWindow = typeof declared === "number" && Number.isFinite(declared) && declared > 0 ? Math.floor(declared) : undefined;
+            } else {
+                opencodeDeclaredWindow = undefined;
+            }
             const base = getOrigin();
             // No live proxy: traffic goes direct — stamping would leak the
             // conversation id to a raw upstream and mark plugin mode for a
@@ -841,7 +1003,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
             }
             maybeReportDerived(base, input.sessionID);
         };
-        const forward = deps.forward ?? ((o, conversationId, tool, args, nativeCaller) => import("./shared.js").then((m) => m.forwardTool(o, conversationId, tool, args, undefined, nativeCaller === true)));
+        const forward = deps.forward ?? ((o, conversationId, tool, args, nativeCaller, toolCallId) => import("./shared.js").then((m) => m.forwardTool(o, conversationId, tool, args, undefined, nativeCaller === true, toolCallId)));
         if (legacy !== undefined) {
             // Tool slots carry acp's DCP schemas (kernel-parseable object form)
             // for BOTH lanes; executors route per session. acp_context_recap
@@ -859,7 +1021,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         }
                         const base = getOrigin();
                         if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                        const out = await forward(base, v1ctx.sessionID, name, args, true);
+                        const out = await forward(base, v1ctx.sessionID, name, args, true, v1ctx.callID ?? v1ctx.id);
                         // #2204: V1 tool results are plain strings — a business
                         // failure throws so the host renders an error, not text.
                         if (out.failed) throw new Error(out.text);
@@ -879,7 +1041,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         execute: async (args, v1ctx) => {
                             const base = getOrigin();
                             if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true);
+                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true, v1ctx.callID ?? v1ctx.id);
                             // #2204: same as the legacy-lane slot above — plain-string
                             // results have no error flag, so failures throw.
                             if (out.failed) throw new Error(out.text);
@@ -888,7 +1050,8 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                     };
                 }
             } else {
-                console.error("[bili-opencode-native] v1: zod unavailable — plugin tools skipped; sessions run in proxy mode (wire-injected compress)");
+                // #5706: host-safe channel — raw console.* lands on the opencode TUI terminal.
+                logHostEvent("error", "[native-client]", "[bili-opencode-native] v1: zod unavailable — plugin tools skipped; sessions run in proxy mode (wire-injected compress)");
             }
             if (Object.keys(tools).length > 0) hooks.tool = tools;
         }
@@ -922,13 +1085,13 @@ const server = async (ctx: V1PluginContext): Promise<V1Hooks> => {
     // observes network failures and drives state.respawn, so SDK-default
     // providers route again as soon as any proxy is alive.
     if (installNativeFetchIntercept(state)) {
-        console.log("[bili-opencode-native] v1: fetch patch installed (catches providers without an explicit baseURL)");
+        logHostEvent("info", "[native-client]", "[bili-opencode-native] v1: fetch patch installed (catches providers without an explicit baseURL)");
     }
     if (origin === undefined) {
-        console.error("[bili-opencode-native] v1: no live proxy at startup — traffic goes direct until runtime recovery lands one");
+        logHostEvent("error", "[native-client]", "[bili-opencode-native] v1: no live proxy at startup — traffic goes direct until runtime recovery lands one");
         return {};
     }
-    console.log(`[bili-opencode-native] v1 active (proxy ${origin})`);
+    logHostEvent("info", "[native-client]", `[bili-opencode-native] v1 active (proxy ${origin})`);
     let z: ZodLike | undefined;
     try {
         // Opaque specifier on purpose (#3511 P0 follow-up): zod is now bundled
@@ -950,7 +1113,7 @@ const server = async (ctx: V1PluginContext): Promise<V1Hooks> => {
         // Pass the host's full ctx object through: V1PluginContext types only
         // what bili uses (client/directory), but the runtime object may carry
         // extra host fields acp's hooks need at action time.
-        legacy = await loadLegacyAcp(ctx, (msg) => console.log(msg));
+        legacy = await loadLegacyAcp(ctx, (msg) => logHostEvent("info", "[native-client]", msg));
     } catch {
         legacy = undefined;
     }
@@ -1105,7 +1268,33 @@ export function opencodeIncrementalOnResponse(_url: string, response: Response, 
     }
 }
 
-state.onResponse = opencodeIncrementalOnResponse;
+state.onResponse = (url, response, headers) => {
+    // #8187 follow-up (owner 2026-12-05): Envelope ack bookkeeping (dsh
+    // precedent, dsh-native.ts onResponse) — the proxy stamps x-bili-ack on
+    // every envelope turn's 200; the conversation id rides in the request
+    // headers (chat.headers hook). Missing seam → the client re-creates every
+    // turn (universal recovery — still correct, just no append anchors). The
+    // incremental collector below keeps its own turn-id attribution; the two
+    // never read each other's state.
+    const conversationId = headers?.["x-bili-plugin-conversation"];
+    if (conversationId !== undefined && response.headers.get("x-bili-ack") !== null) {
+        try {
+            v1Envelope.noteResponse(conversationId, response.status, response.headers);
+            const err = v1Envelope.client.lastError;
+            if (err.length > 0) {
+                const key = `${conversationId}\u0000${err}`;
+                if (!v1EnvelopeFaultLogged.has(key)) {
+                    if (v1EnvelopeFaultLogged.size > 64) v1EnvelopeFaultLogged.clear();
+                    v1EnvelopeFaultLogged.add(key);
+                    logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${conversationId} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+                }
+            }
+        } catch {
+            // observability only
+        }
+    }
+    opencodeIncrementalOnResponse(url, response, headers);
+};
 
 /** V2 http.response adapter: forwards the SENT request's headers (the turn id
  *  stamped by maybeIncrementalOpencode rides there) and the upstream response

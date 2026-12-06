@@ -22,6 +22,28 @@ const PORT = Number(process.env.RECORDER_PORT || 18099);
 const TARGET = process.env.RECORDER_TARGET || "http://127.0.0.1:8199";
 const OUT = process.env.RECORDER_OUT || "/dev/stdout";
 const target = new URL(TARGET);
+// Optional model-based routing for model-switch cells (S2): "m1=url1;m2=url2"
+// — requests whose body `model` field matches a key go to that target,
+// everything else falls through to the default. Unmatched = default, never
+// a hard error (a mistyped switch must look like a switch, not a crash).
+// A route value may carry a TRAILING PATH ("m2=http://… /chat/completions")
+// that REWRITES the forwarded request path — needed for relays that serve
+// the egress endpoints without the /v1 prefix the egress SDKs dial.
+const routes = new Map();
+for (const part of String(process.env.RECORDER_ROUTE || "").split(";")) {
+  const i = part.indexOf("=");
+  if (i > 0) {
+    const m = part.slice(0, i).trim();
+    const spec = part.slice(i + 1).trim();
+    const sp = spec.lastIndexOf(" ");
+    const u = sp > 0 ? spec.slice(0, sp) : spec;
+    const p = sp > 0 ? spec.slice(sp + 1).trim() : null;
+    if (m && /^https?:\/\//.test(u)) {
+      const url = new URL(u);
+      routes.set(m, { url, path: p && p.startsWith("/") ? p : null });
+    }
+  }
+}
 
 let seq = 0;
 // auth headers must never reach the JSONL artifact — bili forwards the model
@@ -45,9 +67,17 @@ const server = http.createServer((req, res) => {
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     const my = ++seq;
+    const myStart = Date.now();
     const body = Buffer.concat(chunks);
     let parsed = null;
     try { parsed = JSON.parse(body.toString("utf8")); } catch { parsed = null; }
+    const model = typeof parsed?.model === "string" ? parsed.model : undefined;
+    const route = (model && routes.get(model)) || null;
+    const upTarget = route ? route.url : target;
+    const qIdx = req.url.indexOf("?");
+    const upPath = route?.path
+      ? route.path + (qIdx > -1 ? req.url.slice(qIdx) : "")
+      : (upTarget.pathname === "/" ? "" : upTarget.pathname.replace(/\/$/, "")) + req.url;
     const rec = {
       seq: my,
       tag: "req",
@@ -56,6 +86,7 @@ const server = http.createServer((req, res) => {
       path: req.url,
       headers: maskHeaders(req.headers),
       body: parsed !== null ? parsed : body.toString("utf8").slice(0, 4000),
+      routedTo: `${upTarget.hostname}:${upTarget.port || 80}`,
     };
     recordLine(rec);
 
@@ -64,19 +95,52 @@ const server = http.createServer((req, res) => {
     delete upstreamHeaders["content-length"];
     const upReq = http.request(
       {
-        hostname: target.hostname,
-        port: target.port || 80,
+        hostname: upTarget.hostname,
+        port: upTarget.port || 80,
         method: req.method,
-        path: (target.pathname === "/" ? "" : target.pathname.replace(/\/$/, "")) + req.url,
-        headers: { ...upstreamHeaders, host: target.host },
+        path: upPath,
+        headers: { ...upstreamHeaders, host: upTarget.host },
       },
       (upRes) => {
         res.writeHead(upRes.statusCode, upRes.headers);
         let bytes = 0;
-        upRes.on("data", (c) => { bytes += c.length; res.write(c); });
+        // Keep a capped 16KiB HEAD + 256KiB rolling TAIL of the response
+        // body. TAIL: usage / cached_tokens live in the FINAL chunk for JSON
+        // and Anthropic message_delta SSE events. HEAD: Anthropic
+        // message_start (the INPUT usage) lives in the FIRST event of an SSE
+        // stream — a pure tail dropped it for long generations (>256KiB
+        // streams, e.g. a 309s verbose reply) and the ledger recorded
+        // usage=null for those calls (batch D dsh-AM-AM-S0-CA t5). Both
+        // halves stay parseable by the line scanners; the truncation marker
+        // is not an SSE data line.
+        const head = [];
+        let headLen = 0;
+        const tail = [];
+        let tailLen = 0;
+        const push = (c) => {
+          if (headLen < 16384) {
+            head.push(c.slice(0, 16384 - headLen));
+            headLen += Math.min(c.length, 16384 - headLen);
+          }
+          tail.push(c);
+          tailLen += c.length;
+          while (tailLen > 262144 && tail[0]) {
+            tailLen -= tail[0].length;
+            if (tailLen <= 0) tail.shift();
+          }
+        };
+        upRes.on("data", (c) => { bytes += c.length; push(c); res.write(c); });
         upRes.on("end", () => {
           res.end();
-          recordLine({ seq: my, tag: "resp", t: new Date().toISOString(), status: upRes.statusCode, bytes });
+          recordLine({
+            seq: my, tag: "resp", t: new Date().toISOString(), status: upRes.statusCode,
+            ms: Date.now() - myStart, bytes,
+            body: (() => {
+              const h = Buffer.concat(head).toString("utf8");
+              const t = Buffer.concat(tail).toString("utf8").slice(-262144);
+              return bytes > 262144 ? h + "\n<<<recorder: middle truncated >>>\n" + t : t;
+            })(),
+          });
         });
       },
     );
@@ -90,5 +154,8 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  process.stdout.write(`upstream-recorder listening on 127.0.0.1:${PORT} -> ${TARGET} (log ${OUT})\n`);
+  // stderr: cell-core pipes the recorder's stdout straight into OUT, so a
+  // stdout banner would land inside the JSONL artifact (ledger tolerates it,
+  // but the file must stay pure).
+  process.stderr.write(`upstream-recorder listening on 127.0.0.1:${PORT} -> ${TARGET} (log ${OUT})\n`);
 });

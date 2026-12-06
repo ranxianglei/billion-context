@@ -8,6 +8,7 @@ import {
     reconcileFoldCoverage,
     resolveFoldReconcileMode,
     noteSystemPromptFingerprint,
+    noteCanonicalSystemFingerprint,
     METADATA_FOLD_COVERAGE,
     resetNormalizedIdentityWork,
     turnContexts,
@@ -291,6 +292,77 @@ describe("reconcileFoldCoverage (#1921)", () => {
         assert.equal(logs.length, 1);
         assert.match(logs[0], /system prompt changed/);
         assert.match(logs[0], /fold state unaffected/);
+        // #7149 batch2: dropping the prompt to null is an observable projection
+        // change too (prev "…" → "-"), so it logs — "absence does not" only
+        // covers the first-ever null, not a withdrawal.
+        noteSystemPromptFingerprint(session, null, logOpts);
+        assert.equal(logs.length, 2);
+        assert.match(logs[1], /system prompt changed/);
+    });
+
+    test("system-fingerprint change probe (#7149 batch2): unchanged reuses, changed recomputes, legacy shape full-hashes", () => {
+        const logs: string[] = [];
+        const logOpts = { sessionId: "s1", log: (_l: string, m: string) => logs.push(m) };
+
+        // (a) unchanged input → stable fp, probe head stored, no log. NOTE: the
+        // probe sees the JSON.stringify'd text (a string input gains quotes), so
+        // head/size compare against the stringified form.
+        const session = fakeSession([]);
+        const longPrompt = "P".repeat(300); // > 256 so the head is a true prefix slice
+        const stringifiedLong = JSON.stringify(longPrompt);
+        noteSystemPromptFingerprint(session, longPrompt, logOpts);
+        const first = session.metadata.systemFp as { fp: string; size: number; head: string };
+        assert.ok(first.fp !== "-");
+        assert.equal(first.head, stringifiedLong.slice(0, 256));
+        assert.equal(first.size, stringifiedLong.length);
+        noteSystemPromptFingerprint(session, longPrompt, logOpts);
+        const second = session.metadata.systemFp as { fp: string };
+        assert.equal(second.fp, first.fp, "probe hit keeps the stored fp");
+        assert.equal(logs.length, 0, "unchanged prompt logs nothing");
+
+        // (b) change beyond byte 256 with SAME length+head: documented tradeoff —
+        // the probe is a detection signal, not a boundary; fp stays the last true hash.
+        const tailTweaked = longPrompt.slice(0, 256) + longPrompt.slice(257) + "X";
+        noteSystemPromptFingerprint(session, tailTweaked, logOpts);
+        assert.equal((session.metadata.systemFp as { fp: string }).fp, first.fp, "tail-only same-size edit stays unobserved (documented probe contract)");
+        assert.equal(logs.length, 0);
+
+        // (c) observable change (size differs) → recompute + log
+        noteSystemPromptFingerprint(session, "shorter now", logOpts);
+        const third = session.metadata.systemFp as { fp: string };
+        assert.notEqual(third.fp, first.fp);
+        assert.equal(logs.length, 1);
+        assert.match(logs[0], /system prompt changed/);
+
+        // (d) legacy stored shape { fp, size } without head → full-hash path (compat)
+        const legacy = fakeSession([]);
+        legacy.metadata.systemFp = { fp: first.fp, size: longPrompt.length };
+        noteSystemPromptFingerprint(legacy, longPrompt, logOpts);
+        assert.equal((legacy.metadata.systemFp as { fp: string }).fp, first.fp, "full hash reproduces the stored fp");
+        assert.equal((legacy.metadata.systemFp as { head?: string }).head !== undefined, true, "head backfilled for the next probe");
+
+        // (e) null/undefined → "-" sentinel, probe inert. (c) already logged one
+        // change into the shared array, so compare against a captured baseline.
+        const logsBeforeE = logs.length;
+        noteSystemPromptFingerprint(legacy, null, logOpts);
+        assert.equal((legacy.metadata.systemFp as { fp: string }).fp, "-");
+        assert.equal(logs.length, logsBeforeE + 1, "prompt→null withdrawal logs once");
+        noteSystemPromptFingerprint(legacy, null, logOpts);
+        assert.equal(logs.length, logsBeforeE + 1, "null→null logs nothing");
+    });
+
+    test("canonical system fingerprint probe (#7149 batch2): silent twin, same contract", () => {
+        const session = fakeSession([]);
+        const longPrompt = "C".repeat(400);
+        noteCanonicalSystemFingerprint(session, longPrompt);
+        const first = session.metadata.canonicalSysFp as { fp: string; head: string };
+        assert.ok(first.fp !== "-");
+        noteCanonicalSystemFingerprint(session, longPrompt);
+        assert.equal((session.metadata.canonicalSysFp as { fp: string }).fp, first.fp);
+        noteCanonicalSystemFingerprint(session, "rewritten");
+        assert.notEqual((session.metadata.canonicalSysFp as { fp: string }).fp, first.fp, "changed canonical recomputes");
+        noteCanonicalSystemFingerprint(session, undefined);
+        assert.equal((session.metadata.canonicalSysFp as { fp: string }).fp, "-");
     });
 });
 
@@ -336,8 +408,14 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
         assert.match(errs[0].msg, /host-native compaction/);
         assert.match(errs[0].msg, /#2193/);
         // #2297: the per-pass warn now STOPS once the episode escalated —
-        // passes 1-2 warn, pass 3's error supersedes its own warn, 4-5 silent.
-        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 2, "per-pass warns stop after the single escalation error");
+        // pass 3's error supersedes its own warn, 4-5 silent.
+        // #8219: the pre-escalation passes no longer print the per-pass hedge
+        // warn — the #3641 census names the verdict (here: deletion, content
+        // off the wire) and the note is throttled to ONE warn line per episode
+        // (absentEverywhere stays at warn, never demoted to info — a mis-gated
+        // pair is absentEverywhere too, #3617 negative).
+        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 1, "one deletion warn per episode, not per pass (throttled, #8219)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
     });
 
     test("a clean pass resets the streak; a later episode escalates again", () => {
@@ -806,20 +884,34 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
         reconcileFoldCoverage(session, originals, opts);
         reconcileFoldCoverage(session, freshTail("p1"), opts);
         reconcileFoldCoverage(session, freshTail("p2"), opts);
-        assert.equal(driftWarns(logs), 2, "pre-escalation total-loss passes still warn");
+        // #8219: the pre-escalation passes no longer print the per-pass hedge
+        // warn — the census names the verdict (here: deletion) and the note is
+        // throttled to ONE warn line per episode (absentEverywhere stays at
+        // warn, never demoted to info — a mis-gated pair is absentEverywhere
+        // too, #3617 negative).
+        assert.equal(driftWarns(logs), 1, "one deletion warn for the episode so far (throttled, #8219)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
         reconcileFoldCoverage(session, freshTail("p3"), opts);
         assert.equal(errorLines(logs).length, 1, "third total-loss pass escalates once");
-        assert.equal(driftWarns(logs), 2, "the escalation pass's error supersedes its own warn");
+        assert.equal(driftWarns(logs), 1, "the escalation pass's error supersedes its own warn (the p1 deletion warn remains, one-per-episode)");
         reconcileFoldCoverage(session, freshTail("p4"), opts);
         reconcileFoldCoverage(session, freshTail("p5"), opts);
-        assert.equal(driftWarns(logs), 2, "escalated episode stays silent after the error line");
+        assert.equal(driftWarns(logs), 1, "escalated episode stays silent after the error line (deletion warn stays one-per-episode)");
+        assert.equal(logs.filter((l) => l.level === "info" && /client-side deletion\/truncation/.test(l.msg)).length, 0, "deletion is warn, never demoted to info (#3617 negative)");
         assert.equal(session.metadata.foldDriftEscalated, true);
         // Recovery resets the latch so a later episode reports fresh.
         reconcileFoldCoverage(session, originals, opts);
         assert.equal(session.metadata.foldDriftEscalated, undefined, "recovery clears the latch");
     });
 
-    test("total-loss warn names both mutation and benign client-side deletion", () => {
+    test("total-loss note names the deletion verdict (no word evidence) — warn, once per episode", () => {
+        // #8219: the old per-pass warn hedged "mutation OR deletion" every pass
+        // because nothing downstream of the #3641 census consumed it. Now the
+        // census names the verdict: absentEverywhere (no word evidence on the
+        // wire) → deletion, warn level, once per episode. The census names
+        // "word evidence present vs. absent", NOT "benign vs. genuine loss"
+        // (a mis-gated pair is absentEverywhere too, #3617 negative), so
+        // absentEverywhere stays at warn, never demoted to info.
         const n = 12;
         const session = coveredSession(n);
         const originals = Array.from({ length: n }, (_, i) => msg(`c${i}`, "user", `covered text ${i} with enough words`));
@@ -827,11 +919,15 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
         const opts = makeOpts(logs);
         reconcileFoldCoverage(session, originals, opts);
         reconcileFoldCoverage(session, freshTail("p1"), opts);
-        const warn = logs.find((l) => l.level === "warn" && /no anchor match/.test(l.msg));
-        assert.ok(warn, "pre-escalation drift pass warns");
-        assert.match(warn!.msg, /client-side deletion\/truncation/);
-        assert.match(warn!.msg, /benign/);
-        assert.doesNotMatch(warn!.msg, /originals re-enter the wire unfolded/, "deletion-misleading wording removed");
+        const note = logs.find((l) => l.level === "warn" && /no anchor match/.test(l.msg));
+        assert.ok(note, "pre-escalation drift pass notes the verdict");
+        assert.match(note!.msg, /client-side deletion\/truncation/);
+        assert.match(note!.msg, /no word evidence on the wire/);
+        assert.match(note!.msg, /genuine loss the matcher failed safe/, "names the genuine-loss possibility (no masking, #3617 negative)");
+        assert.doesNotMatch(note!.msg, /MUTATION suspect/, "deletion verdict does not name mutation");
+        assert.doesNotMatch(note!.msg, /originals re-enter the wire unfolded/, "deletion-misleading wording removed");
+        // the per-pass hedge warn is throttled to one line per episode
+        assert.equal(logs.filter((l) => l.level === "warn" && /no anchor match/.test(l.msg)).length, 1, "one deletion warn per episode (#8219)");
     });
 
     test("a persisted escalation latch stays silent across a process restart (#2293 terminal state)", () => {

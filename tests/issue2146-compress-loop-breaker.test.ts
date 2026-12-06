@@ -73,7 +73,13 @@ test("#2146: distinct-spec failure streak arms the circuit breaker at 3", () => 
     assert.match(f3, /STOP calling compress/, "breaker demands a full stop");
 
     const f4 = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    assert.match(f4, /COMPRESS CIRCUIT BREAKER: 4 consecutive/, "count continues while armed");
+    // #8193: past the arm moment the gate receipt collapses to the short
+    // refusal (the incident's bleed path) — the armed count must stay visible
+    // in it, and the verbatim paragraph stays arm-moment-only (#4812
+    // invariant).
+    assert.match(f4, /Compression refused/, "armed gate receipt collapses to the short refusal (#8193)");
+    assert.match(f4, /still armed \(4 consecutive failures\)/, "count continues while armed");
+    assert.ok(!f4.includes("COMPRESS CIRCUIT BREAKER"), "verbatim paragraph stays arm-moment only");
 
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] circuit breaker armed after 3 consecutive")), "arm event logged for operator diagnosis");
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] failure 4 in armed streak")), "subsequent armed failures logged");
@@ -188,7 +194,8 @@ test("#2146: stale-generation receipts scrub the phantom refs; in-frontier failu
     assert.ok(stale.startsWith("[Compression FAILED:"), `unknown refs fail (got: ${stale.slice(0, 120)})`);
     assert.match(stale, /above this session's highest ref \(m00008\)/, "frontier diagnosis present");
     assert.doesNotMatch(stale, /m00010|m00014/, "phantom endpoints are NOT echoed back into the client-persisted receipt");
-    assert.match(stale, /\[stale-ref\]/, "scrubbed marker takes their place");
+    assert.match(stale, /\[stale-ref:00010\]/, "scrubbed marker takes their place — with the ref number kept (#6712)");
+    assert.match(stale, /\[stale-ref:00014\]/, "end ref number kept too (#6712)");
 
     const mixed = applyRanges(parseCompressInput(compressArgs("m00001", "m00009")), ctx).text;
     assert.ok(mixed.startsWith("[Compressed "), "#4521 flip: an out-frontier endId clamps to the highest allocated ref instead of failing");

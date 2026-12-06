@@ -32,6 +32,29 @@ function blockSeqPresent(
   return false;
 }
 
+/** 2026-12-04: true when a `compress` tool-call is visible in the view — a
+ * fold is FRESH (the host/client still holds the exchange). While it rides,
+ * the server strips that turn's rendered summary carriers (#1567), so a
+ * freshly-folded block's three presence signals below (covered id / carrier /
+ * seq interval) are all transiently absent and the block would be deactivated
+ * for a turn or more — which breaks decompress on a fold the user can still
+ * see (the incident's b2–b6 deactivation). The deactivation check is gated on
+ * this. A host TRUNCATION (no compress exchange in the view) still deactivates
+ * — truncation-fork.test.ts. */
+function hasVisibleCompressCall(messages: CoreMessage[]): boolean {
+  for (const message of messages) {
+    if (
+      message.contentType === "tool-call" &&
+      typeof message.toolCallId === "string" &&
+      message.toolCallId.length > 0 &&
+      message.toolName === "compress"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface SyncResult {
   state: CompressionState;
   deactivated: string[];
@@ -51,6 +74,9 @@ export function syncBlocks(
     if (typeof message.id === "string") presentBases.add(baseIdOf(message.id));
   }
   const deactivated: string[] = [];
+  // 2026-12-04: a visible compress exchange ⇒ a fresh fold whose carriers are
+  // being stripped this turn ⇒ exempt the presence deactivation below.
+  const freshFold = hasVisibleCompressCall(messages);
   // Deep-clone (not just `{...state}`) so the caller's input state is never
   // mutated: processTurn stamps `state.nudge.*` and reassigns `messageRefs`,
   // and block sub-arrays must not alias the input. Previously nudge/stats/
@@ -108,6 +134,18 @@ export function syncBlocks(
     // the host's superseded map forever (the "one-time" restamp stops being
     // one-time; reference/ref-keyed-surfaces.md, flag-propagation contract).
     refLedgerAligned: state.refLedgerAligned,
+    // #5608-C: the visibility mark must survive the sync clone — dropping it
+    // re-arms the "first pass" write and could lower/refresh the mark (attr
+    // bytes would flap turn-to-turn = prefix churn). Conditional spread:
+    // legacy states carry no key and must stay key-free.
+    ...(state.timestampsHighWaterRefSeq !== undefined
+        ? { timestampsHighWaterRefSeq: state.timestampsHighWaterRefSeq }
+        : {}),
+    // #5608-B: the host arm rides the clone too; it self-clears on the first
+    // enabled stamp pass, and dropping it early would just re-open the mint.
+    ...(state.suppressMintingOnce !== undefined
+        ? { suppressMintingOnce: state.suppressMintingOnce }
+        : {}),
     // #4313: first-sight time stamps must survive the sync clone — dropping
     // them here would re-mint every stamped message a fresh wall-clock value
     // on the very next turn (timestamp drift = receipt range churn, and the
@@ -151,6 +189,16 @@ export function syncBlocks(
       block.active = false;
       continue;
     }
+    // #5765 retire: the summary is intentionally absent from the view AND the
+    // folded messages are pruned — no presence signal survives by design, so
+    // the stillPresent check below would deactivate the block every turn once
+    // the stale rendered copy leaves the client's history. Deactivation would
+    // let orphan GC reap the stored content and break decompress. Keep it
+    // active: the retired flag is the only switch, acp_restore clears it.
+    if (block.retired) {
+      block.active = true;
+      continue;
+    }
     block.active = true;
     // A block whose raw messages were replaced by its rendered summary
     // (pruned view) is still present — the summary IS the block's visible
@@ -165,7 +213,12 @@ export function syncBlocks(
       block.effectiveMessageIds.some((id) => presentBases.has(baseIdOf(id))) ||
       presentIds.has(summaryMessageId(block.blockId)) ||
       blockSeqPresent(block, messages);
-    if (!stillPresent) {
+    // 2026-12-04: while a compress exchange is visible (freshFold) the server
+    // strips that turn's carriers, so a freshly-folded block's presence signals
+    // are transiently absent — deactivating it would break decompress on a fold
+    // the user can still see. Gate the deactivation on NOT being a fresh fold;
+    // host truncation (no visible exchange) still deactivates (truncation-fork).
+    if (!stillPresent && !freshFold) {
       block.active = false;
       deactivated.push(block.blockId);
     }

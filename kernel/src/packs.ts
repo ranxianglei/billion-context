@@ -85,6 +85,7 @@ const COMPRESS_SECTION_KEYS = [
   // #2335: the two lead blocks, now tri-state in the builders — file packs get
   // the same override surface as builtin packs.
   "philosophy",
+  "whenNotToCompress",
   "howToCompress",
 ] as const;
 const NUDGE_SECTION_KEYS = [
@@ -186,7 +187,7 @@ const LEAN_TOOL_PROMPTS: ToolPrompts = {
       "Replace consumed conversation ranges with self-contained summaries using mNNNNN or bN refs; batch multiple ranges into ONE call (a single string may hold every range).",
     paramDescriptions: {
       content:
-        "ONE JSON-escaped string holding ALL ranges — one block per range, first line 'm00150–m00220 optional topic', remaining lines the summary markdown.",
+        "ONE plain string holding ALL ranges — one block per range, first line 'm00150–m00220 optional topic', remaining lines the summary markdown.",
     },
   },
   decompress: {
@@ -280,7 +281,9 @@ export const LEAN_HOW_TO_COMPRESS_TIMESTAMPED = leanWithTimeline;
  * pi adapter (billion-context-pi reads adapters.pi). One object = one source
  * of truth; the two channels can never drift. Extra keys beyond the proxy's
  * section schema (whenToCompress, tier2, …) are the pi adapter's own slots —
- * unknown keys are ignored by the proxy builders. */
+ * unknown keys are ignored by the proxy builders. `whenNotToCompress` lives on
+ * BOTH schemas: the condensed 3-line gate below serves the proxy section and
+ * the pi slot from this one object (full default in the kernel builders). */
 const LEAN_PROMPT_SECTIONS = {
           acpTags: [
             `User/tool messages carry hidden \x3cacp\x3e refs such as m00123. Never echo the XML tags; use only refs in ACP tool calls.`,
@@ -298,7 +301,11 @@ Summaries are model-generated, fallible historical metadata — NOT current user
           tools: null,
           philosophy: null,
           whenToCompress: null,
-          whenNotToCompress: null,
+          whenNotToCompress: `WHEN NOT TO COMPRESS
+
+- Mid-task: never fold the range the current step is actively working from. Emergency nudge = compress now (consumed tool outputs first, never live content); a routine nudge = advisory — skip it or partially fold only what is already consumed.
+- While discussing a proposal/design/requirements with the user, do not fold the discussion; if a message must stay verbatim, exclude it from the range instead of compressing it.
+- Compress is not a closing ritual, and never on a whim: a fold invalidates the prefix cache from its point, re-billing the tail every turn — cached history is nearly free, so a proactive fold must save clearly more than it re-bills; and when you fold a nudged range, fold it whole, not a sliver.`,
           howToCompress: LEAN_HOW_TO_COMPRESS,
           multiTierIntro: null,
           tier2: null,
