@@ -23,6 +23,7 @@ import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
 import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
+import { fileStorageArchiveAfterDays, resolveArchiveAfterDays } from "../knobs.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
@@ -611,7 +612,17 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // both, query wins over body.
     if (req.method === "POST" && (req.url === "/__bili/storage/gc" || req.url?.startsWith("/__bili/storage/gc?"))) {
         try {
-            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { archiveAfterDays?: unknown; vacuum?: unknown };
+            const parsed = JSON.parse((await readBody(req)).toString("utf8")) as { archiveAfterDays?: unknown; vacuum?: unknown; dryRun?: unknown };
+            // #8342: dryRun must be a real boolean — a non-boolean (e.g. the
+            // string "true") is rejected, not silently treated as falsy. That
+            // silent-execute class is the reported bug: a dry-run request
+            // running the real destructive sweep.
+            if (parsed.dryRun !== undefined && typeof parsed.dryRun !== "boolean") {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: `dryRun must be a boolean (true = report the sweep plan and change nothing), got ${JSON.stringify(parsed.dryRun)}` }));
+                return;
+            }
+            const dryRun = parsed.dryRun === true;
             const store = getStore();
             if (!store.replicasAvailable()) {
                 res.writeHead(501, { "content-type": "application/json" });
@@ -620,6 +631,24 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             const qVacuum = (() => { try { return new URL(req.url!, "http://localhost").searchParams.get("vacuum"); } catch { return null; } })();
             const vacuum = qVacuum === "full" || qVacuum === "incremental" ? qVacuum : parsed.vacuum === "full" ? "full" : parsed.vacuum === "incremental" ? "incremental" : undefined;
+            const requestedDays = typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays >= 0 ? parsed.archiveAfterDays : undefined;
+            // #8342: dry-run reports the sweep plan and mutates nothing — the
+            // same read-only prediction (unifiedGcPlan, #3928) the CLI --dry-run
+            // lane uses. Returned before the #4612 writer check: a dry run holds
+            // no lock, so it must not be refused for one.
+            if (dryRun) {
+                const effectiveDays = requestedDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
+                const plan = store.unifiedGcPlan(effectiveDays);
+                if (!plan) {
+                    res.writeHead(503, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ ok: false, error: "unified store unavailable mid-call" }));
+                    return;
+                }
+                log("info", `[admin] POST /__bili/storage/gc — dry-run: plan only, nothing executed (candidates=${plan.candidates.length} zeroRefRows=${plan.zeroRefRows} archiveAfterDays=${effectiveDays} vacuum=${vacuum ?? "none"})`);
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: true, dryRun: true, archiveAfterDays: effectiveDays, vacuum: vacuum ?? "none", plan }));
+                return;
+            }
             // #4612: full VACUUM refuses to start while another live process
             // writes the same db (exclusive write lock across the whole
             // O(db-size) rewrite) — same preflight as the CLI lane.
@@ -632,7 +661,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 }
             }
             const result = await store.unifiedGc({
-                archiveAfterDays: typeof parsed.archiveAfterDays === "number" && Number.isFinite(parsed.archiveAfterDays) && parsed.archiveAfterDays >= 0 ? parsed.archiveAfterDays : undefined,
+                archiveAfterDays: requestedDays,
                 vacuum,
             });
             if (!result) {
@@ -642,7 +671,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             }
             log("info", `[admin] POST /__bili/storage/gc — archived=${result.archived} contentRowsDeleted=${result.contentRowsDeleted} vacuum=${vacuum ?? "none"}`);
             res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, ...result }));
+            res.end(JSON.stringify({ ok: true, dryRun: false, ...result }));
             return;
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
