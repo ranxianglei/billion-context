@@ -40,6 +40,7 @@ import {
     type EgressViewRow,
 } from "./egress-state.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { trimCacheLedgerLinesInMetadataJson } from "../cache-ledger.js";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -4036,6 +4037,13 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
+            // #8347: keep cold rows bounded — the archive line above already
+            // captured the FULL row, so trimming the archived row's
+            // cacheLedger.lines is lossless for restore.
+            const trimmedMeta = trimCacheLedgerLinesInMetadataJson(row.metadataJson);
+            if (trimmedMeta !== null) {
+                this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?").run(trimmedMeta, sessionId);
+            }
             for (const hash of rel) this.releaseContent(hash);
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.

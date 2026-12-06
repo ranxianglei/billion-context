@@ -146,7 +146,7 @@
 | `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES` | storage.walJournalSizeLimitBytes——SQLite WAL 回收字节上限（#3250；垃圾/非正值落回文件/默认层，不让 typo 崩 boot） |
 | `BILI_FOLD_MAX_ORDER` | compress.foldMaxOrder，默认 32768（下限 1024）——持久化的 fold 顺序主干/锚点窗口长度；主干随每次保存整块重写，按会话规模控制写放大 |
 | `BILI_FOLD_FAST_RESEND_DELTA` | compress.foldFastResendDelta，默认 512——干净重发快路径允许的最大追加尾巴（条消息）；超出则退回完整对账阶梯 |
-| `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 500（#8347）——metadata_json 内 cache-ledger `lines` 窗口上限；累计统计在 `agg` 中不丢失，`linesOmitted` 如实报告被截断的前缀；设 0 表示不限（完整诊断历史，#6256） |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
 | `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
 

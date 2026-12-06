@@ -215,7 +215,7 @@ qwen / mcode / aider / copilot / amp / goose      (full list: bili --help)</code
             <tr><td class="mono">injectTool</td><td class="mech">boolean</td><td data-i18n="ct.it">Register the acp_compress tool for clients (on by default; global level only).</td></tr>
             <tr><td class="mono">injectNudge</td><td class="mech">boolean</td><td data-i18n="ct.in">Send growth nudges as the window fills (on by default; global level only).</td></tr>
             <tr><td class="mono">reasoning</td><td class="mech">{ drop?, threshold?, tail? }</td><td data-i18n="ct.rz">{ drop?, threshold?, tail? } — drop finished-round reasoning runs longer than 2048 chars (drop: true by default; tail: false keeps it scoped to compress turns only); strict-reasoning upstreams need drop:false.</td></tr>
-            <tr><td class="mono">cacheLedgerLinesMax</td><td class="mech">number (≥ 0)</td><td data-i18n="cw.cllm">Cap on cache-ledger lines retained in session metadata (default 0 = unlimited).</td></tr>
+            <tr><td class="mono">cacheLedgerLinesMax</td><td class="mech">number (≥ 0)</td><td data-i18n="cw.cllm">Cap on cache-ledger lines retained in session metadata (default 500; 0 = unlimited).</td></tr>
             <tr><td class="mono">foldMaxOrder</td><td class="mech">number (≥ 1)</td><td data-i18n="cw.fmo">Fold order backbone length persisted in session metadata (default 32768).</td></tr>
             <tr><td class="mono">foldFastResendDelta</td><td class="mech">number (≥ 1)</td><td data-i18n="cw.ffrd">Largest appended tail still treated as a clean resend (default 512 messages).</td></tr>
 <!-- /bili:gen -->
