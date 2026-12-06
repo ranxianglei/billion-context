@@ -293,7 +293,7 @@ test("parseCompressArgs does not fabricate partial entries", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Truncated stringified content array (object input) — #6947
+// Truncated stringified content array (object input) — #6946
 //
 // The vLLM-style gateway stringifies the content array, so `content` arrives
 // as a JSON string of the array. When that string is cut mid-stream (the
