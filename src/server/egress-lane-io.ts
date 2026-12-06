@@ -51,11 +51,47 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { elementOfCore } from "../msgid-pin.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
+
+// #8351: structural row identity for the egress byte-swap. The core id a
+// client resends (`<element>#p<k>`) is POSITIONAL — the kernel renumbers
+// every part of a multi-part element from 0 each request. When a host drops
+// an ephemeral part (pi stops resending `reasoning_content`), every later
+// part shifts forward one and the client's renumbered id COLLIDES with a
+// different part's stale ledger id — the swap then overwrites the compress
+// call with the text's bytes and the call is lost from the ledger. Identity
+// therefore keys on each part's OWN stable attributes instead:
+//   tool-call / tool-result → the model-assigned toolCallId (unique, order-free)
+//   text / reasoning / other → element + contentType + same-type ordinal
+// The same-type ordinal counts WITHIN the element, so dropping a reasoning
+// part does not move the text ordinals. part_num stays an observation column;
+// matching never reads it.
+function structuralKey(m: BiliMessage, counters: Map<string, number>): string {
+    if (m.contentType === "tool-call" || m.contentType === "tool-result") {
+        const kind = m.contentType === "tool-call" ? "call" : "result";
+        return `${kind}:${m.toolCallId ?? m.id}`;
+    }
+    const type = m.contentType ?? "text";
+    const scope = `${elementOfCore(m.id).element}|${type}`;
+    const ordinal = counters.get(scope) ?? 0;
+    counters.set(scope, ordinal + 1);
+    return `${scope}|${ordinal}`;
+}
+
+function structuralKeyMap(msgs: readonly BiliMessage[]): Map<string, BiliMessage> {
+    const counters = new Map<string, number>();
+    const map = new Map<string, BiliMessage>();
+    for (const m of msgs) {
+        const key = structuralKey(m, counters);
+        if (!map.has(key)) map.set(key, m);
+    }
+    return map;
+}
 
 /** Ruling 7439-5 identity/order channel + divergence sampler.
  *
@@ -307,8 +343,13 @@ export function resolveEgressAuthority(args: {
         }
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
-    const baseById = new Map(base.map((m) => [m.id, m] as const));
-    const swapped = core.map((c) => baseById.get(c.id) ?? c);
+    // #8351: pair by structural identity, NOT by the positional core id —
+    // the client's renumbered ids collide with stale ledger ids after a host
+    // drops an ephemeral part (see structuralKey). Fresh rows (no structural
+    // match) keep the client bytes.
+    const baseByKey = structuralKeyMap(base);
+    const clientCounters = new Map<string, number>();
+    const swapped = core.map((c) => baseByKey.get(structuralKey(c, clientCounters)) ?? c);
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
