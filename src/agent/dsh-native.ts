@@ -143,7 +143,10 @@ type CommandInvocation = {
 // (deepseek-harness translate.ts brands native.id into ToolCallId and resends it
 // verbatim; pipeline.ts hands the whole exec to tool.execute). Forward it so the
 // server can key the fold block on it and drop the redundant inline anchor.
-type ToolExec = { agent?: AgentLike | undefined; signal?: AbortSignal; callId?: string };
+// #8320: PTC sub-calls carry a `<parent>:ptc:<n>` callId, but the stream (and
+// the server's tool-use ring) recorded the parent's bare id; rootCallId is
+// that parent id, so forward it when the host supplies one.
+type ToolExec = { agent?: AgentLike | undefined; signal?: AbortSignal; callId?: string; rootCallId?: string };
 
 type ToolDefinition = {
     name: string;
@@ -936,7 +939,7 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             if (typeof sid !== "string" || sid.length === 0) {
                 throw new Error(`bili tool ${tool.name} requires an owning agent session`);
             }
-            const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.rootCallId ?? exec.callId);
             // #2204: dsh tool results are plain strings — a business failure
             // throws so the host renders an error, not success text.
             if (out.failed) throw new Error(out.text);
