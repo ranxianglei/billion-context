@@ -1272,12 +1272,17 @@ state.onResponse = (url, response, headers) => {
     // #8187 follow-up (owner 2026-12-05): Envelope ack bookkeeping (dsh
     // precedent, dsh-native.ts onResponse) — the proxy stamps x-bili-ack on
     // every envelope turn's 200; the conversation id rides in the request
-    // headers (chat.headers hook). Missing seam → the client re-creates every
-    // turn (universal recovery — still correct, just no append anchors). The
+    // headers (chat.headers hook). ANY non-200 must reach the SDK too: its
+    // contract (envelope-client.ts noteResponse) is "any failure → forget the
+    // ack — create is the ONLY recovery path", so gating on the ack header
+    // (stamped only on 200) kept a dead anchor after a hard 400 and looped
+    // envelope_reanchor forever. The conversation header is stamped by the
+    // client on every envelope turn and the SDK's `sent` set filters to
+    // envelope dispatches, so it alone is the gate (pi precedent). The
     // incremental collector below keeps its own turn-id attribution; the two
     // never read each other's state.
     const conversationId = headers?.["x-bili-plugin-conversation"];
-    if (conversationId !== undefined && response.headers.get("x-bili-ack") !== null) {
+    if (conversationId !== undefined) {
         try {
             v1Envelope.noteResponse(conversationId, response.status, response.headers);
             const err = v1Envelope.client.lastError;
