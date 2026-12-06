@@ -1274,8 +1274,8 @@ interface DshFileSettings {
     /** #6436: show the bili section on the DSH settings page (settings.section
      *  slot). ON by default; `false` removes only that navigation entry — the
      *  panel stays reachable through the plugin bundle config face and the
-     *  Web UI. Resolved per page load by the host half and shipped to the
-     *  browser half through the __BILI__ snapshot / /bili/origin route.
+     *  Web UI. Registration uses the __BILI__ snapshot: standalone Web
+     *  refreshes it on page load; Desktop collects it at host startup.
      *  File-only (display preference, no env tier per #2030). */
     settingsTab?: boolean;
 }

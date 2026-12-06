@@ -700,9 +700,8 @@ export function dshContextTabLabel(): string | undefined {
  *  removes only that navigation entry — compression, the Context tab, the
  *  plugin bundle config face and the Web UI keep working. File-only on
  *  purpose (#2030 env-var discipline: a display preference, not a secret /
- *  spawn channel / host posture). Resolved by the host half at page-load
- *  time and shipped to the browser half via the __BILI__ snapshot /
- *  /bili/origin route. */
+ *  spawn channel / host posture). Registration reads the __BILI__ snapshot
+ *  collected on standalone Web page load or Desktop host startup. */
 export function dshSettingsTabEnabled(): boolean {
     return loadConfigFile().dsh?.settingsTab !== false;
 }

@@ -466,9 +466,9 @@ entries:
     type: boolean
     default: "true"
     group: behavior
-    desc_en: "Registers the bili section on the DSH settings page (#6436): false removes ONLY that navigation entry — compression, the Context tab, the plugin bundle config face and the Web UI keep working, so the panel stays reachable from the plugin detail page and the bili Web UI. Takes effect on the next page load / dsh restart (slot registration happens at page load). File-only tier (display preference, no env knob per #2030). Default true = today's behavior unchanged."
-    desc_zh: "是否在 DSH 设置页注册 bili 一节（#6436）：false 只移除该导航入口——压缩、上下文标签页、插件 bundle 配置面与 Web UI 均不受影响，设置面板仍可从插件详情页与 bili Web UI 打开。下次页面加载 / dsh 重启生效（槽位注册发生在页面加载时）。仅文件层（显示偏好，按 #2030 不设 env 开关）。默认 true = 现状不变。"
-    desc_ja: "DSH 設定ページの bili セクションを登録する（#6436）：`false` にすると、そのナビゲーションエントリのみが削除される — コンプレッション、Context タブ、プラグインバンドル設定フェイス、Web UI は引き続き動作し、パネルはプラグイン詳細ページと bili Web UI から引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト `true` = 現在の動作は変更なし。"
+    desc_en: "Registers the bili section on the DSH settings page (#6436): false removes ONLY that navigation entry — compression, the Context tab, the plugin bundle config face and the Web UI keep working, so the panel stays reachable from the plugin detail page and the bili Web UI. In standalone DSH Web, save and then refresh the DSH page to apply the change; in DSH Desktop, save and then restart the app to apply it. File-only tier (display preference, no env knob per #2030). Default true = today's behavior unchanged."
+    desc_zh: "是否在 DSH 设置页注册 bili 一节（#6436）：false 只移除该导航入口——压缩、上下文标签页、插件 bundle 配置面与 Web UI 均不受影响，设置面板仍可从插件详情页与 bili Web UI 打开。独立 DSH Web 中，保存后刷新 DSH 页面生效；DSH Desktop 中，保存后重启应用生效。仅文件层（显示偏好，按 #2030 不设 env 开关）。默认 true = 现状不变。"
+    desc_ja: "DSH 設定ページの bili セクションを登録する（#6436）：`false` にすると、そのナビゲーションエントリのみが削除される — コンプレッション、Context タブ、プラグインバンドル設定フェイス、Web UI は引き続き動作し、パネルはプラグイン詳細ページと bili Web UI から引き続きアクセス可能。スタンドアロンの DSH Web では、保存後に DSH ページを再読み込みすると適用される。DSH Desktop では、保存後にアプリを再起動すると適用される。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト `true` = 現在の動作は変更なし。"
   - key: resign
     type: "scheme → { enabled?, passthrough?, credentialRef? }"
     default: "{} (armed; built-in scheme sdk-hmac-sha256)"

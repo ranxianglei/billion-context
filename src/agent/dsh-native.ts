@@ -2135,11 +2135,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // synchronously below; spawn mode binds it after bootstrap, so at
     // startup-time index collection that entry degrades to a hint instead of
     // a stale link.
-    // #4237: the payload also carries the Context-tab face flags (register
-    // gate + optional custom label), read live on every call so a web-settings
-    // edit lands on the next page load without a proxy restart. #6436 adds the
-    // settings-section gate; it is emitted only when OFF so a default-config
-    // payload stays byte-identical and an older host half keeps failing open.
+    // Face flags are read live for each injection/probe. Client registration
+    // uses the index snapshot: standalone Web collects it on page load;
+    // Desktop collects it at host startup. Only an explicit false settingsTab
+    // is emitted; an absent field keeps the settings entry enabled.
     const withDshFace = (base: Record<string, unknown>): Record<string, unknown> => {
         base.contextTab = dshContextTabEnabled();
         const label = dshContextTabLabel();
