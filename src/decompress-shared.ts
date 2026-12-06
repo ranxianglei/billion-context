@@ -22,7 +22,7 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
+import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type BlockView, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
@@ -219,22 +219,20 @@ export function resolveDecompress(
 
     const full = args.full === true || args.full === "true";
     const cached = blockContentSnapshot(ctx.session.blockContents, block);
-    let body: string;
-    let count: number;
-    if (cached) {
-        // Honor the full flag: `one` = direct msgs + nested child summaries,
-        // `full` = all original messages. Returning the cached full text
-        // unconditionally would break the default one-level semantics.
-        // `one === null` means the two views were byte-identical at cache
-        // time and deduped to one copy (#401).
-        const view = full ? cached.full : (cached.one ?? cached.full);
-        body = view.text;
-        count = view.count;
-    } else {
-        const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
-        body = collected.text || block.summary;
-        count = collected.count;
+    // A null one-level snapshot was byte-identical to full when captured (#401).
+    let snapshot = full ? cached?.full : (cached?.one ?? cached?.full);
+    if (!snapshot && full && block.directBlockIds?.length && !block.directMessageIds.length) {
+        // With no direct messages there may be no parent snapshot at all. A
+        // complete child archive outranks the unfolded view, including when
+        // that view still holds bytes already truncated in the stored children.
+        const children = nestedFullView(ctx.session, block, { text: "", count: 0 });
+        if (children.count > 0 && children.count === block.effectiveMessageIds.length) snapshot = children;
     }
+    if (!snapshot) {
+        const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
+        snapshot = { text: collected.text || block.summary, count: collected.count };
+    }
+    const { text: body, count } = full ? nestedFullView(ctx.session, block, snapshot) : snapshot;
     // #1336: retrieve-quality proxy — a whole-block restore where a precise
     // path existed (per-message coverage recorded AND CCR armed ⇒ range-restore
     // or targeted acp_retrieve would have sufficed) is the failure shape plan-
@@ -337,6 +335,90 @@ type CoveredRefs = { raws: Array<{ raw: string; num: number }>; text: string };
 function refNum(ref: string): number | null {
     const b = parseBoundary(ref);
     return b && b.kind === "message" ? b.numericId : null;
+}
+
+/** A full snapshot is frozen text, including any truncation visible at fold time.
+ *  Keep each rendered record verbatim. A partial snapshot needs its rendered ACP
+ *  refs to identify the rows it actually contains. A complete leaf also has the
+ *  ordered direct-message ledger for untagged records. */
+function archivedRows(view: BlockView, block: CompressionBlock, state: CompressionState, positions: Map<string, number>): Map<string, string> | undefined {
+    const covered = new Set(block.effectiveMessageIds);
+    const completeLeaf = !block.directBlockIds?.length && block.directMessageIds?.length === view.count && covered.size === view.count;
+    // A role line alone may be a literal quotation in the body. Prefer the
+    // stamped boundaries; only a complete leaf can also identify untagged rows.
+    let records = view.count === 1 ? [view.text] : view.text.split(/\n\n(?=\[(?:user|assistant|system|tool)(?: • [^\]\n]+)?\]\n\x3cacp [^\x3e\n]*\x3em\d+\x3c\/acp\x3e(?:\n|$))/);
+    if (records.length < view.count && completeLeaf) records = view.text.split(/\n\n(?=\[(?:user|assistant|system|tool)(?: • [^\]\n]+)?\]\n)/);
+    if (records.length !== view.count) return undefined;
+    const rows = new Map<string, string>();
+    let previous = -1;
+    for (const [i, record] of records.entries()) {
+        const ref = /^\[[^\]\n]+\]\n\x3cacp [^\x3e\n]*\x3e(m\d+)\x3c\/acp\x3e(?:\n|$)/.exec(record)?.[1];
+        const direct = completeLeaf ? block.directMessageIds[i] : undefined;
+        const raw = ref ? state.messageRefs.byRef[ref] : direct;
+        if (!raw || !covered.has(raw) || (direct && raw !== direct) || (ref && state.messageRefs.byRaw[raw] !== ref)) return undefined;
+        const position = positions.get(raw);
+        if (position === undefined || position <= previous) return undefined;
+        previous = position;
+        rows.set(raw, record);
+    }
+    return rows;
+}
+
+/** A later fold can see only the messages between its already-folded children.
+ *  For full restores, fill holes from those children's own frozen snapshots.
+ *  The block ids, ref order, archive guard and bytes all belong to this session. */
+function nestedFullView(session: Session, block: CompressionBlock, view: BlockView): BlockView {
+    if (!block.directBlockIds?.length || view.count >= block.effectiveMessageIds.length) return view;
+    // The coverage union can append absent descendants; the ref map can be
+    // restamped on a rewrite. Interleave separate snapshots only when the two
+    // recorded orders agree and every identity resolves in both directions.
+    const positions = new Map<string, number>();
+    let previousRef = 0;
+    for (const [i, raw] of block.effectiveMessageIds.entries()) {
+        const ref = session.state.messageRefs.byRaw[raw];
+        const num = ref && refNum(ref);
+        if (!num || num <= previousRef || session.state.messageRefs.byRef[ref] !== raw) return view;
+        positions.set(raw, i);
+        previousRef = num;
+    }
+    const blocks = new Map(session.state.blocks.map(b => [b.blockId, b]));
+    const archived = preCompactionArchiveOf(session);
+    // A null entry is an id already rendered inside a preceding verbatim span.
+    const originals = new Map<string, string | null>();
+    const seen = new Set<string>();
+    const pending = [block];
+    while (pending.length && originals.size < positions.size) {
+        const current = pending.pop()!;
+        if (seen.has(current.blockId) || archived[current.blockId] !== undefined) continue;
+        seen.add(current.blockId);
+        const ids = current.effectiveMessageIds;
+        if (ids.some(id => !positions.has(id))) continue;
+        const snapshot = current === block ? view : blockContentSnapshot(session.blockContents, current)?.full;
+        if (snapshot && snapshot.count > 0) {
+            const first = positions.get(ids[0]!);
+            if (snapshot.count === ids.length && first !== undefined &&
+                ids.every((id, offset) => positions.get(id) === first + offset && !originals.has(id))) {
+                // All originals of this child still occupy one unclaimed span.
+                // Copy its readable bytes whole, including any role-like prose.
+                for (const id of ids) originals.set(id, null);
+                originals.set(ids[0]!, snapshot.text);
+                continue;
+            }
+            const rows = archivedRows(snapshot, current, session.state, positions);
+            // Never discard existing bytes when their provenance is ambiguous.
+            if (!rows && current === block) return view;
+            if (rows) {
+                for (const [raw, text] of rows) if (!originals.has(raw)) originals.set(raw, text);
+            }
+        }
+        for (const id of current.directBlockIds ?? []) {
+            const child = blocks.get(id);
+            if (child) pending.push(child);
+        }
+    }
+    if (originals.size <= view.count) return view;
+    const text = block.effectiveMessageIds.map(raw => originals.get(raw)).filter((part): part is string => typeof part === "string").join("\n\n");
+    return { text, count: originals.size };
 }
 
 function coveredMessages(state: CompressionState, block: CompressionBlock): CoveredRefs | null {
