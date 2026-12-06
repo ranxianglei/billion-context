@@ -92,10 +92,14 @@ export interface ZcodeRoutePolicy {
     readonly directPrefixes: readonly string[];
     /** #1621 escape hatch for ZCode builds that fixed ClientRequestSigningV4. */
     readonly assumeSigningFixed: boolean;
+    /** Opt-in over #809 for loopback upstreams (local gateways/relays):
+    *  defined via BILI_ZCODE_ALLOW_LOOPBACK, default false keeps the stock
+    *  "never re-proxied" posture. */
+    readonly allowLoopback: boolean;
 }
 
 export function defaultZcodeRoutePolicy(): ZcodeRoutePolicy {
-    return { route: "all", directPrefixes: [], assumeSigningFixed: false };
+    return { route: "all", directPrefixes: [], assumeSigningFixed: false, allowLoopback: false };
 }
 
 /** #1621: the v3.14+ personal-store generation ships ClientRequestSigningV4
@@ -150,7 +154,7 @@ function zcodeEntrySkipReason(id: string, upstream: string | undefined, hasBaseU
         return "client-signing account (#1621) — stays direct; use cert-MITM for compression on this account";
     }
     if (!hasBaseUrl) return "no usable http(s) baseUrl — left untouched";
-    if (upstream !== undefined && isLoopbackHttpUrl(upstream)) return `loopback target (${upstream}) never re-proxied (#809)`;
+    if (upstream !== undefined && isLoopbackHttpUrl(upstream) && !policy.allowLoopback) return `loopback target (${upstream}) never re-proxied (#809)`;
     if (directExemptionHit(upstream, policy.directPrefixes)) return "direct exemption (providers route `direct: true`)";
     return undefined;
 }

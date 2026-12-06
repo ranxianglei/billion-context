@@ -170,6 +170,14 @@ entries:
     group: envonly
     desc_en: "Fixed-signing mode for the zcode credential lane."
     desc_zh: "zcode 凭据车道的固定签名模式。"
+  - key: BILI_ZCODE_ALLOW_LOOPBACK
+    type: boolean-ish
+    default: "off"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Opt-in over #809: wrap loopback upstreams (local gateways/relays) in the zcode store."
+    desc_zh: "#809 的 opt-in：zcode store 中的 loopback 上游（本地网关/中转）也参与包装。"
   - key: BILI_CLAUDE_UPSTREAM
     type: string
     default: "unset"
