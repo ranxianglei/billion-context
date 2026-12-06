@@ -68,8 +68,8 @@ function openStore(): EgressOpLogStore {
 }
 const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
 
-const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user") =>
-    ({ id, role, text }) as EgressSourceMsg;
+const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
+    ({ id, role, contentType, text }) as EgressSourceMsg;
 let now = 1_000;
 function turn(
     st: EgressOpLogStore,
@@ -224,12 +224,21 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     const sid = "s-parttrim";
     // a multi-part assistant element: the reasoning head (msgid c1, no partId)
     // plus two parts that share the element msgid (partNum 1/2 — wire ids c1#p1 / c1#p2)
-    turn(st, sid, [M("c1", "head reasoning"), M("c1#p1", "text"), M("c1#p2", "tool-call"), M("t1", "tool result", "tool")]);
+    turn(st, sid, [
+        M("c1", "head reasoning", "assistant", "reasoning"),
+        M("c1#p1", "text", "assistant", "text"),
+        M("c1#p2", "tool-call", "assistant", "tool-call"),
+        M("t1", "tool result", "tool", "tool-result"),
+    ]);
     // pi's openai-completions converter sends reasoning_content only for the
     // LATEST turn — the NEXT request's view lacks the head row but keeps the
     // element's parts → the head D's, its element msgid still has live siblings
     const before = flowCount(dbOf(st), sid);
-    const view = turn(st, sid, [M("c1#p1", "text"), M("c1#p2", "tool-call"), M("t1", "tool result", "tool")]);
+    const view = turn(st, sid, [
+        M("c1#p1", "text", "assistant", "text"),
+        M("c1#p2", "tool-call", "assistant", "tool-call"),
+        M("t1", "tool result", "tool", "tool-result"),
+    ]);
     assert.ok(view.some((r) => r.msgid === "c1" && r.partNum === 1), "the element's surviving part stayed live");
     assert.ok(!view.some((r) => r.msgid === "c1" && r.partNum === undefined), "the volatile head row retired from the LIVE view");
     // no fault fired: the D gate saw siblings under the same element msgid →
@@ -240,7 +249,7 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     // surviving sibling → still a 500-class invariant fault
     const st2 = openStore();
     const sid2 = "s-parttrim-bad";
-    turn(st2, sid2, [M("c1", "head"), M("c1#p1", "text"), M("y1", "tail")]);
+    turn(st2, sid2, [M("c1", "head", "assistant", "reasoning"), M("c1#p1", "text", "assistant", "text"), M("y1", "tail")]);
     assert.throws(
         () => turn(st2, sid2, [M("y1", "tail")]),
         (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view/.test(err.message),
