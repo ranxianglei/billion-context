@@ -151,7 +151,10 @@ RC_GATE=${PIPESTATUS[0]}
 # pristine cache isolation for measurement-sensitive assertions.
 log "5.5 plugin + 5.7 restart lanes (concurrent)"
 CONCURRENT=${GATE_CONCURRENT:-1}
-P_PID=""; R_PID=""; C_PID=""
+# Every lane PID gets initialized up front: with `set -u` an unassigned
+# skip-listed lane crashes the wait block ("W_PID: unbound variable") —
+# the wait loop below tests each one with [ -n "$X_PID" ].
+P_PID=""; W_PID=""; R_PID=""; C_PID=""
 # Fresh per-run rc files: a stale copy left in a persistent outDir by an
 # earlier run must never be read back if the subshell dies before its final
 # echo (that failure direction HIDES a red in release verification).

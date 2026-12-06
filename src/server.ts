@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -1923,6 +1923,27 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const onSigterm = () => shutdown("SIGTERM");
     const onSigint = () => shutdown("SIGINT");
     const onSigbreak = () => shutdown("SIGBREAK");
+    // #8210: the field case lost a sidecar with NO exit trace — the host only
+    // saw ECONNREFUSED and the user had to restart by hand 9 min later. The
+    // graceful path (shutdown/finishShutdown) logs, but a process that exits
+    // WITHOUT going through it (event-loop drain, a stray process.exit, a
+    // native engine crash that unwinds the JS stack) left nothing. The `exit`
+    // handler fires on every non-SIGKILL exit and is the one place that
+    // catches all of those, so it stamps a final line naming the exit code and
+    // whether a graceful shutdown was in flight. SIGKILL/power-loss still
+    // cannot log (nothing runs) — that is the host's liveness-check problem,
+    // not the sidecar's.
+    const onExit = (code: number): void => {
+        try {
+            const state = shuttingDown ? "graceful-shutdown-in-flight" : "NO graceful shutdown started";
+            log("info", `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — if the host kept dialing this origin after this line, the sidecar is gone and the host's liveness check should have surfaced it`);
+        } catch {
+            // Defensive: log() normally never throws, but a rotation seal can
+            // fail mid-exit (disk full / perms) and bubble out — fall back to
+            // a raw stderr trace so the exit line still lands somewhere.
+            try { process.stderr.write(`[bili] process exiting (code ${code}; logger write failed)\n`); } catch { /* nothing left to write to */ }
+        }
+    };
     let processHandlersInstalled = false;
     function installProcessHandlers(): void {
         if (processHandlersInstalled) return;
@@ -1933,6 +1954,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.on("SIGINT", onSigint);
         // Windows service managers deliver SIGBREAK instead of SIGTERM.
         if (process.platform === "win32") process.on("SIGBREAK", onSigbreak);
+        process.on("exit", onExit);
     }
     const removeProcessHandlers = (): void => {
         if (!processHandlersInstalled) return;
@@ -1949,6 +1971,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.removeListener("SIGTERM", onSigterm);
         process.removeListener("SIGINT", onSigint);
         if (process.platform === "win32") process.removeListener("SIGBREAK", onSigbreak);
+        process.removeListener("exit", onExit);
     };
     // A closed embedded server must not retain signal-driven shutdown of the
     // hosting process. Port-claim retries can close and re-listen this server.
@@ -2133,8 +2156,17 @@ export type Prepared = {
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
-    envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
-    responsesTextProtocol?: boolean;
+     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+     /** #8100: the count of the CLIENT's original body msgid field
+      *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
+      *  the egress_debug ids plane. The field is stripped from the outbound
+      *  body during prepare (never forwarded upstream), so the relay cannot
+      *  regex it out of the wire; handle.ts hands the inbound count over here
+      *  (the value BEFORE any header/harvest stamping — a header-only client
+      *  leaves this undefined and is observed on its header channel instead).
+      *  Count only, no message payloads. */
+     inboundBodyMsgIdsCount?: number;
+     responsesTextProtocol?: boolean;
     resetAfterSuccess?: boolean;
     responsesProjection?: ResponsesProjection;
     anthropicSystem?: AnthropicRequestBody["system"];
@@ -2198,10 +2230,12 @@ export type Prepared = {
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;
     /** Render strategy the prepare used for processTurn ("none" for codex
-     *  compaction triggers / ACP_RENDER_NONE). The #422 fold-refresh hook in
-     *  forward() re-runs processTurn with the same strategy so the re-request
-     *  renders tags exactly like the request that produced it. */
-    renderTags?: "text-only" | "none";
+     *  compaction triggers / ACP_RENDER_NONE; proxy default is
+     *  "text-plus-tool-result" — text and tool-result tags). The #422
+     *  fold-refresh hook in forward() re-runs processTurn with the same
+     *  strategy so the re-request renders tags exactly like the request that
+     *  produced it. */
+    renderTags?: RenderStrategy;
     /** [#1592] The exact reasoning-drop closure this wire's steady path applied
      *  (prepareAnthropic/prepareOpenai/prepareResponses capture theirs; google
      *  serializes thinking itself and leaves it unset). refreshFolded must
@@ -2949,7 +2983,11 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
         if (m.contentType === "tool-call" || m.contentType === "tool-result") toolTagged++;
         else textTagged++;
     }
-    return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged (should be 0 with text-only)`;
+    const expectNote =
+        strategy === "text-only" ? "should be 0 tool tagged"
+        : strategy === "text-plus-tool-result" ? "tool-tagged = tool-result count (tool-call must stay 0)"
+        : "";
+    return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged${expectNote ? ` (${expectNote})` : ""}`;
 }
 
 export function diagNudge(turn: { nudge?: { shouldInject: boolean; reason: string; contextUsage: number; tier: number | null; breakdown?: Record<string, number>; compressibleRanges?: { startRef: string; endRef: string; tokens: number }[] } | null }, sessionId: string, tokenCount: number, limit: number, model: string | undefined, willInject: boolean, decidePending = false, surfaceOff?: string): string {
