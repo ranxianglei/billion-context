@@ -15,7 +15,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import os from "node:os";
 import path from "node:path";
 import { beforeEach } from "node:test";
-import { childEnv, DEFAULT_INSTALL_PIN_DAYS, installFromRef, installStatus, installSrcDir, resolveInstallRef } from "../src/install-ref.js";
+import { childEnv, DEFAULT_INSTALL_PIN_DAYS, installFromRef, installStatus, resolveInstallRef } from "../src/install-ref.js";
 import { pinFilePath, readPin } from "../src/update-pin.js";
 
 const FAKE_SHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
@@ -27,6 +27,10 @@ case "$cmd" in
   remote)
     sub="$1"; shift || true
     if [ "$sub" = "remove" ]; then exit 0; fi
+    if [ "$sub" = "set-url" ] && [ -f "$GITSTATE/corrupt" ]; then
+      echo "fatal: not a git repository (or any of the parent directories): .git" >&2
+      exit 1
+    fi
     if [ "$sub" = "add" ] || [ "$sub" = "set-url" ]; then
       url="$3"; [ -n "$url" ] && echo "origin $url" > "$GITSTATE/remote-url"
     fi ;;
@@ -88,6 +92,7 @@ interface Harness {
     stateDir: string;
     fixture: string;
     logFile: string;
+    srcDir: string;
     env: NodeJS.ProcessEnv;
     npmLog(): string[];
 }
@@ -98,7 +103,11 @@ function makeHarness(): Harness {
     const globalRoot = path.join(root, "global");
     const stateDir = path.join(root, "gitstate");
     const fixture = path.join(root, "fixture-src");
-    for (const d of [binDir, globalRoot, stateDir, fixture]) mkdirSync(d, { recursive: true });
+    // The persistent clone dir is redirected OUT of the machine's real cache:
+    // the shims write file-level fakes (a plain .git directory), and those
+    // would poison the real lane's working tree for subsequent real installs.
+    const srcDir = path.join(root, "install-src");
+    for (const d of [binDir, globalRoot, stateDir, fixture, srcDir]) mkdirSync(d, { recursive: true });
     writeFileSync(path.join(binDir, "git"), GIT_SHIM);
     writeFileSync(path.join(binDir, "npm"), NPM_SHIM);
     chmodSync(path.join(binDir, "git"), 0o755);
@@ -115,7 +124,7 @@ function makeHarness(): Harness {
         NPMLOG: logFile,
     };
     return {
-        binDir, globalRoot, stateDir, fixture, logFile, env,
+        binDir, globalRoot, stateDir, fixture, logFile, srcDir, env,
         npmLog: () => (existsSync(logFile) ? readFileSync(logFile, "utf-8").trim().split("\n") : []),
     };
 }
@@ -153,12 +162,27 @@ function backupNames(globalRoot: string): string[] {
     assert.throws(() => resolveInstallRef("   "), /empty ref/);
 });
 
+  nodeTest("resolveInstallRef: bare canonical-repo URL = default branch; foreign repos are refused up front", () => {
+    for (const u of [
+      "https://github.com/ranxianglei/billion-context",
+      "https://github.com/ranxianglei/billion-context.git",
+      "https://github.com/ranxianglei/billion-context/",
+      "http://github.com/ranxianglei/billion-context",
+    ]) {
+      assert.deepEqual(resolveInstallRef(u), { ref: "HEAD", kind: "ref" }, u);
+    }
+    assert.throws(() => resolveInstallRef("https://github.com/someone-else/other-repo"), /only builds the canonical repo/);
+    assert.throws(() => resolveInstallRef("https://github.com/someone-else/other-repo/pull/123"), /only builds PRs of the canonical repo/);
+    // A non-github URL still gets the generic gate message.
+    assert.throws(() => resolveInstallRef("https://example.com/x"), /unsupported ref/);
+  });
+
 test("#7806 install from a PR number: fetch → build → backup → install -g --install-links → verify → auto-pin (30d default)", async () => {
     const H = makeHarness();
     seedCurrentInstall(H.globalRoot, "0.1.216");
     const now = Date.now();
     try {
-        const r = await installFromRef("7738", { env: H.env, now });
+        const r = await installFromRef("7738", { env: H.env, srcDir: H.srcDir, now });
         assert.equal(r.ok, true);
         assert.equal(r.version, "9.9.9");
         assert.equal(r.sha, FAKE_SHA);
@@ -182,7 +206,7 @@ test("#7806 install from a PR number: fetch → build → backup → install -g 
         const installLine = H.npmLog().find((l) => l.startsWith("npm install -g"));
         assert.ok(installLine, "npm install -g must have run");
         assert.ok(installLine!.includes("--install-links"), `expected --install-links in: ${installLine}`);
-        assert.ok(installLine!.includes(installSrcDir()), "installed tree must be the cache src dir");
+        assert.ok(installLine!.includes(H.srcDir), "installed tree must be the redirected clone dir");
 
         // Auto-pin carries the git provenance (#7806).
         const pin = await readPin();
@@ -198,13 +222,13 @@ test("#7806 re-install the same ref: skipped (pin provenance matches); --force r
     const H = makeHarness();
     seedCurrentInstall(H.globalRoot, "0.1.216");
     try {
-        const r1 = await installFromRef("7738", { env: H.env });
+        const r1 = await installFromRef("7738", { env: H.env, srcDir: H.srcDir });
         assert.equal(r1.skipped, undefined);
         const installsAfterFirst = H.npmLog().filter((l) => l.startsWith("npm install")).length;
 
         // Same ref resolves to the same sha (shim is deterministic) and the
         // pin records that provenance → no rebuild, no backup, pin intact.
-        const r2 = await installFromRef("7738", { env: H.env });
+        const r2 = await installFromRef("7738", { env: H.env, srcDir: H.srcDir });
         assert.equal(r2.ok, true);
         assert.equal(r2.skipped, true);
         assert.equal(r2.version, "9.9.9");
@@ -212,7 +236,7 @@ test("#7806 re-install the same ref: skipped (pin provenance matches); --force r
         assert.equal(backupNames(H.globalRoot).length, 1, "skip must not create a backup");
 
         // --force rebuilds anyway.
-        const r3 = await installFromRef("7738", { env: H.env, force: true });
+        const r3 = await installFromRef("7738", { env: H.env, srcDir: H.srcDir, force: true });
         assert.equal(r3.ok, true);
         assert.equal(r3.skipped, undefined);
         assert.equal(backupNames(H.globalRoot).length, 2, "the forced rebuild backs up again");
@@ -233,7 +257,7 @@ test("#7806 backup retention: after install exactly the 2 newest backups survive
         utimesSync(dir, t, t);
     }
     try {
-        await installFromRef("master", { env: H.env });
+        await installFromRef("master", { env: H.env, srcDir: H.srcDir });
         const baks = backupNames(H.globalRoot);
         assert.equal(baks.length, 2, `expected 2 backups, got: ${JSON.stringify(baks)}`);
         assert.match(baks[1]!, /^billion-context\.bak-1\.0\.4-/, "the just-replaced install is the newest backup");
@@ -246,12 +270,12 @@ test("#7806 backup retention: after install exactly the 2 newest backups survive
 test("#7806 duration override: 7d bounds the pin; forever leaves it unbounded", async () => {
     const H = makeHarness();
     try {
-        const r7 = await installFromRef("master", { env: H.env, pinDurationText: "7d" });
+        const r7 = await installFromRef("master", { env: H.env, srcDir: H.srcDir, pinDurationText: "7d" });
         const day = 24 * 3600 * 1000;
         assert.ok(Math.abs((r7.pinUntil as number) - (Date.now() + 7 * day)) < 60_000, "7d pin ≈ now + 7d");
 
         // Different ref → different provenance → full install again.
-        const rF = await installFromRef("v9.9.9", { env: H.env, pinDurationText: "forever" });
+        const rF = await installFromRef("v9.9.9", { env: H.env, srcDir: H.srcDir, pinDurationText: "forever" });
         assert.equal(rF.pinUntil, undefined, "forever = no expiry");
         const pin = await readPin();
         assert.equal(pin?.until, undefined);
@@ -265,7 +289,7 @@ test("#7806 unknown ref: the fetch failure leaves the current install completely
     const H = makeHarness();
     seedCurrentInstall(H.globalRoot, "0.1.216");
     try {
-        await assert.rejects(() => installFromRef("9999", { env: H.env }), /pull\/9999\/head/);
+        await assert.rejects(() => installFromRef("9999", { env: H.env, srcDir: H.srcDir }), /pull\/9999\/head/);
         const cur = path.join(H.globalRoot, "billion-context");
         assert.ok(existsSync(cur), "current install must survive a failed fetch");
         assert.match(readFileSync(path.join(cur, "package.json"), "utf-8"), /0\.1\.216/);
@@ -281,7 +305,7 @@ test("#7806 swap failure AFTER the backup auto-restores the previous install (no
     seedCurrentInstall(H.globalRoot, "0.1.216");
     try {
         // First install succeeds (gi-count → 1, no brick file yet).
-        await installFromRef("7738", { env: H.env });
+        await installFromRef("7738", { env: H.env, srcDir: H.srcDir });
         // Arm the brick: the NEXT global install (npm i -g) fails mid-flight —
         // after the backup rename, i.e. in the window where the global root
         // has no working install.
@@ -292,7 +316,7 @@ test("#7806 swap failure AFTER the backup auto-restores the previous install (no
         // review: the hint branch was keyed off the original error text and
         // could never see the restore outcome).
         await assert.rejects(
-            () => installFromRef("7738", { env: H.env, force: true }),
+            () => installFromRef("7738", { env: H.env, srcDir: H.srcDir, force: true }),
             /install step failed: npm install .* — previous install auto-restored/,
         );
         const cur = path.join(H.globalRoot, "billion-context");
@@ -311,13 +335,58 @@ test("#7806 swap failure AFTER the backup auto-restores the previous install (no
 test("#7806 install status reports disk version + git provenance", async () => {
     const H = makeHarness();
     try {
-        await installFromRef("7738", { env: H.env });
+        await installFromRef("7738", { env: H.env, srcDir: H.srcDir });
         const st = await installStatus(H.env);
         assert.equal(st.version, "9.9.9");
         assert.equal(st.pinned, true);
         assert.deepEqual(st.source, { kind: "git", ref: "pull/7738/head", sha: FAKE_SHA });
         assert.match(st.line, /9\.9\.9/);
         assert.match(st.line, /pull\/7738\/head/);
+    } finally {
+        rmSync(path.dirname(H.binDir), { recursive: true, force: true });
+    }
+});
+
+test("a corrupted persistent clone (foreign .git dir) is re-inited instead of failing the lane", async () => {
+    const H = makeHarness();
+    seedCurrentInstall(H.globalRoot, "0.1.216");
+    try {
+        // A bare directory named .git (what the git shim itself leaves behind,
+        // or what a foreign tool might write) fools the "has git" stat check;
+        // the real `remote set-url` then fails with "not a git repository".
+        mkdirSync(path.join(H.srcDir, ".git"), { recursive: true });
+        writeFileSync(path.join(H.srcDir, ".git", "JUNK"), "not a git repo\n");
+        writeFileSync(path.join(H.stateDir, "corrupt"), "1");
+        const r = await installFromRef("master", { env: H.env, srcDir: H.srcDir });
+        assert.equal(r.ok, true);
+        assert.equal(r.version, "9.9.9");
+        assert.equal(readFileSync(path.join(H.stateDir, "fetched-ref"), "utf-8").trim(), "master");
+    } finally {
+        rmSync(path.dirname(H.binDir), { recursive: true, force: true });
+    }
+});
+
+test("bare repo URL installs the default branch (HEAD), pins it, and status shows the stamp channel", async () => {
+    const H = makeHarness();
+    try {
+        // The shim's `ls-remote` falls through to `exit 0` (empty output) →
+        // the ref stays the raw "HEAD" and git fetch resolves it — the lane
+        // must NOT fail just because the default-branch probe is uninformative.
+        const r = await installFromRef("https://github.com/ranxianglei/billion-context", { env: H.env, srcDir: H.srcDir });
+        assert.equal(r.ok, true);
+        assert.equal(r.spec.ref, "HEAD");
+        assert.equal(readFileSync(path.join(H.stateDir, "fetched-ref"), "utf-8").trim(), "HEAD");
+        const pin = await readPin();
+        assert.deepEqual(pin?.source, { kind: "git", ref: "HEAD", sha: FAKE_SHA });
+
+        // Stamp the installed tree the way a real `npm run build` would, then
+        // `bili install status` must surface the build time + channel.
+        const installed = path.join(H.globalRoot, "billion-context");
+        writeFileSync(path.join(installed, "dist", "build-info.json"), JSON.stringify({ commit: FAKE_SHA.slice(0, 8), channel: "dev", builtAt: "2026-12-04T09:00:00.000Z", source: { kind: "git", ref: "HEAD" } }));
+        const st = await installStatus(H.env);
+        assert.match(st.line, /2026-12-04T09:00:00\.000Z/);
+        assert.match(st.line, /channel:/);
+        assert.match(st.line, /pull\/7738\/head|HEAD/);
     } finally {
         rmSync(path.dirname(H.binDir), { recursive: true, force: true });
     }

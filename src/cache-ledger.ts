@@ -22,11 +22,22 @@ import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
+import { cacheLedgerLinesMax } from "./knobs.js";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
 // listing shows so a marathon session cannot flood the caller's context.
 const FULL_DETAIL_LINES = 512;
+
+// The ledger's per-request `lines` live INSIDE session.metadata, which
+// the unified store rewrites as one `metadata_json` blob on EVERY save. Left
+// unbounded (the original comment above says so explicitly) one marathon
+// session reached 39,448 lines / 16.7 MiB, so every save wrote a ~29 MiB row
+// and blocked the event loop for 1-2s on every save. Keep a
+// bounded recent window: the text report shows at most FULL_DETAIL_LINES, and
+// `linesOmitted` is already computed as `sampleSeq - lines.length`, so a
+// truncated prefix reports itself correctly.
+const LEDGER_LINES_CAP = cacheLedgerLinesMax();
 
 // #1536: identity of this daemon process boot. A session's first KNOWN sample under a
 // NEW boot id (with prior history) marks a proxy-restart / re-fork boundary (#499): its
@@ -503,16 +514,33 @@ export interface InboundSlot {
 // this list before shipping (evidence-permitlist, same discipline as #1104/#1107).
 const GENERATED_METERING_FIELDS: readonly string[] = ["thinkingTokens"];
 
+// Server-minted content-hash id — the same shape as snapshot/stage0's
+// MINTED_ROW_RE and preflight's KERNEL_MINTED_ID (duplicated, not imported,
+// matching that pair's existing convention). The `id` field on a core is
+// never in the client's openai body bytes: it is either a content-hash mint
+// stamped by bili at conversion, or the client's DECLARED msgid re-stamped by
+// the stage-0 pin. A minted id is server-owned churn (it re-mints when the
+// session's pin identity namespace moves, e.g. the bootstrap h_ -> host
+// transition), so counting it as origin evidence makes detectSeam's #3023
+// client arm blame "the client's resent history diverged" for a flip that is
+// bili's own. Host-declared ids stay full evidence: the client changing its
+// declared identity for a standing message is a real client-side change.
+const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
+
 /** Canonical JSON of ONE message as ORIGIN EVIDENCE — the message minus the
- *  host-generated metering fields above. Fast path: messages without any
- *  generated field stringify byte-identically to before this exclusion
- *  existed, so every unaffected session keeps its legacy fingerprints. */
+ *  host-generated metering fields above and minus a server-minted id. Fast
+ *  path: messages without any generated field stringify byte-identically to
+ *  before this exclusion existed, so every unaffected session keeps its
+ *  legacy fingerprints. */
 function originEvidenceJson(m: CoreMessage): string {
     const r = m as unknown as Record<string, unknown>;
-    if (!GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
+    const idMinted = typeof r.id === "string" && MINTED_ID_RE.test(r.id);
+    if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {
-        if (!GENERATED_METERING_FIELDS.includes(k)) stripped[k] = v;
+        if (k === "id" && idMinted) continue;
+        if (GENERATED_METERING_FIELDS.includes(k)) continue;
+        stripped[k] = v;
     }
     return JSON.stringify(stripped);
 }
@@ -1785,6 +1813,10 @@ export function recordCacheSample(
         nb: noBaseline ? 1 : undefined,
         cause: known && cause !== null ? cause : undefined,
     });
+    // Bound the metadata-resident history (see LEDGER_LINES_CAP).
+    if (LEDGER_LINES_CAP > 0 && led.lines.length > LEDGER_LINES_CAP) {
+        led.lines.splice(0, led.lines.length - LEDGER_LINES_CAP);
+    }
     led.lastBoot = BOOT_ID;
     const agg = led.agg;
     agg.requests += 1;
