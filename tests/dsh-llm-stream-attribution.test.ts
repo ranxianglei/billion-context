@@ -52,16 +52,14 @@ interface CtxHandle {
     registered: RegisteredToolLike[];
 }
 
-function makeCtx(): CtxHandle {
+function makeCtx(sessions?: PluginContext["sessions"]): CtxHandle {
     const events = new Map<string, Array<(payload: unknown, next: () => unknown) => unknown>>();
     const registered: RegisteredToolLike[] = [];
     let currentSid: string | undefined;
     const ctx = {
         inject: (deps: readonly string[], cb: (sub: unknown) => void) => {
-            // Only the llm service matters here; other inject targets
-            // (webServer, agentDefaultModel, …) stay cold like the sibling
-            // test harness.
             if (deps.includes("llm")) cb({});
+            if (deps.length === 1 && deps[0] === "sessions" && sessions) cb({ sessions });
         },
         on: (name: string, listener: (payload: unknown, next: () => unknown) => unknown) => {
             const list = events.get(name) ?? [];
@@ -111,7 +109,7 @@ function runWaterfall(
     return composed(options, () => base()) as AsyncIterable<number>;
 }
 
-async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>): Promise<void> {
+async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>, sessions?: PluginContext["sessions"]): Promise<void> {
     __resetConversationRecallForTests();
     const home = mkdtempSync(join(tmpdir(), "dsh-llm-stream-"));
     const saved: Record<string, string | undefined> = {};
@@ -122,7 +120,7 @@ async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<vo
     process.env.BILLION_CONTEXT_PROXY = proxy.origin;
     process.env.DSH_HOME = home;
     _resetRegisterForTest(proxy.origin);
-    const handle = makeCtx();
+    const handle = makeCtx(sessions);
     try {
         await apply(handle.ctx);
         await waitFor(() => handle.registered.length === 1, "attach tool registration");
@@ -237,6 +235,61 @@ function headersOf(init: { headers?: unknown }): Record<string, string> {
     if (raw && typeof raw === "object") return { ...(raw as Record<string, string>) };
     return {};
 }
+
+test("#7744: a compaction dispatch carries only its own current start event through lazy iteration", async () => {
+    const origin = "x-bili-plugin-compaction-origin";
+    const reads: string[] = [];
+    let type = "compaction/start";
+    const sessions = {
+        get(sid: string) {
+            reads.push(sid);
+            return {
+                id: sid === "wrong-session" ? "another-session" : sid,
+                seq: 2000,
+                eventAt(seq: number) {
+                    reads.push(`${sid}/${seq}`);
+                    const data = sid === "auto" ? { turn: 1 } : { turn: null, sourceCommandId: "command-42" };
+                    return { seq, type, data: sid === "ambiguous" ? { turn: 1, sourceCommandId: "also-a-command" } : data };
+                },
+            };
+        },
+    };
+    await withSetup(async (h) => {
+        const headersFor = _stateHeadersForTest()!;
+        const stamps = new Map<string, Record<string, string>>();
+        const dispatch = (sid: string | undefined, label: string, purpose?: string) => runWaterfall(h.events, { sessionId: sid, purpose }, async function* () {
+            stamps.set(label, headersFor(MODEL_URL)!);
+            yield 1;
+        })[Symbol.asyncIterator]();
+        h.setInitiator("unrelated-ambient-session");
+        const automatic = dispatch("auto", "pressure", "compaction");
+        const manual = dispatch("manual", "command", "compaction");
+        type = "compaction/end";
+        await Promise.all([manual.next(), automatic.next()]);
+        assert.equal(stamps.get("pressure")?.[origin], "auto");
+        assert.equal(stamps.get("command")?.[origin], "manual");
+        assert.equal(stamps.get("pressure")?.["x-bili-plugin-conversation"], "auto");
+        assert.equal(stamps.get("command")?.["x-bili-plugin-conversation"], "manual");
+        await dispatch("auto", "ended", "compaction").next();
+        type = "compaction/start";
+        await dispatch("wrong-session", "mismatch", "compaction").next();
+        await dispatch("ambiguous", "ambiguous", "compaction").next();
+        await dispatch("auto", "ordinary").next();
+        await dispatch("manual", "title", "session-title").next();
+        for (const label of ["ended", "mismatch", "ambiguous", "ordinary", "title"]) {
+            assert.equal(stamps.get(label)?.[origin], undefined, label);
+        }
+        assert.deepEqual(reads, ["auto", "auto/1999", "manual", "manual/1999", "auto", "auto/1999", "wrong-session", "ambiguous", "ambiguous/1999"]);
+        const outer = runWaterfall(h.events, { sessionId: "auto", purpose: "compaction" }, async function* () {
+            await dispatch(undefined, "agentless", "compaction").next();
+            assert.equal(headersFor(MODEL_URL)?.[origin], "auto", "outer dispatch resumes with its own origin");
+            yield 1;
+        });
+        await outer[Symbol.asyncIterator]().next();
+        assert.equal(stamps.get("agentless")?.["x-bili-plugin-conversation"], "auto", "the existing session routing still applies");
+        assert.equal(stamps.get("agentless")?.[origin], undefined, "a nested sid-less operation has no verified start of its own");
+    }, sessions);
+});
 
 test("llm/stream sid survives a lost ambient initiator (retry shape)", async (t) => {
     await withSetup(async (handle) => {
@@ -403,6 +456,7 @@ test("agentless compaction dispatch (sessionId, no initiator) is attributed", as
         assert.equal(stamped["x-bili-plugin-conversation"], "sess-compaction");
         // #6880: the declared purpose rides its own header on the same dispatch.
         assert.equal(stamped["x-bili-plugin-purpose"], "compaction");
+        assert.equal(stamped["x-bili-plugin-compaction-origin"], undefined, "host without the sessions service");
     });
 });
 

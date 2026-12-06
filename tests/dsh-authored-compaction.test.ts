@@ -216,11 +216,13 @@ function conversation(): { role: string; content: string }[] {
     return out;
 }
 
-type Harness = { proxy: http.Server; upstream: http.Server; bodies: string[]; url: string; base: string; sessionOf: (label: string) => { id: string; meta: { label: string }; state: { blocks: { id: string; active: boolean }[] }; metadata: Record<string, unknown> } | undefined };
+type Harness = { proxy: http.Server; upstream: http.Server; bodies: string[]; upstreamHeaders: http.IncomingHttpHeaders[]; url: string; base: string; sessionOf: (label: string) => { id: string; meta: { label: string }; state: { blocks: { id: string; active: boolean }[] }; metadata: Record<string, unknown> } | undefined };
 
 async function withHarness(fn: (h: Harness) => Promise<void>, optsOverride: Partial<ProxyOptions> = {}): Promise<void> {
     const bodies: string[] = [];
+    const upstreamHeaders: http.IncomingHttpHeaders[] = [];
     const upstream = http.createServer((req, res) => {
+        upstreamHeaders.push(req.headers);
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
@@ -274,6 +276,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>, optsOverride: Part
         proxy,
         upstream,
         bodies,
+        upstreamHeaders,
         url: `http://127.0.0.1:${port}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`,
         base: `http://127.0.0.1:${port}`,
         sessionOf: (label) => listSessions().find((x) => x.meta.label === label) as never,
@@ -582,27 +585,40 @@ test("e2e: responses wire — authored answer + landed checkpoint recognized on 
     }
 });
 
-test("e2e: compaction call counters track auto/manual distinction (#7744)", async () => {
+test("e2e: identical compaction instructions count by declared origin, with unclassified legacy calls (#7744)", async () => {
     await withHarness(async (h) => {
         await armBlock(h, "s-counters");
         process.env.BILI_DSH_AUTHORED_COMPACTION = "1";
-        // Manual compaction: text match (final user message is COMPACTION_INSTRUCTION).
-        const r1 = await turn(h, "s-counters", [
-            { role: "user", content: `${DSH_COMPACTION_INSTRUCTION_PREFIX} Condense.` },
-        ]);
-        assert.equal(r1.status, 200, r1.body);
-        let s = h.sessionOf("s-counters")!;
-        assert.equal(s.metadata["dshCompactionCallsManual"], 1, "manual counter after text-match call");
-        assert.equal(s.metadata["dshCompactionCallsAuto"] ?? 0, 0, "auto counter unchanged");
-        assert.ok(typeof s.metadata["dshMaxInboundMsgs"] === "number", "max inbound msgs tracked");
-        // Auto compaction: declaration-only (x-bili-plugin=dsh + purpose=compaction, no text match).
-        const r2 = await turn(h, "s-counters", [
-            { role: "user", content: "regular message, not a compaction instruction" },
-        ], { "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction" });
-        assert.equal(r2.status, 200, r2.body);
-        s = h.sessionOf("s-counters")!;
-        assert.equal(s.metadata["dshCompactionCallsManual"], 1, "manual counter unchanged");
-        assert.equal(s.metadata["dshCompactionCallsAuto"], 1, "auto counter after declaration-only call");
+        const s = h.sessionOf("s-counters")!;
+        // Old versions persisted both heuristic buckets without a provenance marker.
+        s.metadata.dshCompactionCallsAuto = 2;
+        s.metadata.dshCompactionCallsManual = 3;
+        async function counts() {
+            const list = await (await fetch(`${h.base}/__bili/sessions`)).json() as { sessions: Record<string, unknown>[] };
+            const row = list.sessions.find(entry => entry.id === s.id)!;
+            return [row.dshCompactionCallsAuto, row.dshCompactionCallsManual, row.dshCompactionCallsUnknown];
+        }
+        assert.deepEqual(await counts(), [0, 0, 5]);
+        const origin = "x-bili-plugin-compaction-origin";
+        const declared = { "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction", "x-bili-plugin-conversation": "s-counters" };
+        const instruction = `${DSH_COMPACTION_INSTRUCTION_PREFIX} Condense.`;
+        const before = h.bodies.length;
+        async function checkpoint(headers: Record<string, string>, content = instruction) {
+            const reply = await turn(h, "s-counters", [{ role: "user", content }], headers);
+            assert.equal(reply.status, 200, reply.body);
+            assert.ok(reply.body.includes(SUMMARY), "served the existing block");
+        }
+        await checkpoint({ ...declared, [origin]: "auto" });
+        assert.deepEqual(await counts(), [1, 0, 5]);
+        await checkpoint({ ...declared, [origin]: "manual" });
+        assert.deepEqual(await counts(), [1, 1, 5]);
+        await checkpoint(declared); // published plugin, both signals present
+        await checkpoint(declared, "different summarizer instruction"); // purpose only
+        await checkpoint({ [origin]: "auto" }); // marker only, no plugin identity
+        await checkpoint({ ...declared, [origin]: "unexpected" });
+        await checkpoint({ "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "compaction", [origin]: "manual" });
+        assert.deepEqual(await counts(), [1, 1, 10]);
+        assert.equal(h.bodies.length, before);
     });
 });
 
@@ -619,10 +635,13 @@ test("e2e: max-inbound high-water grows on ordinary turns with zero compaction c
         assert.equal(s.metadata["dshCompactionCallsAuto"] ?? 0, 0, "no compaction call counted");
         assert.equal(s.metadata["dshCompactionCallsManual"] ?? 0, 0, "no compaction call counted");
         // A smaller ordinary envelope must NOT lower the high-water...
+        const before = h.upstreamHeaders.length;
         const r1 = await turn(h, "s-hwm", [
             { role: "user", content: "first ordinary message" },
-        ], { "x-bili-plugin": "dsh" });
+        ], { "x-bili-plugin": "dsh", "x-bili-plugin-compaction-origin": "auto" });
         assert.equal(r1.status, 200, r1.body);
+        assert.ok(h.upstreamHeaders.length > before, "the ordinary request reached the upstream");
+        assert.equal(h.upstreamHeaders.at(-1)?.["x-bili-plugin-compaction-origin"], undefined, "private origin consumed before provider egress");
         s = h.sessionOf("s-hwm")!;
         assert.equal(s.metadata["dshMaxInboundMsgs"], 24, "high-water is a max, not a last value");
         // ...and a larger one must raise it.
@@ -637,5 +656,6 @@ test("e2e: max-inbound high-water grows on ordinary turns with zero compaction c
         const entry = list.sessions?.find((x) => x.id === s.id || x.label === "s-hwm");
         assert.ok(entry, "session listed on /__bili/sessions");
         assert.equal(entry!.dshMaxInboundMsgs, 25, "high-water exposed on /__bili/sessions");
+        assert.equal(s.metadata["dshCompactionCallsUnknown"] ?? 0, 0);
     });
 });
