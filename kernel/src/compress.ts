@@ -27,6 +27,7 @@ import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
 import {
+  collectAgedCompressCallIds,
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
@@ -1339,8 +1340,25 @@ const assignRefsNode: PipelineNode = {
     // and decompress restores the original. Archivable inline images fold
     // like text and stay citable by their numeric ref for
     // decompress({ imageRef }) (#2607).
+    // #8084: aged compress exchanges (older than the newest
+    // COMPRESS_EXCHANGE_KEEP_RECENT) graduate from BLOCKED to numeric refs,
+    // matching the projection side's isExemptFold (buildProjectionShared /
+    // filterProtectedToolMessages). Without this, the discovery side (which
+    // checks ref === "BLOCKED") and the integrity gate (which sees the BLOCKED
+    // compress call in callIds but not in remaining/covered) strand the turn's
+    // reasoning + sibling work tool output permanently. The lift overrides host
+    // protection patterns for recognized compress dialects too — required,
+    // since the MCP lane's hard-protection hook would otherwise pin
+    // mcp__bili__compress forever; host patterns for all other tools are
+    // unaffected.
+    const agedCompressCallIds = collectAgedCompressCallIds(
+      io.messages,
+      ctx.config,
+    );
+    const isExemptFold = (m: CoreMessage): boolean =>
+      !!m.toolCallId && agedCompressCallIds.has(m.toolCallId);
     const protectedFn = (m: CoreMessage) =>
-      hasUnrecoverableMediaPayload(m) ||
+      (hasUnrecoverableMediaPayload(m) ||
       (hasProtection
         ? (pathProtectedCallIds
             ? isMessageProtectedWithPairing(
@@ -1351,7 +1369,7 @@ const assignRefsNode: PipelineNode = {
               )
             : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
           (latest ? isMessageLatestProtected(m, latest) : false)
-        : false);
+        : false)) && !isExemptFold(m);
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
