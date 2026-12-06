@@ -11,8 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
+import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
-import { EnvelopeClientState } from "./envelope-client.js";
+import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
@@ -28,8 +29,7 @@ import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetch
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
-import { allowPrivateHttpProviders, debugEnabled, egressPlaneGateOn, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
-import { featureEnabled } from "../rollout.js";
+import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
 import { hostProfileFor } from "../host-profiles.js";
 
 export type Ctx = {
@@ -598,6 +598,20 @@ function logEnvelopeBail(): void {
     console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
 }
 
+// #8098 (T1 review finding 5, legacy-lane analogue): the watermark
+// (x-bili-pf-tail-ids) lane cleared the id channel SILENTLY when the lane
+// walker bailed — the field incident (a stamped session silently re-based to
+// h_ ids) rode the legacy lane with zero signal in any log. Once per
+// (session, reason) — the same cadence as the envelope bail log above.
+const loggedLegacyBails = new Set<string>();
+function logLegacyLaneBail(sid: string, why: string): void {
+    const key = `${sid}\u0000${why}`;
+    if (loggedLegacyBails.has(key)) return;
+    if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
+    loggedLegacyBails.add(key);
+    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
+}
+
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
     try {
         const fmt = detectWireFormat(parsed);
@@ -653,11 +667,12 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // mispaired session falls to the legacy path before the minimal body is
 // ever built. The server re-canonicalizes (openaiToCore) and aligns against
 // its egress ledger, acking the tail in `x-bili-ack` ("<op_seq>,<element
-// count>"). The state machine (ack tracking, create/append shaping,
-// malformed-disable / reanchor-recover) lives in ./envelope-client.ts
-// (unit-testable without a live pi process); this module keeps the wire
-// extraction + the openai-only gate around it.
-const envelopeClient = new EnvelopeClientState();
+// count>"). The shared protocol half (gate mirror, openai-only wire gate,
+// minimal body, system extraction, ack state machine) lives in
+// ./envelope-attach.ts (the envelope client SDK — pi/omp ride it, dsh rides
+// the same instance shape); this module supplies pi's host-specific piece:
+// the proof walker over the live branch.
+const envelopeAttach = createEnvelopeAttach();
 
 /** The OUTBOUND body's non-system wire elements as {id, msg}, 1:1 with
  *  `payload.messages` minus the leading system/developer run. The ids come
@@ -670,30 +685,31 @@ const envelopeClient = new EnvelopeClientState();
 export function envelopeWireEntriesOf(
     payload: Record<string, unknown>,
     ctx: Ctx,
-): { id: string; msg: Record<string, unknown> }[] | undefined {
+): EnvelopeEntry[] | undefined {
     const ids = resolveEnvelopeIdsForFullResend(payload, ctx);
     if (ids === undefined) return undefined;
-    const msgs = payload["messages"];
-    if (!Array.isArray(msgs)) return undefined;
-    let lead = 0;
-    while (lead < (msgs as unknown[]).length) {
-        const m = (msgs as unknown[])[lead];
-        const role = m !== null && typeof m === "object" && !Array.isArray(m)
-            ? (m as Record<string, unknown>)["role"]
-            : undefined;
-        if (role !== "system" && role !== "developer") break;
-        lead += 1;
-    }
-    const wire = (msgs as Record<string, unknown>[]).slice(lead);
-    if (wire.length === 0 || ids.length !== wire.length) {
-        setEnvelopeBail(`ids/wire length mismatch (${ids.length} ids vs ${wire.length} wire elements after the system run)`);
+    // 4-LANE (2026-12-04): the entries zip against whatever wire this turn
+    // speaks — the vendor conversation key differs per wire (google
+    // `contents`, responses `input`, openai/anthropic `messages`), and the
+    // leading system-run strip applies to the openai wire only (the other
+    // wires carry system in their own top-level fields, covered by the
+    // SDK's per-wire x_bili_system extraction).
+    const wire = detectWireFormat(payload);
+    if (wire === undefined) {
+        setEnvelopeBail("wire format undetectable — cannot prove the envelope entries");
         return undefined;
     }
-    return wire.map((msg, i) => ({ id: ids[i], msg }));
+    const convKey = wire === "google" ? "contents" : wire === "responses" ? "input" : "messages";
+    const zipped = zipWireEntries(payload[convKey], ids, wire);
+    if (zipped === undefined) {
+        setEnvelopeBail(`ids/wire length mismatch on ${wire} (${ids.length} ids vs ${Array.isArray(payload[convKey]) ? (payload[convKey] as unknown[]).length : 0} wire elements)`);
+        return undefined;
+    }
+    return zipped;
 }
 
-/** Attach x_bili_env to the outbound body (openai wire only — the server
- *  speaks the envelope on that lane in v1). append when the last-acked id
+/** Attach x_bili_env to the outbound body (all four host wires — 2026-12-04
+ *  owner ruling: the envelope is the ONLY id protocol). append when the last-acked id
  *  is still in the branch (anchorId + ONLY the newer elements — the anchor
  *  rows' bytes stay in the server's ledger, never re-sent); create
  *  otherwise (fresh session, branch shrank — compaction/fork — no ack
@@ -702,107 +718,42 @@ export function envelopeWireEntriesOf(
  *  session ships ONLY the envelope + model + generation scalars + the
  *  model's capability surface, never the vendor `messages`) the whole
  *  payload is replaced; `undefined` = legacy path, the original body goes
- *  out unchanged. */
+ *  out unchanged. The gate/wire checks + body shaping are the shared SDK's
+ *  (envelope-attach.ts); this wrapper is pi's host seam (sid from ctx,
+ *  entries from the branch walker) + the once-per-reason bail log. */
 function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
-    // Envelope plane gate — exact mirror of the server's envelopeGateOn
-    // (src/server/envelope.ts: egress plane on AND the pluginEnvelope
-    // rollout feature, same config file + same machine-derived install id
-    // on both sides). Only ship x_bili_env when the server would ACT on
-    // it: a client that stamps while the server gate is off sends the
-    // envelope-only minimal body (no vendor messages) into the legacy
-    // path, which dies upstream and surfaces as 502 "acp-proxy failure"
-    // (2026-11-30 field report — pi under `bili -c eg`, egress on but
-    // pluginEnvelope absent from the config).
-    if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
-    if (detectWireFormat(payload) !== "openai") return undefined;
-    const entries = envelopeWireEntriesOf(payload, ctx);
-    if (entries === undefined) {
+    const out = envelopeAttach.attach(payload, sid, () => envelopeWireEntriesOf(payload, ctx));
+    if (out === undefined && envelopeAttach.lastBail !== "") {
+        setEnvelopeBail(envelopeAttach.lastBail);
         logEnvelopeBail(); // gate + lane passed — this one SHOULD have stamped
-        return undefined;
     }
-    const env = envelopeClient.shape(sid, entries);
-    if (env === undefined) {
-        setEnvelopeBail("envelopeClient.shape undefined (sid disabled after a 400 envelope_malformed, or empty branch)");
-        logEnvelopeBail();
-        return undefined;
-    }
-    const sys = extractSystemContent(payload);
-    if (sys === "") {
-        setEnvelopeBail("no system content in the body (exotic system — keep the full body)");
-        logEnvelopeBail();
-        return undefined; // exotic system — keep the full body
-    }
-    // The conversation now lives in env + the server's ledger; the vendor
-    // messages array is dead weight (and would leak client bytes into the
-    // request). Keep only the scalars the upstream call still needs.
-    const body: Record<string, unknown> = {};
-    for (const k of MINIMAL_BODY_KEYS) {
-        if (k in payload) body[k] = payload[k];
-    }
-    if (sys !== undefined) body["x_bili_system"] = sys;
-    body["x_bili_env"] = env;
-    return body;
+    return out;
 }
 
 export { attachEnvelope as _attachEnvelopeForTest };
-
-// Vendor keys a minimal envelope body keeps (upstream-call scalars + the
-// model's capability surface). Everything else — messages, reasoning_* —
-// is dropped: the envelope + the server ledger own the conversation.
-// tools / tool_choice / parallel_tool_calls ARE host state, not
-// conversation (v5 ruling 2026-11-30 — an agentic turn is dead without the
-// tool schemas, same justification as x_bili_system).
-const MINIMAL_BODY_KEYS = [
-    "model",
-    "stream",
-    "stream_options",
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "max_completion_tokens",
-    "stop",
-    "presence_penalty",
-    "frequency_penalty",
-    "seed",
-    "n",
-    "user",
-    "logit_bias",
-    "response_format",
-    "tools",
-    "tool_choice",
-    "parallel_tool_calls",
-] as const;
-
-// The leading system/developer block as plain text (string content, or a
-// pure-text parts array). undefined = no system block. "" = an exotic
-// system (tool-bearing etc.) the minimal body can't carry — the caller
-// then keeps the full body.
-function extractSystemContent(payload: Record<string, unknown>): string | undefined {
-    const msgs = payload["messages"];
-    if (!Array.isArray(msgs)) return undefined;
-    for (const m of msgs as Record<string, unknown>[]) {
-        if (m === null || typeof m !== "object" || Array.isArray(m)) continue;
-        const role = m["role"];
-        if (role !== "system" && role !== "developer") break; // leading block only
-        const c = m["content"];
-        if (typeof c === "string") return c;
-        if (Array.isArray(c) && c.length > 0 && c.every((p) => p !== null && typeof p === "object" && !Array.isArray(p) && (p as Record<string, unknown>)["type"] === "text" && typeof (p as Record<string, unknown>)["text"] === "string")) {
-            return (c as Record<string, unknown>[]).map((p) => p["text"] as string).join("");
-        }
-        return "";
-    }
-    return undefined;
-}
 
 /** Record (or reset) the ack from a response. Only consulted for the sid
  *  that just sent an envelope — a concurrent legacy response never stamps
  *  the state. 200 + well-formed ack → remember; anything else → forget
  *  (the next turn re-sends `create`, which converges the ledger). */
+// 2026-12-04 ruling (no legacy fallback): a session that 400s with
+// envelope_malformed retries `create` EVERY turn — it must be visible, not
+// a silent legacy lane (there is none). The state machine surfaces the
+// fault through client.lastError; log it once per (sid, fault).
+const loggedEnvelopeFaults = new Set<string>();
 function noteEnvelopeResponse(event: unknown, sid: string): void {
     const e = event as { status?: unknown; headers?: Record<string, unknown> };
-    envelopeClient.noteResponse(sid, e.status, e.headers);
+    envelopeAttach.noteResponse(sid, e.status as number, e.headers);
+    const err = envelopeAttach.client.lastError;
+    if (err !== "") {
+        const key = `${sid}\u0000${err}`;
+        if (loggedEnvelopeFaults.has(key)) return;
+        loggedEnvelopeFaults.add(key);
+        if (loggedEnvelopeFaults.size > 64) loggedEnvelopeFaults.clear();
+        console.error(`bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
+    }
 }
 
 function stampMsgIdEnvelope(
@@ -1288,8 +1239,16 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         let agentProvidersDone = false;
         // #2185 方案 A: this bundle's own file path, registered per session so
         // pi-subagents children load it deterministically (see module header).
+        // #8131/KDD #26: import.meta.url can now be a shared dist/chunks/*.js,
+        // so register the CANONICAL pi entry instead of wherever this factory
+        // happened to bundle into. Self-registration is pi-only (omp never
+        // registers — selfRegisterForSession answers "not-pi"), so the fixed
+        // path is exact. In dev/tsx checkouts without a built dist/ the
+        // canonical file does not exist — fall back to this module's own
+        // path (pre-#8131 behavior) so registration still works from source.
         const subagentReg: SubagentSelfRegState = {};
-        const entryFile = fileURLToPath(import.meta.url);
+        const canonicalPiEntry = path.join(packageRootFrom(import.meta.url), "dist", "agent", "pi.js");
+        const entryFile = fs.existsSync(canonicalPiEntry) ? canonicalPiEntry : fileURLToPath(import.meta.url);
         // #1217: -p single-shot fires round 1 before session_start's manifest
         // fetch can resolve, leaving the request unmarked → anonymous
         // proxy-mode session. Prime the fetch at load time: the launcher
@@ -2011,14 +1970,22 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     } catch {
                         branch = undefined;
                     }
-                    pfChannel.pfCaptureIds(
-                        pfSid,
-                        Array.isArray(msgs) && msgs.length > 0
-                            ? wireMessagesLookAnthropic(msgs)
-                                ? laneMsgIdsForWire(msgs, branch)
-                                : laneMsgIdsForOpenAiWire(msgs, branch)
-                            : undefined,
-                    );
+                    const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
+                    const ids = Array.isArray(msgs) && msgs.length > 0
+                        ? laneIsAnthropic
+                            ? laneMsgIdsForWire(msgs, branch)
+                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                        : undefined;
+                    // #8098 (T1 review finding 5, legacy-lane analogue of the
+                    // envelope bail log): a walker bail on a REAL conversation
+                    // used to clear the id channel silently — the field
+                    // incident (a stamped session re-based to h_ ids) rode
+                    // this lane with zero signal in any log. Once per
+                    // (session, lane) — steady-state empty sessions never log.
+                    if (ids === undefined && Array.isArray(msgs) && msgs.length > 0) {
+                        logLegacyLaneBail(pfSid, `${laneIsAnthropic ? "anthropic" : "openai"} lane walker bail (unsupported part, drift, or leftover branch entries) — the request rides without host msgids`);
+                    }
+                    pfChannel.pfCaptureIds(pfSid, ids);
                 }
             }
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE
