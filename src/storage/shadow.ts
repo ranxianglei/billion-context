@@ -1962,11 +1962,57 @@ export class UnifiedShadow {
 
 /** #4390: tail/pluginSnapshot pointers whose backing row is gone used to be
  *  silently dropped — the view shrank with no trace (legacy tail 缺行静默
- *  缩水). Make it loud: every load path reports the gap count. */
+ *  缩水). Make it loud: every load path reports the gap count.
+ *
+ *  The report routes through a swappable sink (#8267). The DEFAULT sink logs
+ *  one warn per gapped session — the running-proxy behavior, where a session
+ *  is loaded one at a time and the per-session line is the timely signal. A
+ *  bulk load (the CLI `bili sessions` / `bili storage` commands, which walk
+ *  every session) installs a COLLECTING sink via withTailGapSummary so the
+ *  same N observations collapse into ONE summary line instead of flooding the
+ *  log. The sink is process-wide but only the CLI ever swaps it; the proxy
+ *  keeps the default. */
+type TailGapSink = (id: string, gaps: number) => void;
+
+const LOG_TAIL_GAP: TailGapSink = (id, gaps) => {
+    loggerLog("warn", `[storage] ${gaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+};
+
+let tailGapSink: TailGapSink = LOG_TAIL_GAP;
+
 function warnTailGaps(id: string, view: { tailGaps?: number }): void {
-    if ((view.tailGaps ?? 0) > 0) {
-        loggerLog("warn", `[storage] ${view.tailGaps} tail pointer(s) for ${id} reference missing rows — view is shorter than the recorded tail (#4390)`);
+    const gaps = view.tailGaps ?? 0;
+    if (gaps > 0) tailGapSink(id, gaps);
+}
+
+/** #8267: scope a bulk store operation (the CLI `bili sessions` / `bili
+ *  storage` commands) so tail-pointer gap warnings (#4390) are COLLECTED and
+ *  reported as a single summary line instead of one line per gapped session.
+ *  The running proxy never enters this scope — it keeps the per-session warn.
+ *  The sink is restored even if `fn` throws, and the summary (when any gaps
+ *  were collected) is logged in the finally, before the caller proceeds. */
+export async function withTailGapSummary<T>(fn: () => T | Promise<T>): Promise<T> {
+    const collected = new Map<string, number>();
+    const prev = tailGapSink;
+    tailGapSink = (id, gaps) => {
+        collected.set(id, (collected.get(id) ?? 0) + gaps);
+    };
+    try {
+        return await fn();
+    } finally {
+        tailGapSink = prev;
+        if (collected.size > 0) {
+            const total = [...collected.values()].reduce((a, b) => a + b, 0);
+            loggerLog("warn", `[storage] ${collected.size} session(s) with ${total} tail pointer(s) referencing missing rows — view is shorter than the recorded tail (#4390)`);
+        }
     }
+}
+
+/** Test seam: route one tail-gap observation through the active sink (the
+ *  exact path every load/verify call site uses) so the collect-vs-log switch
+ *  is testable without standing up a full store. */
+export function reportTailGapsForTests(id: string, gaps: number): void {
+    warnTailGaps(id, { tailGaps: gaps });
 }
 
 function shadowDigest(view: unknown): string {
