@@ -66,6 +66,14 @@ export const ACP_DECOMPRESS_CLOSE = "</acp_decompress>";
  *  call, summary-as-plain-text with top-level refs, top-level topic) —
  *  narrowing is advertise-side only.
  *
+ *  2026-11-23 (session 01a2040e, weak qwen3.8-27b): the "a valid JSON
+ *  string … a JSON-encoded array as that string is also accepted" invitation
+ *  is REMOVED from the descriptions — the dual-format prose primed the model
+ *  into a JSON array in the string, and after the first rejection it stopped
+ *  emitting compress altogether (two advertised shapes = no trusted shape).
+ *  Line form is now the ONLY advertised format; parser acceptance of the
+ *  legacy shapes is unchanged — acceptance was never to be advertised.
+ *
  *  Contract (#374, still holds for the object shell): the schema stays an
  *  OPEN object schema — no top-level `required`, no
  *  `additionalProperties: false` — so a flat single-range call
@@ -89,7 +97,7 @@ export const COMPRESS_PARAMETERS = {
     content: {
       type: "string",
       description:
-        "ONE plain string holding ALL ranges to compress — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary markdown (a valid JSON string: internal quotes \\\" and newlines \\n; a JSON-encoded array as that string is also accepted). Batch multiple ranges into ONE call — do not split into one call per range.",
+        "ONE plain string holding ALL ranges to compress — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary markdown. Batch multiple ranges into ONE call — do not split into one call per range.",
     },
   },
 };
@@ -97,7 +105,7 @@ export const COMPRESS_PARAMETERS = {
 export const COMPRESS_TOOL = {
   name: COMPRESS_TOOL_NAME,
   description:
-    "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary (a valid JSON string — internal quotes \\\", newlines \\n; a JSON-encoded array as that string is also accepted for gateways that stringify arrays). Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed.",
+    "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed.",
   input_schema: COMPRESS_PARAMETERS,
 };
 
@@ -201,6 +209,29 @@ export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
 Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
 
+/** "WHEN NOT TO COMPRESS" gate block — the default for the
+ *  `whenNotToCompress` section slot, sitting between philosophy and
+ *  howToCompress in every protocol assembly. Distinct from philosophy's
+ *  one-line "be frugal" principle: the actionable gate for WHEN to refuse
+ *  or scale back a fold (mid-task work, nudged ranges, live user discussion,
+ *  closing-ritual folds, tiny ranges). #8218 adds the cache-cost pricing:
+ *  every fold invalidates the prefix cache from the fold point on, so the
+ *  standing prompt prices that re-bill the way ONE_CALL_HINT (nudge-text.ts,
+ *  #2302) already prices it inside nudge text — previously the economics
+ *  were only visible to the model on nudge days. The nudge mechanics it
+ *  references match nudge-text.ts (efficiency vs emergency voices) and
+ *  viable.ts (VIABLE_RANGE_MIN_TOKENS = 200). */
+export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
+
+All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
+
+- Mid-task, do not compress on your own initiative. While you are actively in the current step — the file you just edited, the error you just hit, the decision you are making — the range you are working from stays visible. A summary you decompress back minutes later saved nothing.
+- A nudge mid-task is judged by its voice, not obeyed blindly. An emergency nudge (context limit reached) means compress now — but still in task order: consumed tool outputs first, never what the current step is reading. A routine nudge is advisory: if the task is still running, either do nothing or partially compress — fold only the consumed part of a range and leave the live part; unconsumed ranges reappear in later nudges.
+- When you do fold a nudged range, fold its consumed whole, not a sliver. A nudge only fires for ranges that already earned a fold by volume; compressing just a sliver pays the same re-bill while leaving smaller crumbs that are harder to earn a fold on next time.
+- While discussing with the user, do not fold the discussion. A proposal, design debate, or requirement exchange is live content, not content already consumed. If a message in the range must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
+- Compress is not a closing ritual. Finishing a sub-task, answering the user, or ending a turn is not a reason to compress "to tidy up". Compress because the content was consumed by what comes next — otherwise the next step re-reads through the summary instead of the original. Context size is a number, not dirt: while consumed history sits in the cache it costs almost nothing per turn — the bill appears the moment you fold it. Keeping the context small is not a goal; keeping the bill small is.
+- Never compress tiny content, and never compress on a whim. Every compress call invalidates the upstream prefix cache from the fold point on, so every later turn re-pays the history after that point: the tokens you already held in the cache were nearly free, and folding them is the expensive step. A proactive fold has to save clearly more than it re-bills — if it would save less than a routine nudge would have asked for, it is usually not worth it (the machinery already ignores ranges under 200 tokens; don't volunteer to fold what the nudges won't recommend).`;
+
 const FUNCTION_PROMPT_SECTIONS: ReadonlyArray<
   readonly [keyof CompressPromptSections, string]
 > = [
@@ -211,7 +242,7 @@ const FUNCTION_PROMPT_SECTIONS: ReadonlyArray<
 
 You have four context-management tools:
 
-- compress — Replace consumed conversation ranges with self-contained summaries you write. ONE call carries EVERY range: compress({ content: "m00150–m00220 Auth\\nsummary…\\nm00300–m00350 Deploy\\nsummary…" }) — one plain string, one block per range, each block starting with its 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary (a valid JSON string: \\\" and \\n). A single range is the same shape with one block. Never split a batch into one call per range.
+- compress — Replace consumed conversation ranges with self-contained summaries you write. ONE call carries EVERY range: compress({ content: "m00150–m00220 Auth\\nsummary…\\nm00300–m00350 Deploy\\nsummary…" }) — one plain string, one block per range, each block starting with its 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary. A single range is the same shape with one block. Never split a batch into one call per range.
 - decompress — Restore a previously compressed block's content. By default restores one tier up (T2→T1 summaries, not raw messages); a leaf block has no lower tier, so the default already returns its content. Use full: true to restore all the way to original messages. Use toFile to write to file instead of inflating context. Example: decompress({ blockId: "b5" }) or decompress({ blockId: "b5", toFile: "path" }) or decompress({ blockId: "b5", full: true }).
 - search_context — Search stored compressed-block summaries and folded-away originals by keyword — NOT your currently visible messages. Use BEFORE decompressing to find the right block. Example: search_context({ query: "auth token refresh" }).
 - acp_status — Context status with compressible ranges. No args = overview + ranges. Use to find what to compress next.
@@ -240,6 +271,7 @@ export function buildCompressSystemPrompt(
   return applySectionOverrides(
     [
       ["philosophy", prompts.compressPhilosophy],
+      ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
       ["howToCompress", prompts.howToCompressRules],
       ...FUNCTION_PROMPT_SECTIONS,
     ],
@@ -305,6 +337,7 @@ export function buildCompressTextSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...TEXT_PROMPT_SECTIONS,
       ],
@@ -364,6 +397,7 @@ export function buildCompressHybridSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...HYBRID_PROMPT_SECTIONS,
       ],
@@ -449,7 +483,8 @@ const ACP_STATUS_PARAMETERS = {
     },
     view: {
       type: "string",
-      description: '"messages" for a per-message listing; "ranges" is the default',
+      description:
+        '"ranges" (default) for the compressible-ranges listing; "messages" for a per-message drill-down',
     },
     tool: {
       type: "string",
@@ -468,6 +503,11 @@ const ACP_STATUS_PARAMETERS = {
       description:
         "List pre-compaction archived blocks per-id instead of grouped by reason",
     },
+    protectedMass: {
+      type: "boolean",
+      description:
+        "Off by default. Adds the PROTECTED MASS attribution line: token mass metered into usage but reachable by no compress offer (hard protection + the protected recent window). It explains, it does not offer work — pass it when asked where the uncompressible mass is.",
+    },
   },
 };
 
@@ -476,7 +516,7 @@ export const ACP_STATUS_TOOL_OPENAI = {
   function: {
     name: ACP_STATUS_TOOL_NAME,
     description:
-      "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings.",
+      "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings; protectedMass:true adds the attribution-only protected-mass line (off by default).",
     parameters: ACP_STATUS_PARAMETERS,
   },
 };

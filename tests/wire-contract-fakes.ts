@@ -32,6 +32,19 @@ interface WireRule {
 
 export const WIRE_RULES: readonly WireRule[] = [
     {
+        id: "WC-027",
+        wire: "responses",
+        summary: "A function_call_output call_id, when present, must be a non-empty string; Codex named standalone notifications omit it",
+        provenance: "#8003: Codex Responses rejected Bili-truncated shell_completion notifications with invalid_request_error / code=empty_string at input[103].call_id. The client supplied no call_id; patchOriginalItem manufactured an empty string only after rewriting output. Codex's protocol test named_unpaired_function_call_output_round_trips_without_call_id preserves named outputs as external context. This rule rejects an explicit empty ID without inventing a requirement for an intentionally absent one.",
+    },
+    {
+        id: "WC-026",
+        wire: "responses",
+        lane: "responses-sse",
+        summary: "Responses text/content-part SSE events carry a non-negative integer content_index identifying the part inside the indexed output item",
+        provenance: "OpenAI openai-node v6.26.0 requires content_index in ResponseTextDeltaEvent/ResponseTextDoneEvent/ResponseContentPartAddedEvent/ResponseContentPartDoneEvent (https://github.com/openai/openai-node/blob/v6.26.0/src/resources/responses/responses.ts); ResponseStream indexes output.content[event.content_index] (https://github.com/openai/openai-node/blob/v6.26.0/src/lib/responses/ResponseStream.ts). Reproduced against that official SDK: bili's synthesized messages, legacy stream-error completions and filtered text tails omitted indices, so finalResponse() rejected with 'missing content at index undefined'. Gates exercise the actual SDK in proxy/plugin paths and the emitted error frames; the fake validates its outgoing SSE frames with the same constraint.",
+    },
+    {
         id: "WC-017",
         wire: "responses",
         lane: "codex",
@@ -564,6 +577,11 @@ export function validateResponsesBody(body: unknown): string[] {
     // WC-011 (#1733): runs before the tools early-return — the adjacency ban
     // applies to any array input, tools or not.
     if (Array.isArray(body.input)) {
+        body.input.forEach((item, i) => {
+            if (!isPlainObject(item) || item.type !== "function_call_output" || !("call_id" in item)) return;
+            if (typeof item.call_id !== "string" || item.call_id.length === 0)
+                out.push(`WC-027 input[${i}].call_id: expected a non-empty string when present`);
+        });
         for (let i = 1; i < body.input.length; i++) {
             const prev = body.input[i - 1];
             const cur = body.input[i];
@@ -772,6 +790,8 @@ interface FakeUpstream {
 }
 
 function sse(res: http.ServerResponse, events: Array<[string, unknown]>, opts?: { done?: boolean }): void {
+    const violations = events.flatMap(([, data]) => validateResponsesContentIndex(data));
+    if (violations.length) throw new Error(violations.join("; "));
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
     // OpenAI streams carry no `event:` line at all — only Anthropic/Gemini name their events.
     for (const [ev, data] of events) {
@@ -809,6 +829,13 @@ function openAiChatReply(res: http.ServerResponse, parsed: Record<string, unknow
         choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
         usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
     }));
+}
+
+export function validateResponsesContentIndex(event: unknown): string[] {
+    if (!isPlainObject(event) || !["response.content_part.added", "response.output_text.delta", "response.output_text.done", "response.content_part.done"].includes(String(event.type))) return [];
+    return typeof event.content_index === "number" && Number.isInteger(event.content_index) && event.content_index >= 0
+        ? []
+        : ["WC-026 Responses content-part events require a non-negative integer content_index"];
 }
 
 function responsesReply(res: http.ServerResponse, parsed: Record<string, unknown>, text: string): void {

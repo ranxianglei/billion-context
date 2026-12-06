@@ -50,9 +50,11 @@ test("harvest registry: env switch and cohort rollout are INDEPENDENT enablers",
     resetIdentityHarvestForTest();
     let snapshotCalls = 0;
     registerIdentitySource({ id: "gate", matches: () => true, snapshot: () => { snapshotCalls++; return ["a-1", "a-2"]; } });
-    // Nothing enabled at all → inert, no disk access.
-    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: undefined }, () => {
-        assert.equal(harvestIdentity(ctx()), null, "no env, no rollout → inert (ships off by default)");
+    // #8279 GA: identityChannelHarvest ships percent 100, so the cohort key is
+    // ON by default. "Inert" now requires an EXPLICIT rollout-off override —
+    // that is what this case pins (env unset + rollout forced off → no reads).
+    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: "0" }, () => {
+        assert.equal(harvestIdentity(ctx()), null, "rollout explicitly off, no env → inert");
         assert.equal(snapshotCalls, 0);
     });
     // Per-install env switch alone suffices (the owner-facing knob) and
@@ -65,6 +67,15 @@ test("harvest registry: env switch and cohort rollout are INDEPENDENT enablers",
     withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: "1" }, () => {
         assert.deepEqual(harvestIdentity(ctx()), { ids: ["a-1", "a-2"], sourceId: "gate" });
         assert.equal(snapshotCalls, 2);
+    });
+    // #8279 GA default: with NEITHER env nor an explicit override, the cohort
+    // key (percent 100) enables harvest for every registered source.
+    resetIdentityHarvestForTest();
+    let defaultCalls = 0;
+    registerIdentitySource({ id: "gate", matches: () => true, snapshot: () => { defaultCalls++; return ["a-1", "a-2"]; } });
+    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: undefined }, () => {
+        assert.deepEqual(harvestIdentity(ctx()), { ids: ["a-1", "a-2"], sourceId: "gate" }, "GA default: cohort key on → harvest enabled");
+        assert.equal(defaultCalls, 1);
     });
 });
 
@@ -214,6 +225,31 @@ test("codebuddy adapter: id+parentId rows only, system rows out, loose role map"
         assert.equal(harvestIdentity(ctx({ sessionId: CONV, expectedLen: 3, headers: base, messageRoles: ["user", "user", "user"] })), null);
         const goodRoles = harvestIdentity(ctx({ sessionId: CONV, expectedLen: 3, headers: base, messageRoles: ["assistant", "", "user"] }));
         assert.deepEqual(goodRoles?.ids, ["m2", "m3", "m4"]);
+    });
+});
+
+test("workbuddy adapter (#7456): same layout under the workbuddy config root; cross-root collision degrades to null", () => {
+    const wbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ih-wb-"));
+    const CONV = "1a2b3c4d-66bb-4ccc-9ddd-000033334444";
+    const rows = [
+        { id: "w1", parentId: "", role: "user" },
+        { id: "w2", parentId: "w1", role: "assistant" },
+        { id: "w3", parentId: "w2", role: "user" },
+    ];
+    writeFixture(wbDir, CONV, rows); // <config>/projects/<dir>/<conversation-id>.jsonl
+    resetIdentityHarvestForTest();
+    registerCodebuddyIdentitySource();
+    const base = { "x-conversation-id": CONV };
+    withEnv({ CODEBUDDY_CONFIG_DIR: undefined, WORKBUDDY_CONFIG_DIR: wbDir, [ENV]: "codebuddy", [ROLLOUT_ENV]: "1" }, () => {
+        const ok = harvestIdentity(ctx({ sessionId: CONV, expectedLen: 3, headers: base, messageRoles: ["user", "assistant", "user"] }));
+        assert.deepEqual(ok?.ids, ["w1", "w2", "w3"]);
+    });
+    // The same conversation id present under BOTH config roots → two files →
+    // the whole turn degrades (no ids) rather than mixing stores.
+    const cbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ih-wb-cb-"));
+    writeFixture(cbDir, CONV, rows);
+    withEnv({ CODEBUDDY_CONFIG_DIR: cbDir, WORKBUDDY_CONFIG_DIR: wbDir, [ENV]: "codebuddy", [ROLLOUT_ENV]: "1" }, () => {
+        assert.equal(harvestIdentity(ctx({ sessionId: CONV, expectedLen: 3, headers: base })), null);
     });
 });
 

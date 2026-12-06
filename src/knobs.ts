@@ -129,21 +129,32 @@ export function replayBaseDelayMs(): number {
     return Number.isFinite(v) && v >= 0 ? v : REPLAY_BASE_DELAY_MS;
 }
 
+/** BILI_PREFLIGHT_EMERGENCY_DIGEST > network.emergencyDigest > false (owner decision
+ *  2026-11-22: the #2383 CPU digest regime is a model-visible hard truncation —
+ *  default off; "1"/"true" env or an explicit file true restores it). */
+export function preflightEmergencyDigestEnabled(): boolean {
+    const envRaw = process.env.BILI_PREFLIGHT_EMERGENCY_DIGEST;
+    if (envRaw !== undefined) return envRaw === "1" || envRaw === "true";
+    return fileNetwork().emergencyDigest === true;
+}
+
 // --- #4204 egress-side 429 throttle governor ---
 
 const THROTTLE_429_MAX_CONSECUTIVE = 5;
 const THROTTLE_429_BASE_DELAY_MS = 2_000;
 const THROTTLE_429_MAX_DELAY_MS = 30_000;
 
-/** BILI_THROTTLE_429 > network.throttle429Enabled > true. The egress 429
- *  governor (#4204) is ON by default: consecutive upstream 429s put sends to
- *  that origin+credential on local backoff instead of amplifying a
- *  concurrency-style provider limit. "0"/"false" restores the legacy
- *  always-forward behavior. Read per request so the switch flips live. */
+/** BILI_THROTTLE_429 > network.throttle429Enabled > false. The egress 429
+ *  governor (#4204) is OFF by default (#6639/#5853): upstream 429s are
+ *  forwarded to the client untouched — the host owns the retry decision —
+ *  and bili only warns in the log. Opt in ("1"/"true" here, or
+ *  network.throttle429Enabled: true) for accounts where host retry storms
+ *  pin a shared concurrency-style provider limit (#4204). Read per request
+ *  so the switch flips live. */
 export function throttle429Enabled(): boolean {
     const envRaw = process.env.BILI_THROTTLE_429;
     if (envRaw !== undefined) return !(envRaw === "0" || envRaw === "false");
-    return fileNetwork().throttle429Enabled !== false;
+    return fileNetwork().throttle429Enabled === true;
 }
 
 /** BILI_THROTTLE_429_MAX_CONSECUTIVE > network.throttle429MaxConsecutive > 5.
@@ -282,14 +293,16 @@ export function mitmHandshakeTimeoutMs(): number {
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
-const DEFAULT_WS_OUTBOUND_BYTES = 10 * 1024 * 1024;
-const DEFAULT_HTTP_OUTBOUND_BYTES = 10 * 1024 * 1024;
-// #5794: the ingest cost band (decoded bytes) that may run the JSON.parse /
-// normalization sweep. 32 MiB ≈ the observed 51.2 MiB/29,619-msg incident
-// (5.5–7.2 s per round, 54.6% of local CPU, 747 s event-loop FATAL); any
-// parseable body ABOVE it is already ≥ ~8M tokens = 5–10× the largest model
-// window, so it can never succeed. 0 = no ingest cap (legacy).
-const DEFAULT_INGEST_BODY_BYTES = 32 * 1024 * 1024;
+// #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
+// 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
+// lanes (opencode/dsh re-send the ENTIRE raw ledger every turn and bili folds it)
+// the RAW inbound byte count says nothing about the real (folded) context — it 413'd
+// a 33.5 MB opencode turn whose folded context was tiny. So the band is OFF for all
+// lanes by default (#7426, user decision). Set BILI_INGEST_BODY_BYTES /
+// network.ingestBodyBytes to re-enable the #5794 cost band if a specific deployment
+// hits the pre-fold parse CPU (51.2 MiB incident: 5.5–7.2 s/round, 54.6% CPU,
+// 747 s event-loop FATAL).
+const DEFAULT_INGEST_BODY_BYTES = 0;
 
 /** BILI_RECEIVE_BODY_BYTES > network.receiveBodyBytes > 5 GiB. Max inbound wire bytes
  *  read into memory per request. #3128: these were hardcoded 100 MiB constants; the
@@ -317,38 +330,13 @@ export function limitsOutboundBytes(): number {
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_OUTBOUND_BYTES;
 }
 
-/** BILI_WS_OUTBOUND_BYTES > network.wsOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  WebSocket lane (#3701): above it, older non-protected images are archived/downscaled from
- *  the OUTBOUND COPY before sending, because the observed WS gateway rejects oversized frames
- *  with close 1009 and zero events regardless of token usage. The default sits below the
- *  smallest failing observation (16.1 MiB) with margin, above the smallest success (11.5 MiB);
- *  it is a bili-side budget, not a proven upstream limit. 0 disables the pre-send shed
- *  (legacy send-as-is). The HTTP lane is unaffected: its hard refusal cap stays
- *  network.outboundBodyBytes. */
-export function limitsWsOutboundBytes(): number {
-    const v = tInt("BILI_WS_OUTBOUND_BYTES", loadConfigFile().network?.wsOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_WS_OUTBOUND_BYTES;
-}
-
-/** BILI_HTTP_OUTBOUND_BYTES > network.httpOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  plain/proxy/pi-native HTTP relay lane (#3909): above it, older non-protected images are shed from
- *  the OUTBOUND COPY before sending, because an image-dense session can carry tens of MiB of base64
- *  that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space
- *  folding stays below its trigger. Applies only when no managed transport is installed; the WS lane
- *  uses network.wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never
- *  shed (#3701 Finding 1). 0 disables the pre-send shed (legacy send-as-is). The hard refusal cap
- *  stays network.outboundBodyBytes. */
-export function limitsHttpOutboundBytes(): number {
-    const v = tInt("BILI_HTTP_OUTBOUND_BYTES", loadConfigFile().network?.httpOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_HTTP_OUTBOUND_BYTES;
-}
-
-/** BILI_INGEST_BODY_BYTES > network.ingestBodyBytes > 32 MiB. Cost band for the
- *  JSON.parse + normalization sweep AFTER decode (the 51.2 MiB #5794 body spent
- *  seconds there per round). Bodies above it are refused before the sweep with
- *  an actionable 413; any parseable body over 32 MiB is ≥ ~8M tokens, i.e.
- *  beyond every real model window, so nothing valid is blocked. 0 disables the
- *  ingest cap (legacy parse-everything). */
+/** BILI_INGEST_BODY_BYTES > network.ingestBodyBytes > 0 (disabled). Cost band for
+ *  the JSON.parse + normalization sweep AFTER decode (#5794). DISABLED by default for
+ *  all lanes (#7426): on the re-send lanes (opencode/dsh) the raw inbound byte count is
+ *  not a valid "beyond model window" proxy — it 413'd a 33.5 MB opencode turn whose
+ *  folded context was tiny. Set BILI_INGEST_BODY_BYTES to re-enable the #5794 cost band
+ *  (any parseable body over 32 MiB is ≥ ~8M tokens, beyond every real model window).
+ *  0 = no ingest cap (parse-everything). */
 export function limitsIngestBytes(): number {
     const v = tInt("BILI_INGEST_BODY_BYTES", loadConfigFile().network?.ingestBodyBytes);
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_INGEST_BODY_BYTES;
@@ -744,6 +732,33 @@ export function decompressTmpCap(): number {
     return Number.isFinite(v) && v > 0 ? v : 50;
 }
 
+// --- session-metadata retention caps (compress block) ---
+// These bound engine state that is rewritten as one metadata blob per save;
+// all three are resolved once at import (the callers are module-level
+// constants), so a config-file edit takes effect on the next start.
+
+/** BILI_CACHE_LEDGER_LINES_MAX > compress.cacheLedgerLinesMax > 0 (unlimited).
+ *  Bounds the cache-ledger `lines` window kept inside session.metadata;
+ *  0 disables the cap. */
+export function cacheLedgerLinesMax(): number {
+    const v = tNumLoose("BILI_CACHE_LEDGER_LINES_MAX", loadConfigFile().compress?.cacheLedgerLinesMax);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+/** BILI_FOLD_MAX_ORDER > compress.foldMaxOrder > 32768 (floor 1024). Cap on
+ *  the persisted fold alignment backbone (foldAnchorOrder/foldPositions). */
+export function foldMaxOrder(): number {
+    const v = tNumLoose("BILI_FOLD_MAX_ORDER", loadConfigFile().compress?.foldMaxOrder);
+    return Number.isFinite(v) ? Math.max(1024, Math.floor(v)) : 32768;
+}
+
+/** BILI_FOLD_FAST_RESEND_DELTA > compress.foldFastResendDelta > 512. Longest
+ *  appended tail (wire messages) still treated as a clean resend. */
+export function foldFastResendDelta(): number {
+    const v = tNumLoose("BILI_FOLD_FAST_RESEND_DELTA", loadConfigFile().compress?.foldFastResendDelta);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 512;
+}
+
 // --- image rescale (#3400) ---
 
 /** Default longest-edge target of the egress rescale pass (single source of
@@ -872,8 +887,10 @@ export function dumpGcMaxTotalBytes(): number | null {
     return null;
 }
 
-/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > off (null). Age cap for debug dump
- *  dirs (#2412); floor 1 h; 0/negative/non-numeric = off. */
+/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > 3 days. Age cap for debug dump
+ *  dirs (#2412; default-on 3-day retention per owner ruling 2026-12-04 — active body
+ *  capture measured at ~63 GB/day can fill a disk in days, and write-only dirs have no
+ *  other rotation); floor 1 h; explicit 0/negative/non-numeric in EITHER tier = off. */
 export function dumpGcMaxAgeMs(): number | null {
     const envRaw = process.env.BILI_DUMP_MAX_AGE_DAYS;
     if (envRaw !== undefined) {
@@ -881,8 +898,14 @@ export function dumpGcMaxAgeMs(): number | null {
         return Number.isFinite(d) && d > 0 ? Math.max(1 / 24, d) * 86_400_000 : null;
     }
     const f = fileDiag().maxAgeDays;
-    if (typeof f === "number" && Number.isFinite(f) && f > 0) return Math.max(1 / 24, f) * 86_400_000;
-    return null;
+    if (typeof f === "number" && Number.isFinite(f)) {
+        // Explicit 0/negative in the file tier = deliberate off (same contract as the env tier).
+        return f > 0 ? Math.max(1 / 24, f) * 86_400_000 : null;
+    }
+    // A present-but-non-numeric file value kept the pre-#2412-default contract
+    // (treated as off) instead of silently upgrading to the 3-day default.
+    if (f !== undefined && f !== null) return null;
+    return 3 * 86_400_000;
 }
 
 /** ACP_RENDER_NONE > diagnostics.renderNone > false (any non-empty env value enables). */
@@ -971,6 +994,31 @@ export function fileStorageUnified(): string | undefined {
     return typeof v === "string" ? v : undefined;
 }
 
+/** KDD #25 (discussions/7735) + the single-gate unification (discussions/7773
+ *  follow-up, PR #7738): THE one "egressPlane on?" read for the whole plane —
+ *  store creation (which tables a fresh DB gets), kv256, affinity retirement
+ *  AND every runtime behavior (arming, frozen ingest, serving-from-log, route
+ *  table persistence). featureEnabled() is NOT usable in any of them:
+ *  it resolves against the install id (rolloutInstallId), whose first-call
+ *  bootstrap performs the wx file race — a side effect that must not fire
+ *  from inside UnifiedStore.open — and two predicates that can disagree
+ *  (percent bucketing vs boolean) manufacture mixed states: a
+ *  `{ percent: 100 }` config armed routing while the DDL/kv/affinity side
+ *  stayed legacy. Mirrors rollout.resolveInternal's tiers minus install-id
+ *  bucketing: env force ("0"/"false" = off, anything else set = on), then
+ *  the explicit config boolean; percent-only configs fall closed because
+ *  the built-in plan's egressPlane percent is 0 (opt-in feature). The
+ *  rollout percent field for egressPlane is therefore intentionally inert —
+ *  staged GA goes through `enabled: true` / the env var, not bucketing. */
+export function egressPlaneGateOn(): boolean {
+    const envRaw = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().rollout?.features?.egressPlane;
+    if (raw === true) return true;
+    if (typeof raw === "object" && raw !== null) return raw.enabled === true;
+    return false;
+}
+
 export function fileStorageJsonWriter(): string | undefined {
     const v = loadConfigFile().storage?.jsonWriter;
     return typeof v === "string" ? v : undefined;
@@ -1002,6 +1050,7 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
     const v = loadConfigFile().storage?.walJournalSizeLimitBytes;
     return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
 }
+
 
 /** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED
