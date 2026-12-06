@@ -457,6 +457,9 @@ export function recordEgressTurnSafely(
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
+        /** #8349 review (Finding A): envelope cmd=create is the client's fresh
+          *  truth — forward it so the D gate's reanchor exemption applies (the
+          *  openai lane passes the same; recordAuthorityTurn forwards it too). */
         reanchor?: boolean;
     },
 ): EgressViewRow[] | null {
