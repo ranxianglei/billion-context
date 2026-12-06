@@ -2937,12 +2937,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<op_seq>,<elements>"; the shared SDK
-        // records it so the next dispatch stamps `append` with a fresh anchor
-        // instead of re-creating. No ack header = nothing to book (full-body
-        // legacy requests and non-diverted responses carry none).
+        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // shared SDK records it so the next dispatch stamps `append` with a
+        // fresh anchor. ANY non-200 must reach the SDK too: its contract
+        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
+        // create is the ONLY recovery path". Gating on the ack header (which
+        // the server stamps only on 200) kept a dead anchor after a hard 400
+        // and looped envelope_reanchor forever. The conversation header is
+        // stamped by the client on every envelope turn, and the SDK's own
+        // `sent` set filters to envelope dispatches — so it alone is the gate
+        // (pi precedent, pi.ts noteEnvelopeResponse).
         const conversationId = headers?.["x-bili-plugin-conversation"];
-        if (conversationId !== undefined && response.headers.get("x-bili-ack") !== null) {
+        if (conversationId !== undefined) {
             dshEnvelope.noteResponse(conversationId, response.status, response.headers);
         }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];

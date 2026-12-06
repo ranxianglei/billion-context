@@ -683,6 +683,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
