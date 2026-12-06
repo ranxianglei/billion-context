@@ -104,6 +104,8 @@ test("openai: repeated parses of one body mint identical ids", () => {
 });
 
 const FC = { functionCall: { name: "f", args: { b: 1, a: 2 } } };
+const COMPAT_SIGNATURE =
+  "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5IHRvIGdv";
 const THOUGHT = { thought: true, text: "hmm", thoughtSignature: "SIG" };
 const SIGNED_TEXT = { text: "MT", thoughtSignature: "SIGT" };
 const FD = { fileData: { fileUri: "https://x/y.bin" } };
@@ -113,9 +115,19 @@ function gRebuild(contents: object[]) {
 }
 
 test("google: model run emits the canonical reasoning → text → tool-call order regardless of input order", () => {
-  assert.deepEqual(gRebuild([{ role: "model", parts: [FC, THOUGHT, SIGNED_TEXT] }]), [
-    { role: "model", parts: [THOUGHT, SIGNED_TEXT, FC] },
-  ]);
+  assert.deepEqual(
+    gRebuild([{ role: "model", parts: [FC, THOUGHT, SIGNED_TEXT] }]),
+    [
+      {
+        role: "model",
+        parts: [
+          THOUGHT,
+          SIGNED_TEXT,
+          { ...FC, thoughtSignature: COMPAT_SIGNATURE },
+        ],
+      },
+    ],
+  );
 });
 
 test("google: movable plain text after a functionResponse leads (#3159)", () => {
@@ -202,7 +214,14 @@ test("google: consecutive same-role contents merge into ONE canonical content (r
     [
       {
         role: "model",
-        parts: [{ text: "A1" }, { text: "B1" }, { functionCall: { name: "f", args: { b: 1, a: 2 } } }],
+        parts: [
+          { text: "A1" },
+          { text: "B1" },
+          {
+            functionCall: { name: "f", args: { b: 1, a: 2 } },
+            thoughtSignature: COMPAT_SIGNATURE,
+          },
+        ],
       },
     ],
   );
