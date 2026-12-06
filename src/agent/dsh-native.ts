@@ -1352,6 +1352,22 @@ function dshFpContent(content: unknown): unknown {
         if (b === null || typeof b !== "object") return b;
         const o = b as Record<string, unknown>;
         if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
+        // dsh names its thinking block `reasoning` with a `text` field; the
+        // fingerprint walker (branchCandidates, pi-msgids.ts) only recognises
+        // the pi-ai `thinking`/`thinking`+`thinkingSignature` shape. Without
+        // this normalisation a reasoning-ONLY assistant (a degenerate turn that
+        // ended on max_tokens with thinking present and no visible text / tool
+        // calls) is invisible to the candidate pool, yet the wire still carries
+        // it (the reasoning block serialises to a text element) — the walk then
+        // hits a wire assistant element with no candidate and bails the whole
+        // turn to content-derived ids, which the #8098 twin guard 400s as an
+        // h_ re-mint on every subsequent turn (the dsh-anthropic 400-loop).
+        if (o.type === "reasoning") {
+            const out: Record<string, unknown> = { type: "thinking" };
+            if (typeof o.text === "string") out.thinking = o.text;
+            if (typeof o.thinkingSignature === "string") out.thinkingSignature = o.thinkingSignature;
+            return out;
+        }
         return b;
     });
 }

@@ -177,6 +177,48 @@ test("anthropic: MERGED tool_result element → element-aligned group-head id (#
     assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1"]);
 });
 
+test("anthropic: dsh reasoning-only (degenerate) assistant → candidate via reasoning→thinking normalisation, not a 400-loop (#8312 dsh-anthropic h_ re-mint fix 2)", () => {
+    // A degenerate turn that ended on max_tokens with thinking present and no
+    // visible text / tool calls stores an assistant whose ONLY block is a
+    // reasoning block. dsh names that block `reasoning` with a `text` field and
+    // the wire serialises it to a text element. Without the reasoning→thinking
+    // normalisation in dshFpContent the candidate pool misses the entry (the
+    // fingerprint walker only knows the pi-ai `thinking` shape), the walk hits
+    // the trailing wire assistant with no candidate and bails the WHOLE turn to
+    // content-derived ids — which the #8098 twin guard 400s as an h_ re-mint on
+    // EVERY subsequent turn (the dsh-anthropic 400-loop, never recovering).
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: "read the file" },
+        { role: "assistant", content: [
+            { type: "text", text: "let me read it" },
+            { type: "tool_use", id: "c1", name: "read", input: {} },
+        ] },
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+        ] },
+        { role: "assistant", content: [
+            { type: "text", text: "the read tool keeps insisting" },
+        ] },
+    ] };
+    const host = [
+        sys("S"),
+        user("u1", "read the file"),
+        { id: "a1", role: "assistant", content: [
+            { type: "reasoning", text: "thinking about it" },
+            { type: "tool-call", id: "c1", name: "read", arguments: "{}" },
+        ], timestamp: 1 },
+        { id: "t1", role: "tool", toolCallId: "c1", content: [{ type: "text", text: "r1" }], timestamp: 1 },
+        { id: "a2", role: "assistant", content: [
+            { type: "reasoning", text: "the read tool keeps insisting" },
+        ], timestamp: 1 },
+    ];
+    // 4 wire elements → 4 ids. The reasoning-only assistant (a2) becomes a
+    // candidate via the reasoning→thinking normalisation and matches the trailing
+    // text element; without it the walk bails and every turn ships content-derived
+    // ids (the 400-loop).
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1", "a2"]);
+});
+
 test("anthropic: merged tool_result with a non-toolres candidate in the merged span → bail (structural)", () => {
     // The merged element requires EVERY candidate in its span to be a toolres.
     // A user (non-tool_result) entry sitting inside the merged span is a
