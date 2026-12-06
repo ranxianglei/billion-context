@@ -522,6 +522,9 @@ function scrubKernelRetryGuidance(errs: string): string {
     return out;
 }
 
+// The published kernel used "every ref" for the same range-level rejection.
+const UNKNOWN_ENDPOINT_DIAGNOSTIC = /(?:at least one endpoint|every ref) is unknown to this session/;
+
 /** #2360 §2.4: name the failure class so model and user can tell at a glance
  *  who owns the fix — stale refs (transient), an already-covered range
  *  (nothing to do), or a destroyed substrate (host-native compaction landed
@@ -538,7 +541,7 @@ function compressFailureCause(errs: string, session: Session): string {
     // #3302: "unknown" now covers three sub-cases (earlier generation, typo,
     // sparse-space gap) — name the class honestly; the prefix stays stable for
     // downstream startsWith matching (acp_status verdict sections).
-    if (errs.includes("every ref is unknown to this session")) return "stale-ref — the refs do not exist in this session's ref space (another generation, a typo, or pruned gaps)";
+    if (UNKNOWN_ENDPOINT_DIAGNOSTIC.test(errs)) return "stale-ref — the failing endpoints do not exist in this session's ref space (another generation, a typo, or pruned gaps)";
     if (errs.includes("covered by active block")) return "covered-by-block — nothing new to fold in that window";
     return "";
 }
@@ -657,7 +660,7 @@ export function effectiveCompressedDetail(
  *  every requested ref sits above the frontier, #2146's note already names
  *  the earlier-generation cause. */
 export function rebaseNote(session: Session, errs: string, beyond: string): string {
-    if (beyond !== "" || !errs.includes("every ref is unknown to this session")) return "";
+    if (beyond !== "" || !UNKNOWN_ENDPOINT_DIAGNOSTIC.test(errs)) return "";
     if (typeof session.metadata.nativeCompactionAt !== "number") return "";
     return ` This session was rebased (host-native compaction) — refs minted before the rebase no longer resolve and no retry can revive them.`;
 }
