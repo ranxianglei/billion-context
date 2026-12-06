@@ -74,7 +74,10 @@ test("overflow-arm stays authoritative even when a send estimate postdates it (#
     session.stats.lastInputTokensSource = "overflow-arm";
     noteOutboundContextEstimates(session, { upperBound: 600_000, scaledText: 590_000, imageTokens: 0, calibrated: false });
     assert.equal(usageAnchorCycleStale(session.stats), false);
-    assert.deepEqual(effectiveTokenCount(session, bigMsgs()), { tokens: 740_000, source: "usage" });
+    // #8136: the arm's VALUE stays authoritative (740_000, not the fresher
+    // 600_000 estimate) — its LABEL now carries its own provenance instead of
+    // "usage"; kernel call sites map it back via kernelTokenCountSource.
+    assert.deepEqual(effectiveTokenCount(session, bigMsgs()), { tokens: 740_000, source: "overflow-arm" });
 });
 
 test("#4383 grade branch is bypassed too: a drained anchor's stale grade must not re-freeze sizing", () => {

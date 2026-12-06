@@ -60,8 +60,10 @@ interface WebSessionSummary {
     slowSession?: { requests: number };
     contextTokens: number;
     /** #1839: provenance of contextTokens — "usage" = last real usage report,
+     *  "overflow-arm" = rescue-grade overflow arm baseline (evidence, not a
+     *  measurement — display falls through to estimate/upper, #8136),
      *  "estimate" = bounded local estimate (display should mark it as such). */
-    contextTokensSource?: "usage" | "estimate";
+    contextTokensSource?: "usage" | "estimate" | "overflow-arm";
     /** #3756 follow-up: snapshot-render shadow counters (view computed, never
      *  emitted). Present only for sessions with at least one armed turn. */
     snapshotShadow?: { turns: number; errors: number; lastClass: "watch" | "degraded" | "error"; lastReason?: string };
@@ -661,7 +663,7 @@ export function _diskScanStatsForTest(): { files: number; decodedTotal: number; 
 interface SummarySource {
     id: string;
     meta: { protocol?: string; upstreamOrigin?: string; label?: string; title?: string; hostTitle?: string };
-    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
+    stats: { requests: number; tokensSaved: number; inputTokens: number; cachedTokens: number; outputTokens: number; contextTokens: number; contextTokensSource?: "usage" | "estimate" | "overflow-arm"; lastUsageGradeTokens?: number; lastInputTokensSource?: "usage" | "estimate" | "overflow-arm"; contextEstimateTokens?: number; contextEstimateCalibrated?: boolean; costUsd?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
     metadata: Record<string, unknown>;
     state: { blocks: Array<{ topic?: string; summary: string; active?: boolean; compressedTokens?: number }> };
     lastSeen: number;
@@ -750,7 +752,8 @@ function summaryFromRecord(rec: unknown): WebSessionSummary {
             contextTokens: Math.max(0, num(stats.contextTokens, num(r.contextTokens))),
             // #1839: mirror buildSession's narrowing (persist.ts) — grouped stats
             // only, so list rows always agree with detail rows; legacy files lack it.
-            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
+            // #8136: overflow-arm keeps its own provenance (display falls through).
+            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" || stats.contextTokensSource === "overflow-arm" ? stats.contextTokensSource : undefined,
             // #2117 x #1937: display-caliber fields — without these the bounded
             // index rows fall back to the char-count bound for evicted sessions.
             lastUsageGradeTokens: num(stats.lastUsageGradeTokens) > 0 ? num(stats.lastUsageGradeTokens) : undefined,
@@ -801,7 +804,8 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
             cachedTokens: num(stats.cachedTokens),
             outputTokens: num(stats.outputTokens),
             contextTokens: Math.max(0, num(stats.contextTokens)),
-            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" ? stats.contextTokensSource : undefined,
+            // #8136: overflow-arm keeps its own provenance (display falls through).
+            contextTokensSource: stats.contextTokensSource === "usage" || stats.contextTokensSource === "estimate" || stats.contextTokensSource === "overflow-arm" ? stats.contextTokensSource : undefined,
             lastUsageGradeTokens: num(stats.lastUsageGradeTokens) > 0 ? num(stats.lastUsageGradeTokens) : undefined,
             lastInputTokensSource: stats.lastInputTokensSource === "usage" || stats.lastInputTokensSource === "estimate" || stats.lastInputTokensSource === "overflow-arm" ? stats.lastInputTokensSource : undefined,
             contextEstimateTokens: num(stats.contextEstimateTokens) > 0 ? num(stats.contextEstimateTokens) : undefined,
