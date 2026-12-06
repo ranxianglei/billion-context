@@ -728,7 +728,7 @@ Short-lived sessions leave small state files behind that are never resumed. Clea
 The same store maintenance the panel exposes over HTTP (`POST /__bili/storage/gc`, `POST /__bili/storage/restore`) has a thin CLI layer — no proxy needed, run it on any machine that owns the sessions dir:
 
 ```bash
-bili sessions ls                 # id, label, decoded size, last-updated, storage status (active/archived)
+bili sessions ls                 # id, label, size (index.db footprint), last-updated, storage status (active/archived)
 bili sessions rm <id>            # full delete (content refcount release incl. media); shrinks index.db afterwards (--no-vacuum skips)
 bili sessions archive <id>       # export to archive/archive.jsonl + sweep rows; tombstone keeps label & identity
 bili sessions restore <id>       # bring an archived session back from the log line

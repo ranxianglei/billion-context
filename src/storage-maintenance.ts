@@ -84,6 +84,34 @@ function fail(text: string, json?: boolean, data?: Record<string, unknown>): Sto
 }
 
 async function runLs(store: SessionStore, json: boolean): Promise<StorageCommandResult> {
+    // #8340 fast path: when the unified store is the authoritative reader
+    // (full mode), enumerate from SQL — no loadAll() hydration, no per-session
+    // file walk, and archived sessions included without decoding them. The web
+    // panel answers the same query over the same store in seconds where the
+    // hydration walk OOMs. sizeBytes becomes the row's index.db footprint
+    // (inline + CAS-exclusive bytes — what rm/gc actually release) instead of
+    // decoded file bytes; shadow/legacy/async backends keep the walk below.
+    if (store.webSummaryBaseline() === "authoritative") {
+        const summaries = store.unifiedWebSummaries();
+        if (summaries) {
+            const rows: LsRow[] = [];
+            for (const r of summaries) {
+                // null stats (degraded mid-call) → 0, same honesty rule as the
+                // file-less branch below: report what the store can prove.
+                const st = store.replicasAvailable() ? store.unifiedSessionStorageStats(r.sessionId) : null;
+                rows.push({
+                    id: r.sessionId,
+                    label: r.label ?? "",
+                    sizeBytes: st ? st.inlineBytes + st.casExclusiveBytes : 0,
+                    lastUpdated: r.updatedAt,
+                    status: r.status,
+                });
+            }
+            return renderLsRows(rows, json);
+        }
+        // summaries unavailable (degraded mid-call, #7156): fall through to the
+        // hydration walk rather than reporting nothing.
+    }
     const loaded = await store.loadAll();
     const dbRows = new Map<string, { status: string; updatedAt: number; label?: string }>();
     for (const r of store.unifiedWebSummaries() ?? []) {
@@ -107,6 +135,10 @@ async function runLs(store: SessionStore, json: boolean): Promise<StorageCommand
             status: d?.status ?? "active",
         });
     }
+    return renderLsRows(rows, json);
+}
+
+function renderLsRows(rows: LsRow[], json: boolean): StorageCommandResult {
     rows.sort((a, b) => b.lastUpdated - a.lastUpdated || a.id.localeCompare(b.id));
     if (json) return { code: 0, text: `${JSON.stringify(rows, null, 2)}\n` };
     if (rows.length === 0) return { code: 0, text: "no sessions found\n" };

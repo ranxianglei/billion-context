@@ -75,9 +75,31 @@ const mkLegacy = (id: string, msgs: CoreMsg[], lastSeen: number, label?: string)
 function seedDb(dir: string, entries: Array<[string, CoreMsg[], number, string?]>): void {
     const store = UnifiedStore.open(path.join(dir, "index.db"));
     try {
-        for (const [id, msgs, lastSeen, label] of entries) store.ingestSession(planIngest(mkLegacy(id, msgs, lastSeen, label)));
+        for (const [id, msgs, lastSeen, label] of entries) {
+            const legacy = mkLegacy(id, msgs, lastSeen, label);
+            // ingest reads the label from meta.label (ingest.ts) — mirror what
+            // the writeNow path (makeSession) does so both seeders agree.
+            if (label) legacy.meta = { ...legacy.meta, label };
+            store.ingestSession(planIngest(legacy));
+        }
     } finally {
         store.close();
+    }
+}
+
+/** Runs fn with SessionStore.prototype.loadAll wrapped in a call counter
+ *  (#8340: the SQL fast path must never hydrate; the legacy fallback must). */
+async function withLoadAllCount<T>(fn: () => Promise<T>): Promise<{ result: T; calls: number }> {
+    const orig = SessionStore.prototype.loadAll;
+    let calls = 0;
+    SessionStore.prototype.loadAll = async function (this: SessionStore): Promise<Map<string, Session>> {
+        calls++;
+        return orig.call(this);
+    };
+    try {
+        return { result: await fn(), calls };
+    } finally {
+        SessionStore.prototype.loadAll = orig;
     }
 }
 
@@ -134,9 +156,67 @@ test("sessions ls: id/label/size/last-updated/status, sorted by recency", async 
         const j = JSON.parse((await runSessionsCommand({ sub: "ls", dir, json: true })).text) as Array<{ id: string; sizeBytes: number; status: string }>;
         assert.equal(j.length, 2);
         assert.equal(j[0].id, "s-new");
-        assert.ok(j[0].sizeBytes > 0, "decoded bytes must be counted");
+        assert.ok(j[0].sizeBytes > 0, "index.db footprint must be counted (#8340 fast path)");
         assert.equal(j[0].status, "active");
     } finally {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#8340: sessions ls lists from SQL without hydrating — loadAll never called in full mode", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maint-ls-nohydrate-"));
+    try {
+        seedDb(dir, [
+            ["s-a", [mkMsg("m1", "body a ".repeat(20))], Date.now() - 2 * DAY_MS, "label-a"],
+            ["s-b", [mkMsg("m2", "body b ".repeat(20))], Date.now(), "label-b"],
+        ]);
+        const { result, calls } = await withLoadAllCount(() => runSessionsCommand({ sub: "ls", dir, json: true }));
+        assert.equal(calls, 0, "the SQL fast path must not hydrate via loadAll()");
+        assert.equal(result.code, 0, result.text);
+        const rows = JSON.parse(result.text) as Array<{ id: string; label: string; sizeBytes: number; lastUpdated: number; status: string }>;
+        assert.deepEqual(rows.map((r) => r.id), ["s-b", "s-a"], "newest first");
+        assert.equal(rows[0].label, "label-b");
+        assert.equal(rows[1].label, "label-a");
+        assert.ok(rows.every((r) => r.sizeBytes > 0), "index.db footprint must be counted");
+        assert.ok(rows.every((r) => r.status === "active"));
+        assert.ok(rows[0].lastUpdated > rows[1].lastUpdated);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#8340: archived sessions are listed (status=archived) without hydration", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maint-ls-arch-"));
+    try {
+        seedDb(dir, [["s-a", [mkMsg("m1", "archive me ".repeat(50))], Date.now(), "keep-me"]]);
+        const arc = await runSessionsCommand({ sub: "archive", target: "s-a", dir });
+        assert.equal(arc.code, 0, arc.text);
+        const { result, calls } = await withLoadAllCount(() => runSessionsCommand({ sub: "ls", dir, json: true }));
+        assert.equal(calls, 0, "archived rows come from SQL — no hydration");
+        assert.equal(result.code, 0, result.text);
+        const rows = JSON.parse(result.text) as Array<{ id: string; status: string }>;
+        assert.deepEqual(rows.map((r) => r.id), ["s-a"]);
+        assert.equal(rows[0].status, "archived");
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#8340: legacy mode keeps the hydration walk (fast path only when authoritative)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maint-ls-legacy-"));
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    try {
+        await seed(dir, [["s-leg", "legacy-label"]]);
+        const { result, calls } = await withLoadAllCount(() => runSessionsCommand({ sub: "ls", dir, json: true }));
+        assert.ok(calls >= 1, "legacy stores have no authoritative SQL rows — the walk must run");
+        assert.equal(result.code, 0, result.text);
+        const rows = JSON.parse(result.text) as Array<{ id: string; status: string }>;
+        assert.deepEqual(rows.map((r) => r.id), ["s-leg"]);
+        assert.equal(rows[0].status, "active");
+    } finally {
+        if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevMode;
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
