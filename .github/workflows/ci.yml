@@ -513,6 +513,31 @@ jobs:
       - run: npm pack --silent
       - run: node scripts/gate/ledger/selftest-fault.mjs
 
+  # Tier-1 cell runs: the six dsh S0 diagonal cells (IC/IR/AM ingress ×
+  # CA/CB config) drive a REAL dsh host + REAL built bili against the canned
+  # stub upstream (GATE_STUB=1) — no model, no 8299. Mechanism bits stay
+  # enforced; model-behavior bits are excluded by assert --stub. Verdict
+  # policy = tracked gate-red allowlist inside stub-cells-ci.mjs (H6 × 3 CA
+  # cells = #8100; IC-CB A2/A3 = #4578, fix PR #6194 open): a red OUTSIDE
+  # the list fails CI, an allowed red that goes green is fine. dsh is pinned
+  # to the version the matrix's dsh host-capability notes were evidenced on.
+  gate-stub-cells:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install -g pnpm@10 @deepseek-ai/dsh@0.2.0-rc.2
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/stub-cells-ci.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as
