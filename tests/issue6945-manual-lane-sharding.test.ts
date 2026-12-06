@@ -111,7 +111,7 @@ test("a fitting range stays a single unsharded call (#6945 negative control)", a
         assert.equal(captured.length, 1, "a fitting range must remain exactly one summary call");
         assert.equal(ctx.session.state.blocks.length, 1);
         assert.equal(ctx.session.state.blocks[0].summary, SUMMARY);
-        assert.doesNotMatch(captured[0].instructions, /segment \d+ of \d+/, "no segment note on an unsharded call");
+        assert.doesNotMatch(captured[0].instructions, /one contiguous segment of the selected range/, "no segment note on an unsharded call");
     }, withCapture(captured));
 });
 
