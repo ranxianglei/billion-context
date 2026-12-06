@@ -100,6 +100,43 @@ describe("fold-reconcile clean-resend fast path", () => {
         );
     });
 
+    test("a deleted absent-memo is the empty set — a clean resend still takes the fast path", () => {
+        // The arm below deletes the memo when the absent set is empty (it
+        // persists a non-empty memo, never an empty one), so a MISSING memo
+        // is the encoded empty set. The gate must read it that way or a clean
+        // absent-empty session never matches its own memo and the fast path is
+        // dead for it — the exact state the arm leaves after a clean pass.
+        const previous = wire("m", 12);
+        const covered = ["m0", "m1"];
+        const session = sessionOf({ order: previous, coveredIds: covered });
+        delete (session.metadata as Record<string, unknown>).foldAbsentCovered;
+        const extended = [...previous, ...wire("n", 2)];
+
+        let result!: ReturnType<typeof reconcileFoldCoverage>;
+        const work = fingerprintWork(() => { result = reconcileFoldCoverage(session, extended, opts()); });
+
+        assert.equal(result.kind, "resend",
+            "a deleted (empty) absent-memo must not read as a dirty previous state");
+        assert.equal(work, 2, "the fast path fingerprints only the appended tail");
+        assert.equal(session.metadata.foldCoverageByBlock, undefined,
+            "the fast path records no coverage evidence");
+    });
+
+    test("the arm deletes the absent-memo when the recomputed set is empty", () => {
+        // The gate fix above relies on this writer contract: a pass whose wire
+        // brings every covered id back recomputes absent=∅, and the arm
+        // DELETES the memo (it persists a non-empty memo, never an empty
+        // one). That is why a missing memo must read as the empty set.
+        const previous = wire("m", 12);
+        const session = sessionOf({ order: previous, coveredIds: ["m0", "m1"], absent: ["m5"] });
+        const extended = [...previous, ...wire("n", 2)];
+
+        fingerprintWork(() => { reconcileFoldCoverage(session, extended, opts()); });
+
+        assert.equal("foldAbsentCovered" in (session.metadata as object), false,
+            "the arm deletes the memo when the recomputed absent set is empty");
+    });
+
     test("an id that changes inside the window falls back to the claim ladder", () => {
         const previous = wire("m", 12);
         const session = sessionOf({ order: previous, coveredIds: ["m0", "m1", "m5"] });

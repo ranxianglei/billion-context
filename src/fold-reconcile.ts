@@ -2000,8 +2000,14 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             const absent: string[] = [];
             for (const id of covered) if (!wireById.has(id)) absent.push(String(id));
             absent.sort();
-            const prior = session.metadata[METADATA_ABSENT_COVERED] as unknown;
-            if (!Array.isArray(prior) || prior.length !== absent.length) clean = false;
+            // The tail memo is persisted only when non-empty (the arm below
+            // deletes the key on the empty set), so a missing memo IS the
+            // empty set — read it the same way the writer stores it, or a
+            // clean absent-empty session never matches its own memo and the
+            // fast path is dead for it.
+            const priorRaw = session.metadata[METADATA_ABSENT_COVERED] as unknown;
+            const prior = Array.isArray(priorRaw) ? priorRaw as string[] : [];
+            if (prior.length !== absent.length) clean = false;
             else {
                 for (let i = 0; i < absent.length; i++) {
                     if (prior[i] !== absent[i]) { clean = false; break; }
