@@ -528,6 +528,14 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     rid INTEGER,
     msgid TEXT,
     part_num INTEGER,
+    -- #8351 (owner ruling 2026-12-06): content-type tag mirroring
+    -- egress_state.type, so a flow scan can filter by content kind without
+    -- parsing bytes. I rows carry their birth type; U and D rows inherit the
+    -- materialized row type before the delete is applied. A delete range that
+    -- genuinely mixes types remains NULL rather than choosing one. This table
+    -- never shipped, so old development databases drop+recreate without a
+    -- migration.
+    type TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -536,6 +544,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
 `;
 
 // egress_debug (wire evidence table, 2026-11-29 owner ruling, renamed
@@ -745,6 +754,9 @@ export function migrateSchema(db: {
     // whole migration.
     const egressCols = (db.prepare("PRAGMA table_info(egress_state)").all() as unknown as { name?: unknown }[])
         .map((c) => c.name);
+    const egressFlowCols = hasEgressFlow
+        ? (db.prepare("PRAGMA table_info(egress_flow)").all() as unknown as { name?: unknown }[]).map((c) => c.name)
+        : [];
     const egressFlowSql = String((db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get() as { sql?: unknown } | undefined)?.sql ?? "");
@@ -783,7 +795,11 @@ export function migrateSchema(db: {
     // ordinal), not part_id (the full wire string). A table still carrying
     // part_id (or lacking part_num) is old shape — egress is not GA, the
     // same one-step drop + recreate applies.
+    // 2026-12-06 (#8351): egress_flow.type records the content-type of every
+    // I/U/D operation. This table also never shipped, so a development table
+    // without the column is dropped and recreated rather than migrated.
     const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+        || (egressFlowCols.length > 0 && !egressFlowCols.includes("type"))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
