@@ -87,6 +87,9 @@ type Scenario = {
     window?: number;
     maxTokens?: number;
     headers?: Record<string, string>;
+    // #4998: ACP tool names this round declares on the wire (plugin-lane
+    // compress reachability is observed per request).
+    tools?: string[];
     // Input tokens the turn-2 usage report claims (default 120_000).
     input?: number;
     // #8153: the reservation AMOUNT this scenario's source must produce
@@ -145,17 +148,20 @@ async function turn2MessageCount(s: Scenario): Promise<number> {
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`;
         const headers = { "content-type": "application/json", "x-acp-session": s.session, ...(s.headers ?? {}) };
         const budget = s.maxTokens !== undefined ? { max_tokens: s.maxTokens } : {};
+        // #4998: plugin-lane reachability is observed per request — declare the ACP tools
+        // (plus a regular host tool to stay off #1897's bili-only side-request demotion).
+        const tools = s.tools ? { tools: s.tools.map((name) => ({ type: "function", function: { name, description: "d", parameters: { type: "object", properties: {} } } })) } : {};
         const r1 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: s.model, ...budget, messages: [{ role: "user", content: "hello" }] }),
+            body: JSON.stringify({ model: s.model, ...budget, ...tools, messages: [{ role: "user", content: "hello" }] }),
         });
         assert.equal(r1.status, 200);
         await r1.text();
         const r2 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: s.model, ...budget, messages: turn2Messages() }),
+            body: JSON.stringify({ model: s.model, ...budget, ...tools, messages: turn2Messages() }),
         });
         assert.equal(r2.status, 200);
         await r2.text();
@@ -275,7 +281,11 @@ test("e2e #971+#8153: runtime-info headers outrank the launcher env", async () =
     // client actually asks the upstream for): reserved min(180k, 50k)=50k.
     // #8153: band basis → 120k/200k = 60% → no nudge (30) — and the
     // band-crossing case below is what proves the pressure path still fires
-    // at full-window percentages.
+    // at full-window percentages. If the launcher env wrongly won, reserved
+    // 10k → 190k — the count stays 30, the expectReserved caliber catches it.
+    // #4998: this models a healthy steady-state pi round, which declares its ACP
+    // tools on the wire — without them the compress surface (including the
+    // standing prompt that contributes to this count) stays silent by design.
     assert.equal(await turn2MessageCount({
         session: "hf-rank",
         model: "headroom-rank-model",
@@ -284,6 +294,7 @@ test("e2e #971+#8153: runtime-info headers outrank the launcher env", async () =
             "x-bili-plugin-model": "headroom-rank-model",
             "x-bili-plugin-max-output": "180000",
         },
+        tools: ["compress", "read_file"],
         // Plugin 180k outranks the launcher env's 10k: min(180k, 50k)=50k
         // reserved. If the rank regressed to the launcher value the reserved
         // window would be 190k — the count stays 30, the caliber catches it.
