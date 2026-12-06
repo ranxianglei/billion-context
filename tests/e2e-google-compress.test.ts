@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
+import type { GoogleContent, GooglePart } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { listSessions } from "../src/session.ts";
+import { MAX_LOOP_ROUNDS } from "../src/loop/index.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
@@ -41,8 +43,6 @@ function assistantText(i: number): string {
     const filler = "lorem ipsum dolor sit amet consectetur adipiscing elit ";
     return `assistant reply ${i}: ${filler.repeat((MSG_TOKENS * CHARS_PER_TOKEN) / 50 | 0)}`;
 }
-
-type GooglePart = { text?: string; thought?: boolean; thoughtSignature?: string; functionCall?: { name: string; args?: unknown; id?: string } };
 
 function googleFrame(parts: GooglePart[], finishReason?: string, usage?: Record<string, number>): string {
     const candidate: Record<string, unknown> = { content: { role: "model", parts }, index: 0 };
@@ -482,4 +482,277 @@ test("e2e google: a non-streaming generateContent turn stays JSON, passes the re
         await close(proxy);
         await close(upstream);
     }
+});
+
+function jsonCandidate(parts: GooglePart[], promptTokens = 100) {
+    return {
+        candidates: [{ index: 0, content: { role: "model", parts }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: promptTokens, candidatesTokenCount: 7, thoughtsTokenCount: 2 },
+    };
+}
+
+const statusCall = { functionCall: { name: "acp_status", id: "status-id", args: {} }, thoughtSignature: "opaque-signature==" };
+type JsonRequest = { contents: GoogleContent[]; tools?: unknown[]; generationConfig?: unknown };
+type JsonCandidate = ReturnType<typeof jsonCandidate>;
+type GoogleError = { error: { code: number; status: string; message: string }; candidates?: unknown };
+
+async function googleJsonHarness(t: import("node:test").TestContext,
+    respond: (body: JsonRequest, round: number, res: http.ServerResponse) => unknown,
+    { cloud = false, ccr = false } = {}) {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const requests: JsonRequest[] = [];
+    const envelopes: Record<string, unknown>[] = [];
+    const upstream = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const wire = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+        if (cloud) envelopes.push(wire);
+        const body = (cloud ? wire.request : wire) as JsonRequest;
+        requests.push(body);
+        const payload = await respond(body, requests.length, res);
+        if (res.destroyed) return;
+        if (payload instanceof Error) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { code: 400, status: "INVALID_ARGUMENT", message: payload.message } }));
+            return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(cloud ? { response: payload, traceId: "trace", metadata: {} } : payload));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await listen(upstream);
+    const upstreamPort = (upstream.address() as import("node:net").AddressInfo).port;
+    const options = proxyOptions(upstreamPort);
+    if (ccr) options.compress.ccr = { enabled: true, minToolTokens: 50 };
+    const proxy = await startServer(options);
+    await listen(proxy);
+    t.after(async () => {
+        const closed = Promise.all([close(proxy), close(upstream)]);
+        proxy.closeAllConnections();
+        upstream.closeAllConnections();
+        await closed;
+    });
+    const path = cloud ? "/v1internal:generateContent" : "/v1beta/models/gemini-test:generateContent";
+    const url = `http://127.0.0.1:${(proxy.address() as import("node:net").AddressInfo).port}/bili/http://127.0.0.1:${upstreamPort}${path}`;
+    const envelope = { project: "test-project", model: "gemini-test", requestType: "agent", requestId: "agent/4019" };
+    const post = (contents: GoogleContent[], headers?: Record<string, string>, signal?: AbortSignal) => {
+        const inner = { contents, tools: [{ functionDeclarations: [{ name: "client_lookup", parameters: { type: "OBJECT" } }] }], generationConfig: { maxOutputTokens: 4096 } };
+        return fetch(url, { method: "POST", signal, headers: { "content-type": "application/json", "x-acp-session": t.name, ...headers },
+            body: JSON.stringify(cloud ? { ...envelope, request: inner } : inner) });
+    };
+    return { requests, envelopes, post };
+}
+
+for (const restore of ["block", "range"]) {
+    test(`#4019 generateContent finds a folded block, reads the original (${restore}), then answers`, async (t) => {
+        const original = "Drawer label VIOLET-37: return the blue notebook.";
+        const summary = "The early cedarquartz inventory notes have been catalogued.";
+        const keyword = "cedarquartz";
+        const signed = { thought: true, text: "find the record", thoughtSignature: "unaltered-thought==" };
+        let stage: "warmup" | "fold" | "lookup" | "mixed" = "warmup";
+        const lookup: JsonRequest[] = [];
+        const h = await googleJsonHarness(t, (body) => {
+            const last = body.contents.at(-1)!.parts;
+            const response = last.find(p => p.functionResponse)?.functionResponse;
+            if (stage === "warmup") return jsonCandidate([{ text: "Ready." }]);
+            if (stage === "mixed") return jsonCandidate([
+                { functionCall: { name: "decompress", args: { blockId: "b1", startId: "m00003", endId: "m00003" } } },
+                { functionCall: { name: "client_lookup", args: {}, id: "local" } },
+            ]);
+            if (stage === "fold") return jsonCandidate(response
+                ? [{ text: "Filed." }]
+                : [{ functionCall: { name: "compress", args: { content: `m00002–m00006 cedarquartz inventory\n${summary}` } } }]);
+            lookup.push(body);
+            if (!response) return jsonCandidate([signed, { functionCall: { name: "search_context", args: { query: keyword }, id: "q" }, thoughtSignature: "search-signature==" }], 101);
+            const receipt = String(asRecord(response.response)?.output);
+            if (response.name === "search_context") {
+                const blockId = /\bb\d+\b/.exec(receipt)?.[0];
+                const args = restore === "block" ? { blockId, full: true } : { blockId, startId: "m00003", endId: "m00003" };
+                return jsonCandidate(blockId ? [{ functionCall: { name: "decompress", args, id: "d" } }] : [{ text: "No block." }], 202);
+            }
+            const source = restore === "block" ? receipt : last[0]?.text;
+            return jsonCandidate([{ text: source?.includes(original) ? original : "Missing original." }], 303);
+        }, { ccr: restore === "range" });
+        const contents: GoogleContent[] = [];
+        for (let i = 1; i <= 11; i++) {
+            const fill = Array.from({ length: i <= 3 ? 45 : 96 }, (_, j) => ` Inventory row ${i}/${j} count ${(i + j) % 91}.`).join("");
+            contents.push({ role: "user", parts: [{ text: (i === 2 ? original : `Inventory ${i}.`) + fill }] },
+                { role: "model", parts: [{ text: `Acknowledged entry ${i}.` + fill }] });
+        }
+        contents.push({ role: "user", parts: [{ text: "Prepare the inventory." }] });
+        const warm = await (await h.post(contents)).json() as JsonCandidate;
+        contents.push(warm.candidates[0]!.content, { role: "user", parts: [{ text: "Fold the early entries." }] });
+        stage = "fold";
+        const folded = await (await h.post(contents)).json() as JsonCandidate;
+        contents.push(folded.candidates[0]!.content, { role: "user", parts: [{ text: "Find the cedarquartz inventory and quote its original drawer label." }] });
+        stage = "lookup";
+        const reply = await h.post(contents);
+        const answer = await reply.json();
+        assert.match(JSON.stringify(lookup[0]!.contents), /The early cedarquartz inventory/);
+        assert.ok(!JSON.stringify(lookup[0]!.contents).includes(original), "the model must restore the hidden source to answer");
+        assert.equal(lookup.length, 3, "search → decompress → model answer");
+        assert.deepEqual(lookup[1]!.contents.at(-2)!.parts, [signed, { functionCall: { name: "search_context", args: { query: keyword }, id: "q" }, thoughtSignature: "search-signature==" }]);
+        const search = lookup[1]!.contents.at(-1)!;
+        assert.equal(search.role, "user");
+        assert.equal(search.parts[0]!.functionResponse?.id, "q");
+        assert.match(String(asRecord(search.parts[0]!.functionResponse?.response)?.output), /\bb1\b/);
+        const restored = lookup[2]!.contents.at(-1)!.parts;
+        assert.equal(restored.at(-1)?.functionResponse?.id, "d");
+        if (restore === "range") {
+            assert.ok(restored[0]!.text?.includes(original));
+            const ack = String(asRecord(restored.at(-1)!.functionResponse?.response)?.output);
+            assert.match(ack, /full content follows/);
+            assert.ok(!ack.includes(original), "the #1097 original travels separately from the range ack");
+        }
+        assert.deepEqual(answer, jsonCandidate([{ text: original }], 303));
+        const session = listSessions().find(s => s.id === reply.headers.get("x-bili-session"))!;
+        const handoff = session.metadata.handoffResponse as { messages: { text?: string }[] };
+        assert.deepEqual(handoff.messages.map(m => m.text), [original], "only the final model answer enters assistant history");
+        assert.equal(session.stats.inputTokens, 100 * 3 + 101 + 202 + 303);
+        assert.equal(session.stats.outputTokens, 9 * 6, "bill each upstream response once, including thoughts");
+        if (restore === "range") {
+            stage = "mixed";
+            const before = h.requests.length;
+            const mixed = await (await h.post(contents)).json() as JsonCandidate;
+            const parts = mixed.candidates[0]!.content.parts;
+            assert.equal(h.requests.length, before + 1);
+            assert.equal(parts[0]?.functionCall?.id, "local");
+            assert.ok(parts[1]?.text?.includes(original), "without a replay, #1097 delivers the queued original inline to the client");
+        }
+    });
+}
+
+const question = [{ role: "user", parts: [{ text: "Report the current status." }] }];
+
+test("#4019 Cloud Code rewraps each generateContent turn and preserves parallel call ids", async (t) => {
+    const calls = [statusCall, { functionCall: { name: "acp_status", args: {} } }];
+    const h = await googleJsonHarness(t, (_body, round) => jsonCandidate(round === 1 ? calls : [{ text: "Final." }]), { cloud: true });
+    const response = await (await h.post(question)).json() as { response: JsonCandidate };
+    assert.equal(h.requests.length, 2);
+    assert.deepEqual(h.envelopes.map(({ request: _, ...meta }) => meta), Array(2).fill({ project: "test-project", model: "gemini-test", requestType: "agent", requestId: "agent/4019" }));
+    const second = h.requests[1]!;
+    assert.deepEqual(second.contents.slice(0, -2), h.requests[0]!.contents);
+    assert.deepEqual(second.contents.at(-2), { role: "model", parts: calls });
+    const results = second.contents.at(-1)!.parts.map(p => p.functionResponse!);
+    assert.deepEqual(results.map(p => p.name), ["acp_status", "acp_status"]);
+    assert.equal(results[0]!.id, "status-id");
+    assert.ok(!Object.hasOwn(results[1]!, "id"));
+    assert.deepEqual(second.generationConfig, h.requests[0]!.generationConfig);
+    assert.deepEqual(second.tools, h.requests[0]!.tools);
+    assert.deepEqual(response.response, jsonCandidate([{ text: "Final." }]));
+});
+
+test("#4019 mixed Google calls retain the real tool and promote its signature without re-requesting", async (t) => {
+    const real = { functionCall: { name: "client_lookup", args: { item: "x" }, id: "client-id" } };
+    const h = await googleJsonHarness(t, () => jsonCandidate([statusCall, real]));
+    const body = await (await h.post(question)).json() as JsonCandidate;
+    assert.equal(h.requests.length, 1);
+    assert.deepEqual(body.candidates[0]!.content.parts[0], { ...real, thoughtSignature: statusCall.thoughtSignature });
+    assert.ok(body.candidates[0]!.content.parts[1]?.text);
+});
+
+for (const cloud of [false, true]) {
+    test(`#4019 ${cloud ? "Cloud Code" : "generateContent"} propagates a rejected continuation without leaking the first tool call`, async (t) => {
+        const h = await googleJsonHarness(t, (_body, round) => round === 1 ? jsonCandidate([statusCall]) : new Error("replay rejected"), { cloud });
+        const reply = await h.post(question);
+        const body = await reply.json();
+        assert.equal(reply.status, 400);
+        assert.deepEqual(body, { error: { code: 400, status: "INVALID_ARGUMENT", message: "replay rejected" } });
+        assert.equal(h.requests.length, 2);
+    });
+}
+
+test("#4019 Google prompt safety feedback on a replay is a native terminal response", async (t) => {
+    const blocked = { promptFeedback: { blockReason: "SAFETY" }, usageMetadata: { promptTokenCount: 60 } };
+    const h = await googleJsonHarness(t, (_body, round) => round === 1 ? jsonCandidate([statusCall]) : blocked);
+    const reply = await h.post(question);
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.json(), blocked);
+    assert.equal(h.requests.length, 2);
+});
+
+test("#4019 generateContent stops at the cap without returning thoughts or an ACP receipt as an answer", async (t) => {
+    const h = await googleJsonHarness(t, () => jsonCandidate([{ thought: true, text: "checking" }, statusCall]));
+    const reply = await h.post(question);
+    const body = await reply.json() as GoogleError;
+    assert.equal(h.requests.length, MAX_LOOP_ROUNDS);
+    assert.ok(reply.status >= 400);
+    assert.match(body.error.message, /round limit/i);
+    assert.equal(body.candidates, undefined);
+    const session = listSessions().find(s => s.id === reply.headers.get("x-bili-session"))!;
+    assert.equal(session.metadata.handoffResponse, undefined, "no tool-only failure is recorded as an assistant answer");
+});
+
+test("#4019 final-round model text and client tools still reach the caller", async (t) => {
+    const client = { functionCall: { name: "client_lookup", args: {}, id: "client" } };
+    let finalParts: GooglePart[] = [];
+    const h = await googleJsonHarness(t, (_body, round) => jsonCandidate(round % MAX_LOOP_ROUNDS ? [statusCall] : finalParts));
+    for (const final of [[{ text: "Model answer." }, statusCall], [client]]) {
+        finalParts = final;
+        const reply = await h.post(question);
+        assert.equal(reply.status, 200);
+        const body = await reply.json() as JsonCandidate;
+        assert.deepEqual(body.candidates[0]!.content.parts, [final[0]]);
+    }
+    assert.equal(h.requests.length, MAX_LOOP_ROUNDS * 2);
+});
+
+test("#4019 native Google plugin owns its tool even in generateContent", async (t) => {
+    const h = await googleJsonHarness(t, () => jsonCandidate([statusCall]));
+    const reply = await h.post(question, { "x-bili-plugin": "omp", "x-bili-plugin-conversation": "4019-gemini-plugin" });
+    assert.deepEqual(await reply.json(), jsonCandidate([statusCall]));
+    assert.equal(h.requests.length, 1);
+});
+
+test("#4019 cancelling a pending Google replay closes upstream and leaves the session usable", { timeout: 12000 }, async (t) => {
+    const waiting = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const h = await googleJsonHarness(t, async (_body, round, res) => {
+        if (round === 1) return jsonCandidate([statusCall]);
+        if (round === 2) {
+            waiting.resolve();
+            await once(res, "close");
+            disconnected.resolve();
+        }
+        return jsonCandidate([{ text: "Available." }]);
+    });
+    const ac = new AbortController();
+    t.after(() => ac.abort());
+    const first = h.post(question, {}, ac.signal);
+    await Promise.race([waiting.promise, first.then(() => { throw new Error("first request ended before its replay"); })]);
+    // The network wait must release the tool execution lock for the same session.
+    const concurrent = await h.post(question, {}, AbortSignal.timeout(5000));
+    assert.deepEqual(await concurrent.json(), jsonCandidate([{ text: "Available." }]));
+    ac.abort();
+    await assert.rejects(first, { name: "AbortError" });
+    await disconnected.promise;
+    assert.equal(h.requests.length, 3);
+});
+
+test("#4019 a CCR retrieve delivers the stored original to the model inside its functionResponse", async (t) => {
+    const needle = "The last inventory serial is ZF-814.";
+    const stored = "Inventory row with a recorded serial. ".repeat(65) + needle;
+    let ref: string | undefined;
+    const h = await googleJsonHarness(t, (body, round) => {
+        if (round === 1) return jsonCandidate([{ text: "Recorded." }]);
+        if (round === 2) return jsonCandidate([{ functionCall: { name: "acp_retrieve", args: { ref }, id: "retrieve" } }]);
+        const result = body.contents.at(-1)!.parts[0]?.functionResponse;
+        const output = String(asRecord(result?.response)?.output);
+        return jsonCandidate([{ text: result?.id === "retrieve" && output.includes(needle) ? needle : "Missing original." }]);
+    }, { ccr: true });
+    const seed = await h.post([
+        ...question,
+        { role: "model", parts: [{ functionCall: { name: "client_lookup", args: {}, id: "from-client" } }] },
+        { role: "user", parts: [{ functionResponse: { name: "client_lookup", id: "from-client", response: { output: stored } } }] },
+    ]);
+    await seed.json();
+    const session = listSessions().find(s => s.id === seed.headers.get("x-bili-session"))!;
+    const store = session.contentStore!;
+    ref = Object.keys(store.byRef).find(id => store.byHash[store.byRef[id]!.hash] === stored);
+    assert.ok(ref, "use the actual ref assigned to this stored tool result");
+    const resp = await h.post(question);
+    assert.ok(!JSON.stringify(h.requests[1]!.contents).includes(needle), "the lookup does not resend the old tool output");
+    assert.deepEqual(await resp.json(), jsonCandidate([{ text: needle }]));
+    assert.equal(h.requests.length, 3);
 });
