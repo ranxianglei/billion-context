@@ -146,6 +146,95 @@ test("anthropic: system field separate, full conversation → 1:1 ids", () => {
     assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1"]);
 });
 
+test("anthropic: MERGED tool_result element → element-aligned group-head id (#8312 dsh-anthropic h_ re-mint fix)", () => {
+    // dsh (and the anthropic convention) MERGE several tool_results into ONE
+    // user message. The envelope contract is per-WIRE-ELEMENT: the merged
+    // element contributes ONE id — its group head — and the server's wire-groups
+    // pin derives the sibling ids (#7439 follow-up). Before the fix the walker
+    // stamped K core ids for the merged element, coreAlignEnvelopeIds' element
+    // count check bailed (6 ids vs 4 elements), the turn shipped WITHOUT ids,
+    // the server content-derived everything → an h_ content-hash re-mint over
+    // the ledger's host-id row → the #8098 twin-guard 400-loop (every turn,
+    // never recovering). The element-aligned stamp keeps the host ids on every
+    // agentic turn.
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: "read the file" },
+        { role: "assistant", content: [
+            { type: "tool_use", id: "c1", name: "read", input: {} },
+            { type: "tool_use", id: "c2", name: "read", input: {} },
+        ] },
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+            { type: "tool_result", tool_use_id: "c2", content: "r2" },
+        ] },
+    ] };
+    const host = [sys("S"), user("u1", "read the file"), asst("a1", [
+        { type: "toolCall", id: "c1", name: "read", arguments: {} },
+        { type: "toolCall", id: "c2", name: "read", arguments: {} },
+    ]), toolResult("t1", "c1", "r1"), toolResult("t2", "c2", "r2")];
+    // 3 wire elements → 3 ids. The merged tool_result element stamps its group
+    // HEAD (t1), NOT t1+t2; the server derives the second tool_result's id.
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1"]);
+});
+
+test("anthropic: dsh reasoning-only (degenerate) assistant → candidate via reasoning→thinking normalisation, not a 400-loop (#8312 dsh-anthropic h_ re-mint fix 2)", () => {
+    // A degenerate turn that ended on max_tokens with thinking present and no
+    // visible text / tool calls stores an assistant whose ONLY block is a
+    // reasoning block. dsh names that block `reasoning` with a `text` field and
+    // the wire serialises it to a text element. Without the reasoning→thinking
+    // normalisation in dshFpContent the candidate pool misses the entry (the
+    // fingerprint walker only knows the pi-ai `thinking` shape), the walk hits
+    // the trailing wire assistant with no candidate and bails the WHOLE turn to
+    // content-derived ids — which the #8098 twin guard 400s as an h_ re-mint on
+    // EVERY subsequent turn (the dsh-anthropic 400-loop, never recovering).
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: "read the file" },
+        { role: "assistant", content: [
+            { type: "text", text: "let me read it" },
+            { type: "tool_use", id: "c1", name: "read", input: {} },
+        ] },
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+        ] },
+        { role: "assistant", content: [
+            { type: "text", text: "the read tool keeps insisting" },
+        ] },
+    ] };
+    const host = [
+        sys("S"),
+        user("u1", "read the file"),
+        { id: "a1", role: "assistant", content: [
+            { type: "reasoning", text: "thinking about it" },
+            { type: "tool-call", id: "c1", name: "read", arguments: "{}" },
+        ], timestamp: 1 },
+        { id: "t1", role: "tool", toolCallId: "c1", content: [{ type: "text", text: "r1" }], timestamp: 1 },
+        { id: "a2", role: "assistant", content: [
+            { type: "reasoning", text: "the read tool keeps insisting" },
+        ], timestamp: 1 },
+    ];
+    // 4 wire elements → 4 ids. The reasoning-only assistant (a2) becomes a
+    // candidate via the reasoning→thinking normalisation and matches the trailing
+    // text element; without it the walk bails and every turn ships content-derived
+    // ids (the 400-loop).
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1", "a2"]);
+});
+
+test("anthropic: merged tool_result with a non-toolres candidate in the merged span → bail (structural)", () => {
+    // The merged element requires EVERY candidate in its span to be a toolres.
+    // A user (non-tool_result) entry sitting inside the merged span is a
+    // structural mismatch → bail (all-or-nothing), never a partial stamp.
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+            { type: "tool_result", tool_use_id: "c2", content: "r2" },
+        ] },
+    ] };
+    // host: u1 is a plain user message, but the wire's merged element needs 2
+    // toolres candidates — the pool has [u1(user)] only → k=2 can't be filled.
+    const host = [sys("S"), user("u1", "read the file")];
+    assert.strictEqual(resolve(wire, host), undefined);
+});
+
 test("non-openai/anthropic payload → undefined (google/responses stay content-derived, #6525 v1)", () => {
     const wire = { model: "fake-model", input: [{ role: "user", content: "hi" }] };
     assert.strictEqual(resolve(wire, [user("u1", "hi")]), undefined);
