@@ -236,8 +236,8 @@ function envClient(sid: string) {
     if (resp.status !== 200) throw new Error(`[${label}] envelope HTTP ${resp.status}: ${text.slice(0, 300)}`);
     const j = JSON.parse(text);
     const out = j.choices?.[0]?.message?.content ?? "";
-    const ack = resp.headers.get("x-bili-ack");
-    if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+    const ack = resp.headers.get("x-bili-ack") ?? "";
+    if (/^\d+,\d+$/.test(ack) && Number(ack.split(",")[0]) > 0) ackedId = lastId;
     return { content: out, env, sentIds, ack };
   };
   const push = (msg: { role: string; content: string }) => {
