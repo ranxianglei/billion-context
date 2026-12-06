@@ -1352,6 +1352,22 @@ function dshFpContent(content: unknown): unknown {
         if (b === null || typeof b !== "object") return b;
         const o = b as Record<string, unknown>;
         if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
+        // dsh names its thinking block `reasoning` with a `text` field; the
+        // fingerprint walker (branchCandidates, pi-msgids.ts) only recognises
+        // the pi-ai `thinking`/`thinking`+`thinkingSignature` shape. Without
+        // this normalisation a reasoning-ONLY assistant (a degenerate turn that
+        // ended on max_tokens with thinking present and no visible text / tool
+        // calls) is invisible to the candidate pool, yet the wire still carries
+        // it (the reasoning block serialises to a text element) — the walk then
+        // hits a wire assistant element with no candidate and bails the whole
+        // turn to content-derived ids, which the #8098 twin guard 400s as an
+        // h_ re-mint on every subsequent turn (the dsh-anthropic 400-loop).
+        if (o.type === "reasoning") {
+            const out: Record<string, unknown> = { type: "thinking" };
+            if (typeof o.text === "string") out.thinking = o.text;
+            if (typeof o.thinkingSignature === "string") out.thinkingSignature = o.thinkingSignature;
+            return out;
+        }
         return b;
     });
 }
@@ -1389,7 +1405,7 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
-        ? laneMsgIdsForWire(wire, entries)
+        ? laneMsgIdsForWire(wire, entries, { elementAligned: true })
         : fmt === "responses"
         ? laneMsgIdsForResponsesWire(wire, entries)
         : laneMsgIdsForOpenAiWire(wire, entries);
@@ -2921,12 +2937,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<op_seq>,<elements>"; the shared SDK
-        // records it so the next dispatch stamps `append` with a fresh anchor
-        // instead of re-creating. No ack header = nothing to book (full-body
-        // legacy requests and non-diverted responses carry none).
+        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // shared SDK records it so the next dispatch stamps `append` with a
+        // fresh anchor. ANY non-200 must reach the SDK too: its contract
+        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
+        // create is the ONLY recovery path". Gating on the ack header (which
+        // the server stamps only on 200) kept a dead anchor after a hard 400
+        // and looped envelope_reanchor forever. The conversation header is
+        // stamped by the client on every envelope turn, and the SDK's own
+        // `sent` set filters to envelope dispatches — so it alone is the gate
+        // (pi precedent, pi.ts noteEnvelopeResponse).
         const conversationId = headers?.["x-bili-plugin-conversation"];
-        if (conversationId !== undefined && response.headers.get("x-bili-ack") !== null) {
+        if (conversationId !== undefined) {
             dshEnvelope.noteResponse(conversationId, response.status, response.headers);
         }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
