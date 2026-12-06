@@ -2,6 +2,8 @@ import {
     BLOCKED_REF,
     countMessageTokens,
     defaultCountTokens,
+    prune,
+    syncBlocks,
     viableRanges,
     type CompressionCore,
     type Config,
@@ -1713,17 +1715,6 @@ function readDeterministicProbeState(metadata: Record<string, unknown>): Determi
     return { key: o["key"], strikes: o["strikes"], dead: o["dead"] };
 }
 
-// #330: the soft-protected recent zone (preserveRecentMessages /
-// preserveRecentTokens / most-recent user message) can cover ALL foldable
-// content when one large recent message pushes the payload over a small
-// window — preflight then 502s forever with no recovery path. Under overflow
-// the soft zone is a preference, not a constraint: relax it to zero so its
-// oldest content becomes foldable. The hard protectedTools exclusion is
-// computed independently of preserveRecent* and still applies.
-function relaxedConfig(config: Config): Config {
-    return { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
-}
-
 // #330: the preflight's fit check must reflect the durable payload, not the
 // per-turn emergency-truncate side effect — that node would trim the very tool
 // output overflowing the window, making currentTokens undershoot and the loop
@@ -1918,7 +1909,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             deps.measureWireTokens ? deps.measureWireTokens(view) - deps.measureWireTokens(remaining) : 0,
         );
     };
-    const result: PreflightResult = { compressedRanges: 0, savedTokens: 0, payloadEstimate: applyEstimateCalibration(estimateCoreMessages(messages) + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve, rangesRemaining: 0, fitsWindow: true, hadFoldableCandidates: false };
+    const rawTextTokens = estimateCoreMessages(messages);
+    const result: PreflightResult = { compressedRanges: 0, savedTokens: 0, payloadEstimate: applyEstimateCalibration(rawTextTokens + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve, rangesRemaining: 0, fitsWindow: true, hadFoldableCandidates: false };
     // #4288: set when the round-top fit exit fired — the walk ended in a
     // forward decision, and no later verdict may override it (see the final
     // failure stamp below).
@@ -1984,8 +1976,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     let lastUnusableDetail: string | undefined;
     let activeConfig = deps.config;
     let relaxed = false;
-    const relaxedExhaustedDetail =
-        `the payload still exceeds the window after folding everything compressible, including the soft-protected recent zone ` +
+    const relaxedExhaustedDetail = (): string => activeConfig.preserveRecentMessages > 0
+        ? "the payload still exceeds the window after folding older content with the latest user message protected. Raise the model context window or restart the session to recover."
+        : `the payload still exceeds the window after folding everything compressible, including the soft-protected recent zone ` +
         `(last ${deps.config.preserveRecentMessages} messages + most recent user message), which was relaxed under overflow; hard protectedTools remain excluded. ` +
         `Raise the model context window or restart the session to recover.`;
     // #574/#569: walk every viable range oldest-first until one folds; declare
@@ -2074,7 +2067,13 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // note atop the file). A raised budget is only a ceiling — well-behaved
     // payloads exit early exactly as before; only genuinely huge payloads burn
     // toward it before the fail-fast reports how far it ran out.
-    const entryLocal = (baselineKnown ? estimateCoreMessages(messages) : estimateCoreMessagesUpper(messages)) + imageReserve + wireOverhead;
+    // A resumed session can inherit folds before its first preflight (#6440).
+    // Price their visible summaries and the uncovered input. Use only the
+    // kernel's fold projection here: emergency truncation would hide real overflow.
+    const entryView = deps.session.state.blocks.length > 0
+        ? prune(messages, syncBlocks(messages, deps.session.state).state, { isCompressTool: deps.config.isCompressTool })
+        : messages;
+    const entryLocal = (baselineKnown ? estimateCoreMessages(entryView) : estimateCoreMessagesUpper(entryView)) + imageReserve + wireOverhead;
     const entryTokens = Math.max(baselineKnown ? deps.session.stats.lastInputTokens : 0, entryLocal);
     const overshootRatio = limit > 0 && entryTokens > 0 ? entryTokens / limit : 1;
     const summaryBudget = Math.min(MAX_SUMMARY_CALLS_PER_PREFLIGHT * 2, Math.max(MAX_SUMMARY_CALLS_PER_PREFLIGHT, Math.ceil(MAX_SUMMARY_CALLS_PER_PREFLIGHT * overshootRatio)));
@@ -2096,6 +2095,27 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     const entryOvershoot = limit > 0 && entryLocal > 0 ? entryLocal / limit : 1;
     const emergencyOvershoot = entryOvershoot > EMERGENCY_FOLD_COVERAGE;
     const emergencyFold = emergencyOvershoot && preflightEmergencyDigestEnabled();
+    // #6440: when surviving folds bring an otherwise oversized replay back
+    // within coverage, try folding older recent messages before the kernel's
+    // last-user anchor. The final zero step retains #330's oversized-turn escape.
+    const rawEntry = (baselineKnown ? rawTextTokens : finalUpper) + imageReserve + wireOverhead;
+    const fullyRelaxed = { ...deps.config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
+    const relaxations = [fullyRelaxed];
+    if (entryView !== messages && !emergencyOvershoot && rawEntry / limit > EMERGENCY_FOLD_COVERAGE
+        && deps.config.preserveRecentMessages > 0
+        && (deps.config.preserveRecentMessages > 1 || deps.config.preserveRecentTokens > 0)) {
+        relaxations.unshift({ ...fullyRelaxed, preserveRecentMessages: 1 });
+    }
+    const useRelaxedConfig = (config: Config): void => {
+        // #575: share the existing relaxed budget across both steps.
+        if (!relaxed) {
+            summaryCalls = 0;
+            budgetHit = false;
+            transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
+        }
+        activeConfig = config;
+        relaxed = true;
+    };
     const effectiveRoundCap = emergencyFold ? EMERGENCY_ROUND_CAP : roundBudget;
     // Fresh-session parallel fold gate (owner decision 2026-11-22): a session
     // that has NEVER been forwarded (no usage sample ever landed —
@@ -2379,7 +2399,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             `Raise the model context window or restart the session.`;
         return { recovered, callsUsed, netSaved, honestDetail };
     };
-    for (let round = 0; round < effectiveRoundCap; round++) {
+    rounds: for (let round = 0; round < effectiveRoundCap; round++) {
         if (deps.signal?.aborted) {
             failure = ABORTED_FAILURE;
             break;
@@ -2568,7 +2588,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // #5974: corrected scale — the blind view understates the outbound body by viewDeltaCorrection.
             const deficit = result.payloadEstimate + viewDeltaCorrection - limit;
             if (potential > 0 && deficit > 0 && imageSavingBound(ranges, turn.messages) === 0 && calibrateFoldMass(potential) * FUTILITY_SLACK < deficit) {
-                if (!relaxed) {
+                while (relaxations.length > 0) {
+                    const next = relaxations.shift()!;
                     // The soft-protected recent zone is not in `ranges` yet; #330
                     // makes it foldable on relax. Probe the relaxed view (CPU-only,
                     // mirrors the preview convention — kernel entry points return
@@ -2577,7 +2598,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const probe = deps.core.processTurn({
                         messages,
                         state: deps.session.state,
-                        config: noEmergencyTruncate(ccrLoopConfig(deps.session, relaxedConfig(deps.config))),
+                        config: noEmergencyTruncate(ccrLoopConfig(deps.session, next)),
                         tokenCount: currentTokens,
                         renderTags: "text-only",
                         contentStore: contentStoreOf(deps.session),
@@ -2586,16 +2607,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
-                        activeConfig = relaxedConfig(deps.config);
-                        relaxed = true;
+                        useRelaxedConfig(next);
                         // #5974: keep the correction through the relax reset, or it silently drops out mid-pass.
                         foldTarget = limit;
                         textTarget = Math.max(0, foldTarget - imageReserve - viewDeltaCorrection);
-                        summaryCalls = 0;
-                        budgetHit = false;
-                        transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                        deps.log("warn", `[preflight] foldable mass outside the protected recent zone (~${calibrateFoldMass(potential)} tok) cannot close the ${deficit}-tok gap; relaxing soft protection up front and retrying (#1841)`);
-                        continue;
+                        deps.log("warn", `[preflight] foldable mass outside the protected recent zone (~${calibrateFoldMass(potential)} tok) cannot close the ${deficit}-tok gap; relaxing soft protection up front and retrying (preserveRecentMessages=${next.preserveRecentMessages}, #1841)`);
+                        continue rounds;
                     }
                     // The relaxed pool is the superset: quote it as the true bound.
                     potential = relaxedPotential;
@@ -2629,20 +2646,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // lastInputTokens from a prior model): if the real payload already
             // fits, stop instead of folding protected content.
             // #5974: corrected scale — otherwise a blind-view fit skips relaxing the recent zone while the true body still overflows.
-            if (!relaxed && result.payloadEstimate + viewDeltaCorrection >= limit) {
-                activeConfig = relaxedConfig(deps.config);
-                relaxed = true;
+            if (relaxations.length > 0 && result.payloadEstimate + viewDeltaCorrection >= limit) {
+                useRelaxedConfig(relaxations.shift()!);
                 // #5974: keep the correction through the relax reset, or it silently drops out mid-pass.
                 foldTarget = limit;
                 textTarget = Math.max(0, foldTarget - imageReserve - viewDeltaCorrection);
-                // #575-merge: the summarization budget counts per protection
-                // regime — reset it on relax, else bad summaries burned under
-                // normal protection can starve the relaxed walk entirely and
-                // reintroduce the #330 unrecoverable stall.
-                summaryCalls = 0;
-                budgetHit = false;
-                transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                deps.log("warn", "[preflight] no compressible ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages/Tokens -> 0) and retrying");
+                deps.log("warn", `[preflight] no compressible ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages=${activeConfig.preserveRecentMessages}, preserveRecentTokens=0) and retrying`);
                 continue;
             }
             // #3461: every subcase here is structural — nothing compressible
@@ -2658,7 +2667,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 deps.log("info", `[preflight] no compressible ranges remain${relaxed ? " even with the soft zone relaxed" : ""}; deferring to bounded tier-distillation recovery (#2952)`);
                 break;
             }
-            failure = { kind: "exhausted", deterministic: true, detail: relaxed ? relaxedExhaustedDetail : subMinNoted
+            failure = { kind: "exhausted", deterministic: true, detail: relaxed ? relaxedExhaustedDetail() : subMinNoted
                 ? `no foldable compressible ranges remain: all ${viable.length} viable range(s) are below minCompressRange (${minChars} chars)`
                 : deadNoted
                     ? `no foldable compressible ranges remain: ${deadDroppedTotal} range(s) carry previously-dead structural verdicts (#2638)`
@@ -3724,11 +3733,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         }
         if (appliedThisRound === 0) {
             // #1841: the mid-walk futility bail becomes a failure here unless the
-            // #330 relax path below is still available (!relaxed AND the payload
-            // overflows the window) — in that case fall through to it; the next
+            // #330 relaxation below is still available and the payload
+            // overflows the window. In that case fall through to it; the next
             // round re-judges on the relaxed view.
             // #5974: corrected scale — the "payload already fits" escape must not trigger on the blind view when the true body still overflows.
-            if (futileBail && !budgetHit && (relaxed || result.payloadEstimate + viewDeltaCorrection < limit)) {
+            if (futileBail && !budgetHit && (relaxations.length === 0 || result.payloadEstimate + viewDeltaCorrection < limit)) {
                 const zoneNote = relaxed ? ", including the relaxed recent zone" : "";
                 // #1372 contract: per-range skip notes are the diagnosis of WHY
                 // candidates died — carry them into the bail verdict too.
@@ -3748,13 +3757,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 break;
             }
             // #5974: corrected scale (mirror of the gate above).
-            if (!failure && !budgetHit && !relaxed && result.payloadEstimate + viewDeltaCorrection >= limit) {
-                activeConfig = relaxedConfig(deps.config);
-                relaxed = true;
-                summaryCalls = 0;
-                budgetHit = false;
-                transientRetryBudget = TRANSIENT_EMPTY_RETRY_BUDGET;
-                deps.log("warn", "[preflight] no usable ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages/Tokens -> 0) and retrying");
+            if (!failure && !budgetHit && relaxations.length > 0 && result.payloadEstimate + viewDeltaCorrection >= limit) {
+                useRelaxedConfig(relaxations.shift()!);
+                deps.log("warn", `[preflight] no usable ranges outside the protected recent zone; relaxing soft protection (preserveRecentMessages=${activeConfig.preserveRecentMessages}, preserveRecentTokens=0) and retrying`);
                 continue;
             }
             break;
@@ -3791,7 +3796,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             } else if (relaxed && result.compressedRanges > 0) {
                 // #3461: "folded everything compressible" is only a structural
                 // verdict when nothing was lost to unusable draws or pool drops.
-                failure = { kind: "exhausted", deterministic: lastUnusableDetail === undefined && !poolQueueDrop, detail: `${relaxedExhaustedDetail}${skipNote}` };
+                failure = { kind: "exhausted", deterministic: lastUnusableDetail === undefined && !poolQueueDrop, detail: `${relaxedExhaustedDetail()}${skipNote}` };
             } else if (result.compressedRanges === 0) {
                 const cause = poolQueueDrop
                     ? "the shared summary pool was saturated and no summary call was ever dispatched (scheduler congestion, not a chain failure; auto-fold retries next turn)"
