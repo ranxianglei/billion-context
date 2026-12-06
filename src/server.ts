@@ -281,16 +281,23 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
     // can detect it in their own baseUrl and self-disable, avoiding double
     // compression.
     const KNOWN_PROTOCOLS = ["responses", "anthropic", "openai", "google"] as const;
+    // Some clients collapse the double slash of an embedded base URL before
+    // sending (Antigravity CLI: GOOGLE_GEMINI_BASE_URL `…/bili/http://host`
+    // arrives as `/bili/http:/host`), which used to fall through to an opaque
+    // 403 "Request not allowed". Restore the scheme's slashes; well-formed
+    // `http://` / `https://` values are returned unchanged.
+    const restoreSchemeSlashes = (s: string) => s.replace(/^(https?):\/*/, "$1://");
     if (reqUrl.startsWith("/bili/")) {
-        let rest = reqUrl.slice(6);
+        let rest = restoreSchemeSlashes(reqUrl.slice(6));
         let explicitProtocol: WireProtocol | undefined;
         for (const p of KNOWN_PROTOCOLS) {
             const prefix = `${p}/`;
-            if (rest.startsWith(prefix + "http://") || rest.startsWith(prefix + "https://")) {
-                explicitProtocol = p;
-                rest = rest.slice(prefix.length);
-                break;
-            }
+            if (!rest.startsWith(prefix)) continue;
+            const after = restoreSchemeSlashes(rest.slice(prefix.length));
+            if (!after.startsWith("http://") && !after.startsWith("https://")) continue;
+            explicitProtocol = p;
+            rest = after;
+            break;
         }
         if (rest.startsWith("http://") || rest.startsWith("https://")) {
             try {
