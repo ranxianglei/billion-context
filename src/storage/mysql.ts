@@ -36,10 +36,10 @@
  */
 
 import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
-import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, appendFileSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
+import { sha256Hex, readJsonlLinesSync, rewriteArchiveLogSkipping, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { MessageContentStore } from "acp-kernel";
@@ -2104,37 +2104,36 @@ export class MysqlBackend implements StorageBackend {
             orphanBlocks?: Record<string, unknown>[];
             stateFields?: Record<string, unknown>[];
         };
-        // sqlite twin: newest matching line wins.
-        let lineNo = -1;
+        // sqlite twin: newest matching line wins. #8339: streamed line-by-line
+        // (the log can outgrow the V8 string cap); forward scan overwrites
+        // `newest` so it ends on the LAST match. A read error is reported
+        // honestly as `export-unreadable`, never `export-corrupt`.
         let matchCount = 0;
-        let rawLines: string[] = [];
+        let newest: unknown = null;
         try {
-            rawLines = readFileSync(exportPath, "utf8").split("\n");
-            for (let i = rawLines.length - 1; i >= 0; i--) {
-                if (!rawLines[i].trim()) continue;
+            for (const line of readJsonlLinesSync(exportPath)) {
+                if (!line.trim()) continue;
                 let candidate: unknown;
                 try {
-                    candidate = JSON.parse(rawLines[i]) as unknown;
+                    candidate = JSON.parse(line) as unknown;
                 } catch {
                     continue;
                 }
-                // #6317: count ALL entries for this session. The reverse scan
-                // meets the NEWEST line first — keep that; a plain
-                // `lineNo = i` without break would end on the OLDEST.
+                // #6317: count ALL entries for this session; the forward scan
+                // ends on the newest match by overwriting `newest`.
                 if (candidate && typeof candidate === "object" && "sessionId" in candidate && candidate.sessionId === sessionId) {
-                    if (lineNo === -1) lineNo = i;
+                    newest = candidate;
                     matchCount += 1;
                 }
             }
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
+        } catch (err) {
+            let size = -1;
+            try { size = statSync(exportPath).size; } catch { /* best effort */ }
+            loggerLog("warn", `[#8339] archive log ${exportPath} (${size} bytes) could not be read: ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, reason: "export-unreadable" };
         }
-        if (lineNo === -1) return { ok: false, reason: "export-missing" };
-        try {
-            dump = JSON.parse(rawLines[lineNo]) as typeof dump;
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
-        }
+        if (newest === null) return { ok: false, reason: "export-missing" };
+        dump = newest as typeof dump;
         if (!dump.session || dump.session.sessionId !== sessionId) return { ok: false, reason: "export-mismatch" };
         if (matchCount > 1) {
             loggerLog("warn", `[#6317] archive log contained ${matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
@@ -2243,22 +2242,22 @@ export class MysqlBackend implements StorageBackend {
                 ],
             );
         });
-        const kept: string[] = [];
+        // #8339: streamed rewrite (same tmp + fsync + rename discipline as the
+        // sqlite twin), so the drop pass never holds the whole log in memory.
         let ownLines = 0;
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
+        rewriteArchiveLogSkipping(exportPath, (line) => {
+            if (!line.trim()) return true;
             try {
-                const head = JSON.parse(l) as { sessionId?: string };
+                const head = JSON.parse(line) as { sessionId?: string };
                 if (head.sessionId === sessionId) {
                     if (++ownLines === 2) loggerLog("warn", `[storage] archive log holds more than one line for session ${sessionId}: the newest was restored, older ones are dropped`);
-                    continue;
+                    return true;
                 }
+                return false;
             } catch {
-                continue;
+                return true;
             }
-            kept.push(l);
-        }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+        });
         loggerLog("info", `[#3931] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
     }
