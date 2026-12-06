@@ -247,6 +247,12 @@ export interface LoopCtx {
      *  while default-direct mode ran this session's upstream directly. Names
      *  itself in re-request transport-failure logs like the outer forward does. */
     skippedProxy?: SkippedProxyInfo;
+    /** #8230: diagnostic-only — the config tier that won the proxy decision.
+     *  Named in re-request transport-failure logs like the outer forward does. */
+    proxySource?: string;
+    /** #8230: diagnostic-only — the provider route key when proxySource is
+     *  "provider"/"provider-direct". */
+    proxyRouteKey?: string;
     /** #1536: origin (scheme://host) of the LLM endpoint this loop forwards to
      *  — part of the cache-invalidation target identity (rotating relays busts
      *  the prefix even for the same model+wire). Distinct from proxyUrl, which
@@ -1875,7 +1881,7 @@ export async function* runCompressLoop(
                             : absorbed ? "context work committed; " : "";
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
-                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
+                        loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy, ctx.proxySource, ctx.proxyRouteKey)}`);
                         yield adapter.emitError(msg);
                         return;
                     }
