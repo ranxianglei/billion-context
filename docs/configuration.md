@@ -778,7 +778,7 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Type:** `boolean`
 - **Default:** `true`
 - **Status:** ACTIVE
-- **Description:** Periodic npm-registry version check (every `update.checkIntervalMs`, default 3 min; the first check per process ignores throttle). Detects newer builds on the configured `updateTag` channel; whether the running process actually swaps depends on `autoRestartOnUpdate` (self-restart) or the advisory lane (forced install). Disabled by `ACP_AUTO_UPDATE=0`. Independent of `advisoryCheck`: installs with auto-update off still escape known-broken version ranges via the advisory watcher. Since #3619 a discovered upgrade is not applied immediately — automatic upgrades are staggered inside a random delay window (built-in 15 min – 48 h, remote policy adjustable; see [`update`](#update) below), so a bad release can be caught mid-rollout instead of after the whole fleet has moved.
+- **Description:** Periodic npm-registry version check (every `update.checkIntervalMs`, default 3 min; the first check per process ignores throttle). Detects newer builds on the configured `updateTag` channel; whether the running process actually swaps depends on `autoRestartOnUpdate` (self-restart) or the advisory lane (forced install). Disabled by `ACP_AUTO_UPDATE=0`. Independent of `advisoryCheck`: installs with auto-update off still escape known-broken version ranges via the advisory watcher. Since #3619 a discovered upgrade is not applied immediately — automatic upgrades are staggered inside a random delay window (built-in 15 min – 48 h, remote policy adjustable; see [`update`](#update) below), so a bad release can be caught mid-rollout instead of after the whole fleet has moved. To run with no unattended installs at all, see [Controlled updates (no unattended installs)](#controlled-updates-no-unattended-installs) below.
 
 ### `autoRestartOnUpdate`
 
@@ -799,7 +799,7 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Type:** `boolean`
 - **Default:** `true`
 - **Status:** ACTIVE
-- **Description:** Critical-defect advisory watcher (#1481): polls the companion package `billion-context-advisories` (CI-published from `advisories/`) and force-installs the pinned `target` version — which may be a ROLLBACK — when the running version falls inside a declared broken range. Runs independently of `autoUpdate`, so installs with auto-update off still get force-updated out of known-broken versions. Fail-open: an unreachable or malformed source only warns and never blocks model traffic. Disabled by `BILI_ADVISORY_CHECK=0`.
+- **Description:** Critical-defect advisory watcher (#1481): polls the companion package `billion-context-advisories` (CI-published from `advisories/`) and force-installs the pinned `target` version — which may be a ROLLBACK — when the running version falls inside a declared broken range. Runs independently of `autoUpdate`, so installs with auto-update off still get force-updated out of known-broken versions. Fail-open: an unreachable or malformed source only warns and never blocks model traffic. Disabled by `BILI_ADVISORY_CHECK=0`. Disabling this removes the only automatic emergency-rollback path — see [Controlled updates (no unattended installs)](#controlled-updates-no-unattended-installs) below for what that gives up.
 
 ### `advisoryUrl`
 
@@ -1119,6 +1119,40 @@ Format (fields are additive; unknown fields are ignored). Keys are `minDelay`/`m
 - `pinned: "x.y.z"` — upgrade ceiling: never auto-upgrade above this version (never force-downgrades a running install; rolling one back remains advisory's job). `null` = no pin.
 
 Security boundary: the file controls ONLY *when* to upgrade and *which published versions* to skip or pin — never *what bytes* get installed. The install source stays npm-registry dist-tag resolution; `blocked`/`pinned` values that are not actually-published versions are ignored with a log line. State is user-visible: while frozen / pinned / staggered, `/__bili/status` reports `updatePolicy` (`source`, `hold`, `pinned`, `blocked`, `plannedUpgrade`) and the logs say so. Exits: manual `bili update` bypasses `hold` and the stagger (it still respects `blocked`/`pinned`), `ACP_AUTO_UPDATE=0` stops auto-updates entirely, and a `0`/`0` stagger restores legacy timing per machine.
+
+### Controlled updates (no unattended installs)
+
+For machines that should only change when a person decides — managed workstations, change-managed fleets, pinned CI images — three switches cover every unattended install path:
+
+```jsonc
+{
+  "autoUpdate": false,                        // no background version check → no automatic installs
+  "advisoryCheck": false,                     // no advisory watcher → no forced installs (including rollbacks)
+  "storage": { "sqliteAutoDownload": false }  // no one-time SQLite engine download
+}
+```
+
+With all three off, nothing bili does on its own installs anything. The remaining install paths are all attended — a person explicitly requests each one:
+
+- `bili update [version]` — explicit install of the latest, or an exact published version; bypasses `hold`/stagger; clears a local pin.
+- `bili install <ref>` — source-build install from a git ref (branch/tag/PR); auto-pins the result.
+- `bili plugin update` — drives each host's own channel for host-owned copies (pi, OpenCode, dsh, …); bili never overwrites a host-owned copy in place (#991).
+- Web panel → Updates: the install button is an explicit install; "check now" is check-only.
+
+**How the switches resolve (gotchas):**
+
+- File values are strict JSON booleans: the string `"false"` is ignored and the default (on) applies.
+- The environment wins whenever it is SET: `ACP_AUTO_UPDATE` and `BILI_ADVISORY_CHECK` disable on exactly `0` only — an exported empty string or `1` re-enables the feature over a file `false`. `BILI_SQLITE_AUTO_DOWNLOAD` is strict (`1`/`true` vs `0`/`false`); garbage values fall through to the file/default tier.
+- No hot reload: a process holds what it resolved at startup until that process itself restarts (a proxy another client spawned keeps its own startup resolution). A missing config file silently means the defaults (updates on); an unparsable file logs `[acp-config] failed to parse …` and then also falls back to the defaults.
+- Verify what took effect: the startup log line `[update] effective settings (this process, until restart): autoUpdate=… advisoryCheck=…` and `GET /__bili/status` → `lastInstall` (who/what installed the running copy).
+
+**What `advisoryCheck: false` gives up:** the advisory watcher is the ONLY emergency-rollback path — with it off, a machine sitting on a known-broken version is never moved off it automatically. The two switches are independent: the advisory lane runs even with `autoUpdate: false` set, and it ignores `bili pin` (clearing the pin when it installs). To follow advisories by hand, run `bili doctor` — it evaluates the feed read-only, independent of the opt-out, and reports any advisory active against the on-disk version.
+
+**SQLite download specifics:** the download only happens when the unified storage sidecar is wanted, the runtime has no built-in `node:sqlite` (Node ≥ 22.5) and the host provides no `better-sqlite3`, and the platform/Node is served by a pinned artifact. The tarball is sha512-verified against in-repo pins, and an already-cached copy is used even when the switch is false (the switch gates only the network fetch).
+
+**Lanes:** inline lanes (`bili -i pi` / `bili -i opencode`) run no proxy process and no updater, but they do run the SQLite bootstrap. Copies owned by a host (pi, OpenCode, dsh) update through the host's own channel — never in place by the global self-updater.
+
+Outbound data feeds (the remote announcements feed, the models.dev registry fetch) never install anything; whether they should get an off switch is tracked in #6307. `update.registry` is intended for hermetic testing — leave it at the default in production (#1153).
 
 ### `diagnostics`
 
