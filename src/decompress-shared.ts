@@ -4,6 +4,7 @@ import {
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
+    parseStoredPlaceholder,
     retrieveByRef,
     retrievedMessageId,
     searchBlocks,
@@ -351,6 +352,10 @@ function coveredMessages(state: CompressionState, block: CompressionBlock): Cove
     }
     if (raws.length === 0) return null;
     raws.sort((a, z) => a.num - z.num);
+    return { raws, text: formatCoveredRefs(raws) };
+}
+
+function formatCoveredRefs(raws: CoveredRefs["raws"]): string {
     const runs: Array<[number, number]> = [];
     for (const { num } of raws) {
         const last = runs[runs.length - 1];
@@ -361,7 +366,7 @@ function coveredMessages(state: CompressionState, block: CompressionBlock): Cove
     const head = runs.slice(0, 5);
     const shownCount = head.reduce((n, [a, z]) => n + (z - a + 1), 0);
     const rest = raws.length - shownCount;
-    return { raws, text: head.map(fmtRun).join(", ") + (rest > 0 ? ` …+${rest} more` : "") };
+    return head.map(fmtRun).join(", ") + (rest > 0 ? ` …+${rest} more` : "");
 }
 
 /** #1179 CCR v2: the message refs a block covers, as compact span text
@@ -370,6 +375,11 @@ function coveredMessages(state: CompressionState, block: CompressionBlock): Cove
 export function coveredRefSpan(state: CompressionState, block: CompressionBlock): { text: string; count: number } | null {
     const cov = coveredMessages(state, block);
     return cov ? { text: cov.text, count: cov.raws.length } : null;
+}
+
+function rangeMessageText(m: CoreMessage): string {
+    const label = m.toolName && m.contentType !== "text" ? `${m.role} • ${m.toolName}` : m.role;
+    return `[${label}]\n${m.text ?? ""}`;
 }
 
 // #1179 CCR v2: range-level restore — return ONLY the block's messages whose
@@ -415,32 +425,58 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     // contributed its view text, which for arrival-stored refs is the 📦
     // placeholder, not the original, and a partially visible span silently
     // dropped the missing refs. Iterating coverage in num order keeps the span
-    // deterministic across both sources.
+    // deterministic across the store, view and archived originals.
     const store = contentStoreOf(ctx.session);
     const viewById = new Map<string, CoreMessage>();
     for (const m of ctx.compressMessages ?? ctx.messages) {
         if (pickedSet.has(m.id)) viewById.set(m.id, m);
     }
-    for (const { raw, num } of cov.raws) {
-        if (!pickedSet.has(raw)) continue;
+    const picked = cov.raws.filter(({ raw }) => pickedSet.has(raw));
+    const originals = new Map<string, string>();
+    const unresolvedIds: string[] = [];
+    for (const { raw, num } of picked) {
         const r = retrieveByRef(store, `m${String(num).padStart(5, "0")}`);
         // #4733: a ref whose stored entry belongs to a DIFFERENT raw id is a
         // post-restamp frozen alias — serving it here would silently restore
         // another message's original under this one's citation. Treat as
         // not-found and fall through to the view text.
         if (r.ok && r.entry.rawId === raw) {
-            parts.push(r.entry.toolName ? `[${r.entry.toolName} • stored]\n${r.text}` : `[${r.entry.kind} • stored]\n${r.text}`);
+            originals.set(raw, `[${r.entry.toolName || r.entry.kind} • stored]\n${r.text}`);
             restoredFromStore++;
             continue;
         }
         const m = viewById.get(raw);
-        if (!m) continue;
-        parts.push(m.toolName && m.contentType !== "text" ? `[${m.role} • ${m.toolName}]\n${m.text ?? ""}` : `[${m.role}]\n${m.text ?? ""}`);
+        if (m) originals.set(raw, rangeMessageText(m));
+        else unresolvedIds.push(raw);
     }
+    // #7961: a shortened resend can retire an original SQLite row without
+    // removing its ID from the block. Read only unresolved IDs in this
+    // session; an edited ID with multiple stored versions is not evidence.
+    if (unresolvedIds.length > 0) {
+        const rows = getStore().unifiedMessageContentByIds(ctx.session.id, unresolvedIds, "fold-original");
+        for (const row of rows ?? []) {
+            try {
+                const m = JSON.parse(row.content) as CoreMessage | null;
+                if (m?.id !== row.msgId || m.role !== row.role || m.contentType !== row.kind || typeof m.text !== "string") continue;
+                // Match CCR's fold-time exclusions for archived reasoning and self-referential placeholders.
+                if (m.contentType === "reasoning" || parseStoredPlaceholder(m.text)?.ref === state.messageRefs.byRaw[m.id]) continue;
+                originals.set(row.msgId, rangeMessageText(m));
+            } catch { /* An unreadable record leaves this ref unavailable. */ }
+        }
+    }
+    const missing: CoveredRefs["raws"] = [];
+    for (const ref of picked) {
+        const part = originals.get(ref.raw);
+        if (part === undefined) missing.push(ref);
+        else parts.push(part);
+    }
+    const unavailable = missing.length ? `unavailable refs ${formatCoveredRefs(missing)}` : "";
+    const wholeBlock = `Try whole-block decompress with {"blockId":"${block.blockId}","full":true}`;
     if (parts.length === 0) {
-        return toolFail(`[decompress FAILED: originals for ${startRaw}–${endRaw} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
+        return toolFail(`[decompress FAILED: ${block.blockId} ${startRaw}–${endRaw} — ${unavailable}. ${wholeBlock}]`);
     }
-    const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${parts.length} item(s)]`;
+    const count = `${parts.length} item(s)` + (missing.length ? ` of ${picked.length} covered, ${unavailable}` : "");
+    const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${count}]`;
     let injText: string;
     const body = parts.join("\n\n");
     const toFileOut = toFilePointer(args, ctx, header, body);
@@ -477,8 +513,8 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
         ctx.session.stats.rangeRestores = (ctx.session.stats.rangeRestores ?? 0) + 1;
     }
     markDirty(ctx.session);
-    ctx.log(`[acp-decompress-range] ${block.blockId} ${startRaw}–${endRaw}: restored ${parts.length} item(s)${restoredFromStore ? ` (${restoredFromStore} from content store)` : ""} via ephemeral injection`);
-    return toolOk(`[decompress ${block.blockId} ${startRaw}–${endRaw}: restored ${parts.length} item(s) — full content follows]`);
+    ctx.log(`[acp-decompress-range] ${block.blockId} ${startRaw}–${endRaw}: restored ${count}${restoredFromStore ? ` (${restoredFromStore} from content store)` : ""} via ephemeral injection`);
+    return toolOk(`[decompress ${block.blockId} ${startRaw}–${endRaw}: restored ${count} — ${missing.length ? wholeBlock : "full content follows"}]`);
 }
 
 

@@ -8,7 +8,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
     buildStoredPlaceholder,
     createContentStore,
@@ -21,8 +23,9 @@ import {
 } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { adoptContentStore, contentStoreOf, drainPendingRetrievals, storeEffectiveCcr } from "../src/store.ts";
-import { getSession } from "../src/session.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _resetSessionsForTest, getSession, snapshotMessages } from "../src/session.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
+import { rmrf } from "./tmp-rm.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { coveredRefSpan, executeSearchContext, resolveDecompress } from "../src/decompress-shared.ts";
@@ -59,7 +62,7 @@ type FoldResult = {
     blockId: string;
 };
 
-function fold(opts: { ccr: boolean; preStore?: MessageContentStore }): FoldResult {
+function fold(opts: { ccr: boolean; preStore?: MessageContentStore; originals?: CoreMessage[]; omitFromFold?: string; endId?: string }): FoldResult {
     const core = createCore();
     const config = applyCompressSettings(
         defaultConfig(200_000),
@@ -68,15 +71,16 @@ function fold(opts: { ccr: boolean; preStore?: MessageContentStore }): FoldResul
     ) as Config;
     const session = getSession(`ccrv2-${Math.random().toString(36).slice(2)}`);
     if (opts.ccr) storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
-    const raw = makeMsgs();
+    const raw = opts.originals ?? makeMsgs();
     const turn = core.processTurn({ messages: raw, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     if (opts.preStore) adoptContentStore(session, opts.preStore);
-    const ctx = { core, config, messages: turn.messages, session, log: () => {} };
-    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "Early history: messages 1-7 covered initial setup.", topic: "Early history" }] }), ctx);
+    const messages = opts.omitFromFold ? turn.messages.filter((m) => m.id !== opts.omitFromFold) : turn.messages;
+    const ctx = { core, config, messages, session, log: () => {} };
+    applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: opts.endId ?? "m00007", summary: "Early history: messages 1-7 covered initial setup.", topic: "Early history" }] }), ctx);
     const block = [...session.state.blocks].find((b) => b.active);
     assert.ok(block, "a block was created");
-    return { core, config, session, msgs: turn.messages, blockId: block.blockId };
+    return { core, config, session, msgs: messages, blockId: block.blockId };
 }
 
 function ctxOf(f: FoldResult) {
@@ -168,6 +172,113 @@ test("CCR v2 range decompress: store-first per-ref beats an arrival placeholder 
     assert.equal(injs.length, 1);
     assert.match(injs[0]!.text!, /ARRIVAL-WINS FULL ORIGINAL/, "stored original wins over the view placeholder");
     assert.doesNotMatch(injs[0]!.text!, /acp-stored/, "no placeholder leaks into the restored span");
+});
+
+test("#7961: a pre-CCR fold restores retired SQLite originals after reopening the session", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-range-originals-"));
+    const previousMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    t.after(() => {
+        _resetStoreForTest();
+        _resetSessionsForTest();
+        if (previousMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = previousMode;
+        rmrf(dir);
+    });
+    const options = { dir, debounceMs: 0, enabled: true };
+    const writer = new SessionStore(options);
+    _setStoreForTest(writer);
+    const originals = makeMsgs();
+    originals[2]!.text += "\n\n[assistant]\nThis is a quotation within the user's record.";
+    originals[5] = { ...originals[5]!, contentType: "reasoning", text: "archived reasoning" };
+    originals[6]!.text = buildStoredPlaceholder({ ref: "m00007", kind: "text", tokens: 100, head: "stored head", retrieveToolName: "acp_retrieve" });
+    const f = fold({ ccr: false, originals });
+    assert.equal(Object.keys(contentStoreOf(f.session).byRef).length, 0);
+    snapshotMessages(f.session, originals);
+    assert.ok(writer.flushSync(f.session));
+    const foreign = getSession(`${f.session.id}-foreign`);
+    snapshotMessages(foreign, [{ ...originals[2]!, text: "another session's copy of the same ID" }]);
+    assert.ok(writer.flushSync(foreign));
+    const trimmed = originals.filter((m) => m.id !== "h_2" && m.id !== "h_3");
+    snapshotMessages(f.session, trimmed);
+    assert.ok(writer.flushSync(f.session));
+    _resetStoreForTest();
+    _resetSessionsForTest();
+
+    const reader = new SessionStore(options);
+    _setStoreForTest(reader);
+    const session = getSession(f.session.id);
+    assert.equal(session.state.blocks[0]?.blockId, f.blockId);
+    assert.deepEqual(reader.unifiedMessageContentByIds(session.id, ["h_2", "h_3"]), [], "the shortened history retired both originals");
+    storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
+    const args = { blockId: f.blockId, startId: "m00001", endId: "m00004" };
+    const ctx = { ...ctxOf(f), session, messages: trimmed };
+    const restored = resolveDecompress(args, ctx);
+    assert.match(restored.text, /restored 4 item\(s\)/);
+    const [injection] = drainPendingRetrievals(session);
+    const expected = originals.slice(0, 4).map((m) => `[${m.role}]\n${m.text}`).join("\n\n");
+    assert.equal(injection?.text, `[Block ${f.blockId} content — m00001–m00004 — 4 item(s)]\n${expected}`);
+    adoptContentStore(session, storeOriginal(createContentStore(), { ref: "m00003", rawId: "another-id", text: "new owner of the public ref", kind: "text", tokens: 6, head: "new owner" }));
+    const archived = resolveDecompress({ ...args, startId: "m00003" }, ctx);
+    assert.match(archived.text, /restored 2 item\(s\)/);
+    const [pair] = drainPendingRetrievals(session);
+    assert.ok(pair?.text?.includes(originals[2]!.text!));
+    assert.ok(pair?.text?.includes(originals[3]!.text!));
+    assert.doesNotMatch(pair?.text ?? "", /new owner of the public ref/);
+    const withheld = resolveDecompress({ blockId: f.blockId, startId: "m00006", endId: "m00007" }, { ...ctx, messages: [] });
+    assert.equal(withheld.outcome, "failure");
+    assert.match(withheld.text, /unavailable refs m00006–m00007/);
+    assert.deepEqual(drainPendingRetrievals(session), []);
+
+    // A host can reuse a stable raw ID for an edit. The block records the ID,
+    // but has no per-message version pointer to choose between the two rows.
+    const edited = { ...originals[2]!, text: "edited after the fold" };
+    snapshotMessages(session, [...trimmed, edited]);
+    assert.ok(reader.flushSync(session));
+    assert.equal(reader.unifiedMessageRows(session.id, [edited.id])?.filter((r) => r.msgId === edited.id).length, 2);
+    const partial = resolveDecompress(args, ctx);
+    assert.match(partial.text, /restored 3 item\(s\) of 4 covered, unavailable refs m00003\b/);
+    const [remaining] = drainPendingRetrievals(session);
+    assert.ok(remaining?.text);
+    assert.ok(remaining.text.includes(originals[3]!.text!));
+    assert.doesNotMatch(remaining.text, /edited after the fold|Historical detail 2\.|another session/);
+});
+
+test("#7961: range receipts name only unavailable covered refs and keep the readable originals", () => {
+    const f = fold({ ccr: false, omitFromFold: "h_2" });
+    storeEffectiveCcr(f.session, { enabled: true, minToolTokens: 50 });
+    assert.ok(!f.session.state.blocks[0]!.effectiveMessageIds.includes("h_2"));
+    const args = { blockId: f.blockId, startId: "m00001", endId: "m00005" };
+    const ctx = { ...ctxOf(f), messages: f.msgs.filter((m) => m.id === "h_0" || m.id === "h_3") };
+    const partial = resolveDecompress(args, ctx);
+    assert.equal(partial.outcome, "success");
+    assert.match(partial.text, /restored 2 item\(s\) of 4 covered, unavailable refs m00002, m00005/);
+    assert.match(partial.text, /"blockId":"b1","full":true/);
+    assert.doesNotMatch(partial.text, /full content follows|m00003/);
+    const [injection] = drainPendingRetrievals(f.session);
+    assert.match(injection!.text!, /2 item\(s\) of 4 covered, unavailable refs m00002, m00005/);
+    assert.match(injection!.text!, /Historical detail 0\.[\s\S]+Historical detail 3\./);
+    assert.doesNotMatch(injection!.text!, /Historical detail [124]\./);
+    const absent = resolveDecompress(args, { ...ctx, messages: [] });
+    assert.equal(absent.outcome, "failure");
+    assert.match(absent.text, /whole-block decompress/);
+    assert.match(absent.text, /unavailable refs m00001–m00002, m00004–m00005/);
+    assert.deepEqual(drainPendingRetrievals(f.session), []);
+});
+
+test("#7961: many disjoint missing refs share the five-span coverage display limit", () => {
+    const originals = makeMsgs();
+    const tail = originals.map((m) => ({ ...m, id: `tail-${m.id}`, text: "Ordinary conversation detail. ".repeat(80) }));
+    const f = fold({ ccr: false, originals: [...originals, ...tail], endId: "m00015" });
+    storeEffectiveCcr(f.session, { enabled: true, minToolTokens: 50 });
+    // After the first five spans, m00011–m00013 and m00015 are four missing refs.
+    const visible = f.msgs.filter((m) => m.role === "assistant" && m.id !== "h_11");
+    const result = resolveDecompress({ blockId: f.blockId, startId: "m00001", endId: "m00015" }, { ...ctxOf(f), messages: visible });
+    assert.match(result.text, /restored 6 item\(s\) of 15 covered, unavailable refs m00001, m00003, m00005, m00007, m00009 …\+4 more/);
+    assert.doesNotMatch(result.text, /m00011/);
+    assert.match(result.text, /"blockId":"b1","full":true/);
+    const [injection] = drainPendingRetrievals(f.session);
+    assert.match(injection!.text!, /m00009 …\+4 more/);
 });
 
 test("CCR v2 range decompress: client retry dedupes the injection and the stat (#1207 F5)", () => {

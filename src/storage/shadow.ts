@@ -45,7 +45,7 @@ import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
+import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow, MessageIdReadMode } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
@@ -1420,9 +1420,9 @@ export class UnifiedShadow {
 
     /** #6029: per-msg_id stored bodies — the restamp-proof twin of
      *  messageContentByRefNums (sync store only, like its sibling). */
-    messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+    messageContentByMsgIds(sessionId: string, msgIds: readonly string[], mode?: MessageIdReadMode): MessageIdContentRow[] {
         if (this.sync === null || msgIds.length === 0) return [];
-        return this.sync.messageContentByMsgIds(sessionId, msgIds);
+        return this.sync.messageContentByMsgIds(sessionId, msgIds, mode);
     }
 
     sessionSummaries(): SessionSummaryRow[] {
