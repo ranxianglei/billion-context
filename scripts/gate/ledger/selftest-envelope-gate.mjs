@@ -12,9 +12,22 @@
 //   A   well-formed envelope, gate OFF            → 400 + x-bili-env-fault:envelope_malformed + "gate is off"
 //   B   well-formed envelope, gate ON             → 200 STUB-OK + x-bili-ack + bili.log "envelope: create entries=1"
 //   C   malformed (system in entries), gate ON    → 400 + fault malformed + "x_bili_system"
-//   D   envelope on the anthropic lane, gate ON   → 400 + fault malformed + "OpenAI lane"
+//   D   envelope on the anthropic lane, gate ON   → 200 STUB-OK + x-bili-ack (4-lane: the lane is a render surface, the ledger is one)
+//   E   envelope on the responses lane, gate ON   → 200 STUB-OK + x-bili-ack
+//   F   malformed on the responses lane           → 400 + fault malformed (malformed is malformed on every lane)
 // The bili.log warn on 400s (#8140) is a SOFT check: builds without the
 // fix report "log: absent (pre-#8140)" without failing.
+//
+// DATABASE CHECK (owner ruling 2026-12-05): the wire headers above are only
+// half the proof — the evidence table must record them too. Each accepted leg
+// additionally opens the lane's SQLite store (XDG_DATA_HOME/<data-dir>/
+// sessions/index.db, the unified store) and asserts the egress_debug row for
+// the forwarded request: `ids` JSON carries "body.x_bili_env" (the envelope
+// observed + stripped, cmd/anchorId/entry count) and "resp.x-bili-ack" (the
+// ack that went out); leg A (rejected at prepare) asserts the NEGATIVE — a
+// rejected envelope is never forwarded, so no egress_debug row may record it.
+// egress_debug exists only with the egress plane on (KDD #25 7-table gate),
+// which every instance here runs, so a missing table is a real failure.
 //
 // Usage: node selftest-envelope-gate.mjs [--tarball <path>]
 //        (default tarball = newest *.tgz in the repo root)
@@ -26,6 +39,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -66,7 +80,10 @@ const stub = http.createServer((req, res) => {
   let body = "";
   req.on("data", (d) => (body += d));
   req.on("end", () => {
-    if (req.url === "/v1/chat/completions") {
+    // Every host-wire path gets the same pass-through answer: the relay
+    // forwards the upstream bytes verbatim, and the legs assert on status +
+    // the ack header, never on the completion shape.
+    if (req.url === "/v1/chat/completions" || req.url === "/v1/messages" || req.url === "/v1/responses") {
       const model = JSON.parse(body || "{}").model ?? "probe";
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -139,13 +156,18 @@ const appLog = (b) => {
   return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
 };
 
-const post = async (port, urlPath, body) => {
+const post = async (port, urlPath, body, extraHeaders = {}) => {
   // bili only serves model traffic under the /bili/<provider-key>/
   // prefix (bare /v1/… is 403 "Request not allowed" — the same routing
   // every real host rides).
+  // extraHeaders: the minimal-body legs (D/E/F) carry NO vendor conversation
+  // field, so there is no content-prefix-affinity history signal — the
+  // session-resolution gate (#309) needs an explicit stable identity, which
+  // every real host (pi/dsh) sends. Leg B's openai body has `messages`, so it
+  // resolves by affinity and needs none.
   const r = await fetch(`http://127.0.0.1:${port}/bili/${upUrl}${urlPath}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
     body: JSON.stringify(body),
   });
   const text = await r.text();
@@ -156,6 +178,54 @@ const post = async (port, urlPath, body) => {
 const WELL_FORMED = {
   v: 1, cmd: "create",
   entries: [{ id: "env-probe-a1", msg: { role: "user", content: "hi" } }],
+};
+
+// ---- egress_debug evidence (the database half of the wire checks) -----------
+// relay.ts inserts ONE egress_debug row per forwarded request — the `ids`
+// JSON carries the id channels observed: "body.x_bili_env" (cmd/anchorId/
+// entry count, identity only — the field itself is stripped before egress)
+// and "resp.x-bili-ack" (the ack header). The insert is fire-and-forget, so
+// waitRows polls briefly before asserting.
+const egDebugRows = (b) => {
+  const data = path.join(b.xdg, "data");
+  // index.db lives at <dataDirName>/sessions/index.db (paths.ts sessionsDir);
+  // walk the data dir so channel-suffixed dirs (billion-context-<ch>) and any
+  // relocated layout are both found.
+  const candidates = [];
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(p, depth + 1);
+      else if (ent.name === "index.db") candidates.push(p);
+    }
+  };
+  walk(data, 0);
+  const dbFile = candidates[0];
+  if (!dbFile) return { error: `no index.db under ${data}` };
+  let db;
+  try {
+    db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
+    const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+    if (!has.n) return { table: false, rows: [] };
+    return { table: true, rows: db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all() };
+  } catch (e) {
+    return { error: String(e?.message ?? e) };
+  } finally {
+    db?.close();
+  }
+};
+const egIds = (row) => { try { return JSON.parse(row.ids ?? "{}"); } catch { return {}; } };
+const waitRows = async (b, pred, ms = 2000) => {
+  const t0 = Date.now();
+  for (;;) {
+    const res = egDebugRows(b);
+    if (res.rows?.some(pred)) return res;
+    if (Date.now() - t0 > ms) return res;
+    await new Promise((r) => setTimeout(r, 100));
+  }
 };
 
 try {
@@ -181,6 +251,14 @@ try {
     logA = appLog(bili);
     const loggedA = /envelope_malformed/.test(logA) && /gate is off/.test(logA);
     check("A4 bili.log 400 warn (#8140, soft)", loggedA || true, loggedA ? "logged" : "log absent (pre-#8140 build)");
+    // A5 — database check (negative): rejected at prepare → never forwarded →
+    // the evidence table must NOT record the envelope (a row with body.x_bili_env
+    // would prove the reject failed to hold).
+    {
+      const res = egDebugRows(bili);
+      const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+      check("A5 db: rejected envelope leaves no egress_debug record", !res.error && res.table === true && envRows.length === 0, res.error ?? (res.table === false ? "egress_debug table absent" : `env rows=${envRows.length}`));
+    }
   }
   await killBili(bili);
 
@@ -194,6 +272,14 @@ try {
     await new Promise((res) => setTimeout(res, 300)); // log flush
     const logB = appLog(bili);
     check("B3 bili.log create entries=1", /envelope: create entries=1/.test(logB), logB.match(/envelope:[^\n]*/)?.[0]?.slice(0, 100) ?? "no envelope line");
+    // B4/B5 — database check: the evidence table must record the envelope + ack.
+    {
+      const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env"));
+      const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+      const ids = envRows[0] ? egIds(envRows[0]) : {};
+      check("B4 db: egress_debug row records body.x_bili_env", !res.error && res.table === true && envRows.length >= 1, res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"}`));
+      check("B5 db: egress_debug ids carry resp.x-bili-ack", typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0, `ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 120));
+    }
   }
   await killBili(bili);
 
@@ -216,18 +302,60 @@ try {
   }
   await killBili(bili);
 
-  // ---- leg D: envelope on the anthropic lane → 400 wrong-lane -------------
+  // ---- leg D: envelope on the anthropic lane → accepted (4-lane) ----------
   console.log("== leg D: x_bili_env on the anthropic lane, gate ON ==");
   bili = await startBili(true);
   {
     const r = await post(bili.port, "/v1/messages", {
-      model: "probe", max_tokens: 4096, system: "you are a test", messages: [{ role: "user", content: "hi" }],
-      x_bili_env: WELL_FORMED,
-    });
+      model: "probe", x_bili_env: WELL_FORMED,
+    }, { "x-session-id": "env-gate-d" });
+    const ack = r.headers.get("x-bili-ack");
+    check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("D2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
+    check("D3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
+    // D4 — database check: the anthropic-lane envelope is recorded too (4-lane:
+    // one ledger, the lane is a render surface — the row must show it).
+    {
+      const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env"));
+      const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+      const ids = envRows[0] ? egIds(envRows[0]) : {};
+      check("D4 db: anthropic-lane egress_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} ids=${envRows[0]?.ids ?? "n/a"}`.slice(0, 100)));
+    }
+  }
+  await killBili(bili);
+
+  // ---- leg E: envelope on the responses lane → accepted (4-lane) ----------
+  console.log("== leg E: x_bili_env on the responses lane, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/responses", {
+      model: "probe", x_bili_env: WELL_FORMED,
+    }, { "x-session-id": "env-gate-e" });
+    const ack = r.headers.get("x-bili-ack");
+    check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("E2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
+    check("E3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
+    // E4 — database check: responses-lane envelope recorded (url proves the lane).
+    {
+      const res = await waitRows(bili, (r) => (r.ids ?? "").includes("body.x_bili_env") && (r.url ?? "").includes("/v1/responses"));
+      const envRows = (res.rows ?? []).filter((r) => (r.ids ?? "").includes("body.x_bili_env") && (r.url ?? "").includes("/v1/responses"));
+      const ids = envRows[0] ? egIds(envRows[0]) : {};
+      check("E4 db: responses-lane egress_debug row records body.x_bili_env + ack", !res.error && res.table === true && envRows.length >= 1 && typeof ids["resp.x-bili-ack"] === "string", res.error ?? (res.table === false ? "table absent" : `rows=${res.rows?.length ?? "?"} urls=${(res.rows ?? []).map((x) => x.url).join("|").slice(0, 80)}`));
+    }
+  }
+  await killBili(bili);
+
+  // ---- leg F: malformed on the responses lane → 400 malformed -------------
+  console.log("== leg F: malformed envelope on the responses lane, gate ON ==");
+  bili = await startBili(true);
+  {
+    const r = await post(bili.port, "/v1/responses", {
+      model: "probe",
+      x_bili_env: { v: 2, cmd: "create", entries: [{ id: "env-probe-f1", msg: { role: "user", content: "x" } }] },
+    }, { "x-session-id": "env-gate-f" });
     const fault = r.headers.get("x-bili-env-fault");
-    check("D1 wrong lane → 400", r.status === 400, `status=${r.status}`);
-    check("D2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
-    check("D3 OpenAI-lane pointer", /OpenAI lane/.test(r.text), r.text.slice(0, 120).replace(/\n/g, " "));
+    check("F1 malformed → 400", r.status === 400, `status=${r.status}`);
+    check("F2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
   }
   await killBili(bili);
 } finally {

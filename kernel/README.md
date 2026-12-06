@@ -77,7 +77,7 @@ output:
 ```ts
 import { processTurn, type RenderStrategy } from "acp-kernel";
 
-type RenderStrategy = "all" | "text-only" | "none";
+type RenderStrategy = "all" | "text-only" | "text-plus-tool-result" | "none";
 
 // default: every mapped message gets a visible <acp> tag.
 // Use for in-process hosts (pai-acp / billion-context-pi) where the LLM

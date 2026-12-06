@@ -13,7 +13,6 @@ import {
     checkAppendAnchor,
     checkAppendReplay,
     envelopeGateOn,
-    envelopeLaneGuard,
     EnvelopeRejectError,
     parseEnvelope,
     type Envelope,
@@ -219,43 +218,6 @@ test("buildAck: v5 element count — Path A part rows (one element msgid across 
     }
 });
 
-test("envelopeLaneGuard: x_bili_env on a non-openai lane is stripped + 400 malformed", () => {
-    const dir = mkdtempSync(join(tmpdir(), "envelope-lane-"));
-    const prevXdg = process.env.XDG_CONFIG_HOME;
-    const prevPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    const prevEnv = process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-    process.env.XDG_CONFIG_HOME = dir;
-    try {
-        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
-        delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        // gate off + present → drift 400
-        let body: Record<string, unknown> = { x_bili_env: { v: 1, cmd: "create", entries: [] } };
-        assert.throws(
-            () => envelopeLaneGuard(body, SID),
-            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed" && e.message.includes("gate is off"),
-        );
-        assert.equal("x_bili_env" in body, false, "the field is stripped either way — upstream never sees it");
-        // gate on + present → non-openai-lane 400
-        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
-        body = { x_bili_env: { v: 1, cmd: "create", entries: [] } };
-        assert.throws(
-            () => envelopeLaneGuard(body, SID),
-            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed" && e.message.includes("OpenAI lane"),
-        );
-        assert.equal("x_bili_env" in body, false);
-        // absent → no-op
-        body = { model: "m" };
-        envelopeLaneGuard(body, SID);
-        assert.deepEqual(body, { model: "m" });
-    } finally {
-        if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-        if (prevPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevPlane;
-        if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; else process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = prevEnv;
-        rmSync(dir, { recursive: true, force: true });
-    }
-});
-
 test("buildAck: no store / empty flow -> undefined (client stays in create mode)", () => {
     _resetStoreForTest();
     assert.equal(buildAck(SID), undefined);
@@ -277,9 +239,12 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
     try {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        assert.equal(envelopeGateOn(SID), false, "both off");
+        assert.equal(envelopeGateOn(SID), false, "both gates absent → plane off dominates");
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-        assert.equal(envelopeGateOn(SID), false, "plane on, feature off (default 0)");
+        // #8279 GA: pluginEnvelope ships percent 100, so "feature off" is now an
+        // EXPLICIT "0" — deleting the env means ON.
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+        assert.equal(envelopeGateOn(SID), false, "plane on, feature off (explicit 0)");
         process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
         assert.equal(envelopeGateOn(SID), true, "both on");
     } finally {
