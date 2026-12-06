@@ -47,7 +47,10 @@ function longInput() {
         // injected system-prompt size and flipped the #330 soft-zone relaxation.
         // The when-not-to-compress gate section (~+450 est-tokens on every
         // prompt) ate most of that margin, so repeat(215) re-establishes it.
-        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
+        // #8326: the user-characterization bullet grew the injected nudge
+        // ~191 est-tokens and flipped the #330 relaxation again; repeat(200)
+        // restores margin (history still > the 10k window, preflight still fires).
+        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(200) });
     }
     return input;
 }

@@ -205,6 +205,78 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 
+    it("a hard 400 on an append turn forgets the anchor — the next turn re-creates (no dead-anchor loop)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const two = [
+                { id: "msg_v2r00000000001", role: "user" },
+                { id: "msg_v2r00000000002", role: "assistant" },
+            ];
+            // turn 1: create — the server acks the tail (anchor = last entry).
+            const e1 = {
+                sessionID: `${SID}_reanchor`,
+                messages: two,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e1);
+            await h.respond({
+                request: e1.request,
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+            });
+            // turn 2: append from the anchor — the server rejects it with a hard
+            // 400 + env fault (no x-bili-ack header on a failure response).
+            const e2 = {
+                sessionID: `${SID}_reanchor`,
+                messages: [...two, { id: "msg_v2r00000000003", role: "user" }],
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                        { role: "user", content: "next" },
+                    ],
+                }),
+            };
+            await h.fire(e2);
+            const body2 = await readSwapped(e2);
+            assert.equal((body2.x_bili_env as { cmd: string }).cmd, "append", "turn 2 appends from the acked anchor");
+            await h.respond({
+                request: e2.request,
+                response: new Response(null, { status: 400, headers: { "x-bili-env-fault": "envelope_reanchor" } }),
+            });
+            // turn 3: the hard 400 must have FORGOTTEN the anchor (SDK
+            // contract: any failure → create is the ONLY recovery path). A
+            // stale anchor here would re-append into the same envelope_reanchor
+            // and loop forever — the exact bug the ack-header gate caused.
+            const e3 = {
+                sessionID: `${SID}_reanchor`,
+                messages: [
+                    ...two,
+                    { id: "msg_v2r00000000003", role: "user" },
+                    { id: "msg_v2r00000000004", role: "assistant" },
+                ],
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                        { role: "user", content: "next" },
+                        { role: "assistant", content: "ok" },
+                    ],
+                }),
+            };
+            await h.fire(e3);
+            const body3 = await readSwapped(e3);
+            const env3 = body3.x_bili_env as { cmd: string; anchorId?: string };
+            assert.equal(env3.cmd, "create", "the hard 400 forgot the anchor — create is the only recovery");
+            assert.equal(env3.anchorId, undefined);
+        });
+    });
+
     it("gates off (default install): the vendor body goes out untouched", async () => {
         await withEnv(GATE_OFF, async () => {
             const h = makeCtx();
