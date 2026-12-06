@@ -36,6 +36,12 @@ import {
     type ForkChildVerdict,
 } from "../src/agent/dsh-native.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
+import {
+    _resetDshCompactionGateTelemetryForTest,
+    _resetDshCompactionVerdictForTest,
+    declareDshCompactionActive,
+    registerCompactionDisable,
+} from "../src/agent/dsh-compaction-disable.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
 import { WebSocket, WebSocketServer } from "ws";
 
@@ -573,5 +579,74 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
             assert.equal(sideBody["biliMsgIds"], undefined, "side turn: no legacy id stamp either (nothing on that lane reads it)");
             assert.deepEqual(sideBody["messages"], [{ role: "user", content: "title me" }], "side turn: full vendor body rides verbatim");
         });
+    });
+});
+
+// #8358: the first-request reading is an EARLY read — preset configs resolve
+// lazily, so a healthy process reads zero there and the rewrite that lands
+// later was reported nowhere, leaving a single misleading "no preset entry
+// rewritten" line as the only trace. The update line must fire on the first
+// routed request AFTER the overlay actually rewrites, exactly once per
+// process; its absence stays the hard evidence that the overlay never
+// covered.
+test("#8358: coverage update line fires once when the overlay rewrites after the early read", { timeout: 15_000 }, async () => {
+    await withSetup(async (handle) => {
+        const previousState = process.env.XDG_STATE_HOME;
+        const state = mkdtempSync(join(tmpdir(), "dsh-coverage-update-"));
+        process.env.XDG_STATE_HOME = state;
+        const logFile = join(state, "billion-context", "bili.log");
+        const coverageLines = (): string[] =>
+            existsSync(logFile)
+                ? readFileSync(logFile, "utf8").split("\n").filter((l) => l.includes("compaction overlay coverage"))
+                : [];
+        const gate = _stateTakeoverGateForTest();
+        assert.ok(gate, "takeover gate is installed after apply()");
+        const base = async function* (): AsyncIterable<number> {
+            await gate(MODEL_URL, { bytes: 200 }, { headers: {} });
+            yield 1;
+        };
+        type Mw = (raw: unknown, next: () => unknown) => unknown;
+        try {
+            _resetCompactionCoverageNoteForTest();
+            _resetDshCompactionVerdictForTest();
+            _resetDshCompactionGateTelemetryForTest();
+            handle.setInitiator("sess-coverage-update");
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "sess-coverage-update" }, base)) {
+                /* drain */
+            }
+            assert.equal(coverageLines().length, 1, "the early read fires on the first routed request");
+            assert.match(coverageLines()[0], /no preset entry rewritten/, "the early read uses the lazy-resolution frame");
+            // The preset resolves lazily AFTER the early read: drive the real
+            // middleware once with the verdict active, exactly as the overlay
+            // would when dsh resolves the preset config.
+            declareDshCompactionActive();
+            let mw: Mw | undefined;
+            registerCompactionDisable({
+                on: (_event, listener) => { mw = listener as Mw; },
+                reflect: {},
+            });
+            assert.equal(typeof mw, "function");
+            const cfg = {
+                plugins: [
+                    { group: true, config: [{ name: "@deepseek-ai/dsh-compaction-basic" }] },
+                ],
+            };
+            (mw as Mw).call(null, { entry: { options: { name: "preset-standard" } } }, () => cfg);
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "sess-coverage-update" }, base)) {
+                /* drain */
+            }
+            assert.equal(coverageLines().length, 2, "the first request after the rewrite carries the update line");
+            assert.match(coverageLines()[1], /coverage updated — 1 preset entry rewritten \(preset-standard×1\)/);
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "sess-coverage-update" }, base)) {
+                /* drain */
+            }
+            assert.equal(coverageLines().length, 2, "the update line fires once per process");
+        } finally {
+            _resetDshCompactionVerdictForTest();
+            _resetDshCompactionGateTelemetryForTest();
+            if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+            else process.env.XDG_STATE_HOME = previousState;
+            rmSync(state, { recursive: true, force: true });
+        }
     });
 });
