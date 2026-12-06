@@ -300,6 +300,32 @@ export type CompressSettings = {
       *  Maps to kernel `nudge.tierGrowthTokens` (acp-kernel >= 0.0.108).
       *  Deepest level wins PER FIELD across global → provider → model. */
     tierNudgeTokens?: { t1?: number; t2?: number; t3?: number };
+    /** Retention caps for engine state that lives INSIDE session.metadata and
+     *  is therefore rewritten as one `metadata_json` blob on every save.
+     *  `cacheLedgerLinesMax` bounds the per-request cache-ledger `lines`
+     *  window (the text report shows at most 512; `linesOmitted` still counts
+     *  the truncated prefix, so the report stays truthful). Left unbounded, a
+     *  marathon session reached 39,448 lines / 16.7 MiB and every save wrote a
+     *  ~29 MiB row. Default 0 (unlimited); a positive value enables the cap. Env tier
+     *  BILI_CACHE_LEDGER_LINES_MAX (read at import — restart to change). */
+    cacheLedgerLinesMax?: number;
+    /** Cap on the persisted fold alignment backbone (`foldAnchorOrder` /
+     *  `foldPositions` / `foldAnchors`): the full-pass id order kept for
+     *  positional alignment, oldest dropped beyond the cap. The backbone is
+     *  rewritten wholesale on every save, so this cap is a direct per-save I/O
+     *  cost (~4.6 MB of metadata at 32768 ids on a 1400-block session);
+     *  dropped head entries are historically re-derivable. Default 32768,
+     *  minimum 1024. Env tier BILI_FOLD_MAX_ORDER (read at import). */
+    foldMaxOrder?: number;
+    /** Longest appended tail (in wire messages) still eligible for the
+     *  clean-resend fast path: when the incoming history is the previous
+     *  aligned window plus at most this many new messages — and the previous
+     *  full pass recorded no claims/reaps and the same covered-but-off-wire id
+     *  set — the reconcile rolls the backbone forward instead of walking the
+     *  whole wire (a 78k-message steady-state turn spent 3.2 s in the ladder).
+     *  Default 512; raise only if a client appends bigger batches per turn.
+     *  Env tier BILI_FOLD_FAST_RESEND_DELTA (read at import). */
+    foldFastResendDelta?: number;
     /** #2228: model-decided nudge timing. When true, an armed tier-1 (gentle)
      *  nudge first asks the model — over the session's already-cached prefix,
      *  in a short side call with no tools tail — whether compressing NOW is
@@ -2672,6 +2698,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens",
     "minCompressRange", "minCompressRangeChars",
+    "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
@@ -3450,6 +3477,20 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     }
     for (const key of ["nudgeGrowthTokens", "preserveRecentMessages", "preserveRecentTokens", "minCompressRange", "minCompressRangeChars"] as const) {
         takeNumber(key);
+    }
+    // Host-side retention caps for engine state kept inside session.metadata.
+    // The ledger window may be 0 (cap off); the fold caps must be positive —
+    // a 0 tail length would silently disable the clean-resend path.
+    if ("cacheLedgerLinesMax" in obj) {
+        const v = obj.cacheLedgerLinesMax;
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0) ok = false;
+        else out.cacheLedgerLinesMax = v;
+    }
+    for (const key of ["foldMaxOrder", "foldFastResendDelta"] as const) {
+        if (!(key in obj)) continue;
+        const v = obj[key];
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 1) ok = false;
+        else (out as Record<string, unknown>)[key] = v;
     }
     // #3635: summary-length caps map onto kernel compress.{max,min}SummaryLength.
     // 0 is meaningful (unbounded cap / disabled floor), negative is not — so
