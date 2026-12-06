@@ -837,8 +837,12 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
     let tier: number | null;
     if (ctx.lastNudge) {
         // Baseline = this request's prepare-time offer (already viable-filtered
-        // by the prepare step), NOT a post-fold recompute (#2404).
-        base = excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
+        // by the prepare step), NOT a post-fold recompute (#2404). When the
+        // prepare step decided shouldInject=false, suppress range solicitation
+        // symmetrically with the live-recompute branch below.
+        base = ctx.lastNudge.shouldInject === false
+            ? []
+            : excludeDeadRefRanges(viableRanges(ctx.lastNudge.compressibleRanges).filter(submitGate), ctx.session.state.deadRefs);
         tier = ctx.lastNudge.tier ?? null;
     } else {
         // Lane without a pinned offer → fall back to the live recompute (same
@@ -1251,7 +1255,7 @@ function mergeIntervals(intervals: Array<[number, number]>): Array<[number, numb
 
 /** The recommended intervals for THIS call: this request's prepare-time offer
  *  when present (the exact list the nudge text / acp_status showed), else a
- *  live recompute (plugin-lane ctxs carry no prepare snapshot). Same filters as
+ *  live recompute (ctxs without a remembered offer fall back to it). Same filters as
  *  the advertised surfaces: viable + dead-ref exclusion + minCompressRange. */
 function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
     let ranges: CompressibleRange[] | undefined;

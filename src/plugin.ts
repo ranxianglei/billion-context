@@ -2701,6 +2701,7 @@ export async function handlePluginTool(
                 compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
+                lastNudge: mem?.nudge,
             }, callId, undefined, deps.signal);
             if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
                 // Preserve the session's export before a same-ref concurrent lookup.
