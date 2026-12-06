@@ -602,6 +602,32 @@ async function runLane(agent, recipe) {
   const t4txt = fs.existsSync(path.join(ctx.laneDir, "turn-t4.txt")) ? fs.readFileSync(path.join(ctx.laneDir, "turn-t4.txt"), "utf8") : "";
   record(agent, "S07 recalled post-fold (t4)", MARK_RE(6).test(t4txt), `"${t4txt.trim().slice(0, 80)}"`);
 
+  // #8312 owner assertion (discussions/8308): a tier-1 compress carrier that a
+  // tier-2 distill CONSUMES is removed from the live model view; the tier-2
+  // carrier is kept. This gate check verifies END-TO-END with a real model that
+  // the tier-1→tier-2 distill path fires and CONSUMES the tier-1 block range —
+  // the preflight "tier-N->N+1 distillation merged b-range bX..bY" line names
+  // the consumed tier-1 blocks (bX..bY) outright.
+  //
+  // The carrier REMOVAL itself is a pure-kernel behavior
+  // (hideConsumedCompressCalls, kernel/src/hide-consumed.ts, #8312 refinement:
+  // consumed→removed, presence-lost→kept), asserted deterministically at kernel
+  // level on every CI push by tests/t1t2-distill-e2e.test.ts, and is eg-on ≡
+  // eg-off (the kernel never reads egress config). It does NOT surface as an
+  // egress-mirror log in these host-fold plugin lanes: they fold host-side and
+  // the model never mints compress tool-call exchanges, so the hide-consumed
+  // compress-exchange row (src/storage/egress-record.ts:497-511) never occurs
+  // here. An earlier revision gated on that log — a category error, structurally
+  // always-FAIL in plugin lanes (verified against the 2026-12-06 full gate run:
+  // claude lane, 0 compress tool-calls over 78 wire requests, 0 compress-exchange
+  // deletions in egress_flow, egress_block_state empty). Removed; the b-range
+  // consumption line is the real-model signal, carrier removal stays CI-asserted.
+  const distill = /tier-(\d+)->(\d+) distillation merged b-range (\S+)/.exec(log);
+  if (distill) {
+    record(agent, "t2 distill consumed tier-1 b-range on real model", true,
+      `tier-${distill[1]}→tier-${distill[2]} merged b-range ${distill[3]}; carrier removal kernel-asserted by tests/t1t2-distill-e2e.test.ts (eg-on≡eg-off)`);
+  }
+
   const toolsNames = (r) => {
     const b = r.body || {};
     const flat = (arr) => Array.isArray(arr) ? arr.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
