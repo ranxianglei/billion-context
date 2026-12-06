@@ -766,8 +766,16 @@ function h9Eval(roots, cell) {
   if (trows == null) return { status: "collect", value, detail: "sqlite unreadable by node:sqlite or sqlite3 CLI (no reader available)" };
   if (!trows.some((t) => t.name === "egress_block_flow"))
     return { status: "skip", value, detail: "no egress_block_flow table — the egress block plane is not armed in this run" };
-  const rows = h6Query(dbPath,
-    "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  let rows = h6Query(dbPath,
+    "SELECT session_id, block_id, row_type, op_seq, flow_op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+  // Older stores/fixtures without the watermark column: degrade to coord-only
+  // (never a false red — the watermark join simply cannot run).
+  let hasWm = true;
+  if (rows == null) {
+    rows = h6Query(dbPath,
+      "SELECT session_id, block_id, row_type, op_seq, payload FROM egress_block_flow ORDER BY session_id, block_id, op_seq");
+    hasWm = false;
+  }
   if (rows == null) return { status: "collect", value, detail: "egress_block_flow unreadable" };
   value.rows = rows.length;
   const byBlock = new Map();
@@ -780,8 +788,67 @@ function h9Eval(roots, cell) {
     else g.later.push(r);
   }
   value.blocks = byBlock.size;
-  if (!byBlock.size)
+  // ---- state<->flow reconciliation (#8312) -----------------------------------
+  // The materialized state must mirror the flow replay: per session, state row
+  // count == live blocks (last row per block is not D), every state row has flow
+  // rows, pos is dense 0..n-1 (a D delete packs the rows below it up), and every
+  // block watermark resolves to a real egress_flow row (cross-plane join — the
+  // fold wrote BOTH planes in ONE transaction, so a watermark pointing nowhere
+  // means the two planes were written apart: the exact split #8312 forbids).
+  const recon = [];
+  const hasState = trows.some((t) => t.name === "egress_block_state");
+  let srows = null;
+  if (hasState) {
+    srows = h6Query(dbPath, "SELECT session_id, block_id, pos FROM egress_block_state ORDER BY session_id, pos");
+    if (srows == null) recon.push("egress_block_state unreadable while egress_block_flow is readable — corruption");
+  }
+  const liveBySession = new Map();
+  let liveTotal = 0;
+  for (const [, g] of byBlock) {
+    const last = g.later.length ? g.later[g.later.length - 1] : g.birth;
+    if (last && last.row_type !== "D") {
+      liveTotal++;
+      liveBySession.set(g.session, (liveBySession.get(g.session) ?? 0) + 1);
+    }
+  }
+  if (!byBlock.size) {
+    if (srows && srows.length) {
+      recon.push(`egress_block_flow has no block rows but egress_block_state holds ${srows.length} row(s) — state without flow = orphaned corruption`);
+      return { status: "fail", value: { ...value, recon: recon.slice(0, 5) }, detail: `${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon[0]}` };
+    }
     return { status: "collect", value, detail: "egress_block_flow present but no block rows yet — nothing to judge (lazy plane)" };
+  }
+  if (srows) {
+    const stateBySession = new Map();
+    const posBySession = new Map();
+    for (const s of srows) {
+      stateBySession.set(s.session_id, (stateBySession.get(s.session_id) ?? 0) + 1);
+      const poss = posBySession.get(s.session_id) ?? [];
+      poss.push(Number(s.pos));
+      posBySession.set(s.session_id, poss);
+      if (!byBlock.has(`${s.session_id}\u0000${s.block_id}`))
+        recon.push(`state row (${s.session_id}, ${s.block_id}) has no rows in egress_block_flow — orphaned`);
+    }
+    for (const sess of new Set([...stateBySession.keys(), ...liveBySession.keys()])) {
+      const n = stateBySession.get(sess) ?? 0;
+      const live = liveBySession.get(sess) ?? 0;
+      if (n !== live)
+        recon.push(`state<->flow twin mismatch: session ${sess}: ${n} state row(s) vs ${live} live block(s) in the flow replay`);
+    }
+    for (const [sess, poss] of posBySession) {
+      const sorted = [...poss].sort((a, b) => a - b);
+      if (!sorted.every((p, i) => p === i))
+        recon.push(`pos not dense in session ${sess}: [${sorted.join(", ")}] — expected 0..${sorted.length - 1} (a D delete must pack the rows below it up)`);
+    }
+    value.stateRows = srows.length;
+    value.liveBlocks = liveTotal;
+  }
+  if (hasWm && trows.some((t) => t.name === "egress_flow")) {
+    const orphans = h6Query(dbPath,
+      "SELECT COUNT(*) AS n FROM egress_block_flow b WHERE b.flow_op_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM egress_flow f WHERE f.session_id = b.session_id AND f.op_seq = b.flow_op_seq)");
+    if (orphans != null && Number(orphans[0]?.n ?? 0) > 0)
+      recon.push(`${orphans[0].n} egress_block_flow row(s) point at a flow_op_seq that does not exist in egress_flow — cross-plane watermark broken`);
+  }
   const coordsOf = (row) => {
     let o = null;
     try { o = JSON.parse(row.payload); } catch { return null; }
@@ -807,10 +874,18 @@ function h9Eval(roots, cell) {
   }
   value.uRows = uRows;
   value.dRows = dRows;
-  if (violations.length)
-    return { status: "fail", value: { ...value, violations: violations.slice(0, 5) },
-      detail: `${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}` };
-  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable)` };
+  if (violations.length || recon.length) {
+    const parts = [];
+    if (violations.length)
+      parts.push(`${violations.length} egress_block_flow row(s) moved a block's coords after the I row — coords are computed ONCE at birth and carried forward (#8242); a moved coord = per-turn re-derivation against the shrinking view (spurious-U shape, birth coords lost) — e.g. block ${violations[0].block}@op_seq=${violations[0].op_seq}: ${JSON.stringify(violations[0].birth)} → ${JSON.stringify(violations[0].moved)}`);
+    if (recon.length)
+      parts.push(`${recon.length} state<->flow reconciliation violation(s) (#8312): ${recon.slice(0, 3).join(" | ")}`);
+    return { status: "fail", value: { ...value, violations: violations.slice(0, 5), recon: recon.slice(0, 5) }, detail: parts.join(" — ") };
+  }
+  const reconNote = hasState
+    ? `state<->flow twin ok (${value.stateRows} state rows == ${value.liveBlocks} live blocks${hasWm ? ", watermarks join" : ""})`
+    : "state<->flow reconciliation skipped (no egress_block_state table)";
+  return { status: "pass", value, detail: `${value.blocks} block(s), ${uRows} U + ${dRows} D row(s) — every row carries its I-row coords unchanged (birth coords immutable); ${reconNote}` };
 }
 
 function evalH(ledger, b, cell, storageDir) {
