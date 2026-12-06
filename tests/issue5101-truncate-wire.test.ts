@@ -78,7 +78,7 @@ test("#5101: hydrated shared latch cannot alter MCP arguments in any outbound co
   const chatCall = chat
     .flatMap((message) => message.tool_calls ?? [])
     .find((item) => item.id === "call_test");
-  assert.equal(chatCall?.function.arguments, args);
+  assert.equal(chatCall?.function?.arguments, args);
   assert.equal(
     chat.find((message) => message.role === "tool")?.content,
     '{"ok":true}',
