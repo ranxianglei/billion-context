@@ -68,7 +68,7 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState } from "acp-kernel";
+import type { CompressionState, CompressionBlock } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -198,13 +198,29 @@ export function buildEgressBlockSnapshots(
     }
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
-        const full = c?.full ?? (b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
-        const one = c?.one ?? null;
+        const carried = prev?.get(b.blockId);
+        // #8312 (phenomenon 1, owner-approved fix): when the live blockContents
+        // map is EMPTY for this block — a restart, where blockContents is not
+        // persisted for egress sessions — CARRY the stored content (the I/U
+        // row's one/full) forward instead of degrading `full` to
+        // {text: summary}. The degradation made every block differ from its
+        // I row and emit a spurious U after every restart.
+        let full: unknown;
+        let one: unknown;
+        if (c !== undefined) {
+            full = c.full;
+            one = c.one;
+        } else if (carried !== undefined && !carried.reaped) {
+            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
+            one = carried.one === null ? null : parseStoredJson(carried.one, null);
+        } else {
+            full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
+            one = null;
+        }
         let startMsgid: string | null = null;
         let endMsgid: string | null = null;
         let startSeq = 0;
         let endSeq = 0;
-        const carried = prev?.get(b.blockId);
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
@@ -256,6 +272,11 @@ export function buildEgressBlockSnapshots(
             survivedCount: typeof b.survivedCount === "number" ? b.survivedCount : null,
             generation: typeof b.generation === "number" ? b.generation : null,
             expanded: b.expanded === true ? true : null,
+            // #8312 (B2, owner-approved): the kernel CompressionBlock VERBATIM —
+            // the identity source for the load rebuild. compressCallId /
+            // topic / retired / generation ("young"|"old") ride through a
+            // restart untouched (the curated-field class dropped all of them).
+            block: b,
         });
     }
     return out;
@@ -295,22 +316,36 @@ export function rebuildEgressKstateOverlay(
         }
     }
     if (blockReplay.blocks.size > 0) {
-        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => ({
-            blockId,
-            runId: s.runId ?? "",
-            tier: s.tier,
-            topic: undefined,
-            summary: s.summaryText ?? "",
-            directMessageIds: s.directMessageIds ?? [],
-            effectiveMessageIds: s.effectiveMessageIds ?? [],
-            directBlockIds: s.directBlockIds ?? [],
-            compressedTokens: s.compressedTokens ?? 0,
-            createdAt: s.createdAt ?? 0,
-            survivedCount: s.survivedCount ?? 0,
-            generation: (s.generation ?? 1) as 1,
-            active: s.active,
-            ...(s.expanded === true ? { expanded: true } : {}),
-        }));
+        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
+            // #8312 (B2, owner-approved): new rows carry the kernel
+            // CompressionBlock VERBATIM — the rebuild is the identity map, so
+            // no behavioral field drifts across a restart. compressCallId
+            // keeps the #4311 carrier-duplicate skip (prune.ts) working;
+            // topic / retired / generation ("young"|"old") survive intact (the
+            // legacy curated path hardcoded topic:undefined and fabricated
+            // generation:1 — both bugs gone for new rows).
+            if (s.block !== null && s.block !== undefined) {
+                return { ...s.block, blockId: s.block.blockId || blockId };
+            }
+            // Pre-#8312 rows (no verbatim block): the legacy curated rebuild.
+            // Pre-GA tables are drop-rebuilt, so this is read-tolerance only.
+            return {
+                blockId,
+                runId: s.runId ?? "",
+                tier: s.tier,
+                topic: undefined,
+                summary: s.summaryText ?? "",
+                directMessageIds: s.directMessageIds ?? [],
+                effectiveMessageIds: s.effectiveMessageIds ?? [],
+                directBlockIds: s.directBlockIds ?? [],
+                compressedTokens: s.compressedTokens ?? 0,
+                createdAt: s.createdAt ?? 0,
+                survivedCount: s.survivedCount ?? 0,
+                generation: (s.generation ?? 1) as 1,
+                active: s.active,
+                ...(s.expanded === true ? { expanded: true } : {}),
+            };
+        });
     }
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
@@ -390,6 +425,15 @@ export interface EgressBlockSnapshot {
     /** Host-set decompress flag (CompressionBlock.expanded) — the ledger is
      *  its only durable home (it is not in the kstate residual sidecar). */
     expanded?: boolean | null | undefined;
+    /** #8312 (B2, owner-approved): the kernel CompressionBlock VERBATIM. New
+     *  rows persist this; the load rebuild ({@link rebuildEgressKstateOverlay})
+     *  is then an identity map, so no behavioral field (compressCallId /
+     *  topic / retired / generation) can silently drop out of the snapshot
+     *  again — the curated-field bug class that broke the #4311 carrier-
+     *  duplicate skip and corrupted generation across a restart. The curated
+     *  fields above stay for pre-#8312 rows only (probe-first read tolerance;
+     *  pre-GA tables are drop-rebuilt, so no migration is owed). */
+    block?: CompressionBlock | null | undefined;
 }
 
 interface EgressBlockInsertOp {
@@ -469,6 +513,19 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.full === b.full;
 }
 
+/** #8312: parse a stored JSON-string payload. The carry-forward path reads
+ *  strings back out of the materialized block table; the live path reads
+ *  objects off the blockContents map. Falls back on absent/corrupt content —
+ *  never throws inside a fold. */
+function parseStoredJson(s: string | null | undefined, fallback: unknown): unknown {
+    if (s === null || s === undefined) return fallback;
+    try {
+        return JSON.parse(s);
+    } catch {
+        return fallback;
+    }
+}
+
 function parseSnapshot(sessionId: string, opSeq: number, payload: string): EgressBlockSnapshot {
     let p: Record<string, unknown>;
     try {
@@ -501,6 +558,11 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         survivedCount: typeof p.survivedCount === "number" ? p.survivedCount : null,
         generation: typeof p.generation === "number" ? p.generation : null,
         expanded: typeof p.expanded === "boolean" ? p.expanded : null,
+        // #8312 (B2): the verbatim kernel block (new rows). Probe-first:
+        // pre-#8312 rows lack it (null → the legacy curated rebuild).
+        block: typeof p.block === "object" && p.block !== null && !Array.isArray(p.block)
+            ? (p.block as CompressionBlock)
+            : null,
     };
 }
 
@@ -549,55 +611,68 @@ export function egressBlockAppend(
     nowMs: number,
 ): number[] {
     if (ops.length === 0) return [];
+    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, kstateJson, nowMs));
+    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+}
+
+/** The block-plane half of egressBlockAppend WITHOUT its own transaction —
+ *  for the fold write (egressAppendFoldTurn, discussions/8312) which needs
+ *  the message-plane batch and the block-plane batch in ONE transaction.
+ *  Callers hold the transaction; `ops` must be non-empty. Returns the first
+ *  assigned op_seq (the block table's own pool — dual clocks, #7577). */
+export function egressBlockAppendBody(
+    db: SqliteDatabase,
+    sessionId: string,
+    ops: EgressBlockOp[],
+    kstateJson: string | null,
+    nowMs: number,
+): number {
     // #7577 (b-fix): the state replica read (validation) and the next op_seq
     // are read INSIDE the write transaction — the same discipline the message
     // log established in #7574: never read before the transaction.
-    let firstOpSeq = 0;
-    db.transaction(() => {
-        // Validate against the current materialized live view: duplicate I
-        // and U/D on a missing target are corrupt (the block log is
-        // append-only; a block is born exactly once and dies exactly once).
-        const current = egressBlockView(db, sessionId);
-        let live = current.size;
-        for (const op of ops) {
-            const existing = current.get(op.blockId);
-            if (op.type === "I") {
-                if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
-                live++;
-            } else {
-                if (existing === undefined) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
-                if (op.type === "D") live--;
-            }
+    // Validate against the current materialized live view: duplicate I
+    // and U/D on a missing target are corrupt (the block log is
+    // append-only; a block is born exactly once and dies exactly once).
+    const current = egressBlockView(db, sessionId);
+    let live = current.size;
+    for (const op of ops) {
+        const existing = current.get(op.blockId);
+        if (op.type === "I") {
+            if (existing !== undefined) throw new EgressBlockCorruptError(sessionId, `duplicate I for block ${op.blockId}`);
+            live++;
+        } else {
+            if (existing === undefined) throw new EgressBlockCorruptError(sessionId, `${op.type} for missing block ${op.blockId}`);
+            if (op.type === "D") live--;
         }
-        firstOpSeq = blockNextSeq(db, sessionId);
-        const wm = flowWatermark(db, sessionId);
-        for (let i = 0; i < ops.length; i++) {
-            const op = ops[i];
-            const opSeq = firstOpSeq + i;
-            const payload = JSON.stringify(op.snapshot);
-            db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
-            if (op.type === "I") {
-                const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-                db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
-            } else if (op.type === "U") {
-                db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
-            } else {
-                const p = db
-                    .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
-                    .get(sessionId, op.blockId) as { pos: number } | undefined;
-                if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
-                db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
-                // close the pos gap: the rows behind the deleted one shift up
-                // by one (the state view is dense by construction)
-                db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
-            }
+    }
+    const firstOpSeq = blockNextSeq(db, sessionId);
+    const wm = flowWatermark(db, sessionId);
+    for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        const opSeq = firstOpSeq + i;
+        const payload = JSON.stringify(op.snapshot);
+        db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
+        if (op.type === "I") {
+            const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
+            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
+        } else if (op.type === "U") {
+            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
+        } else {
+            const p = db
+                .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
+                .get(sessionId, op.blockId) as { pos: number } | undefined;
+            if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
+            db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
+            // close the pos gap: the rows behind the deleted one shift up
+            // by one (the state view is dense by construction)
+            db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
         }
-        const n = db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sessionId) as { c: number };
-        if (Number(n.c) !== live) {
-            throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
-        }
-    });
-    return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
+    }
+    const n = db.prepare("SELECT COUNT(*) AS c FROM egress_block_state WHERE session_id = ?").get(sessionId) as { c: number };
+    if (Number(n.c) !== live) {
+        throw new EgressBlockCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the batch implies ${live} live blocks`);
+    }
+    return firstOpSeq;
 }
 
 /** Direct read of the MATERIALIZED live view (the serving fast path — ORDER
@@ -754,8 +829,8 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         if (forkToNow) {
             db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
@@ -773,8 +848,8 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
+            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at)
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
         ).run(toSessionId, fromSessionId, wm);
         // Block rows align on the FLOW clock via their pointer column
         // (dual clocks: their own op_seq is unrelated to wm).
