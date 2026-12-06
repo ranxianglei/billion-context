@@ -29,9 +29,11 @@ export type ConversationIdentity = {
  * CoreMessage snapshots) and the client re-sends the full history every turn,
  * where the current protocol's adapter re-normalizes it.
  *
- * Requests WITHOUT a client-provided identity are rejected with 400 by the
- * server: the content-fingerprint fallback has a real collision surface and
- * would silently orphan state, so anonymous requests fail explicitly instead.
+ * Requests WITHOUT a client-provided identity fall back to prefix affinity
+ * (#309): the request chain is matched against — or minted into — a `pfa-*`
+ * session. Only a degenerate request with no history anchor at all is refused
+ * with 400 (#286) rather than allowed to create a content-fingerprint session
+ * (the single-shot server-tool exception in #6548 forwards verbatim).
  *
  * The id is used ONLY inside the proxy (compression-state store, persistence,
  * UI label). It is NEVER sent upstream — if a per-conversation signal is
@@ -99,6 +101,17 @@ export function conversationHeaderSource(headers: Record<string, string | string
     // subagent) carries its own agent-task id; placed before the bare
     // `x-session-id` so a subagent task keys itself apart from its parent
     // conversation (#7439 worklist). Client-specific name, low collision risk.
+    // Deliberately ABSENT from the roster (anti-regression, audit #8310):
+    // - x-deepseek-harness-session-id (dsh): the value is a per-process counter
+    //   (`session-<n>` from the session store's prepare()), so restarting dsh
+    //   mints `session-1` again — in the roster it would collide across
+    //   processes and merge unrelated conversations. dsh's native lane stamps
+    //   x-bili-plugin-conversation instead; anonymous dsh falls through to
+    //   prefix affinity.
+    // - x-gemini-api-privileged-user-id (gemini-cli): install-scoped — one
+    //   UUID per ~/.gemini, every session sends the same value — consuming it
+    //   would merge every gemini-cli session on a machine into one
+    //   conversation.
     const pluginMarker = typeof headers["x-bili-plugin"] === "string";
     const names = ["x-bili-plugin-conversation", "x-claude-code-session-id", "x-grok-session-id", "x-grok-conv-id", "x-mavis-session-id", "agent-session-id", "x-opencode-session-id", "x-session-affinity", "x-acp-session", "x-conversation-id", "x-agent-task-id", "x-session-id", "x-opencode-session", "session-id", "session_id"];
     for (const name of names) {
@@ -421,6 +434,13 @@ export function resolveRelayAffinityPck(
  * It only replaces the fingerprint — real conversation headers, body
  * session_ids, and previous_response_id all stay stronger, so this can never
  * override an identity the client stated more explicitly.
+ *
+ * Known limitation (jcode): jcode's key is PROCESS-scoped
+ * (`jcode-<pid>-<µs>-<counter>`), so one jcode process serving multiple
+ * conversations (TUI session switching) promotes the same key for all of
+ * them → one merged conversation. There is no server-side fix (jcode has no
+ * plugin seam, #962); mitigations are one process per conversation or a
+ * per-session JCODE_OPENAI_PROMPT_CACHE_KEY.
  */
 export function preferPromptCacheKeyIdentity<T extends ConversationIdentity>(
     identity: T | undefined,
@@ -566,13 +586,15 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  */
 const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
 
-/** #7439: claude-code ≥2.1.247 sends a per-task class header
+/** #7439: claude-code ≥2.1.330 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
  *  auxiliary / side_reply) — but ONLY when not on a 3rd-party base URL unless
  *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (bili's launcher sets it, see
- *  the `extras` on the claude preset in src/launcher.ts). Validated against the
- *  observed set; undefined when absent or unknown so callers keep the legacy
- *  agent-id/system-prefix path byte-for-byte. */
+ *  the `extras` on the claude preset in src/launcher.ts). Version floor
+ *  corrected 2026-12-05 by capture: 2.1.247 sends no such header even with
+ *  that env on; `docs/client-session-ids.md` pins 2.1.330. Validated against
+ *  the observed set; undefined when absent or unknown so callers keep the
+ *  legacy agent-id/system-prefix path byte-for-byte. */
 const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
 export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
