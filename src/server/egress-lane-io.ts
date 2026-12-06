@@ -58,6 +58,7 @@ import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
+import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
@@ -138,6 +139,40 @@ export interface EgressAuthorityOutcome {
  * not armed is still recorded (the log doubles as the pin ledger). */
 export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
     return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+}
+
+/** #8351: structural identity key for a WIRE message (BiliMessage). Positional
+ *  wire ids (`m2#p1`) are a display detail: dropping a volatile reasoning part
+ *  re-numbers its siblings and made the old id map bind a text row to a tool
+ *  row. Tool rows use their unique toolCallId; non-tool rows use the element,
+ *  whether it is currently split into parts, and its contentType. Rows in one
+ *  group pair by arrival order, preferring a byte-identical row in the diff.
+ *  A removed reasoning part therefore leaves every text and tool key unchanged,
+ *  while a single row becoming parts changes shape and remains D+I as required
+ *  by #8098-13. Split means an explicit `#pN` marker, not merely multiple rows
+ *  colliding on one element id. */
+function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
+    const elements = new Map<string, BiliMessage[]>();
+    for (const message of msgs) {
+        const element = elementOfCore(message.id).element;
+        const existing = elements.get(element);
+        if (existing) existing.push(message);
+        else elements.set(element, [message]);
+    }
+    const shapeByElement = new Map<string, string>();
+    for (const [element, messages] of elements) {
+        shapeByElement.set(element, messages.some((message) => elementOfCore(message.id).ordinal > 0) ? "split" : "single");
+    }
+    return msgs.map((message) => {
+        const element = elementOfCore(message.id).element;
+        const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
+            ? message.toolCallId
+            : null;
+        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        const contentType = message.contentType ?? "text";
+        const shape = shapeByElement.get(element) ?? "single";
+        return `${element}\u0000${shape}\u0000ct:${contentType}`;
+    });
 }
 
 /** The side-request signal the seam understands on every wire: an output
@@ -312,8 +347,18 @@ export function resolveEgressAuthority(args: {
         }
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
-    const baseById = new Map(base.map((m) => [m.id, m] as const));
-    const swapped = core.map((c) => baseById.get(c.id) ?? c);
+    // #8351: match on STRUCTURAL identity, not the positional wire id. Key both
+    // sides on toolCallId / element shape + contentType and serve the op-log
+    // bytes by that; an unmatched client row keeps its bytes. The diff below uses
+    // the same identity definition in egress-state.ts.
+    const baseKeys = biliStructKeys(base);
+    const coreKeys = biliStructKeys(core);
+    const baseByKey = new Map<string, BiliMessage>();
+    for (let i = 0; i < base.length; i++) {
+        const k = baseKeys[i];
+        if (!baseByKey.has(k)) baseByKey.set(k, base[i]);
+    }
+    const swapped = core.map((c, i) => baseByKey.get(coreKeys[i]) ?? c);
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }

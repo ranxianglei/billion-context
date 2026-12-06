@@ -42,7 +42,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -134,15 +134,51 @@ export class EgressInvariantFaultError extends Error {
  * (assertEgressOpsInvariants) check the ones that enter as I. */
 function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[]): void {
     if (prev.length === 0) return;
+    // #8351: match rows by STRUCTURAL identity (msgid + toolCallId, or msgid +
+    // element shape + contentType), NOT the positional (msgid, partNum). A
+    // positional key shifts every following part's ordinal when a volatile
+    // part (reasoning) is dropped, so a compress-call row matched the TEXT
+    // row's key and had its bytes overwritten with the text's — the call then
+    // mismatched in the diff and was retired as a D. Structural matching keeps
+    // each row aligned to its own ledger row across a re-shift (the diff's
+    // spine keys with the same egressStructKeys).
+    const prevKeys = egressStructKeys(prev);
     const ledgerById = new Map<string, EgressViewRow>();
-    for (const r of prev) ledgerById.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r);
-    for (const row of next) {
+    const ledgerByWirePosition = new Map<string, EgressViewRow[]>();
+    for (let i = 0; i < prev.length; i++) {
+        const row = prev[i];
+        if (!ledgerById.has(prevKeys[i])) ledgerById.set(prevKeys[i], row);
+        if (row.msgid !== EGRESS_SYSTEM_MSGID) {
+            const positionKey = `${row.msgid}\u0000${row.partNum ?? 0}`;
+            const existing = ledgerByWirePosition.get(positionKey);
+            if (existing) existing.push(row);
+            else ledgerByWirePosition.set(positionKey, [row]);
+        }
+    }
+    const nextKeys = egressStructKeys(next);
+    for (let i = 0; i < next.length; i++) {
+        const row = next[i];
         // The system row is the ONE designed exception: its byte change is
         // the cache-anchor refresh (a +U carrying the new system text —
         // owner-confirmed 2026-12-02). Freeze only client-message rows.
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const led = ledgerById.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
-        if (led === undefined || led.bytes === row.bytes) continue;
+        const led = ledgerById.get(nextKeys[i]);
+        if (led === undefined) {
+            // Structural identity may legitimately change (a volatile part is
+            // removed and the following `#pN` ordinals shift). But when an
+            // UNMATCHED incoming row lands on the same element+ordinal as an
+            // accepted row with a different structural key, the host reused an
+            // identity rather than reshaping the element (#8098 collision).
+            const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
+            if (candidates && candidates.length > 0) {
+                const candidate = candidates[0]!;
+                throw new EgressIdentityFaultError(
+                    `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${candidate.role}/${candidate.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
+                );
+            }
+            continue;
+        }
+        if (led.bytes === row.bytes) continue;
         if (led.role !== row.role || led.type !== row.type) {
             throw new EgressIdentityFaultError(
                 `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${led.role}/${led.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
