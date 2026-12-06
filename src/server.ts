@@ -10,7 +10,7 @@ import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
-import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
+import { isMcpBiliCompress, loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
@@ -2915,18 +2915,34 @@ export function warnResponsesReasoningPairs(
  *  block with recorded refs needs exact matching) and each call's args are
  *  parsed at most ONCE, whereas the old per-block scan reparsed them for
  *  every block. */
-function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureRangePairs: () => Map<string, Set<string>> } {
+// Mirrored from src/plugin.ts (#7497) / kernel parseLineEntry: matches
+// line-format compress headers ("m00150–m00220 topic") inside plain-string content.
+const CARRIER_LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-–—…~−－]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+
+function normalizeCarrierRef(raw: string): string {
+    const trimmed = raw.trim();
+    const m = /^([mb])(\d+)$/i.exec(trimmed);
+    if (!m) return trimmed;
+    const digits = String(parseInt(m[2]!, 10));
+    return m[1]!.toLowerCase() === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
+function carrierRangeKey(startRef: string, endRef: string): string {
+    return `${normalizeCarrierRef(startRef)}\0${normalizeCarrierRef(endRef)}`;
+}
+
+function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; compressCalls: BiliMessage[]; ensureUniqueRangeKeys: () => Set<string> } {
     const callIds = new Set<string>();
     const compressCalls: BiliMessage[] = [];
     for (const m of messages) {
         if (m.contentType !== "tool-call") continue;
         if (m.toolCallId) callIds.add(m.toolCallId);
-        if (m.toolName === COMPRESS_TOOL_NAME) compressCalls.push(m);
+        if (typeof m.toolName === "string" && isMcpBiliCompress(m.toolName)) compressCalls.push(m);
     }
-    let rangePairs: Map<string, Set<string>> | null = null;
-    const ensureRangePairs = (): Map<string, Set<string>> => {
-        if (!rangePairs) {
-            rangePairs = new Map<string, Set<string>>();
+    let uniqueRangeKeys: Set<string> | null = null;
+    const ensureUniqueRangeKeys = (): Set<string> => {
+        if (!uniqueRangeKeys) {
+            const counts = new Map<string, number>();
             for (const c of compressCalls) {
                 let parsed: unknown;
                 try {
@@ -2934,23 +2950,45 @@ function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; com
                 } catch {
                     continue;
                 }
-                const obj = parsed as { startId?: string; endId?: string; content?: unknown };
-                const ranges: Array<{ startId?: string; endId?: string }> = Array.isArray(obj?.content) ? (obj.content as Array<{ startId?: string; endId?: string }>) : [obj];
-                for (const r of ranges) {
-                    if (typeof r?.startId !== "string" || !r.startId || typeof r?.endId !== "string" || !r.endId) continue;
-                    let ends = rangePairs.get(r.startId);
-                    if (!ends) { ends = new Set<string>(); rangePairs.set(r.startId, ends); }
-                    ends.add(r.endId);
+                const obj = parsed as { startId?: unknown; endId?: unknown; content?: unknown } | null;
+                if (!obj || typeof obj !== "object") continue;
+                const seenInCall = new Set<string>();
+                if (Array.isArray(obj.content)) {
+                    for (const item of obj.content) {
+                        const r = item as { startId?: unknown; endId?: unknown } | null;
+                        if (typeof r?.startId === "string" && r.startId && typeof r?.endId === "string" && r.endId) {
+                            seenInCall.add(carrierRangeKey(r.startId, r.endId));
+                        }
+                    }
+                } else if (typeof obj.content === "string") {
+                    for (const match of obj.content.matchAll(CARRIER_LINE_REF_PAIR)) {
+                        seenInCall.add(carrierRangeKey(match[1]!, match[2]!));
+                    }
+                } else if (typeof obj.startId === "string" && obj.startId && typeof obj.endId === "string" && obj.endId) {
+                    seenInCall.add(carrierRangeKey(obj.startId, obj.endId));
+                }
+                for (const key of seenInCall) {
+                    counts.set(key, (counts.get(key) ?? 0) + 1);
                 }
             }
+            uniqueRangeKeys = new Set<string>();
+            for (const [key, count] of counts) {
+                if (count === 1) uniqueRangeKeys.add(key);
+            }
         }
-        return rangePairs;
+        return uniqueRangeKeys;
     };
-    return { callIds, compressCalls, ensureRangePairs };
+    return { callIds, compressCalls, ensureUniqueRangeKeys };
 }
 
 export function stripKernelSummaries(messages: BiliMessage[], state: CompressionState): BiliMessage[] {
-    const { callIds, compressCalls, ensureRangePairs } = buildCarrierIndex(messages);
+    const { callIds, compressCalls, ensureUniqueRangeKeys } = buildCarrierIndex(messages);
+    const activeBlockRangeCounts = new Map<string, number>();
+    for (const b of state.blocks) {
+        if (!b.active || !b.startRef || !b.endRef) continue;
+        const key = carrierRangeKey(b.startRef, b.endRef);
+        activeBlockRangeCounts.set(key, (activeBlockRangeCounts.get(key) ?? 0) + 1);
+    }
     const carried = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active || !b.compressCallId) continue;
@@ -2963,9 +3001,17 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         // (zero carriers).
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
-        const present = isPluginFoldCallId(b.compressCallId)
-            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
-            : callIds.has(b.compressCallId);
+        let present: boolean;
+        if (isPluginFoldCallId(b.compressCallId)) {
+            if (!b.startRef || !b.endRef) {
+                present = compressCalls.length > 0;
+            } else {
+                const key = carrierRangeKey(b.startRef, b.endRef);
+                present = activeBlockRangeCounts.get(key) === 1 && ensureUniqueRangeKeys().has(key);
+            }
+        } else {
+            present = callIds.has(b.compressCallId);
+        }
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);
         }

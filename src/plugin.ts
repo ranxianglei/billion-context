@@ -248,7 +248,14 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
         const ids = calls.get(key);
         if (sameRange.length !== 1 || !isPluginFoldCallId(block.compressCallId) || ids?.size !== 1) continue;
         const id = ids.values().next().value!;
-        const receipt = results.get(id);
+        const rawReceipt = results.get(id);
+        let receipt = rawReceipt;
+        if (rawReceipt?.trimStart().startsWith("{")) {
+            try {
+                const parsedReceipt = JSON.parse(rawReceipt) as { text?: unknown };
+                if (typeof parsedReceipt?.text === "string") receipt = parsedReceipt.text;
+            } catch { /* keep rawReceipt */ }
+        }
         if (!receipt?.startsWith("[Compressed ") || !receipt.split("\n").some((line) => line.startsWith(` · ${block.blockId} full summary `))) continue;
         block.compressCallId = id;
         changed++;
