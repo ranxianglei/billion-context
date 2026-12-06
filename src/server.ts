@@ -4325,10 +4325,10 @@ export async function preflightCompressIfNeeded(
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
     // compressed by bili (a committed fold) or its fold attempt was aborted
-    // by a client disconnect, the trigger forwards as-is. (Fork children of a
-    // managed session inherit the committed count — src/plugin.ts
-    // fork-session — so they are born managed and never spend their own shot;
-    // their growth is covered by #1195 + the model-side compress tool.) Why: a slow
+    // by a client disconnect, the trigger forwards as-is. (Fork children are
+    // the one exception to the committed-count leg — see the #8127 note
+    // below: the inherited count is the parent's work, not the child's, so a
+    // child born over the window must still be able to fold.) Why: a slow
     // self-summarizer + a client stream watchdog (~300s) turn repeated
     // triggers into a never-shrinking abort loop (2026-11-22 incident:
     // nine preflight runs of the same ~77K payload, each a 3.5-4 min
@@ -4347,8 +4347,19 @@ export async function preflightCompressIfNeeded(
     // attempt: its spent state is re-armed at the latch site (fold-reconcile),
     // and once the new fold commits the latch clears on the first clean pass,
     // so this gate blocks again on the fresh committed count.
+    // #8127: a fork child that starts over the window can never fold — the
+    // inherited count blocks this gate AND the #1195 in-request refold (same
+    // gate), so the only remaining remedy (EMERGENCY T1 nudge) rides the very
+    // request upstream rejects. The child applied ZERO folds itself; the
+    // inherited count is the parent's work. Fork children are therefore
+    // exempt from the compressionCommitted leg so a child born over the
+    // window can still fold; the preflightSpent (abort) leg still bounds
+    // them — a child whose fold is ABORTED is blocked on the next trigger,
+    // while after a SUCCESSFUL fold the child is NOT blocked and may fold
+    // again if it grows over the window again (correct for a growing session).
+    const isForkChild = !!session.metadata?.derivedFromSessionId;
     const epochReplaced = epochConfirmPending(session);
-    const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
+    const compressionCommitted = !epochReplaced && !isForkChild && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
     if (compressionCommitted || preflightSpent) {
         if (!preflightGateBlockedLogged.has(session.id)) {
