@@ -146,6 +146,53 @@ test("anthropic: system field separate, full conversation → 1:1 ids", () => {
     assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1"]);
 });
 
+test("anthropic: MERGED tool_result element → element-aligned group-head id (#8312 dsh-anthropic h_ re-mint fix)", () => {
+    // dsh (and the anthropic convention) MERGE several tool_results into ONE
+    // user message. The envelope contract is per-WIRE-ELEMENT: the merged
+    // element contributes ONE id — its group head — and the server's wire-groups
+    // pin derives the sibling ids (#7439 follow-up). Before the fix the walker
+    // stamped K core ids for the merged element, coreAlignEnvelopeIds' element
+    // count check bailed (6 ids vs 4 elements), the turn shipped WITHOUT ids,
+    // the server content-derived everything → an h_ content-hash re-mint over
+    // the ledger's host-id row → the #8098 twin-guard 400-loop (every turn,
+    // never recovering). The element-aligned stamp keeps the host ids on every
+    // agentic turn.
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: "read the file" },
+        { role: "assistant", content: [
+            { type: "tool_use", id: "c1", name: "read", input: {} },
+            { type: "tool_use", id: "c2", name: "read", input: {} },
+        ] },
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+            { type: "tool_result", tool_use_id: "c2", content: "r2" },
+        ] },
+    ] };
+    const host = [sys("S"), user("u1", "read the file"), asst("a1", [
+        { type: "toolCall", id: "c1", name: "read", arguments: {} },
+        { type: "toolCall", id: "c2", name: "read", arguments: {} },
+    ]), toolResult("t1", "c1", "r1"), toolResult("t2", "c2", "r2")];
+    // 3 wire elements → 3 ids. The merged tool_result element stamps its group
+    // HEAD (t1), NOT t1+t2; the server derives the second tool_result's id.
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "t1"]);
+});
+
+test("anthropic: merged tool_result with a non-toolres candidate in the merged span → bail (structural)", () => {
+    // The merged element requires EVERY candidate in its span to be a toolres.
+    // A user (non-tool_result) entry sitting inside the merged span is a
+    // structural mismatch → bail (all-or-nothing), never a partial stamp.
+    const wire = { model: "fake-model", max_tokens: 100, system: "S", messages: [
+        { role: "user", content: [
+            { type: "tool_result", tool_use_id: "c1", content: "r1" },
+            { type: "tool_result", tool_use_id: "c2", content: "r2" },
+        ] },
+    ] };
+    // host: u1 is a plain user message, but the wire's merged element needs 2
+    // toolres candidates — the pool has [u1(user)] only → k=2 can't be filled.
+    const host = [sys("S"), user("u1", "read the file")];
+    assert.strictEqual(resolve(wire, host), undefined);
+});
+
 test("non-openai/anthropic payload → undefined (google/responses stay content-derived, #6525 v1)", () => {
     const wire = { model: "fake-model", input: [{ role: "user", content: "hi" }] };
     assert.strictEqual(resolve(wire, [user("u1", "hi")]), undefined);

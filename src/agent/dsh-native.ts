@@ -1389,7 +1389,7 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
-        ? laneMsgIdsForWire(wire, entries)
+        ? laneMsgIdsForWire(wire, entries, { elementAligned: true })
         : fmt === "responses"
         ? laneMsgIdsForResponsesWire(wire, entries)
         : laneMsgIdsForOpenAiWire(wire, entries);
