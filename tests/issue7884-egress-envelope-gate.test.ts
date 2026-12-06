@@ -84,9 +84,12 @@ test("issue 7884 client: x_bili_env attaches only under the server's two-gate", 
     // vendor body stays intact.
     assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
-    // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope absent — the
-    // client must NOT stamp (pre-fix it did, producing the 502).
+    // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope OFF — the client
+    // must NOT stamp (pre-fix it did, producing the 502). (#8279 GA:
+    // pluginEnvelope ships percent 100, so "off" is now an EXPLICIT "0" —
+    // deleting the env no longer means off.)
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
     assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
     // Both gates on: a minimal envelope body (client ids, no vendor messages).
@@ -118,7 +121,7 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     for (const k of XDG_KEYS) process.env[k] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // the 7884 field state:
-    delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; // …egress on, pluginEnvelope absent
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0"; // …egress on, pluginEnvelope explicitly OFF (#8279 GA: percent 100, so "absent"/deleted ≠ off — it must be set to "0")
 
     setLogCapture(() => undefined);
     setRegistryForTest({});

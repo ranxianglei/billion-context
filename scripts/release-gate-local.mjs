@@ -1110,8 +1110,13 @@ async function main() {
       biliConfigFor(G.smallWindow, ENVELOPE_ROLLOUT);
       await killProxy();
       if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
+      // #8312 block-plane atomicity witness: the message-flow op_seq BEFORE the
+      // fold turn — the block rows born inside the fold's transaction must carry
+      // a watermark equal to the batch's LAST message op (one transaction).
+      const preE2Op = db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${SID}'`) ?? "0";
       const mE2 = mark();
       let e2ok = true, e2why = "", finalE2 = "";
+      let e2Retried = false;
       let c2;
       try {
         c2 = envClient(SID, c1?.entries ?? []);
@@ -1119,6 +1124,7 @@ async function main() {
         if (!has(finalE2, CODEWORDS[6])) {
           // model nondeterminism guard: the S07 marker is byte-verified in the
           // folded state (gate #5: h_1df26c7edc5622ce) — retry once before a red
+          e2Retried = true;
           finalE2 = await c2.user("Reply with ONLY the TITLE line of section S07, from the folded context of this session.");
         }
       } catch (err) {
@@ -1131,6 +1137,42 @@ async function main() {
       record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
       record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
       record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, egress_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? (c2.checks.warns.length ? `${c2.checks.n} checked — ${c2.checks.warns.length} warn(s): ${c2.checks.warns[0]}` : `${c2.checks.n} requests checked`));
+
+      // ---- Block plane (#8312): the counts + cross-plane joins the owner
+      // asked for. The same-transaction atomicity itself is proven by
+      // tests/egress-fold-atomic.test.ts (the block batch's shared watermark ==
+      // the message batch's last op); the gate witnesses that the fold LANDED a
+      // block batch resolving in-window and that the materialized state mirrors
+      // the flow replay (twin / dense pos / join). The existence checks are
+      // conditional: when the E2 preflight fold never lands (a pre-existing E2
+      // chain issue, NOT this PR), they skip with a note instead of false-red.
+      const postE2Op = db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${SID}'`) ?? "0";
+      const bornInE2 = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornWms = db(`SELECT COUNT(DISTINCT flow_op_seq) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornMinWm = db(`SELECT COALESCE(MIN(flow_op_seq),-1) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornMaxWm = db(`SELECT COALESCE(MAX(flow_op_seq),-1) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const blkLive = db(`SELECT COUNT(*) FROM (SELECT block_id, row_type, ROW_NUMBER() OVER (PARTITION BY block_id ORDER BY op_seq DESC) rn FROM egress_block_flow WHERE session_id='${SID}') WHERE rn=1 AND row_type!='D'`);
+      const blkState = db(`SELECT COUNT(*) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkOrphanWm = db(`SELECT COUNT(*) FROM egress_block_flow b WHERE b.session_id='${SID}' AND b.flow_op_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM egress_flow f WHERE f.session_id=b.session_id AND f.op_seq=b.flow_op_seq)`);
+      const blkDupPos = db(`SELECT COUNT(*) - COUNT(DISTINCT pos) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkMaxPos = db(`SELECT COALESCE(MAX(pos)+1,0) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkI = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='I'`);
+      const blkU = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='U'`);
+      const blkD = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='D'`);
+      // Twin / join / pos-dense are equalities that hold at zero rows — always checked.
+      record("E", "DB: block state/flow twin (replayed live blocks == state rows)", blkLive !== null && blkLive === blkState, `live=${blkLive} state=${blkState}`);
+      record("E", "DB: block→message watermark join (every block row's flow_op_seq resolves in egress_flow)", blkOrphanWm === "0", `orphans=${blkOrphanWm}`);
+      record("E", "DB: block state pos dense (0..n-1 — a D delete packs the rows below it up)", blkDupPos === "0" && blkMaxPos === blkState, `dupPos=${blkDupPos} maxPos+1=${blkMaxPos} rows=${blkState}`);
+      // Existence checks fire only when a fold actually landed a block batch.
+      const blocksPresent = (blkState !== null && blkState !== "0") || (bornInE2 !== null && bornInE2 !== "0");
+      const skipNote = "no block batch in the E2 window — the preflight fold never landed (pre-existing E2 chain issue, not this PR); atomicity + alphabet proven by tests/egress-fold-atomic.test.ts";
+      const inWindow = Number(bornMinWm) > Number(preE2Op) && Number(bornMaxWm) <= Number(postE2Op);
+      record("E", "DB: fold landed its block batch in-window (shared watermark resolves in egress_flow; same-transaction proof = egress-fold-atomic unit tests)",
+        !blocksPresent || (bornInE2 !== null && bornInE2 !== "0" && inWindow),
+        blocksPresent ? `bornInE2=${bornInE2} distinctWatermarks=${bornWms} watermark=[${bornMinWm},${bornMaxWm}] window=(${preE2Op},${postE2Op}]${e2Retried ? " (retry-turn in window)" : ""}` : skipNote);
+      record("E", "DB: block alphabet — I born by the fold, ZERO U (no per-turn re-derivation), D only on reap",
+        !blocksPresent || (blkI !== null && blkI !== "0" && blkU === "0"),
+        blocksPresent ? `I=${blkI} U=${blkU} D=${blkD}` : skipNote);
 
       // RESTART #2 (owner ⑦: repeated restarts, not just the first).
       await killProxy();

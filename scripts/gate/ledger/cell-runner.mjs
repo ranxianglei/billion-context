@@ -23,7 +23,13 @@
 // model; 8299 = qwen3.8-27b-w8a16 deployment) · GATE_SGLANG_MODEL
 // "qwen3.8-27b-w8a16" · GATE_DSH_BIN dsh · GATE_PNPM_BIN pnpm ·
 // GATE_TURN_TIMEOUT_MS 300000 · GATE_SMALL_WINDOW 16384 · GATE_BIG_WINDOW
-// 262144 · GATE_CORPUS_TOKENS 9000 · GATE_PREFLIGHT_BUDGET_MS 30000
+// 262144 · GATE_CORPUS_TOKENS 9000 · GATE_PREFLIGHT_BUDGET_MS 30000 ·
+// GATE_STUB 1 = Tier-1 model-free mode (shared stub upstream; model-behavior
+// bits excluded) · GATE_STUB_FILLER_TOKENS 128 (canned response size) ·
+// GATE_STUB_FOLD_EVERY 24 (stub fold cadence: fold after this many reads in
+// one turn — deterministic, nudge-independent; see stubs/upstream.mjs) ·
+// GATE_STUB_SMALL_WINDOW 65536 (stub-mode shrink window; see the in-code
+// note on why 16K storms)
 
 import { readFileSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -64,25 +70,84 @@ async function main() {
     // GATE_RECORDER_ROUTE='glm-5.2=http://127.0.0.1:18081' routes the second
     // upstream's model through the same recorder.
     recorderEnv: env("GATE_RECORDER_ROUTE", "").length ? { RECORDER_ROUTE: env("GATE_RECORDER_ROUTE", "") } : undefined,
+    // Tier-1 model-free mode: GATE_STUB=1 swaps the upstream for the shared
+    // stub (stubs/upstream.mjs). Mechanism bits run unchanged; model-behavior
+    // bits (D3/D6/G1/G2) are excluded via assert --stub.
+    stub: env("GATE_STUB", "") === "1",
+    // Canned prose size. Keep it SMALL (128 ≈ a real model's answer): a large
+    // filler re-arms the flat-50K growth nudge on every response, which turns
+    // one fold into a nudge→fold→nudge storm (observed: 13 folds + 40 nudges
+    // in a single t2). Fold pressure comes from the driver's read plans, not
+    // from the canned replies.
+    stubFillerTokens: Number(env("GATE_STUB_FILLER_TOKENS", 128)) || 0,
   };
+
+  const baseDir = String(arg("scratch", "")) || path.join(os.tmpdir(), `bili-cell-${Date.now()}`);
+  // The stub runs as a CHILD process, not in-process: dsh turns execute via
+  // spawnSync (turnDsh), which FREEZES this event loop for the whole turn —
+  // an in-process stub could never answer while its own parent is blocked on
+  // it (deadlock: dsh waits for the stub, the stub waits for the loop).
+  let stub = null;
+  if (G.stub) {
+    const { spawn } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    const stubPath = fileURLToPath(new URL("./stubs/upstream.mjs", import.meta.url));
+    const stubFoldEvery = Number(env("GATE_STUB_FOLD_EVERY", 24)) || 24;
+    const stubArgs = [stubPath, "--port", "0", "--prefix-cache",
+      "--fold-every", String(stubFoldEvery)];
+    stubArgs.push("--trace", path.join(baseDir, "stub-trace.jsonl"));
+    if (G.stubFillerTokens > 0) stubArgs.push("--filler-tokens", String(G.stubFillerTokens));
+    const child = spawn(process.execPath, stubArgs, { stdio: ["ignore", "pipe", "inherit"] });
+    const url = await new Promise((resolve, reject) => {
+      let buf = "";
+      const t = setTimeout(() => reject(new Error("stub upstream: no LISTENING within 10s")), 10_000);
+      child.stdout.on("data", (d) => {
+        buf += d.toString();
+        const m = buf.match(/LISTENING (\S+)/);
+        if (m) { clearTimeout(t); resolve(m[1]); }
+      });
+      child.on("exit", (code) => { clearTimeout(t); reject(new Error(`stub upstream exited early (code ${code})`)); });
+    });
+    stub = {
+      url,
+      close: () => new Promise((r) => { child.once("exit", () => r()); child.kill("SIGTERM"); }),
+    };
+    // Safety net for every exit path after spawn (preflight exit(4), crash
+    // exit(5), main().catch): without it a leaked stub child keeps holding
+    // its port for the rest of the batch. No-op after the normal close().
+    process.on("exit", () => child.kill("SIGTERM"));
+    G.sglangUrl = url;
+    // The 16K small window overflows on the post-t1 context even with zero
+    // new growth — the product's preflight overflow-compress then fires in
+    // t2 BEFORE any driver-planned fold, and the fold rewrites the prefix
+    // that the next (still-growing) request overflows again: a t2 fold storm.
+    // Stub mode uses a window above the flat-50K nudge floor instead: t2's
+    // own growth (~12K) never nudges, and the driver's t5a growth file
+    // (~35K) crosses the 50K step on its own.
+    G.smallWindow = Number(env("GATE_STUB_SMALL_WINDOW", 65536)) || 65536;
+    log(`stub mode (Tier-1 model-free): upstream = ${url} (child pid ${child.pid}) · filler ~${G.stubFillerTokens} tok/turn · small window ${G.smallWindow}`);
+  }
 
   log(`== cell-runner: ${cell.id} (config ${cell.c}${cell.c === "CB" ? " egressPlane=on" : " baseline"} · driver ${drv.name} · model via ${G.sglangUrl}) ==`);
 
   // Preflight: the model must actually infer before we spend ~10 minutes on
   // a cell (#5904 forensics: /v1/models stays green while the scheduler
   // drowns). A failed preflight records nothing — it is an env problem.
+  // (In stub mode the probe hits the stub — it also validates the stub lane.)
   const probeOk = await inferenceProbe(G.sglangUrl, G.sglangModel, Number(env("GATE_PREFLIGHT_BUDGET_MS", 30_000)) || 30_000);
   if (!probeOk) {
+    if (stub) await stub.close();
     console.error("ENV preflight: model inference probe failed — no cell run recorded. Start the upstream (GATE_SGLANG_URL / GATE_SGLANG_MODEL) first.");
     process.exit(4);
   }
 
-  const baseDir = String(arg("scratch", "")) || path.join(os.tmpdir(), `bili-cell-${Date.now()}`);
   const ctx = await createCtx({ cell, G, baseDir });
+  if (stub) ctx.scen({ kind: "stub-upstream", url: stub.url, fillerTokens: G.stubFillerTokens });
 
   // Cold-start precondition for B8: flush the upstream prefix cache so the
   // first call of a NEW session is genuinely cold. Servers without the
   // endpoint report ok=false → B8 degrades to collect (no fake red).
+  // The stub implements /flush_cache (resets its cache bookkeeping).
   const flush = await flushModelCache(G.sglangUrl);
   ctx.scen({ kind: "cache-flush", ...flush });
 
@@ -113,6 +178,7 @@ async function main() {
   } catch {}
 
   await ctx.cleanup();
+  if (stub) await stub.close();
   if (G.keep) log(`scratch kept: ${baseDir}`);
   else rmSync(baseDir, { recursive: true, force: true });
   process.exitCode = red ? 1 : process.exitCode || 0;
