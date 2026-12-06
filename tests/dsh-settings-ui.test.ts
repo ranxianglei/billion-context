@@ -143,6 +143,59 @@ test("#4846: index-inject carries contextTab=false even before the origin is bou
     }
 });
 
+// #6436: dsh.settingsTab=false must reach the page through BOTH carriers, and
+// the default-config payload must stay byte-identical to #4237 (no new key).
+test("#6436: dsh.settingsTab=false rides the boot snapshot and /bili/origin; default omits it", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+    try {
+        const cfgFile = path.join(home, "bili-config.json");
+        fs.writeFileSync(cfgFile, JSON.stringify({ dsh: { settingsTab: false } }));
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile }, async () => {
+            _resetRegisterForTest(undefined);
+            const listeners: InjectListener[] = [];
+            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
+            const table: InjectRow[] = [];
+            listeners[0](table);
+            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true, settingsTab: false } }]);
+            // The live route agrees with the boot snapshot (last known origin wins).
+            const routes: RouteRow[] = [];
+            apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
+            const res = new FakeRes();
+            await routes.find((r) => r.path === "/bili/origin")!.handler({}, res);
+            assert.deepEqual(JSON.parse(res.body), { origin: null, contextTab: true, settingsTab: false });
+        });
+    } finally {
+        rmrf(home);
+    }
+});
+
+// #6436: the default-config payload must stay byte-identical to #4237 — no
+// settingsTab key at all (the host half only emits the field when OFF, so an
+// older host half that predates settingsTab keeps failing open on the absent
+// field). Pins the "default omits it" half of the gate (#3617 both directions).
+test("#6436: default config omits settingsTab from the __BILI__ payload (byte-identical to #4237)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+    try {
+        const cfgFile = path.join(home, "bili-config.json");
+        fs.writeFileSync(cfgFile, JSON.stringify({}));
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile }, async () => {
+            _resetRegisterForTest(undefined);
+            const listeners: InjectListener[] = [];
+            apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
+            const table: InjectRow[] = [];
+            listeners[0](table);
+            assert.deepEqual(table, [{ kind: "global", name: "__BILI__", value: { origin: null, contextTab: true } }]);
+            const routes: RouteRow[] = [];
+            apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
+            const res = new FakeRes();
+            await routes.find((r) => r.path === "/bili/origin")!.handler({}, res);
+            assert.deepEqual(JSON.parse(res.body), { origin: null, contextTab: true });
+        });
+    } finally {
+        rmrf(home);
+    }
+});
+
 type RouteRow = { kind: string; path: string; handler: (req: unknown, res: FakeRes) => void | Promise<void> };
 
 class FakeRes {
@@ -2026,6 +2079,179 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
     const shown = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTab: true } });
     assert.deepEqual(shown.slotsOrder, ["settings.section", "plugins.bundle.config", "conversation.view", "shell.overlay"]);
     shown.runCleanups();
+});
+
+// #6436: dsh.settingsTab=false drops ONLY the settings.section registration —
+// the plugin bundle config face (the remaining in-DSH entry point), the
+// Context tab and the availability pill stay registered.
+test("#6436: settingsTab=false hides the DSH settings entry; absent field fails open", async () => {
+    const baseExtra = (): Record<string, unknown> => ({
+        open: (_url: string) => {},
+        fetch: async () => ({ ok: true, json: async () => ({ origin: "http://127.0.0.1:8787" }) }),
+        setTimeout,
+        clearTimeout,
+    });
+    const hidden = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", settingsTab: false } }, "plugins.bundle.config");
+    assert.deepEqual(hidden.slotsOrder, ["plugins.bundle.config", "conversation.view", "shell.overlay"]);
+    assert.ok(!hidden.optionsBySlot.has("settings.section"), "hidden settings entry registers nothing");
+    assert.ok(hidden.optionsBySlot.has("plugins.bundle.config"), "the plugin detail page stays the in-DSH entry point");
+    hidden.runCleanups();
+    // Explicit on keeps it; (absent-field fail-open is pinned by the
+    // #1590/#2125 test above, which mounts without the field).
+    const shown = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", settingsTab: true } });
+    assert.ok(shown.optionsBySlot.has("settings.section"), "explicit on keeps the entry");
+    shown.runCleanups();
+});
+
+test("#6436: settingsTab=false also gates relay snapshots; malformed values fail open", async () => {
+    const slots = ["plugins.bundle.config", "conversation.view", "shell.overlay"];
+    const hiddenRelay = await mountClient({
+        __BILI__: { origin: null, relay: true, settingsTab: false },
+    }, "plugins.bundle.config");
+    assert.deepEqual(hiddenRelay.slotsOrder, slots);
+    assert.ok(!hiddenRelay.optionsBySlot.has("settings.section"));
+    hiddenRelay.runCleanups();
+
+    for (const value of [null, 0, "false", "", [], {}]) {
+        const shown = await mountClient({
+            __BILI__: { origin: null, relay: true, settingsTab: value },
+        });
+        assert.deepEqual(shown.slotsOrder, ["settings.section", ...slots], `fail open for ${JSON.stringify(value)}`);
+        shown.runCleanups();
+    }
+});
+
+function saveDshSettingsConfig(file: string, dsh: Record<string, unknown>): void {
+    fs.writeFileSync(file, JSON.stringify({ dsh }));
+}
+
+for (const restoredDsh of [{}, { settingsTab: true }]) {
+    test(`#6436: saved settingsTab changes registration on fresh index injection (${JSON.stringify(restoredDsh)})`, async () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+        const mounts: Mounted[] = [];
+        try {
+            const cfgFile = emptyConfigFile(home);
+            await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile, BILI_DSH_CONTEXT_TAB: undefined }, async () => {
+                _resetRegisterForTest(undefined);
+                const routes: RouteRow[] = [];
+                const listeners: InjectListener[] = [];
+                // The async endpoint bootstrap gets its own file; face flags read the live config path.
+                await withEnv({ BILI_CONFIG_FILE: path.join(home, "bootstrap.json") }, () => {
+                    apply(routeCtx(routes, listeners) as Parameters<typeof apply>[0]);
+                });
+                assert.equal(listeners.length, 1);
+                const originRoute = routes.find((r) => r.path === "/bili/origin")!;
+                const snapshot = (): unknown => {
+                    const table: InjectRow[] = [];
+                    listeners[0](table);
+                    assert.equal(table.length, 1);
+                    assert.equal(table[0].name, "__BILI__");
+                    return table[0].value;
+                };
+                const pending: Array<() => void> = [];
+                const responses: unknown[] = [];
+                const mountSnapshot = async (value: unknown): Promise<Mounted> => {
+                    const mounted = await mountClient({
+                        __BILI__: value,
+                        fetch: async (url: string) => {
+                            assert.equal(url, "/bili/origin");
+                            const res = new FakeRes();
+                            await originRoute.handler({}, res);
+                            assert.equal(res.status, 200);
+                            return { ok: true, json: async () => {
+                                const data: unknown = JSON.parse(res.body);
+                                responses.push(data);
+                                return data;
+                            } };
+                        },
+                        setTimeout: (fn: () => void) => { pending.push(fn); return fn; },
+                        clearTimeout: (fn: () => void) => {
+                            const index = pending.indexOf(fn);
+                            if (index >= 0) pending.splice(index, 1);
+                        },
+                    }, "plugins.bundle.config");
+                    mounts.push(mounted);
+                    return mounted;
+                };
+                const shownSlots = ["settings.section", "plugins.bundle.config", "conversation.view", "shell.overlay"];
+                const hiddenSlots = shownSlots.slice(1);
+                const initialSnapshot = snapshot();
+                const existing = await mountSnapshot(initialSnapshot);
+                assert.deepEqual(existing.slotsOrder, shownSlots);
+                const settingsRegistration = existing.optionsBySlot.get("settings.section");
+                existing.component();
+                await tick();
+                assert.equal(responses.length, 1);
+                assert.equal(pending.length, 1, "the next origin poll is controlled by the test clock");
+
+                saveDshSettingsConfig(cfgFile, { settingsTab: false });
+                pending.shift()!();
+                await tick();
+                assert.equal(responses.length, 2);
+                assert.deepEqual(responses[1], { origin: null, contextTab: true, settingsTab: false });
+                existing.component();
+                assert.deepEqual(existing.slotsOrder, shownSlots, "a live false response preserves the registered client slots");
+                assert.equal(existing.optionsBySlot.get("settings.section"), settingsRegistration);
+                existing.runCleanups();
+
+                const hiddenSnapshot = snapshot();
+                assert.deepEqual(hiddenSnapshot, { origin: null, contextTab: true, settingsTab: false });
+                assert.deepEqual(initialSnapshot, { origin: null, contextTab: true }, "the captured snapshot retains its own value");
+                const hidden = await mountSnapshot(hiddenSnapshot);
+                assert.deepEqual(hidden.slotsOrder, hiddenSlots);
+                assert.ok(!hidden.optionsBySlot.has("settings.section"));
+
+                saveDshSettingsConfig(cfgFile, restoredDsh);
+                const restoredSnapshot = snapshot();
+                assert.deepEqual(restoredSnapshot, { origin: null, contextTab: true });
+                const restored = await mountSnapshot(restoredSnapshot);
+                assert.deepEqual(restored.slotsOrder, shownSlots);
+                assert.deepEqual(hidden.slotsOrder, hiddenSlots, "re-enabling applies to fresh registration only");
+            });
+        } finally {
+            for (const mounted of mounts) mounted.runCleanups();
+            rmrf(home);
+        }
+    });
+}
+
+test("#6436: Desktop cached startup snapshot protocol unit test preserves its gate across remounts (not Electron E2E)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ui-"));
+    const mounts: Mounted[] = [];
+    try {
+        const cfgFile = emptyConfigFile(home);
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: undefined, BILI_CONFIG_FILE: cfgFile, BILI_DSH_CONTEXT_TAB: undefined }, async () => {
+            _resetRegisterForTest(undefined);
+            const listeners: InjectListener[] = [];
+            await withEnv({ BILI_CONFIG_FILE: path.join(home, "bootstrap.json") }, () => {
+                apply(uiCtx(listeners) as Parameters<typeof apply>[0]);
+            });
+            for (const startupValue of [true, false]) {
+                saveDshSettingsConfig(cfgFile, { settingsTab: startupValue });
+                const table: InjectRow[] = [];
+                listeners[0](table);
+                const cachedStartupSnapshot: unknown = JSON.parse(JSON.stringify(table[0].value));
+                const initial = await mountClient({ __BILI__: cachedStartupSnapshot }, "plugins.bundle.config");
+                mounts.push(initial);
+                assert.equal(initial.optionsBySlot.has("settings.section"), startupValue);
+                initial.runCleanups();
+
+                saveDshSettingsConfig(cfgFile, { settingsTab: !startupValue });
+                const freshTable: InjectRow[] = [];
+                listeners[0](freshTable);
+                assert.notDeepEqual(freshTable[0].value, cachedStartupSnapshot, "the host can produce the updated gate");
+                const remounted = await mountClient({ __BILI__: cachedStartupSnapshot }, "plugins.bundle.config");
+                mounts.push(remounted);
+                assert.equal(remounted.optionsBySlot.has("settings.section"), startupValue, "reusing a Desktop startup snapshot reuses its registration gate");
+                const fresh = await mountClient({ __BILI__: freshTable[0].value }, "plugins.bundle.config");
+                mounts.push(fresh);
+                assert.equal(fresh.optionsBySlot.has("settings.section"), !startupValue, "a fresh host snapshot selects the saved gate");
+            }
+        });
+    } finally {
+        for (const mounted of mounts) mounted.runCleanups();
+        rmrf(home);
+    }
 });
 
 test("#4237: contextTabLabel overrides the built-in tab name; blank or non-string falls back", async () => {
