@@ -208,7 +208,7 @@ export async function prepareOpenai(
     // #2483: single source for the effective render strategy — processTurn, the
     // diag log and Prepared must all report what was actually rendered (the
     // log label used to hardcode "text-only" and lie under renderNone).
-    const renderStrategy = knobRenderNone() ? "none" : "text-only";
+    const renderStrategy = knobRenderNone() ? "none" : "text-plus-tool-result";
 
     const maxTokens = typeof parsed.max_tokens === "number" ? parsed.max_tokens : 8192;
     // Title-generation requests (tiny max_tokens) get no compress tooling so
@@ -1140,10 +1140,15 @@ export async function prepareOpenai(
             + imageReserve;
         const openaiPairOrigin = billingUpstream ?? upstreamOrigin;
         if (openaiPairOrigin) session.stats.lastLocalTextEstimateOrigin = openaiPairOrigin;
-        // #4805: id-membership evidence for the settle gate (see the
-        // anthropic-lane counterpart) — chat wire has no msgid envelope, so
-        // evidence is the tool-call ids resent in the history.
-        probeRequestMembership(session, collectRequestIds(undefined, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
+        // #4805/#8163: id-membership evidence for the settle gate (see the
+        // anthropic-lane counterpart) — the envelope ids when the lane sends
+        // them (any rollout state), else the tool-call ids resent in the
+        // history. The chat wire CAN carry the biliMsgIds envelope (DSH
+        // incremental lane, #5825 handle-seam re-stamp), so use it when
+        // available. Tail-only envelopes (incremental lane) are handled by
+        // collectRequestIds (it returns the tail ids if the envelope is
+        // non-empty).
+        probeRequestMembership(session, collectRequestIds(incomingMsgIds, processedMessages.length > 0 ? processedMessages : originalMessages), session.stats.localInputEstimate ?? 0);
     }
     // #5403/#5418: on a watermark hit pin only this turn's window — the
     // stashed prefix lives OUTSIDE the Session by design; the fold machinery

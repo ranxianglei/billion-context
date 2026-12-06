@@ -145,8 +145,10 @@ export interface ProcessTurnInput {
    *   - "all" (default): tag every mapped message — in-process hosts
    *     like pai-acp want tags for the LLM to reference compress ranges.
    *   - "text-only": tag only user/assistant text; leave tool-call args
-   *     and tool-result content pristine — proxy hosts where structured
-   *     content must not be polluted.
+   *     and tool-result content pristine — legacy proxy default where
+   *     structured content must not be polluted.
+   *   - "text-plus-tool-result": tag user/assistant text AND tool-result
+   *     content (current proxy default); tool-call args stay pristine.
    *   - "none": leave all text untouched — hosts that read the ref map
    *     directly from result.state.messageRefs.
    */
@@ -1184,8 +1186,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
   }
 
   /** Build the pipeline node list for a given render strategy. "none" omits
-   *  the render-refs node entirely; "all"/"text-only" append a render-refs
-   *  node bound to that strategy. */
+   *  the render-refs node entirely; "all"/"text-only"/"text-plus-tool-result"
+   *  append a render-refs node bound to that strategy. */
   function buildNodes(strategy: RenderStrategy): PipelineNode[] {
     const base: PipelineNode[] = [
       reconcileLiveIdsNode,

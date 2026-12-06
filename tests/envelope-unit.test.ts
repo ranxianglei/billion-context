@@ -239,9 +239,12 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
     try {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        assert.equal(envelopeGateOn(SID), false, "both off");
+        assert.equal(envelopeGateOn(SID), false, "both gates absent → plane off dominates");
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-        assert.equal(envelopeGateOn(SID), false, "plane on, feature off (default 0)");
+        // #8279 GA: pluginEnvelope ships percent 100, so "feature off" is now an
+        // EXPLICIT "0" — deleting the env means ON.
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+        assert.equal(envelopeGateOn(SID), false, "plane on, feature off (explicit 0)");
         process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
         assert.equal(envelopeGateOn(SID), true, "both on");
     } finally {
