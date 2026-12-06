@@ -373,6 +373,30 @@ export function hideConsumedCompressCalls(
     keys.add(rangeKey(block.startRef, block.endRef));
   }
 
+  // #8312 (refined): which blocks were CONSUMED by a higher tier — i.e. appear
+  // in some block's directBlockIds (distilled into a parent). Mirrors sync.ts's
+  // consumedBlockIds. A compress call whose block is consumed is a REDUNDANT
+  // carrier: the summary now lives in the distill block, and the distill call is
+  // the visible receipt. A block that is merely presence-lost / expanded /
+  // retired is NOT consumed; hiding its call is the #8319 one-way ratchet (the
+  // call is the block's only reactivation signal), so those stay visible.
+  const consumedBlockIds = new Set<string>();
+  for (const block of state.blocks) {
+    for (const consumedId of block.directBlockIds) consumedBlockIds.add(consumedId);
+  }
+  // callId -> true only when EVERY block it claims is consumed (hide only then;
+  // a single presence-lost claim keeps the call visible to protect #8319).
+  const consumedCarrierByCallId = new Map<string, boolean>();
+  for (const block of state.blocks) {
+    if (!block.compressCallId) continue;
+    const consumed = consumedBlockIds.has(block.blockId);
+    const prev = consumedCarrierByCallId.get(block.compressCallId);
+    consumedCarrierByCallId.set(
+      block.compressCallId,
+      prev === undefined ? consumed : prev && consumed,
+    );
+  }
+
   type Fate = "active" | "inactive" | "orphan";
   const resolveFate = (message: CoreMessage): Fate => {
     const id = message.toolCallId;
@@ -427,7 +451,21 @@ export function hideConsumedCompressCalls(
     const callId = messages[i]!.toolCallId;
     if (!info.isCompressCall || !callId) continue;
     let hide = false;
-    if (info.fate === "inactive") {
+    // #8312 (refined): a compress call whose block was CONSUMED by a higher
+    // tier (distilled into a parent block) is a redundant carrier — its summary
+    // now lives in the distill block and the distill call is the visible
+    // receipt, so the aged pair is pure context noise. Hide it (this is the
+    // t1-distilled-into-t2 cleanup; master hid ALL inactive calls here, which
+    // also hid presence-lost carriers and caused the #8319 ratchet). A block
+    // that is merely presence-lost / expanded / retired is NOT consumed: hiding
+    // its call drops hasVisibleCompressCall(view) to false, syncBlocks' freshFold
+    // exemption lapses and the block can never recover its activity, leaving the
+    // summary only in an inactive block decompress refuses to read (#8319). So
+    // keep those visible. Orphans (#3769 — a failed / re-issued compress with no
+    // block behind it) are swept below. #8153 still retires AGED line-form pairs
+    // to recall pointers, and it only ever sees calls that are NOT in
+    // hiddenCallIds.
+    if (info.fate === "inactive" && consumedCarrierByCallId.get(callId) === true) {
       hide = true;
     } else if (info.fate === "orphan") {
       const ref = state.messageRefs.byRaw[messages[i]!.id];
