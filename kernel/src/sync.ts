@@ -55,6 +55,32 @@ function hasVisibleCompressCall(messages: CoreMessage[]): boolean {
   return false;
 }
 
+/** #8319: true when the view still carries a compress tool-RESULT (receipt)
+ * whose toolCallId equals the block's compressCallId. A host incremental
+ * resend can trim the paired compress tool-call while the receipt remains —
+ * an ORPHANED receipt. The receipt is the fold's summary carrier, so the fold
+ * is still live: deactivating the block here would strand the summary in an
+ * inactive block that decompress refuses (#8319 — "compressed, then gone").
+ * A host TRUNCATION removes the receipt together with the call, so this never
+ * fires there; blocks without a compressCallId (applyCompression path) are
+ * unaffected. This is the fourth presence signal below (covered id / summary
+ * carrier / seq interval / compress receipt). */
+function compressReceiptPresent(
+  block: { compressCallId?: string },
+  messages: CoreMessage[],
+): boolean {
+  if (!block.compressCallId) return false;
+  for (const message of messages) {
+    if (
+      message.contentType === "tool-result" &&
+      message.toolCallId === block.compressCallId
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface SyncResult {
   state: CompressionState;
   deactivated: string[];
@@ -212,7 +238,8 @@ export function syncBlocks(
     const stillPresent =
       block.effectiveMessageIds.some((id) => presentBases.has(baseIdOf(id))) ||
       presentIds.has(summaryMessageId(block.blockId)) ||
-      blockSeqPresent(block, messages);
+      blockSeqPresent(block, messages) ||
+      compressReceiptPresent(block, messages);
     // 2026-12-04: while a compress exchange is visible (freshFold) the server
     // strips that turn's carriers, so a freshly-folded block's presence signals
     // are transiently absent — deactivating it would break decompress on a fold
