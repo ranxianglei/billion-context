@@ -1,7 +1,7 @@
 import { FUNCTION_ACP_TAGS_TIMESTAMPED, LEAN_HOW_TO_COMPRESS, LEAN_HOW_TO_COMPRESS_TIMESTAMPED, type CompressPromptSections } from "acp-kernel";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { AUTO_FOLD_TARGET_MIN } from "./external-summary-settings.js";
-import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
+import { AUTO_FOLD_TARGET_MIN, SUMMARY_DEFAULT_BUDGET, type ExternalSummaryChain } from "./external-summary-settings.js";
+import { loadConfigFile, resolveMessageTimestamps, type CompressSettings, type ProviderRoutes } from "./config.js";
 
 export const EXTERNAL_SUMMARY_NOTE = "\n\n[External summary mode: the conversation model selects consumed ranges; the configured independent summary service generates the authoritative summary. Pass ONE 'content' string JSON-encoding an array of {startId, endId, topic?} objects (the string parameter accepts a JSON-encoded array; do not send a raw JSON array argument). summary is optional and, if supplied, only a non-authoritative hint, not the committed summary. Selected source text and read-only context are sent to the configured service using its separate credentials. All candidates failing leaves originals unchanged. This mode overrides instructions above requiring you to write the final summary.]";
 
@@ -60,6 +60,43 @@ export function externalSummaryMaxToolDurationMs(config: unknown): number | unde
     const ext = (config as ResolvedKernelConfig | undefined)?.externalSummary;
     const total = ext?.budget?.totalTimeoutMs;
     return ext?.enabled === true && typeof total === "number" && Number.isFinite(total) && total > 0 ? total : undefined;
+}
+
+/** #8156: the manifest is served BEFORE any request arrives, so it cannot know
+ *  which provider/model rail a future request will ride — it must advertise an
+ *  upper bound over EVERY statically-known external-summary chain, not just the
+ *  global one. The executor honours the global→provider→model cascade per
+ *  request (ConfiguredSummaryPlan), so a provider- or model-level budget longer
+ *  than the global one would otherwise leave the agent-side bridge on the 60s
+ *  floor while the executor runs the longer budget (the same "timeout after
+ *  60000ms" shape as the caller-abort defect in #8146, but produced by a
+ *  manifest under-advertisement). The cascade is whole-chain replace (deepest
+ *  wins), but since we take the MAX over all enabled chains the replace
+ *  semantics don't change the answer: the max over {global, every provider,
+ *  every model} is the max over the effective per-request chains. An
+ *  over-estimate is harmless — the executor's own batch deadline returns the
+ *  receipt first. Provider/model-level chains are raw (parseRouteEntry
+ *  pass-through, not parsed), so an enabled chain with no explicit budget
+ *  falls back to the default total timeout the executor would apply. */
+export function externalSummaryMaxToolDurationMsAcross(
+    globalCompress: CompressSettings | undefined,
+    routes: ProviderRoutes,
+): number | undefined {
+    let max: number | undefined;
+    const consider = (chain: ExternalSummaryChain | undefined): void => {
+        if (chain?.enabled !== true) return;
+        const total = chain.budget?.totalTimeoutMs;
+        const value = typeof total === "number" && Number.isFinite(total) && total > 0 ? total : SUMMARY_DEFAULT_BUDGET.totalTimeoutMs;
+        if (max === undefined || value > max) max = value;
+    };
+    consider(globalCompress?.externalSummary);
+    for (const route of Object.values(routes)) {
+        consider(route.compress?.externalSummary);
+        for (const model of Object.values(route.models ?? {})) {
+            consider(model.compress?.externalSummary);
+        }
+    }
+    return max;
 }
 
 /** [#autoFold] Growth folding is active for a request when the rail carries
