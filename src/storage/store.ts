@@ -76,7 +76,7 @@ import {
     type EgressUsageRow,
 } from "./egress-usage.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
-import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
+import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun, startPeriodicIntegrityRecheck } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
 import type { MessageContentStore } from "acp-kernel";
@@ -673,6 +673,14 @@ export class UnifiedStore {
      * verdict may be cached: the file moved outside this process's verified
      * writes, so every cache write site defers to the next boot's fresh scan. */
     private sawForeignWriter = false;
+    /** #8168: the stop handle for the periodic runtime recheck timer started
+     * in open(). Corruption that lands AFTER a healthy boot (a second writer,
+     * a single-write bug, a bit flip) is invisible to the boot-time scan; this
+     * timer re-runs the background quick_check every ~15 min for the store's
+     * lifetime so the owning process finds it within N minutes instead of at
+     * the next boot. close() stops it. Null only after close (or under
+     * BILI_STORAGE_QUICK_CHECK=0, where it is a no-op handle). */
+    private integrityRecheckStop: (() => void) | null = null;
     /** #5539 secondary finding: releaseContent runs once per released hash
      * (~3K/turn on busy sessions); per-call prepare() measured ~7x slower than
      * reuse in the field report (0.063 vs 0.009 ms/call). The db handle is
@@ -1011,6 +1019,23 @@ export class UnifiedStore {
             () => store.activeForeignWriter(),
             (pid) => store.noteForeignWriterSeen(pid),
         );
+        // #8168: the boot-time scan (sync or background) covers only the file
+        // state AT open. Corruption that lands later — the #8168 incident's
+        // second writer, a future single-write bug, a hardware bit flip — is
+        // invisible to it and, with no runtime recheck, stays undetected until
+        // the next boot (unbounded delay; the incident ran 9 h before a THIRD
+        // process's boot scan found it). Re-schedule the SAME background check
+        // periodically for the store's lifetime: the owning process now finds
+        // runtime corruption within ~15 min and alarms it (ALARM-only, no
+        // boot-block, no file moves — the 2026-10-30 policy is unchanged).
+        // close() stops the timer. Runs for sync-mode stores too — a small
+        // store that booted healthy is exactly the #8168 shape.
+        store.integrityRecheckStop = startPeriodicIntegrityRecheck(
+            path,
+            (ok) => { if (ok) store.noteIntegrityOk(); },
+            () => store.activeForeignWriter(),
+            (pid) => store.noteForeignWriterSeen(pid),
+        );
         return store;
     }
 
@@ -1062,6 +1087,14 @@ export class UnifiedStore {
     }
 
     close(): void {
+        // #8168: stop the periodic runtime recheck FIRST — no new background
+        // check may be scheduled once the store is closing. A check already in
+        // flight is left to finish (the close-time cache refresh below already
+        // defers to it via backgroundIntegrityInflightForTests).
+        if (this.integrityRecheckStop !== null) {
+            this.integrityRecheckStop();
+            this.integrityRecheckStop = null;
+        }
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation
         // as open(): a checkpoint hiccup logs and never throws — callers treat
