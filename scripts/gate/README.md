@@ -16,7 +16,7 @@ operators with a real model endpoint and takes ~4-5h per round.
 | U | registry | dsh-managed proxy reads `update.registry`, refuses in-place self-update, "profile bundle up to date" | `scripts/release-gate-local.mjs` |
 | I | install | `npm i -g <tarball> --install-links` = **true copy** (no symlink leak, #1225), CLI reports candidate version | `docker-lanes.mjs` |
 | X | auto-update | publish a fake-newer build of the same commit → `bili update` **installs it** through `update.registry`, CLI lands on the new version | `docker-lanes.mjs` |
-| P | host lanes | real host CLIs (dsh/dsh-google/pi/opencode/codex/claude — four client-side wires: openai-chat, google, responses, anthropic) through bili **plugin mode**: traffic hits the upstream, compress tools are live on the wire, nudge lands on-wire, fold fires + markers recalled (details below) | `plugin-lanes.mjs` |
+| P | host lanes | real host CLIs (dsh/dsh-google/pi/opencode/codex/claude — four client-side wires: openai-chat, google, responses, anthropic) through bili **plugin mode**: traffic hits the upstream, compress tools are live on the wire, nudge lands on-wire, fold fires + markers recalled (details below); with `GATE_SNAPBASE` set the **pi** lane additionally runs a phase-4 fold marathon (fresh-read turns @ 12k window, auto-extending to ≥5 folds) and asserts the egress plane's DB rows row-for-row via `egress-db-assert.mjs` (details below) | `plugin-lanes.mjs` |
 | W | wire switch | the egress plane's single-model single-wire assumption is the one the gate never covered (#7439; symptom issues #6781/#7102/#6957/#4920 are all sessions that switched). Lane W drives the candidate plugin-mode like a switching host (wire-aligned `biliMsgIds`, per-request window) against the REAL model and changes the wire MID-SESSION on the same conversation: t1 big-window corpus with 12 markers (must echo) → t2 small-window fold pressure (no 500/422) → t3 switch to `/v1/messages` — markers must be recalled THROUGH the switch (cross-lane rendering + flow replay on real bytes) → t4 switch to `/v1/responses` (switch #2, same contract). Hard assertions: 200 only, the recorder saw the target wire's POST (wire truth, not bili's log), `[lane-switch]` line with the right from→to pair, no pin-rejection/unreadable line. A missing upstream door degrades that one switch to env-blocked (same rule as the dsh wire variants) | `wire-lanes.mjs` |
 | R | restart | a long session is first forced over its context wall (default 16384-token small window ⇒ fold with headroom; smaller walls are structurally infeasible — the folded steady state sits around ~20k tokens and preflight refuses turns it cannot bring under) while a real model answers; **claude** (opt-in via `agentsR`) adds the anthropic wire to the matrix — a prefix-topology lane where the harness-managed proxy child is killed and re-established on the same port, and the session must resume; then it is killed repeatedly and must keep working: **dsh** — the self-spawned proxy child is killed via kill -15 / kill -9 / clean shutdown, each respawn resumes the same session from disk, outbound stays well below raw-history size *and* above a bare-greeting floor (compact AND non-empty), exactly one live proxy holds the session (no split-brain); **pi** — the engine runs inline inside the pi CLI, so the kill matrix hits the pi host process itself mid-turn. A marker word from the recent zone is re-asked after every kill (evidence line — verbatim-through-fold quality is Lane A's assertion), and upstream `cached_tokens` must recover ≥50% of prior prompt tokens when reported | `restart-lanes.mjs` |
 | C | compressed cache | the **daemon proxy** (`bili start --host` — the production topology P/R/W do not run, they are plugin/inline engines) serves an append-heavy **pi** session (openai-chat wire): big-window corpus read (many read tool calls — the exact shape that desyncs the #7366 ledger guard) → small-window flip (16384) where the fold MUST fire → N steady-state TOOL-CALL turns with NO kills (the session just keeps living). Hard gate: post-fold AGGREGATE upstream cache hit = Σ`cached_tokens`/Σ`prompt_tokens` over the fold turn + steady turns must stay ≥50% (`cc.cacheRatio`); a mid-session collapse to ~0% (the #7366 signature: hit% 0/22/60/0) fails the lane. Upstreams that report no usage details demote the ratio to evidence-only (Lane R rule); per-turn hit% for the whole session is recorded as evidence (healthy shape = monotone climb) | `cache-lanes.mjs` |
@@ -266,8 +266,10 @@ node scripts/gate/plugin-lanes.mjs
 
 - `GATE_AGENTS` selects a subset of lanes; `GATE_TURN_TIMEOUT_MS` (default
   300000), `GATE_BIG/MID/SMALL_WINDOW`, `GATE_P_CONC` (in-flight agent cap,
-  default 4), and `PLUGIN_LANES_WORK` (artifact dir, default `./plugin-lanes/`)
-  are tunable
+  default 4), `GATE_SNAPBASE` (on-value: the P/R lane bili runs the egress
+  plane — required for the pi phase-4 marathon verdict, see below; absent =
+  byte-identical gate) and `PLUGIN_LANES_WORK` (artifact dir, default
+  `./plugin-lanes/`) are tunable
 - dsh lanes: `GATE_DSH_VERSION` (each lane self-installs
   `@deepseek-ai/dsh@<v>`, default latest — system dsh may be too old and a
   global billion-context shadows the candidate bundle), `GATE_OUTPUT_TOKENS`
@@ -278,7 +280,34 @@ node scripts/gate/plugin-lanes.mjs
   scaffolding is ~18k tok and a static 24576 minus the output reservation
   cannot fit even an empty session)
 - per-lane artifacts: `<work>/<agent>/turn-t{1..4}.txt`, `upstream.jsonl`,
-  `bili.log`, plus `<work>/<agent>/egress-sample.json` for the dsh family
+  `bili.log`, plus `<work>/<agent>/egress-sample.json` for the dsh family,
+  and for the pi phase-4 marathon `<work>/<agent>/turn-t5m{1..N}.txt`
+  (one per chunk turn) + `<work>/<agent>/egress-assert.json` (the row-for-row
+  DB verdict)
+- **phase-4 fold marathon + egress DB verdict** (pi lane only, active only
+  when `GATE_SNAPBASE` is set — that is what switches the lane's bili to the
+  egress plane; unset = byte-identical to the pre-marathon gate): after t4 the
+  pi session drops to a small window (`GATE_MARATHON_WINDOW`, default 12288)
+  and answers fresh file-read turns (base `GATE_MARATHON_CHUNKS`, default 12;
+  each turn reads a NEW chunk file and must answer its MARKER from the file,
+  never from a compressed summary — one retry per degenerate turn). The MARKER
+  is a deterministic 64-bit hex token per chunk, not a pool codeword: a
+  same-shape codeword gets confabulated from memory of the pattern, a hex
+  token cannot be invented, so a correct answer is proof of a real read.
+  Folds fire repeatedly on the way; the base turns are a floor, not a
+  guarantee — on degraded model runs fewer folds book per turn, so the loop
+  extends with more chunk turns until ≥ `GATE_MARATHON_MIN_FOLDS` blocks are
+  booked in the plane's own DB (a compress call books ≥ 1 block, so blocks are
+  a lower bound on compressions), capped at `GATE_MARATHON_MAX_TURNS`
+  (default 24) so a stuck plane fails the verdict instead of burning budget
+  forever. After the instance is killed,
+  `egress-db-assert.mjs` replays the egress plane row-for-row against the lane's
+  `index.db`: ≥ `GATE_MARATHON_MIN_FOLDS` folds booked (default 5; counted on
+  usage `F` rows / block `I` rows), block state == block flow replay (dual
+  clock), every block's `startSeq/endSeq` join real flow rows (the #8098
+  join shape), `effectiveMessageIds` resolve, zero `h_` ids, no non-system `U`
+  rows, and `egress_state` == full `egress_flow` replay including write clocks.
+  A missing/absent plane (snapbase off) records a skip, not a red
 - the opencode2 lane is not in the default set: transport websocket passes
   Responses-WS straight through (HTTP-only upstreams die on the handshake),
   and transport http depends on upstream `/v1/responses` quality — see
