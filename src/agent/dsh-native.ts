@@ -71,6 +71,7 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2538,6 +2539,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (attr.state === "ok") {
             threwStreak = 0;
             threwGiveUpNoticed = false;
+            hostDyingNoticed = false;
             noteAttrRecovery();
             return true;
         }
@@ -2572,10 +2574,27 @@ export async function apply(ctx: PluginContext): Promise<void> {
             });
         }
         if (attr.state === "threw") {
+            // #8051: the host's own service container is gone (its error names
+            // an inactive context — the host is quitting, self-updating or
+            // rebuilding its runtime). That context never self-heals in-process
+            // (#3578), so settle-retry is pure latency and a direct send would
+            // ride the dying host with an unbound session — refuse locally with
+            // the full-restart remedy instead. The first ok attribution (plugin
+            // re-apply after an in-process rebuild, or a fresh agent scope)
+            // clears the latch above: the self-heal leg.
+            if (HOST_DYING_CONTEXT.test(attr.message)) {
+                if (!hostDyingNoticed) {
+                    hostDyingNoticed = true;
+                    persistClientEvent(`bili-native-dsh: the host is quitting or restarting (session identity lost: ${attr.message}) — bili now refuses model requests locally (422) instead of sending them uncompressed; fully quit and reopen the app to continue, the conversation is saved on disk (#8051)`);
+                }
+                noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
+                return "refuse-host-dying";
+            }
             return settleThrewAttribution(attr.message, url, body, init).then((verdict) => {
                 if (verdict === true) {
                     threwStreak = 0;
                     threwGiveUpNoticed = false;
+                    hostDyingNoticed = false;
                 } else {
                     threwStreak += 1;
                     if (threwStreak >= threwRetry.giveUpStreak && !threwGiveUpNoticed) {
@@ -2821,6 +2840,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
+    // (unsupported wire, walker failure, reanchor) degrade to the legacy
+    // x-bili-msg-ids stamp below, byte-identical to before — and log once
+    // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
+    // silent steady-state; see the scoping note at the stamp site).
+    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
+    // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
+    // pairing for a turn full-resent with zero signal in any log (the same
+    // field failure mode pi.ts logLegacyLaneBail exists for). Mirror that
+    // once-per-(session, reason) cadence. Gate-off / no-sid bails keep
+    // lastBail empty (per-call reset in the SDK), so steady state stays silent.
+    const loggedDshEnvelopeBails = new Set<string>();
+    function logDshEnvelopeBail(sid: string | undefined, why: string): void {
+        if (!sid) return;
+        const key = `${sid}\u0000${why}`;
+        if (loggedDshEnvelopeBails.has(key)) return;
+        if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+        loggedDshEnvelopeBails.add(key);
+        console.error(`bili-native-dsh: envelope bail — sid=${sid} — ${why} — this request rides the legacy x-bili-msg-ids full-resend lane (byte-identical to pre-envelope behavior); the legacy channel stays server-supported until #8187 item 1 retires it`);
+    }
     async function maybeIncrementalNative(url: string, init: RequestInit | undefined): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
@@ -2879,6 +2920,15 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        // #8187: new-Envelope ack bookkeeping — the server answers the minimal
+        // envelope body with x-bili-ack "<op_seq>,<elements>"; the shared SDK
+        // records it so the next dispatch stamps `append` with a fresh anchor
+        // instead of re-creating. No ack header = nothing to book (full-body
+        // legacy requests and non-diverted responses carry none).
+        const conversationId = headers?.["x-bili-plugin-conversation"];
+        if (conversationId !== undefined && response.headers.get("x-bili-ack") !== null) {
+            dshEnvelope.noteResponse(conversationId, response.status, response.headers);
+        }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
@@ -2938,6 +2988,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        // #6880 side dispatches (declared auxiliary purpose — title-gen,
+        // auto-review, single-shot aux) ride the server's SIDE LANE:
+        // passthrough + tag strip only, kernel state untouched — and that
+        // lane has no envelope splice. Attaching there would ship the
+        // minimal body (bili-only fields, NO vendor conversation) verbatim
+        // to the upstream, which 400s it and leaks the internal fields on
+        // the wire (egressplane gate finding, dsh session-title lane). Side
+        // calls were never part of the id-seam population either. Main
+        // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
+        // is applied only at header-stamp time), so this can't false-fire.
+        if (attr.purpose !== undefined) return;
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
@@ -2962,7 +3023,39 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed) as string | undefined;
+        const fmt = detectWireFormat(parsed);
+        // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
+        // the shared SDK walks the SAME wire (all four: openai/anthropic/
+        // google/responses) and decides create/append from the ledger ack
+        // state. On success the request ships the minimal body (envelope
+        // field only; system content rides x_bili_system from the wire's own
+        // system carrier). On ANY pre-attach bail the legacy x-bili-msg-ids
+        // stamp below runs untouched — byte-identical to pre-envelope.
+        // Scoping note (2026-12-04 review): the no-fallback ruling banned the
+        // SILENT post-400 lane switch (a malformed envelope must retry its
+        // wire loudly); this is a different, pre-existing case — a turn the
+        // SDK cannot prove ids for rides the legacy channel, which the
+        // server still supports. Such bails log once per (session, reason)
+        // instead of going quiet.
+        if (fmt !== undefined) {
+            const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const env = dshEnvelope.attach(
+                parsed as Record<string, unknown>,
+                attr.sid,
+                () => zipWireEntries(parsed[convKey], coreAligned, fmt),
+            );
+            if (env !== undefined) {
+                init.body = JSON.stringify(env);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                }
+                return;
+            }
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+        } else {
+            logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
+        }
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system
@@ -3338,6 +3431,23 @@ export function _resetCompactionCoverageNoteForTest(): void {
 const DEFAULT_THREW_RETRY = { attempts: 3, delayMs: 250, giveUpStreak: 3 };
 let threwRetry = { ...DEFAULT_THREW_RETRY };
 
+/** #8051: dead-context signature — the host's DI container rewrites the
+ *  service-lookup error to `cannot get required service "<name>" in inactive
+ *  context` when the providing fiber has been unloaded (reflect.ts in
+ *  deepseek-harness's vendored cordis — the only cordis message that can
+ *  reach attr.message through currentInitiator()). A per-AGENT disposal
+ *  throws a different message ("agent initiator scope is disposed"), which
+ *  keeps the #2924 settle-retry semantics; this one means the whole host
+ *  runtime went down and can never recover in-process, so the gate refuses
+ *  locally instead of retrying/direct. The regex is pinned to the lookup
+ *  shape deliberately: cordis' OTHER "inactive context" message (fiber.ts,
+ *  "cannot create effect on inactive context") has no path into
+ *  attr.message today, and if a future host ever surfaces a different
+ *  wording the safe behavior is the pre-#8051 settle/retry, not a
+ *  misclassified refusal.
+ */
+const HOST_DYING_CONTEXT = /cannot get required service .* in inactive context/;
+
 /** Test hook (#2924/#3581): override the `threw` settle-retry cadence (merge;
  *  missing fields keep production defaults); no argument restores all defaults. */
 export function _setThrewRetryForTest(cfg?: Partial<typeof DEFAULT_THREW_RETRY>): void {
@@ -3353,10 +3463,11 @@ let attrHealth: { state: "ok" | "none" | "threw"; refusals: number; since: numbe
 let attrReportedRefusals = 0;
 let threwStreak = 0;
 let threwGiveUpNoticed = false;
+let hostDyingNoticed = false;
 
 /** Test hook (#3581): snapshot the attribution-health counters and give-up latch. */
-export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean } {
-    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed };
+export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean; hostDying: boolean } {
+    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed, hostDying: hostDyingNoticed };
 }
 
 /** Test hook (#3581): reset the attribution-health counters between scenarios. */
@@ -3365,6 +3476,7 @@ export function _resetAttributionHealthForTest(): void {
     attrReportedRefusals = 0;
     threwStreak = 0;
     threwGiveUpNoticed = false;
+    hostDyingNoticed = false;
 }
 
 /** Test hook (#2924): seed the model-info cache the gate's oversize arm
