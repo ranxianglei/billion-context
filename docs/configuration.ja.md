@@ -363,7 +363,7 @@
 | `compress.reasoning.threshold` | number | 2048 | — | 完了推論実行を破棄する文字数閾値。 |
 | `compress.reasoning.tail` | boolean | false | — | (#7144 フォローアップ) 保護テール内では compress ラウンド以外に、任意のクローズ済みのラウンド（結果到着後メッセージがあるツール呼び出し、または最後のメッセージでなくなったアシスタントテキスト）の推論実行も破棄する。進行中のラウンドには一切触れない。厳格な推論アップストリームには影響なし：#762/#2169 の空白エコー正規化は破棄後に実行される。 |
 | `compress.minCompressRange` | number | same as minCompressRangeChars | — | minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。 _(非推奨)_ |
-| `compress.cacheLedgerLinesMax` | number (≥ 0) | 0 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。 |
+| `compress.cacheLedgerLinesMax` | number (≥ 0) | 500 | BILI_CACHE_LEDGER_LINES_MAX | セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定 500 で保存ごとのサイズを制限する（#8347）。累計統計は台帳の `agg` で失われず、`linesOmitted` が切り捨てられた接頭辞を正直に報告する。0 設定で無制限（完全な診断履歴）。 |
 | `compress.foldMaxOrder` | number (≥ 1) | 32768 | BILI_FOLD_MAX_ORDER | セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。 |
 | `compress.foldFastResendDelta` | number (≥ 1) | 512 | BILI_FOLD_FAST_RESEND_DELTA | クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。 |
 
@@ -1983,7 +1983,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_CACHE_KEEPALIVE_MAX_DURATION_MS` | `cacheKeepalive.maxDurationMs` | 86400000 |
 | `BILI_CACHE_KEEPALIVE_MAX_PINGS` | `cacheKeepalive.maxConcurrentPings` | 4 |
 | `BILI_CACHE_KEEPALIVE_TTL_FACTOR` | `cacheKeepalive.ttlFactor` | 0.9 |
-| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 0 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | `compress.cacheLedgerLinesMax` | 500 |
 | `BILI_CA_FILE` | `network.caFile` | unset |
 | `BILI_CCR_RETRIEVAL_TTL_MS` | `ccrRetrievalTtlMs` | 600000 (0 disables retrieval) |
 | `BILI_CHAIN_CONTENT` | `chainContentDetection` | false |

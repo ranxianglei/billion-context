@@ -33,11 +33,12 @@ const FULL_DETAIL_LINES = 512;
 // the unified store rewrites as one `metadata_json` blob on EVERY save. Left
 // unbounded (the original comment above says so explicitly) one marathon
 // session reached 39,448 lines / 16.7 MiB, so every save wrote a ~29 MiB row
-// and blocked the event loop for 1-2s on every save. Keep a
-// bounded recent window: the text report shows at most FULL_DETAIL_LINES, and
-// `linesOmitted` is already computed as `sampleSeq - lines.length`, so a
-// truncated prefix reports itself correctly.
-const LEDGER_LINES_CAP = cacheLedgerLinesMax();
+// and blocked the event loop for 1-2s on every save. #8347 made the cap the
+// default (500 via compress.cacheLedgerLinesMax): keep a bounded recent
+// window — the text report shows at most FULL_DETAIL_LINES, and
+// `linesOmitted` is computed as `sampleSeq - lines.length`, so a truncated
+// prefix reports itself correctly. Set the knob to 0 for unlimited.
+export const LEDGER_LINES_CAP = cacheLedgerLinesMax();
 
 // #1536: identity of this daemon process boot. A session's first KNOWN sample under a
 // NEW boot id (with prior history) marks a proxy-restart / re-fork boundary (#499): its
@@ -1309,6 +1310,13 @@ export function getCacheLedger(session: Session): CacheLedger {
         ] as const) {
             if (typeof g[key] !== "number") g[key] = 0;
         }
+        // #8347: lazy-trim — ledgers persisted before the cap may carry
+        // thousands of lines; drop the oldest down to the cap on first access
+        // so the next save rewrites a bounded metadata_json. cap=0 (explicit
+        // unlimited) leaves the ledger untouched.
+        if (LEDGER_LINES_CAP > 0 && Array.isArray(existing.lines) && existing.lines.length > LEDGER_LINES_CAP) {
+            existing.lines.splice(0, existing.lines.length - LEDGER_LINES_CAP);
+        }
         return existing;
     }
     // Bootstrap: blocks already present predate ledger tracking — record
@@ -1334,6 +1342,30 @@ export function getCacheLedger(session: Session): CacheLedger {
 export function cacheLedgerIsEmpty(session: Session): boolean {
     const led = (session.metadata ?? {})[LEDGER_KEY] as CacheLedger | undefined;
     return !led || (led.lines.length === 0 && led.folds.length === 0);
+}
+
+/** #8347: trim an over-cap ledger's `lines` inside a serialized session
+ *  metadata JSON, keeping the newest LEDGER_LINES_CAP entries.
+ *  Returns the rewritten JSON, or null when there is nothing to trim
+ *  (no ledger / at-or-under cap / cap=0 explicit-unlimited / unparseable
+ *  input). Used by the storage archive path so cold rows stop carrying
+ *  multi-MB line arrays forever; the archive export captures the full row
+ *  BEFORE the trim, so restore stays lossless. */
+export function trimCacheLedgerLinesInMetadataJson(metadataJson: string): string | null {
+    if (LEDGER_LINES_CAP <= 0) return null;
+    let meta: unknown;
+    try {
+        meta = JSON.parse(metadataJson);
+    } catch {
+        return null;
+    }
+    if (!meta || typeof meta !== "object") return null;
+    const led = (meta as Record<string, unknown>)[LEDGER_KEY];
+    if (!led || typeof led !== "object") return null;
+    const lines = (led as { lines?: unknown }).lines;
+    if (!Array.isArray(lines) || lines.length <= LEDGER_LINES_CAP) return null;
+    (led as { lines: unknown[] }).lines = lines.slice(lines.length - LEDGER_LINES_CAP);
+    return JSON.stringify(meta);
 }
 
 // ── Egress usage event stream (8th egress table, owner ruling 2026-11-27) ──

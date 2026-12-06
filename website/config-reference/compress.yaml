@@ -762,16 +762,16 @@ entries:
     desc_ja: "minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。"
   - key: compress.cacheLedgerLinesMax
     type: "number (≥ 0)"
-    default: "0"
+    default: "500"
     group: compress
     id: cw.cllm
     render: compress-row
     env: [BILI_CACHE_LEDGER_LINES_MAX]
-    desc_en: "Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost."
-    desc_zh: "会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认关闭（0＝不限制），因为账本是诊断历史，需要限制时可自行开启。"
-    desc_ja: "セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。"
-    site_en: "Cap on cache-ledger lines retained in session metadata (default 0 = unlimited)."
-    site_zh: "会话元数据中保留的 cache-ledger 行数上限（默认 0＝不限制）。"
+    desc_en: "Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Default 500 bounds the per-save cost (#8347); cumulative stats stay lossless in the ledger's `agg` and `linesOmitted` reports the truncated prefix. Set 0 for unlimited (full diagnostic history)."
+    desc_zh: "会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认 500 限制单次保存体积（#8347）；累计统计在账本 `agg` 中不丢失，`linesOmitted` 如实报告被截断的前缀。设为 0 表示不限制（完整诊断历史）。"
+    desc_ja: "セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定 500 で保存ごとのサイズを制限する（#8347）。累計統計は台帳の `agg` で失われず、`linesOmitted` が切り捨てられた接頭辞を正直に報告する。0 設定で無制限（完全な診断履歴）。"
+    site_en: "Cap on cache-ledger lines retained in session metadata (default 500; 0 = unlimited)."
+    site_zh: "会话元数据中保留的 cache-ledger 行数上限（默认 500；0＝不限制）。"
   - key: compress.foldMaxOrder
     type: "number (≥ 1)"
     default: "32768"
