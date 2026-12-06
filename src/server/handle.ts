@@ -6,12 +6,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
 import { resolveProxyDecision } from "../upstream-proxy.js";
-import { contextFromRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "../registry.js";
+import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
@@ -49,6 +49,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -63,10 +64,10 @@ import { unwrapCommandcodeBody, type CommandcodeEnvelopeMeta } from "../commandc
 import { ZED_PROVIDER_PROTOCOL, ZED_PROVIDERS, unwrapZedEnvelope, type ZedEnvelopeMeta, type ZedProvider } from "../zed-wire.js";
 import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError } from "../content-encoding.js";
 import { matchModelEndpoint } from "../model-endpoints.js";
-import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
-import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, UNRESOLVED_MODEL_SESSION_THRESHOLD, windowSourceLogged } from "./context-window.js";
+import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
@@ -75,13 +76,18 @@ import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { prepareAnthropic } from "./prepare-anthropic.js";
-import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
+import { recordAuthorityTurn, resolveEgressAuthority, egressBlockLedgerFor, egressTinyBudget } from "./egress-lane-io.js";
+import { recoverEgressBase } from "../storage/egress-record.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
+import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
@@ -596,8 +602,8 @@ async function handleRequest(
                 // "over-band = over-window" does not hold for them. #3909's
                 // ~48 MiB image-dense chat requests and #3701's ~38.5 MiB
                 // WS-screenshot bodies are supported workloads governed by the
-                // slot budget, the receive cap and each lane's own shed /
-                // pre-send byte budget. The probe is a cheap substring gate,
+                // slot budget, the receive cap and the per-request byte caps. The
+                // probe is a cheap substring gate,
                 // so the text-dump rejection (#5794's shape) stays parse-free.
                 const ingestCap = protocol === "responses" ? 0 : knobLimitsIngestBytes();
                 if (ingestCap > 0 && decoded.body.byteLength > ingestCap
@@ -780,7 +786,20 @@ async function handleRequest(
         if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
             const scanCounts = { total: 0 };
             const synth = synthesizeTopLevel(bodyText, scanCounts);
-            if (synth !== null) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+            // #7857 review: deferral must not break conversation identity. With
+            // NO client conversation header, conversationSignalOpenai falls to a
+            // first-user-message fingerprint — which the synthesized body
+            // (messages = null marker) cannot produce: it would yield
+            // hashId("default"), one shared key for every such client =
+            // cross-conversation compression state. A prompt_cache_key (scanned
+            // top-level) keeps identity safe via the pck promotion below; a
+            // header or a pck is required, otherwise fall back to the legacy
+            // full parse (byte-for-byte the pre-#7398 behavior).
+            const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
+                ? (synth as { prompt_cache_key: string }).prompt_cache_key
+                : "";
+            const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
+            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
         }
         if (!bodyParseDeferred) {
             try {
@@ -978,9 +997,28 @@ async function handleRequest(
     const vertexPathModel = vertexModel !== undefined ? normalizeVertexModelId(vertexModel) : undefined;
     const requestModel = bodyModel ?? googleModel ?? vertexPathModel ?? v1Model;
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
-    if ((protocol === "anthropic" || protocol === "openai") && parsed !== null) {
+    if (parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        if (!p || (p.messages !== null && !Array.isArray(p.messages))) {
+        // An envelope conversation (x_bili_env, discussions/7978, 4-lane)
+        // has NO vendor conversation field — the conversation rides the
+        // envelope itself, and the lane's prepare-* splices it back into
+        // the wire before the kernel runs. Relaying it verbatim here would
+        // skip the whole envelope/egress pipeline. Per-lane vendor field:
+        // openai/anthropic = `messages`, responses = `input`, google =
+        // `contents` (a string input is also a valid responses body — the
+        // envelope check precedes the shape check, so only NON-envelope
+        // string bodies hit the verbatim relay as before).
+        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        const vendorField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
+        const noVendorConversation = !p || (p[vendorField] !== null && typeof p[vendorField] !== "string" && !Array.isArray(p[vendorField]));
+        // Responses-shape exceptions: /responses/compact and chain
+        // continuations (previous_response_id) legitimately carry no input
+        // array — they are not malformed, and the lane owns their handling
+        // (the compact passthrough base with resetAfterSuccess; the #6181 B3
+        // fast path with its egress record + response ingest). Relaying them
+        // verbatim here would skip all of that.
+        const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
+        if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -1035,6 +1073,10 @@ async function handleRequest(
     // FALLBACK_EFFECTIVE_WINDOW_FLOOR). Cleared when an async registry hit
     // replaces the value.
     let nativeFromFallback = false;
+    // C4 (PR #7684): model judged on the anonymous default window THIS request
+    // (set inside the window block; read again where the session is bound, to
+    // apply / record the session-local ratchet).
+    let ratchetableWindowModel: string | undefined;
     // Effective compression prompts for this request: resolved from the same
     // three-level cascade (global → provider → model) as the limit above, then
     // threaded into every prepare* path so the system prompt, the nudge text,
@@ -1132,8 +1174,20 @@ async function handleRequest(
                 } catch {}
             }
             const peekWindow = capRegistryWindowByStandard(model, peekRegistryContext(model, host), hasTierEvidence);
+            // The operator's explicit per-model declaration (providers.<upstream>
+            // .models.<model>.context) is a hard ceiling on the plugin/host-
+            // declared window: the host knows the model's true window, the
+            // operator knows their deployment's limits — when both are present
+            // take min, so an operator shrink (gate S4: pi declares 262144,
+            // operator sets 16384) fires folds as configured instead of being
+            // outranked by the host declaration. Either alone behaves exactly
+            // as before.
+            const pluginWindowCapped = pluginWindow !== undefined && configuredWindow !== undefined
+                ? Math.min(pluginWindow, configuredWindow)
+                : undefined;
             let native = betaWindow
                 ?? suffixWindow
+                ?? pluginWindowCapped
                 ?? pluginWindow
                 ?? runtimeWindow
                 ?? launcherWindow
@@ -1153,11 +1207,15 @@ async function handleRequest(
             // #2336: agent-registry recipes are the FALLBACK layer — bili's
             // own named providers (file) win per provider name.
             reqConfig = resolveRequestConfig(config, opts.routes, embeddedUrl, model, native, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+        // C4 (PR #7684): remember that THIS request judged the model on the
+        // anonymous default window (no declaration of any kind, and an
+        // operator-tuned window never counts as the default). The session-local
+        // ratchet is applied / recorded where the session is bound (below).
+        if (native === undefined && !operatorWindowTuned) ratchetableWindowModel = model;
             {
-                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
+                const wsSource = betaWindow ? "anthropic-beta" : suffixWindow ? "model-suffix" : pluginWindowCapped ? "plugin+configured-cap" : pluginWindow ? "plugin" : runtimeWindow ? "runtime-info" : launcherWindow ? "launcher" : configuredWindow ? "configured" : peekWindow ? "registry-peek" : native ? "table-or-registry" : "default";
                 wsSourceForLog = wsSource;
-                if (!windowSourceLogged.has(model)) {
-                    windowSourceLogged.add(model);
+                if (noteWindowSource(model)) {
                     // #2096: label what this value IS — the pre-reservation base.
                     // The output-headroom reservation below shrinks
                     // reqConfig.modelContextLimit per request; its result gets
@@ -1194,7 +1252,7 @@ async function handleRequest(
             // low-confidence fallback flag.
             const aligned = operatorWindowTuned
                 ? { limit: reqConfig.modelContextLimit, clamped: false }
-                : codexAlignedWindow(reqConfig.modelContextLimit, model, req.headers, pluginWindow ?? runtimeWindow ?? launcherWindow);
+                : codexAlignedWindow(reqConfig.modelContextLimit, model, req.headers, pluginWindow ?? runtimeWindow ?? launcherWindow, nativeFromFallback);
             if (!operatorWindowTuned && aligned.source === "codex-config-window" && !codexConfigWindowWarned.has(model)) {
                 codexConfigWindowWarned.add(model);
                 log("warn", `[codex] model=${model}: no live model table readable under ${process.env.CODEX_HOME || "~/.codex"} (model_catalog_json / models_cache.json missing or invalid) — aligning against config.toml model_context_window; copy your catalog into $CODEX_HOME/models_cache.json for exact sizing`);
@@ -1203,9 +1261,20 @@ async function handleRequest(
                 const before = reqConfig.modelContextLimit;
                 reqConfig = { ...reqConfig, modelContextLimit: aligned.limit };
                 nativeFromFallback = false;
+                ratchetableWindowModel = undefined; // the client's declared window now owns this model — the ratchet must never re-parse it back (see :3064)
                 windowShrinkReason = "codex";
                 codexWindowNetsOutput = codexWindowNetsOutputHeadroom(aligned.source);
                 log("info", `[codex] effective window clamped ${before} → ${aligned.limit} (window source=${aligned.source} for model=${model}) upstream=${embeddedUrl ? hostIdForLog(embeddedUrl) : "none"} route=${routeLabel}`);
+            } else if (aligned.raised === true) {
+                // #7205: bili's own codex model knowledge sizes the session
+                // LARGER than the anonymous fallback did — adopt it. No shrink
+                // reason: the nudge band widens with the window.
+                const before = reqConfig.modelContextLimit;
+                reqConfig = { ...reqConfig, modelContextLimit: aligned.limit };
+                nativeFromFallback = false;
+                ratchetableWindowModel = undefined; // bili's own codex table sized this model — declared knowledge, not the anonymous fallback the ratchet may touch
+                codexWindowNetsOutput = codexWindowNetsOutputHeadroom(aligned.source);
+                log("info", `[codex] effective window raised ${before} → ${aligned.limit} (window source=${aligned.source} for model=${model}; bili's anonymous fallback undersized the session — #7205) upstream=${embeddedUrl ? hostIdForLog(embeddedUrl) : "none"} route=${routeLabel}`);
             } else if (operatorWindowTuned && native !== undefined && reqConfig.modelContextLimit < native) {
                 windowShrinkReason = "operator";
             }
@@ -1991,6 +2060,13 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
+        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+            try {
+                await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
+            } catch (err) {
+                log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
+            }
+        }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
@@ -2068,7 +2144,14 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined) {
+        } else if (clientProvided && zcodeMemory === undefined &&
+            // KDD #25 (discussions/7735): an egress-on session resolves identity
+            // from the op log + its sessions identity row, not from the
+            // content-chain map — skip the #1486 identified-client tracking for
+            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
+            // database). Anonymous clients keep writing: they have no other
+            // identity source and availability outranks retirement.
+            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2971,6 +3054,31 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
+            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
+            // request that still carries the envelope fields (clients must
+            // not attach them on declared-purpose dispatches — dsh-native
+            // skips them) has no splice on this lane: the side lane is
+            // passthrough. Strip both bili-only carriers before the relay so
+            // the upstream never sees them; the minimal body then carries no
+            // vendor conversation and the upstream rejects it loudly, by
+            // design (loud failure beats a silent leak of internal fields).
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
+                // Re-serialize from the post-scrub buffer, not the pre-scrub
+                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
+                // from their own copies, and spreading the original object
+                // would resurrect them (the #6539/#1757 contract — bili-internal
+                // fields never reach the upstream).
+                let cur: unknown = parsed;
+                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
+                    const stripped = { ...(cur as Record<string, unknown>) };
+                    delete stripped["x_bili_env"];
+                    delete stripped["x_bili_system"];
+                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
+                }
+            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3033,7 +3141,34 @@ async function handleRequest(
         // otherwise the request is degenerate (output >= whole window) and the
         // self-heal above handles the resulting overflow. Feeds reqConfig (→
         // processTurn `config`), so diagNudge shows the reserved window (no extra log).
-        const nativeWindow = reqConfig.modelContextLimit;
+        let nativeWindow = reqConfig.modelContextLimit;
+        // C4 (PR #7684): window ratchet — a model with no declared window rides
+        // the anonymous default until this session's own billing proves the
+        // upstream window bigger: settleUsageReport raises
+        // session.metadata.windowRatchet[model] to 2× the observation
+        // (monotonic) when a turn BILLS beyond the window the request was
+        // judged on. Re-resolve the request config with the raised number so
+        // preflight/nudge judge against it (declared windows are never in the
+        // ratchet map; an operator-tuned window outranks it by construction).
+        if (ratchetableWindowModel !== undefined) {
+            const ratchetedRaw = ((session.metadata.windowRatchet ?? {}) as Record<string, unknown>)[ratchetableWindowModel];
+            if (typeof ratchetedRaw === "number" && Number.isFinite(ratchetedRaw) && ratchetedRaw > nativeWindow) {
+                reqConfig = resolveRequestConfig(config, opts.routes, providerDestUrl, ratchetableWindowModel, ratchetedRaw, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+                nativeWindow = reqConfig.modelContextLimit;
+                wsSourceForLog = "ratchet";
+                // Session-scoped key: noteWindowSource's set is process-global, so
+                // without the session id the "applied" line would fire once for
+                // the first session and stay silent for every other session
+                // with the same model@window pair.
+                const ratchetLogKey = `${sessionId}@${ratchetableWindowModel}@${ratchetedRaw}`;
+                if (noteWindowSource(ratchetLogKey)) {
+                    log("info", `[window-ratchet-applied] model=${ratchetableWindowModel} session=${sessionId}: billing proved the anonymous default small — judging this request against the session-raised window ${nativeWindow} (source=ratchet; monotonic, session-local)`);
+                }
+            }
+            // Record what window THIS request judged the model on: the billing
+            // funnel compares the next successful report against this number.
+            session.metadata.windowFallbackModels = { ...((session.metadata.windowFallbackModels ?? {}) as Record<string, number>), [ratchetableWindowModel]: nativeWindow };
+        }
         const headroomOrigin = normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin);
         // #3450 follow-up (#3973): a 400 that stated a completion share disproves
         // any separate-wall evidence for this origin+model — judging input against
@@ -3072,9 +3207,19 @@ async function handleRequest(
             // reply. Fall back to the model's declared max output — per-route
             // config first (operator-declared, outranks auto-fetched data, same
             // order as the window resolution #344), then the models.dev registry
-            // ceiling (cache-only + bundled-snapshot floor, never fetches — the
-            // source preflight's summary cap uses, #853) — through the SAME capped
-            // reservation below. Unknown model → 0 → today's behavior.
+            // ceiling — through the SAME capped reservation below. Unknown model
+            // → 0 → today's behavior.
+            // The registry tier reads the BUILD-TIME FLOOR, not the mutable
+            // runtime cache (#8093): loadRegistry() upgrades that cache
+            // asynchronously after the live models.dev fetch lands, and its
+            // cross-provider max output ceiling can exceed a locally configured
+            // smaller window — which trips reserveOutputHeadroom's degenerate
+            // cliff (no reservation at all) and flips the kernel's nudge
+            // denominator with fetch timing (60000 ↔ 45000 in #8093's e2e).
+            // The bundled snapshot is identical on every machine in every fetch
+            // state, so the reservation is deterministic; operators who need a
+            // fresher value have the configured / launcher / runtime-info tiers
+            // above this one.
             if (!(maxOutput > 0)) {
                 // Runtime-info protocol (#955): the plugin reported the client's
                 // CONFIGURED max output (or the model's declared default, e.g.
@@ -3123,7 +3268,7 @@ async function handleRequest(
                     let host: string | undefined;
                     try { host = providerDestUrl ? new URL(providerDestUrl).host : undefined; } catch { host = undefined; }
                     const cfgOut = resolveConfiguredOutputLimit(opts.routes, providerDestUrl, fbModel);
-                    const regOut = peekRegistryOutputLimit(fbModel, host);
+                    const regOut = bundledSnapshotOutputLimit(fbModel, host);
                     const budget = cfgOut !== undefined ? cfgOut : regOut;
                     if (typeof budget === "number" && budget > 0) {
                         maxOutput = budget;
@@ -3182,7 +3327,17 @@ async function handleRequest(
                 if (provenWindow < reserved) reserved = provenWindow;
             }
             if (reserved !== reqConfig.modelContextLimit) {
-                reqConfig = { ...reqConfig, modelContextLimit: reserved };
+                // #8153: the nudge percentage bands (usage / pressure /
+                // escalation) judge against the UNRESERVED window — a 48K
+                // output reservation must not pull the 70%/75% lines down by
+                // the same amount (measured: a 145K prompt read 67% against
+                // the reserved 212992 and tripped the 70% ESC line, while the
+                // client and the upstream both saw ~55% of the declared
+                // 262144). The kernel keeps the reserved window for its
+                // absolute token budgets (truncate thresholds); bandBaseLimit
+                // is band-only. Absent bandBaseLimit = legacy (bands judge
+                // modelContextLimit), so non-reserved paths are byte-identical.
+                reqConfig = { ...reqConfig, modelContextLimit: reserved, bandBaseLimit: reqConfig.modelContextLimit };
                 // #2096: the [window] line above already went out with the
                 // pre-reservation base — surface the value nudge/preflight
                 // actually judge against, once per model|value. The clamp's
@@ -3191,7 +3346,7 @@ async function handleRequest(
                 const headroomModel = String(requestModel ?? "?");
                 if (!headroomEffectiveLogged.has(`${headroomModel}|${reserved}`)) {
                     headroomEffectiveLogged.add(`${headroomModel}|${reserved}`);
-                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
+                    log("info", `[headroom] model=${headroomModel}: effective window ${nativeWindow} -> ${reserved} (reserved ${nativeWindow - reserved} for max output ${maxOutput}, cap ${headroomCap} via compress.outputHeadroomMaxPct) — nudge percentage bands judge against the full ${nativeWindow} (bandBaseLimit, #8153); absolute budgets/preflight judge input against ${reserved}; the outgoing max_tokens clamp still guards the full ${nativeWindow}; a session overflow arm can judge even lower ([arm-judge]) (#2096, #3837, #5191)`);
                 }
             }
         }
@@ -3387,6 +3542,60 @@ async function handleRequest(
                         typeof (work as ResponsesRequestBody).previous_response_id === "string" &&
                         (work as ResponsesRequestBody).previous_response_id!.length > 0 &&
                         (!Array.isArray((work as ResponsesRequestBody).input) || (work as ResponsesRequestBody).input!.length === 0);
+                    // #6181 B3 + egress plane (PR #7857 review F2 → fix): the
+                    // fast path skips prepareResponses — and with it the egress
+                    // record/authority seam (ruling 7439-4's single shared
+                    // implementation). B3 rounds never carry wire msgids, so
+                    // they are never ARMED (no pin) — but a RECORD-ONLY turn
+                    // must still land: a bare-string input is NEW user content
+                    // the provider keeps in its retained chain and the client
+                    // may never resend — without this it is missing from the
+                    // op log (the egress transcript, ruling 7439-5) forever.
+                    // The seam's core must be the lane's FULL view (the diff
+                    // truncates anything it loses), so compose it append-only:
+                    // the flow view + this turn's fresh cores. The kernel id
+                    // is deterministic (content-derived), so the preflight
+                    // re-prepare — and any identical resend — finds the row in
+                    // the flow and records nothing new. Empty-continuation
+                    // turns carry no new content → skipped (a zero-op record
+                    // would only burn a flow read). The fast path itself is
+                    // untouched: no probe, no swap, no hard-fail — the
+                    // client's continuation bytes still go out verbatim
+                    // (#6181's whole point).
+                    // Only a NON-EMPTY string input carries new content: a
+                    // missing/empty input is a pure continuation (the
+                    // provider's chain already holds everything) and the
+                    // kernel's responsesToCore does not parse absent input
+                    // at all — nothing to record, skip the flow read.
+                    const b3Input = (work as ResponsesRequestBody).input;
+                    if (
+                        pureChainContinuation
+                        && typeof b3Input === "string" && b3Input.length > 0
+                        && !egressTinyBudget(work)
+                        && egressPlaneGateOn()
+                    ) {
+                        const b3Fresh = responsesToCore(work as ResponsesRequestBody);
+                        if (b3Fresh.msgs.length > 0) {
+                            const st = getStore().egressOpLogStore();
+                            if (st) {
+                                const base0 = recoverEgressBase(st, session.id, { walk: false });
+                                if (base0 !== null) {
+                                    const flowCore = rebuildCoreFromLog(base0.view);
+                                    if (flowCore !== null) {
+                                        const seen = new Set(base0.view.map((r) => r.msgid));
+                                        const core = [
+                                            ...flowCore,
+                                            ...b3Fresh.msgs.filter((m) => !seen.has(m.id) && !seen.has(elementOfCore(m.id).element)),
+                                        ];
+                                        const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
+                                        const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
+                                        const systemText = b3Fresh.systemParts.length > 0 ? b3Fresh.systemParts.join("\n\n") : sysFromFlow;
+                                        recordAuthorityTurn(st, session.id, auth, systemText, log, egressBlockLedgerFor(session), false);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     const preparedOut = protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"
@@ -3420,6 +3629,11 @@ async function handleRequest(
                 // request (initial AND preflight re-prepares both flow through).
                 const runPrepare = async (): Promise<Prepared> => {
                     const p = await runPrepareInner();
+                    // C5 (PR #7684): a wire-lane change for this session is an
+                    // EVENT — one loud line with the explicit cross-wire loss
+                    // list (the stored history re-renders on the new lane from
+                    // here on). Same-lane re-prepares (preflight) re-log nothing.
+                    noteSessionLaneSwitch(session, p.protocol, p.originalMessages ?? p.processedMessages, log);
                     if (ccMeta !== undefined) p.commandcode = { meta: ccMeta };
                     if (wireFamily === "zed" && zedMeta !== undefined) p.zed = { meta: zedMeta };
                     return p;
@@ -3465,7 +3679,10 @@ async function handleRequest(
                 // "target 1048576" coexist in the same second). Downward only
                 // — a stated ceiling above the declaration never loosens it.
                 if (overflowWindow !== undefined && typeof reqConfig.modelContextLimit === "number" && reqConfig.modelContextLimit > 0 && overflowWindow < reqConfig.modelContextLimit) {
-                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow };
+                    // #8153: the band base moves with the wall — the %-bands
+                    // (nudge, host ESC, PRESSURE NOTE) must judge the same
+                    // one-wall-per-request window the preflight folds on.
+                    reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
                 prepared = await runPrepare();
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
@@ -3515,9 +3732,10 @@ async function handleRequest(
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
                     session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
-                // #2155 self-heal round: one evaluation per request, on the
-                // nudge-carrying prepared result (bypass lanes have nudge
-                // undefined and the hook no-ops inside). Side requests
+                // #2155 self-heal round: one evaluation per request, whenever
+                // prepare produced a nudge decision — every main round (the
+                // kernel emits one whether it injects or not; #4578). Bypass
+                // lanes leave nudge undefined and skip it. Side requests
                 // (title-gen etc.) never carry a nudge, so they cannot burn
                 // zombie credit either. #3004: nudgeActive is the POST-GATE
                 // delivery fact (prepared.nudgeOutcome === "injected") — the
@@ -3780,6 +3998,16 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                // #8100: hand the inbound body-msgid count to the egress_debug
+                // ids plane. `stampedInboundMsgIds` is the CLIENT's original
+                // `biliMsgIds` body field (read at the top of the handler,
+                // BEFORE any header/harvest stamping) — the prepare lane strips
+                // it from the outbound body, so the relay can never regex it
+                // out of the wire. A header-only client leaves this undefined
+                // and is observed on its header channel instead.
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()

@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { PLUGIN_AGENTS, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
+import { dataDirName } from "../src/paths.js";
 import { rmrf } from "./tmp-rm.ts";
 
 const ROOT = selfPackageRoot();
@@ -359,6 +360,15 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 PLUGIN_DIR = os.path.join(BASE, "plugins", "billion-context")
 shutil.copyfile(os.path.join(os.environ["BC_PLUGIN_SRC"], "__init__.py"), os.path.join(PLUGIN_DIR, "__init__.py"))
 
+def _ca_dir():
+    # The real plugin resolves the data-dir name from the sidecar dist's
+    # build-info.json stamp; the dummy proxy.js has none, so it falls back to
+    # "dev" exactly like src/paths.ts dataChannel(). The TS harness injects
+    # the same name via BC_TEST_BILI_DATA_DIR_NAME so the fixture lands where
+    # the plugin reads it (default = the documented unstamped fallback).
+    name = os.environ.get("BC_TEST_BILI_DATA_DIR_NAME", "billion-context-dev")
+    return os.path.join(os.environ["XDG_DATA_HOME"], name, "ca")
+
 def install_sidecar(bad):
     script = os.path.join(BASE, "proxy.js")
     # binary write: text mode would CRLF-convert on Windows and desync the
@@ -569,6 +579,27 @@ elif SCENARIO == "load-sidecar":
 elif SCENARIO == "spawn-fail":
     install_sidecar(True)
     mod.register(ctx)
+elif SCENARIO == "attach-external-no-instance":
+    # #8002: Python twin of the attach-only gate in src/launcher.ts — attachExternal=true
+    # with no attachable instance must NOT spawn (spawn-broken hosts die on the shim's
+    # stdin write). The fake proxy script writes proof if it is ever spawned.
+    proof_bytes = (b'require("fs").writeFileSync(require("path").join(process.env.XDG_STATE_HOME, '
+                   b'"billion-context", "spawn-proof.json"), "1");\n')
+    script = os.path.join(BASE, "proxy.cjs")
+    with open(script, "wb") as f:
+        f.write(proof_bytes)
+    with open(os.path.join(PLUGIN_DIR, "bili.json"), "w") as f:
+        json.dump({"proxyScript": script, "nodePath": os.environ["BC_NODE"]}, f)
+    os.environ["BILI_NATIVE_ATTACH_EXTERNAL"] = "1"
+    mod.BOOTSTRAP_BUDGET_S = 0.5
+    mod.BOOTSTRAP_RETRY_BACKOFF_S = (0.1, 0.1, 0.1)
+    mod.FIRST_REQUEST_WAIT_S = 1.0
+    mod.register(ctx)
+    thread = mod._state.get("thread")
+    if thread is not None:
+        thread.join(10)
+    out["state_after_attach_gate"] = (mod._state.get("bootstrap") or {}).get("state")
+    out["attach_gate_spawned"] = os.path.exists(os.path.join(os.environ["XDG_STATE_HOME"], "billion-context", "spawn-proof.json"))
 elif SCENARIO == "slow-boot-ready":
     # Cold start: the host's load deadline only bounds register(); the proxy keeps booting on the
     # background thread. Readiness is the MANIFEST (not a TCP connect), and the release is
@@ -685,7 +716,7 @@ elif SCENARIO.startswith("attach-window"):
     # rides both report channels; the ambiguous leg pins "no guess" on conflicting entries.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -776,7 +807,13 @@ elif SCENARIO == "output-limits":
 elif SCENARIO.startswith("attach"):
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    # #6862: an operator-provided NO_PROXY present when apply_env runs must be merged in,
+    # never replaced — BC_TEST_NO_PROXY simulates it (the preamble pops the real keys).
+    operator_no_proxy = os.environ.get("BC_TEST_NO_PROXY", "").strip()
+    if operator_no_proxy:
+        os.environ["NO_PROXY"] = operator_no_proxy
+        os.environ["no_proxy"] = operator_no_proxy
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     ca_file = os.path.join(ca_dir, "root-ca.pem")
     with open(ca_file, "w") as f:
@@ -1182,7 +1219,7 @@ elif SCENARIO == "ready-unload":
     # plugin no longer serves; a leftover HTTPS_PROXY breaks every LLM call in the process.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -1191,9 +1228,12 @@ elif SCENARIO == "ready-unload":
     user_proxy = "http://user-proxy.example:9999"   # pre-existing host routing — must survive unload
     os.environ["HTTPS_PROXY"] = user_proxy
     os.environ["https_proxy"] = user_proxy
+    os.environ["NO_PROXY"] = "corp.example"   # #6862: operator NO_PROXY must survive unload too
+    os.environ["no_proxy"] = "corp.example"
     mod.register(ctx)
     out["env_routed"] = os.environ.get("HTTPS_PROXY") == ORIGIN
     ctx.run_unload()
+    out["env_after_unload_no_proxy"] = os.environ.get("NO_PROXY")
 else:
     raise SystemExit("unknown scenario: " + SCENARIO)
 
@@ -1315,6 +1355,7 @@ interface DriverOut {
     unload_thread_alive?: boolean;
     state_after_unload?: string;
     env_after_unload?: string | null;
+    env_after_unload_no_proxy?: string | null;
     mw_after_unload_none?: boolean;
     acp_after_unload?: string | null;
     env_routed?: boolean;
@@ -1343,6 +1384,8 @@ interface DriverOut {
     death_warnings?: string[];
     own_claim_lane?: string | null;
     spawn_proof?: { started?: boolean; lane?: string } | null;
+    state_after_attach_gate?: string;
+    attach_gate_spawned?: boolean;
     foreign_marker_kept?: boolean;
     state_after_foreign?: string;
     mode_same_lane?: string;
@@ -1368,7 +1411,7 @@ function runDriver(scenario: string, extraEnv: Record<string, string> = {}): { o
         encoding: "utf8",
         timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, ...extraEnv },
+        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, BC_TEST_BILI_DATA_DIR_NAME: dataDirName(), ...extraEnv },
     });
     if (r.error || r.status !== 0) return { out: null, err: `${r.error?.message ?? ""} stdout=${r.stdout} stderr=${r.stderr}` };
     try {
@@ -1400,7 +1443,13 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.env_https_proxy_lc, out!.origin);
         assert.equal(out!.env_http_proxy, out!.origin, "a plain-http provider base_url is routed too");
         assert.equal(out!.env_http_proxy_lc, out!.origin);
-        assert.equal(out!.env_no_proxy, "127.0.0.1,localhost,::1", "loopback stays direct");
+        // #6862: loopback stays direct AND the code/dependency hosts the lane cannot serve
+        // bypass it by default, so a hermes update / shell task's git/uv/npm does not route
+        // through the MITM lane and fail. Model routing above is untouched.
+        assert.equal(out!.env_no_proxy,
+            "127.0.0.1,localhost,::1,github.com,api.github.com,objects.githubusercontent.com,"
+            + "codeload.github.com,pypi.org,files.pythonhosted.org,registry.npmjs.org",
+            "loopback + non-model bypass hosts stay direct");
         assert.match(out!.env_ca_bundle!, /root-ca\.pem$/);
         assert.match(out!.env_ssl_cert_file!, /combined-ca\.pem$/, "#1375: ambient trust rides the combined bundle");
         const h1 = out!.first_headers!;
@@ -1450,6 +1499,22 @@ describe("python plugin runtime (subprocess)", () => {
         // #1199: an attaching session registers its host pid so the shared proxy
         // outlives the first (spawning) owner's exit.
         assert.deepEqual(out!.watcher_calls, [{ pid: out!.pid }], "attached session registers its host pid as a watchdog owner");
+    });
+
+    test("attach with an operator NO_PROXY: the operator's entries are merged in, never replaced (#6862)", () => {
+        if (!PY) {
+            console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
+            return;
+        }
+        const { out, err } = runDriver("attach", { BC_TEST_NO_PROXY: "corp.example" });
+        assert.ok(out, err);
+        assert.equal(out!.env_https_proxy, out!.origin, "model traffic is still routed");
+        const bypassed = (out!.env_no_proxy ?? "").split(",");
+        assert.ok(bypassed.includes("corp.example"), "operator entry survives");
+        assert.ok(bypassed.includes("127.0.0.1") && bypassed.includes("localhost"), "loopback stays direct");
+        assert.ok(bypassed.includes("github.com") && bypassed.includes("pypi.org")
+            && bypassed.includes("registry.npmjs.org"), "non-model bypass hosts still apply");
+        assert.equal(bypassed.filter((h) => h === "corp.example").length, 1, "no duplicate entries");
     });
 
     // A toolset the host DEFERS (Hermes tool_search) is invisible in the outgoing snapshot even
@@ -1807,6 +1872,14 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.marker_left, false);
     });
 
+    test("attach-only: attachExternal with no attachable instance refuses the spawn (spawn-broken hosts, #8002)", () => {
+        if (!PY) return;
+        const { out, err } = runDriver("attach-external-no-instance");
+        assert.ok(out, err);
+        assert.equal(out!.attach_gate_spawned, false, "no spawn attempt — on a spawn-broken host the shim's stdin write would kill the engine");
+        assert.equal(out!.state_after_attach_gate, "failed", "the lane degrades to direct traffic and keeps retrying on its backoff");
+    });
+
     // Cold start: Hermes abandons the plugin context after its 10s load deadline and drops every
     // registration made later, so register() must return fast and let the slow half finish on a
     // background thread. The stub proxy answers 503 until the test releases it — readiness is the
@@ -1953,6 +2026,8 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.env_https_proxy, "http://user-proxy.example:9999",
             "the host's own proxy is restored verbatim, not left at the plugin's origin port");
         assert.equal(out!.env_https_proxy_lc, "http://user-proxy.example:9999");
+        assert.equal(out!.env_after_unload_no_proxy, "corp.example",
+            "the operator's NO_PROXY is restored verbatim, not left at the merged bypass value");
         assert.equal(out!.env_ca_bundle, null, "a key we added is dropped, not left pointing into our CA dir");
         assert.equal(out!.env_ssl_cert_file, null);
     });

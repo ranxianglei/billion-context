@@ -147,10 +147,27 @@ jobs:
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_TITLE: ${{ github.event.pull_request.title }}
+          # #7785: stale-PR gate input (empty on non-PR events).
+          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
           HEAD_SHA: ${{ github.sha }}
           FULL_INPUT: ${{ inputs.full }}
         run: |
           set -euo pipefail
+          # #7785: stale-PR gate — a PR older than STALE_HOURS pays no CI on
+          # ordinary pushes (bots keep pushing dead branches; each push queued
+          # a full core matrix — 2026-11-26 flood: 109 queued runs, 15-day
+          # waits). GitHub expressions cannot do date arithmetic, so the age
+          # check lives here (GNU date on ubuntu runners). The ci:full label
+          # and the release-PR heuristics below OUTRANK the stale skip.
+          STALE=0
+          STALE_HOURS=72
+          if [ "$EVENT" = "pull_request" ] && [ -n "${PR_CREATED_AT:-}" ]; then
+            CREATED=$(date -u -d "$PR_CREATED_AT" +%s 2>/dev/null || echo "")
+            NOW=$(date -u +%s)
+            if [ -n "$CREATED" ] && [ $(( NOW - CREATED )) -gt $(( STALE_HOURS * 3600 )) ]; then
+              STALE=1
+            fi
+          fi
           # #4351: the suite grew ~399 -> ~860 files in three weeks while the
           # core shape stayed frozen at its ~650-file design point (#3295), so
           # its heaviest legs became the wall-clock floor: the ubuntu-24
@@ -200,10 +217,13 @@ jobs:
           scope=core
           case "$EVENT" in
             pull_request)
-              # a `labeled` event fires for EVERY label; only ci:full itself
-              # may (re)run — otherwise a random label would shadow the last
-              # full-matrix result with a core one.
-              if [ -n "$LABEL_EVENT" ] && [ "$LABEL_EVENT" != "ci:full" ]; then
+              # a `labeled` event may only re-run for the CI labels (the
+              # workflow-level if already drops every other label before a run
+              # exists — #7785); ci:full widens the matrix, ci:force re-arms
+              # CI on a stale PR. Defense in depth if the trigger filter is
+              # ever bypassed: anything else skips instead of shadowing the
+              # last full-matrix result with a core one.
+              if [ -n "$LABEL_EVENT" ] && [ "$LABEL_EVENT" != "ci:full" ] && [ "$LABEL_EVENT" != "ci:force" ]; then
                 scope=skip
               elif grep -qw ci:full <<<"$PR_LABELS"; then
                 scope=full
@@ -231,6 +251,12 @@ jobs:
                 || case "${PR_TITLE:-}" in "[PR] release"*|"release v"[0-9]*) true ;; *) false ;; esac
               then
                 scope=full
+              elif [ "$STALE" = "1" ] && ! grep -qw ci:force <<<"$PR_LABELS"; then
+                # #7785: stale-PR gate — the matrix is skipped; re-arm with the
+                # ci:force label. Skipped checks do not satisfy
+                # required-status-checks, so a stale PR cannot merge on a
+                # stale green.
+                scope=skip
               fi
               ;;
             workflow_dispatch)
@@ -381,6 +407,137 @@ jobs:
         env:
           BILI_MYSQL_TEST_DSN: mysql://root:bili-test-root@127.0.0.1:3306/bili
 
+  # #8046: regression-matrix data selftest (offline, no model, no npm install —
+  # pure .mjs over gate-reports/matrix/*.json). Locks the cell counts and the
+  # verdict chain (green path + two red paths), so a drift in the matrix data
+  # or a broken verdict computation fails the PR instead of silently reshaping
+  # or rubber-stamping the gate.
+  gate-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/gate/ledger/selftest.mjs
+      - run: node scripts/gate/ledger/selftest-pi.mjs
+      - run: node scripts/gate/ledger/selftest-codexoc.mjs
+      - run: node scripts/gate/ledger/selftest-claudeomp.mjs
+      - run: node scripts/gate/ledger/selftest-s1s3.mjs
+      - run: node scripts/gate/ledger/selftest-s2.mjs
+      - run: node scripts/gate/ledger/selftest-s4s6.mjs
+      - run: node scripts/gate/ledger/selftest-s5.mjs
+
+  # #8117 / audit B-3: envelope reject-surface probe (gate-off 400 drift,
+  # malformed 400, wrong-lane 400, well-formed 200+ack). Runs the real bili
+  # build against an in-process stub upstream, so it needs a packed tarball.
+  gate-envelope-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-envelope-gate.mjs
+
+  gate-dsh-extensions-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-dsh-extensions.mjs
+
+  # #8117 / owner decision 2026-12-02: protocol-conversion gate (协议转换门禁).
+  # Per-leg wire-shape probes (GA :generateContent model-in-path, AM
+  # thinking+signature byte-fidelity, #2645 pck A/B-withhold) plus two
+  # by-design GATE-RED legs (off-diagonal egress rendering) that fail the
+  # DESIRED contract on purpose — tracked, reported, never failing CI, to
+  # force the feature (用回归倒逼功能完善).
+  gate-wire-matrix-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-wire-matrix.mjs
+
+  # Fault-tolerance probe (fault 容错族): drives a REAL built bili against the
+  # stub upstream (scripts/gate/ledger/stubs/upstream.mjs) — no model, no 8299.
+  # Pins the upstream-failure recovery ladders that never surface on a healthy
+  # upstream: 500 verbatim passthrough (no retry), #732/#821 degenerate
+  # terminal turn auto-retry (continuation nudge rides the egress), first-byte
+  # latency injection, #4124 context-overflow pck exoneration (A/B skipped),
+  # #5998 AM signature-less thinking strip-retry-accept + learn + proactive
+  # drop. Exits non-zero on ANY real failure — no tracked gate-red in this
+  # probe; a red here is a regression, not a feature gap.
+  gate-fault-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/selftest-fault.mjs
+
+  # Tier-1 cell runs: the six dsh S0 diagonal cells (IC/IR/AM ingress ×
+  # CA/CB config) drive a REAL dsh host + REAL built bili against the canned
+  # stub upstream (GATE_STUB=1) — no model, no 8299. Mechanism bits stay
+  # enforced; model-behavior bits are excluded by assert --stub. Verdict
+  # policy = tracked gate-red allowlist inside stub-cells-ci.mjs (H6 × 3 CA
+  # cells = #8100; IC-CB A2/A3 = #4578, fix PR #6194 open): a red OUTSIDE
+  # the list fails CI, an allowed red that goes green is fine. dsh is pinned
+  # to the version the matrix's dsh host-capability notes were evidenced on.
+  gate-stub-cells:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm install -g pnpm@10 @deepseek-ai/dsh@0.2.0-rc.2
+      - run: npm install --ignore-scripts --no-fund --no-audit
+      - run: npm run build
+      - run: npm pack --silent
+      - run: node scripts/gate/ledger/stub-cells-ci.mjs
+
   # #2816: typecheck + the in-repo component suites + the bundle build used
   # to run sequentially in front of the test job (~90s of critical path per
   # leg). They are independent of the proxy test suites, so they run as
@@ -446,6 +603,54 @@ jobs:
             exit 1
           fi
           echo "✓ version field untouched on non-release branch ($BRANCH)"
+
+  # #7973: every PR must name at least one close/fix object — a GitHub closing
+  # reference (Close/Fix/Resolve + issue-or-PR number, or a full issue/PR URL)
+  # in the PR BODY (the only place GitHub's auto-close reliably reads).
+  # Owner ruling 2026-11-29: 一律失败 — a PR without a linked object cannot be
+  # traced back to a complaint or request, so it cannot merge. Two documented
+  # carve-outs (AGENTS.md 'Close/fix object rule'): release-family branches
+  # (same list as version-guard) and an explicit `no-close-object: <reason>`
+  # line in the body for PRs that genuinely have no issue to close (infra,
+  # docs sync) — the flag stays visible for human review. Runs before the
+  # expensive jobs on purpose: this is the cheapest gate in the workflow.
+  close-object-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && github.event_name == 'pull_request' }}
+    steps:
+      - name: Verify the PR carries a close/fix object (#7973)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          # Carve-out 1: release-family branches (same exemption list as version-guard).
+          if [[ "$BRANCH" == *_release-v* || "$BRANCH" == *_release-kernel-v* || "$BRANCH" == bugfix-release/* || "$BRANCH" == bugfix-v* || "$BRANCH" == bugfix || "$BRANCH" == backport/carry-* ]]; then
+            echo "✓ release carve-out branch ($BRANCH) — close/fix object not required"
+            exit 0
+          fi
+          # Carve-out 2: the documented flag line (AGENTS.md 'Close/fix object rule').
+          if printf '%s' "${PR_BODY:-}" | grep -Eq '^[[:space:]]*no-close-object:[[:space:]]*\S'; then
+            echo "✓ no-close-object flag present in the body (documented in AGENTS.md)"
+            exit 0
+          fi
+          # GitHub's closing-keyword grammar: close/closes/closed/fix/fixes/fixed/
+          # resolve/resolves/resolved, then a reference — a bare #NNN (same repo),
+          # OWNER/REPO#NNN (cross-repo), or a full issue/PR URL (any repo).
+          KEYWORD_RE='[Cc][Ll][Oo][Ss][Ee][Dd]?|[Ff][Ii][Xx][Ee][Dd]?|[Rr][Ee][Ss][Oo][Ll][Vv][Ee][Dd]'
+          REF_RE='(#?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#?[0-9]+|#[0-9]+|github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(issues|pull)/[0-9]+)'
+          if printf '%s' "${PR_BODY:-}" | grep -Eq "${KEYWORD_RE}[[:space:]]+${REF_RE}"; then
+            echo "✓ close/fix object present in the PR body"
+          else
+            echo "::error::This PR has no close/fix object in its body — CI fails by owner ruling (#7973)."
+            echo "Add one of 'Closes #NNN' / 'Fixes #NNN' / 'Resolves #NNN' (bare number = this repo,
+            OWNER/REPO#NNN = cross-repo), or a full issue/PR URL, to the PR description. Every PR must
+            trace back to an issue or request it closes. Only two carve-outs exist (AGENTS.md
+            'Close/fix object rule'): release-family branches, or a 'no-close-object: <reason>' line
+            in the body for PRs that genuinely have no issue to close."
+            exit 1
+          fi
 
   kernel-guard:
     runs-on: ubuntu-latest

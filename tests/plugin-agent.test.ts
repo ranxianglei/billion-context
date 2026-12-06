@@ -192,6 +192,21 @@ test("shared manifest/tool/status against a fake proxy", async () => {
     }
 });
 
+test("forwardTool forwards a host tool-call id verbatim and drops a blank one (the server answers a blank id with 400)", async () => {
+    const proxy = await startFakeProxy();
+    try {
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "call_abc123");
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "");
+        await forwardTool(proxy.origin, "conv-1", "compress", { content: [] }, undefined, true, "   ");
+        assert.equal(proxy.toolCalls[0]?.toolCallId, "call_abc123");
+        // direction 2: a host field that exists but is blank is "no id", not a request the server rejects
+        assert.equal("toolCallId" in (proxy.toolCalls[1] ?? {}), false);
+        assert.equal("toolCallId" in (proxy.toolCalls[2] ?? {}), false);
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("forwardTool rejects immediately when the caller's signal is already aborted", async () => {
     const proxy = await startFakeProxy();
     try {
