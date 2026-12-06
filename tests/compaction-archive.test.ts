@@ -4,7 +4,7 @@ import { createCore, createInitialState, defaultConfig, type CoreMessage } from 
 import type { Session } from "../src/session.ts";
 import { applyCompactionArchive, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
 import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { executeProxyTool, type LoopCtx } from "../src/loop/core.ts";
 
@@ -121,14 +121,82 @@ test("compaction archive: the boundary log reports the surviving raw-id count (#
     assert.ok(live > 0, "fixture keeps live refs so the count is meaningful");
 });
 
-test("compaction archive: decompress on an archived block gives an explicit reason, not silent/wrong content", () => {
+test("compaction archive: decompress on an archived block restores its captured original from the closed generation", () => {
+    const { session, blockId, tail } = sessionWithActiveBlock();
+    session.blockContents.set(blockId, {
+        one: { text: "one-line view of the folded head", count: 7 },
+        full: { text: "verbatim early history that the summary replaced", count: 7 },
+    });
+    runShortenedTurn(session, tail, true);
+    const ctx = { core: createCore(), config: defaultConfig(200000), messages: tail, session, log: (_msg: string) => {} };
+    const out = resolveDecompress({ blockId, full: true }, ctx).text;
+    assert.match(out, /read-only from history generation 1/);
+    assert.match(out, /verbatim early history that the summary replaced/);
+    assert.doesNotMatch(out, /decompress FAILED/);
+    assert.equal(session.state.blocks.find((b) => b.blockId === blockId)?.active, false, "restore never reactivates the archived block");
+});
+
+test("compaction archive: an archived block with no captured original stays an explicit failure", () => {
     const { session, blockId, tail } = sessionWithActiveBlock();
     runShortenedTurn(session, tail, true);
     const ctx = { core: createCore(), config: defaultConfig(200000), messages: tail, session, log: (_msg: string) => {} };
     const out = resolveDecompress({ blockId }, ctx).text;
     assert.match(out, /decompress FAILED/);
-    assert.match(out, /pre-compaction archive/);
-    assert.match(out, /no longer reachable/);
+    assert.match(out, /history generation 1/);
+    assert.match(out, /summary only/);
+    const search = executeProxyTool("search_context", { query: "compressed early history" }, ctx).text;
+    assert.match(search, /^b1 \(T1\).*generation 1.*summary only/m);
+    assert.doesNotMatch(search, /decompress b1 restores it/);
+});
+
+test("search_context keeps both previews from a pre-generation archive without promising a restore", () => {
+    const { session, blockId } = sessionWithActiveBlock();
+    const block = session.state.blocks[0]!;
+    block.active = false;
+    // The old writer retained the ledger, snapshot and archive marker, without a generation.
+    session.metadata.preCompactionArchive = { [blockId]: { at: 1, reason: "client native compaction" } };
+    session.blockContents.set(blockId, { one: null, full: { text: "The shelf held the aquamarine vial.", count: 1 } });
+    const ctx = archiveCtx(session);
+    for (const full of [false, true]) {
+        assert.match(executeProxyTool("decompress", { blockId, full }, ctx).text, /no durable generation was captured/);
+    }
+    for (const [query, preview] of [["compressed", "early history"], ["aquamarine", "aquamarine vial"]]) {
+        const out = executeProxyTool("search_context", { query }, ctx).text;
+        assert.match(out, /^b1 \(.*pre-compaction archive.*no history generation.*decompress cannot restore/m);
+        assert.ok(out.includes(preview));
+        assert.doesNotMatch(out, /decompress b1 restores it|decompress the block for the full record/);
+        assert.equal(out.includes("bili export <session> --jsonl --full"), getStore().unifiedReads());
+        assert.ok(!out.includes(session.id), "current conversation id stays out of model-facing guidance (#1685)");
+    }
+});
+
+test("search_context distinguishes a pre-generation hit from a block with a captured generation in the same results", () => {
+    const { session, blockId, tail } = sessionWithActiveBlock();
+    session.blockContents.set(blockId, { one: null, full: { text: "Blue ledger: aquamarine specimen.", count: 1 } });
+    runShortenedTurn(session, tail, true);
+    const captured = session.state.blocks[0]!;
+    const legacy = { ...captured, blockId: "b2" };
+    session.state.blocks.push(legacy);
+    preCompactionArchiveOf(session)[legacy.blockId] = { at: 1, reason: "client native compaction" };
+    session.blockContents.set(legacy.blockId, { one: null, full: { text: "Red ledger: aquamarine gem.", count: 1 } });
+    const ctx = archiveCtx(session);
+    const summary = executeProxyTool("search_context", { query: "compressed early history" }, ctx).text;
+    assert.match(summary, /^b1 \(T1\).*decompress b1/m);
+    assert.match(summary, /^b2 \(T1\).*no history generation/m);
+    const original = executeProxyTool("search_context", { query: "aquamarine" }, ctx).text;
+    assert.match(original, /^b1 \(original text, not in any summary\).*decompress b1 with full:true.*\n  Blue ledger/m);
+    assert.match(original, /^b2 \(original text, not in any summary\).*decompress cannot restore.*\n  Red ledger/m);
+    assert.match(executeProxyTool("decompress", { blockId, full: true }, ctx).text, /Blue ledger: aquamarine specimen/);
+    assert.match(executeProxyTool("decompress", { blockId: legacy.blockId, full: true }, ctx).text, /no durable generation was captured/);
+});
+
+test("compaction archive: a pre-compaction record without a durable generation keeps the honest reason", () => {
+    const session = makeSession();
+    session.metadata.preCompactionArchive = { b9: { at: Date.now(), reason: "content replaced by client native compaction summary" } };
+    const ctx = { core: createCore(), config: defaultConfig(200000), messages: [], session, log: (_msg: string) => {} };
+    const out = resolveDecompress({ blockId: "b9" }, ctx).text;
+    assert.match(out, /decompress FAILED/);
+    assert.match(out, /before a durable history generation existed/);
 });
 
 test("compaction archive: acp_status surfaces the archive aggregated by default, per-block on demand (#3105)", () => {
@@ -137,7 +205,7 @@ test("compaction archive: acp_status surfaces the archive aggregated by default,
     const ctx: LoopCtx = { core: createCore(), config: defaultConfig(200000), messages: tail, session, log: (_msg: string) => {} };
     const out = executeProxyTool("acp_status", {}, ctx).text;
     assert.match(out, /PRE-COMPACTION ARCHIVE — 1 block\(s\)/);
-    assert.match(out, /decompress is unavailable/);
+    assert.match(out, /stay restorable read-only/);
     assert.doesNotMatch(out, /^\s{2}b\S+ — /m, "default view aggregates by reason — no per-block lines (#3105)");
     assert.match(out, /1: content replaced by client native compaction summary/);
     assert.match(out, /acp_status\(\{ archiveDetail: true \}\)/, "default view points at the on-demand detail call");
