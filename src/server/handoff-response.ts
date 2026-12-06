@@ -152,6 +152,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     const b = baseIdOfCore(m);
                     if (b !== null) clusters.next(b);
                 }
+                // #6070: stamp the reply with its OWN turn's wall-clock at capture.
+                // The reply first appears in the NEXT turn's inbound history (its ref
+                // is minted by the kernel only when a request presents it, #6953), so
+                // without a carried ts the kernel's stamp node mints Date.now() of the
+                // LATER turn — re-stamping the old reply to the current turn's time.
+                // serializeForStore strips ts from the content hash, so this does not
+                // change the row's identity/join key.
+                const now = Date.now();
                 const rows: HandoffReplyStashRow[] = [];
                 for (const entry of messages.values()) {
                     const m = restampForJoin(protocol, entry.message);
@@ -163,7 +171,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     // join the re-send and would only ever be a duplicate —
                     // the reply then persists on re-send, as pre-#6947.
                     if (b === null) continue;
-                    rows.push(planStoredMessageRow({ ...m, id: clusters.next(b) }));
+                    rows.push(planStoredMessageRow({ ...m, id: clusters.next(b), ts: now }));
                 }
                 // Each turn's save() overwrites the stash; after the re-send
                 // presents the reply as a view row the planner gates it out
