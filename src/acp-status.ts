@@ -24,6 +24,7 @@ import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredA
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
 import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
+import { filterDeadRanges } from "./dead-ranges.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
@@ -93,7 +94,10 @@ export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision
     const minChars = ctx.config.compress.minCompressRange;
     return {
         nudge: turn.nudge,
-        ranges: excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs),
+        // #7852: the host's remember-dead memory (#2638) applies to every advertised
+        // surface — without it acp_status lists spans the prepare-offer gate refuses,
+        // and the refusal receipt points the model back at that same list.
+        ranges: filterDeadRanges(ctx.session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars), ctx.session.state.deadRefs)),
     };
 }
 
