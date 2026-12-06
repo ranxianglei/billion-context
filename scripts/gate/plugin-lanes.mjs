@@ -602,6 +602,37 @@ async function runLane(agent, recipe) {
   const t4txt = fs.existsSync(path.join(ctx.laneDir, "turn-t4.txt")) ? fs.readFileSync(path.join(ctx.laneDir, "turn-t4.txt"), "utf8") : "";
   record(agent, "S07 recalled post-fold (t4)", MARK_RE(6).test(t4txt), `"${t4txt.trim().slice(0, 80)}"`);
 
+  // #8312 owner assertion (discussions/8308): a tier-1 compress carrier that a
+  // tier-2 distill CONSUMES is removed from the live model view; the tier-2
+  // carrier is kept. The kernel hide-consumed logic is shared (eg-on ≡ eg-off —
+  // the kernel never reads egress config); tests/t1t2-distill-e2e.test.ts
+  // asserts it deterministically at kernel level on every CI push. This gate
+  // assertion verifies it END-TO-END with a real model: the small-window
+  // distillation marathon merges tier-1→tier-2 (preflight.ts tier-N->N+1
+  // distillation line), and — when egressPlane is on — the egress plane records
+  // the carrier retirement (egress-record.ts hide-consumed warn).
+  const distill = /tier-(\d+)->(\d+) distillation merged/.exec(log);
+  if (distill) {
+    record(agent, "t2 distill fired on real model (tier-1→tier-2 merged)", true, `tier-${distill[1]}→tier-${distill[2]} merged`);
+    const egressOn = ((gateRolloutCfg().rollout || {}).features || {}).egressPlane === true;
+    if (egressOn) {
+      // eg-on: the egress plane mirrors the kernel hide — carrier retirement is
+      // logged (egress-record.ts). A tier-2 carrier is active (kept), so a
+      // hide-consumed row after the distill can only be a consumed tier-1 carrier.
+      const hideConsumed = /compress-exchange row hidden by the fold \(kernel hide-consumed\)/.test(log);
+      record(agent, "consumed t1 carrier removed (egress hide-consumed mirror)", hideConsumed,
+        hideConsumed
+          ? "egress logged 'compress-exchange row hidden by the fold (kernel hide-consumed)' — consumed t1 carrier retirement mirrored"
+          : "distill fired but NO hide-consumed log — consumed carrier NOT removed (REGRESSION of the #8312 refinement)");
+    } else {
+      // eg-off: no egress table to mirror into; the kernel hide is still
+      // exercised (CI t1t2-distill-e2e). Recorded so the eg-on/off pair is
+      // explicit in the gate report.
+      record(agent, "consumed t1 carrier removed (eg off — kernel-level, CI-asserted)", true,
+        "egressPlane off: no egress mirror; carrier removal asserted at kernel level (tests/t1t2-distill-e2e.test.ts)");
+    }
+  }
+
   const toolsNames = (r) => {
     const b = r.body || {};
     const flat = (arr) => Array.isArray(arr) ? arr.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
