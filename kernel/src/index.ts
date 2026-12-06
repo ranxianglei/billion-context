@@ -219,6 +219,7 @@ export type {
   StoredPlaceholderInput,
   ParsedStoredPlaceholder,
   RetrievalExport,
+  RetrieveOptions,
   ApplyRetrieveInput,
   ApplyRetrieveResult,
   StoreLargeResultsInput,
