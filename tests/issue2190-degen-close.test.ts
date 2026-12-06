@@ -559,3 +559,55 @@ test("#2862 r3 streaming: over-cap definite tail as first event cleans its relea
     const out = streamThrough([`m00491\x3c/acp   prose ` + "\x3cacp " + "x".repeat(4200)]);
     assert.equal(out, "   prose ", "settled unit dies with the over-cap tail drop; prose survives byte-exact");
 });
+
+// #8280: digit-bearing degenerate close names (</a0) leaked. Both dead-unit
+// name classes were letters-only: TRUNC_REF_CLOSE missed a turn ending at
+// </a0 entirely, and DEAD_REF_CLOSE half-matched </a and left the digit
+// behind as residue. The classes now include digits; every guard (the
+// attestation gate, the liveness lookahead, the [\w>] lookbehind) is
+// unchanged, so live digit-name closes and unattested shapes stay verbatim.
+const RESIDUE_MID_DIGIT = "done m01079\x3c/a0   **resolved** next.";
+const RESIDUE_MID_DIGIT_EXPECT = "done    **resolved** next.";
+
+test("#8280 streaming: attested pair + mid-text dead unit with digit close name strips whole", () => {
+    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID_DIGIT}`;
+    const out = streamThrough([whole]);
+    assert.ok(!out.includes("m01079"), "dead ref must not leak");
+    assert.ok(!out.includes("\x3c/a0"), "digit close head must not leak");
+    assert.equal(out, ` ${RESIDUE_MID_DIGIT_EXPECT}`, "prose after the unit survives verbatim, no stray digit");
+});
+
+test("#8280 streaming: character-sharded digit-name dead unit reassembles clean", () => {
+    const whole = `\x3cacp tokens="23" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID_DIGIT}`;
+    const out = streamThrough([...whole]);
+    assert.equal(out, ` ${RESIDUE_MID_DIGIT_EXPECT}`, "sharded stream reassembles to the cleaned text");
+});
+
+test("#8280 streaming: EOF digit-name tail dies whole, not as a bare ref", () => {
+    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01079\x3c/a0`;
+    const out = streamThrough([whole]);
+    assert.ok(!out.includes("m01079"), "ref must not survive as bare prose");
+    assert.ok(!out.includes("\x3c/a0"), "close head must not leak");
+    assert.equal(out, " tail ", "trailing prose survives");
+});
+
+test("#8280 stripAcpTags: digit-name dead units die whole-text, unattested stays verbatim", () => {
+    assert.equal(stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID_DIGIT}`), ` ${RESIDUE_MID_DIGIT_EXPECT}`, "attested: unit dies, prose survives");
+    assert.equal(stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01079\x3c/a0`), " tail ", "attested EOF: unit dies whole, not as a bare ref");
+    const unattested = "see m01079\x3c/a0 and \x3ci\x3e it";
+    assert.equal(stripAcpTags(unattested), unattested, "close-only shape with no attestation stays byte-identical");
+});
+
+test("#8280: live digit-name close survives the dead-unit rule (liveness lookahead teeth)", () => {
+    const tail = `ref m01079\x3c/a0 x\x3e tail`;
+    assert.equal(
+        stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`),
+        ` ${tail}`,
+        "whole-text: live digit-name close byte-identical",
+    );
+    assert.equal(
+        streamThrough([`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`]),
+        ` ${tail}`,
+        "streaming: live digit-name close byte-identical",
+    );
+});

@@ -209,8 +209,9 @@ const TRUNC_CLOSE = new RegExp("\x3c\\/" + NAME + "(?:\\s[^<>]{0,32})?$");
 // </word — so the rule drops [ref][truncated close] together instead of
 // leaving an orphan residue like the acplike-named case does. ASCII names
 // ≤32 mirror the §4 close-name class minus non-ASCII breadth (unattested
-// without the final >); the $ anchor keeps mid-text occurrences visible.
-const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z]{0,32})$");
+// without the final >), digits included (#8280: </a0 is the same truncated
+// shape as </ap); the $ anchor keeps mid-text occurrences visible.
+const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z0-9]{0,32})$");
 
 // #2862: a DEAD ref-close unit — a refs run glued to a close-tag head whose
 // \x3e never arrives (no terminator within the 32 non-angle window that
@@ -219,14 +220,16 @@ const TRUNC_REF_CLOSE = new RegExp("m\\d{4,}\\s*\\x3c\\/([a-zA-Z]{0,32})$");
 // mNNNNN directly against \x3c/word, so once a tag-echo is attested in the
 // same response the ref + unterminated close head are dead markup TOGETHER,
 // while the prose after the head is content and survives. The name class is
-// the open ASCII set ([a-zA-Z]{0,32}, TRUNC_REF_CLOSE width): #2190's census
-// showed the close-name drift set is open (ap/ck/ak/fullwidth …). Two
-// lookaheads keep live closes out: a letter means the name is still growing
-// (the longer match owns it), and \x3e within the LONE_CLOSE window means the
+// the open ASCII set ([a-zA-Z0-9]{0,32}, TRUNC_REF_CLOSE width): #2190's census
+// showed the close-name drift set is open (ap/ck/ak/fullwidth …), and #8280
+// attested a digit-bearing name (</a0) the letters-only class half-matched,
+// leaving the digit behind as residue. Two lookaheads keep live closes
+// out: a letter or digit means the name is still growing (the longer
+// match owns it), and \x3e within the LONE_CLOSE window means the
 // close terminates — those belong to the existing close rules. The
 // [\w>] lookbehind mirrors ORPHAN_REF_CLOSE: word-adjacent runs (xm01233) and
 // runs right after a tag terminator (\x3e, #644) are not this unit.
-const DEAD_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/[a-zA-Z]{0,32}(?![a-zA-Z])(?![^\\x3c\\x3e]{0,32}\\x3e)", "g");
+const DEAD_REF_CLOSE = new RegExp("(?<![\\w>])" + REFS_RUN + "\\s*\\x3c\\/[a-zA-Z0-9]{0,32}(?![a-zA-Z0-9])(?![^\\x3c\\x3e]{0,32}\\x3e)", "g");
 // The wrapped-turn imitation: the model opens a render tag and writes its
 // payload where the attributes are still open, so the attribute list runs into
 // a `<` instead of ending at its `>`. The recorded shape (architect session
