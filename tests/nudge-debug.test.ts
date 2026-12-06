@@ -4,7 +4,7 @@
 // ACP_DEBUG / config `debug`), once per user turn, never persisted. The nudge
 // itself going to the model is the pre-existing mechanism's job; this module
 // adds nothing to model context.
-// Gold assertion: the bus event text is BYTE-IDENTICAL to the trailing user
+// Gold assertion: the bus event text is BYTE-IDENTICAL to the trailing
 // message content the proxy actually sent upstream — the human in pi sees
 // exactly what the model read, and nothing more.
 import assert from "node:assert/strict";
@@ -174,12 +174,12 @@ test("nudge notification is strict-fidelity: label prefix + verbatim text, nothi
 
 // ---------- e2e: emitted text === the wire text actually sent upstream ----------
 
-const WINDOW = 15_000;
+const WINDOW = 17_000;
 const MODEL = "claude-test";
 const SYSTEM = "You are a coding agent.";
-const ARMED_INPUT_TOKENS = 13_500;
+const ARMED_INPUT_TOKENS = 15_300;
 
-// 7 messages × ~4400 distinct chars → local estimate ≈51% of WINDOW (below the
+// 7 messages × ~4400 distinct chars → local estimate ≈45% of WINDOW (below the
 // band) so turn 1 stays clean; the upstream-reported usage crosses the
 // over-limit band (90%) so turn 2 injects the nudge.
 function filler(seed: number, targetChars: number): string {
@@ -320,7 +320,7 @@ test("nudge-debug e2e (anthropic wire): bus event text is byte-identical to the 
     }
 });
 
-test("nudge-debug e2e (openai wire): bus event text is byte-identical to the injected trailing user message", async () => {
+test("nudge-debug e2e (openai wire): bus event text is byte-identical to the injected trailing developer message", async () => {
     const h = await startHarness("openai");
     const events: NudgeDebugEvent[] = [];
     const off = onNudgeInjected((e) => events.push(e));
@@ -352,7 +352,7 @@ test("nudge-debug e2e (openai wire): bus event text is byte-identical to the inj
         // the turn-1 count instead of an absolute +1.
         assert.equal(t2.messages.length, t1.messages.length + 1, "exactly one nudge message appended vs turn 1");
         const last = t2.messages[t2.messages.length - 1]!;
-        assert.equal(last.role, "user");
+        assert.equal(last.role, "developer");
         assert.equal(ev.text, textOf(last.content), "bus event text === the exact bytes sent upstream");
     } finally {
         off();

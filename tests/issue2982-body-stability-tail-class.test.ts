@@ -4,7 +4,7 @@
 // harmless divergence families were therefore labelled "mid" (= "历史中段重写"):
 //   1. trailing top-level parameter jitter (host computes max_tokens etc. per
 //      turn — the divergence sits AFTER the message array);
-//   2. ephemeral tail notes bili appends as trailing user messages (nudge /
+//   2. ephemeral tail notes bili appends as trailing messages (nudge /
 //      imgNote / retrNote, src/server/prepare-openai.ts) appearing/vanishing
 //      between adjacent requests (the divergence sits AT the shorter body's
 //      array-closing bracket).
@@ -44,7 +44,7 @@ const msgs = many.map((c) => ({ role: "user", content: c }));
 // (this is exactly why #2980's dynamic-max_tokens sessions were all "mid").
 const TAIL_A = '"max_tokens":16384,"top_p":0.9,"stop":["end-of-turn","stop-marker-one","stop-marker-two","presence-padding-field"]';
 const TAIL_B = '"max_tokens":4096,"top_p":0.9,"stop":["end-of-turn","stop-marker-one","stop-marker-two","presence-padding-field"]';
-const NUDGE = { role: "user", content: "[context nudge] You have used a lot of context — compress consumed ranges." };
+const NUDGE = { role: "developer", content: "[context nudge] You have used a lot of context — compress consumed ranges." };
 
 test("identical messages, only trailing top-level params differ ⇒ bs=tail (was mislabelled mid)", () => {
     const s = makeSession();
@@ -74,7 +74,7 @@ test("ephemeral tail note APPEARS between requests ⇒ bs=tail (was mislabelled 
     settle(s, 100_000, 90_000);
     const line = getCacheLedger(s).lines.at(-1)!;
     assert.equal(line.be, 0);
-    assert.equal(line.bs, "tail", "only the appended ephemeral user message differs — history bytes untouched");
+    assert.equal(line.bs, "tail", "only the appended ephemeral nudge differs — history bytes untouched");
     const rep = buildSessionCacheReport(s);
     assert.equal(rep.stability.tail, 1);
     assert.equal(rep.stability.mid, 0);

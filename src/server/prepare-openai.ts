@@ -953,10 +953,8 @@ export async function prepareOpenai(
 
         // ONLY the static compress prompt goes into the system message — the
         // system prompt is the prefix-cache anchor and must be byte-stable
-        // across turns. The nudge (which changes every turn: token count,
-        // growth %, dynamic example) is appended as a trailing user message
-        // instead, mirroring pai-acp's design. Putting the nudge in system
-        // would invalidate the cache every turn.
+        // across turns. Dynamic compression guidance follows the conversation as
+        // a developer instruction so the client owns the last user message.
         // sysParts was computed above (seg 4b serve decision needs it).
         rebuiltMessages = injectOpenaiSystem(rebuiltMessages, sysParts);
         if (sysNotes.length > 0) {
@@ -967,12 +965,11 @@ export async function prepareOpenai(
         if (injectTools) {
             toolsOut = injectOpenaiTool(parsed.tools, [...(absorbActive ? [absorbTools.openai] : []), ...(rulesActive ? [RULE_TOOL_OPENAI] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).openai] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOpsActive ? blockOps.openai : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
-        // Nudge as a separate trailing user message (cache-friendly). Injected
+        // The nudge stays at the tail of the request for prefix-cache reuse. Injected
         // in BOTH modes (#451): plugin agents supply the ACP tools but have no
         // nudge channel of their own, so this proxy-side nudge is the proactive
-        // trigger (preflight alone fires only at the hard limit). Ephemeral user
-        // message — not persisted, never enters the agent's re-sent history,
-        // prefix-cache-anchor safe.
+        // trigger (preflight alone fires only at the hard limit). The instruction
+        // is ephemeral and does not enter the agent's re-sent history.
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
@@ -989,7 +986,7 @@ export async function prepareOpenai(
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "fallback", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1003,7 +1000,7 @@ export async function prepareOpenai(
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stable = normalizeStrictEchoReasoning([...rebuiltMessages], isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)), log, sessionId);
-                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "user", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
+                const sideBody: Record<string, unknown> = { ...parsed, messages: [...stable, { role: "developer", content: buildDecisionPrompt(ranges) }], tools: toolsOut as OpenAITool[] | undefined, stream: false };
                 sideBody[typeof (parsed as Record<string, unknown>).max_completion_tokens === "number" ? "max_completion_tokens" : "max_tokens"] = decide.maxTokens;
                 delete sideBody.prompt_cache_retention;
                 stripDecisionReasoningFields("openai", sideBody);
@@ -1012,7 +1009,7 @@ export async function prepareOpenai(
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "directive", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {
@@ -1032,7 +1029,7 @@ export async function prepareOpenai(
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers));
-                        rebuiltMessages = [...rebuiltMessages, { role: "user", content: wireText }];
+                        rebuiltMessages = [...rebuiltMessages, { role: "developer", content: wireText }];
                         nudgeOutcome = "injected";
                         emitNudgeInjected({ sessionId, protocol: "openai", kind: "advisory", text: wireText, ts: Date.now(), ...nudgeMeta });
                     } else {

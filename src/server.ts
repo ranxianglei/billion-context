@@ -15,7 +15,7 @@ import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
-import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
+import { fetchWithTimeout, readReplayErrorBody, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
@@ -134,6 +134,8 @@ import { appendSystemText, applyEstimateCalibration, currentCalibrationFactor, B
 import { BILI_TUNNEL_HEADER, checkTunnelDestination, classifyIp, localMachineIps, normalizeIpLiteral, parseIpLiteral, tunnelAllowlistFromEnv } from "./tunnel-guard.js";
 
 import { decodeRequestBody, DecompressedTooLargeError } from "./content-encoding.js";
+import { applyCompatRoles, detectRoleRejection, detectSystemPlacementError, hasOffHeadSystem, resolveCompatRoles, type CompatRoles } from "./compat-roles.js";
+import { builtinCompatRoles } from "./kiro.js";
 import { dropCompatFieldsJson } from "./compat-drop.js";
 import { handleAdminRoute } from "./server/admin.js";
 import { handle } from "./server/handle.js";
@@ -3477,18 +3479,54 @@ export async function runNudgeDecision(args: {
         if (protocol === "google" && url.includes(":streamGenerateContent")) {
             url = url.replace(":streamGenerateContent", ":generateContent");
         }
-        const bodyStr = JSON.stringify(sideBody);
-        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
+        const openaiWire = protocol === "openai" || protocol === "responses" ? protocol : undefined;
+        const sourceBody = JSON.stringify(sideBody);
+        // The side call bypasses the main relay. Use its route/session maps, and
+        // always rewrite the source bytes so a retry preserves genuine system items.
+        const roles: CompatRoles = openaiWire ? {
+            ...builtinCompatRoles(req.headers, target.upstreamUrl),
+            ...resolveCompatRoles(opts.routes, target.upstreamUrl, opts.compat?.roles),
+            ...(session.metadata.learnedCompatRoles as CompatRoles | undefined),
+        } : {};
+        let wireBody = openaiWire ? applyCompatRoles(sourceBody, openaiWire, roles).body : sourceBody;
         const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
-        if (resignCtx !== undefined) {
-            try {
-                resignApig(headers, resignCtx, "POST", target.upstreamUrl, bodyStr, findRoute(opts.routes, target.upstreamUrl));
-            } catch (err) {
-                log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+        const deadline = openaiWire ? AbortSignal.timeout(DECIDE_TIMEOUT_MS) : undefined;
+        const send = (body: string) => {
+            const headers = { "content-type": "application/json", ...target.headers };
+            if (resignCtx !== undefined) {
+                try {
+                    resignApig(headers, resignCtx, "POST", target.upstreamUrl, body, findRoute(opts.routes, target.upstreamUrl));
+                } catch (err) {
+                    log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+                }
             }
-        }
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
+            return fetchWithTimeout(url, { method: "POST", headers, body, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS, deadline);
+        };
+        let attempt = await send(wireBody);
         try {
+            // #552/#583: at most developer → system → user. The last hop is
+            // only for a gateway that explicitly rejects an off-head system.
+            while (openaiWire && (attempt.response.status === 400 || attempt.response.status === 422)) {
+                const status = attempt.response.status;
+                const error = await readReplayErrorBody(attempt.response);
+                const role = roles.developer ?? "developer";
+                if (role === "developer" && detectRoleRejection(status, error)?.role === "developer") {
+                    roles.developer = "system";
+                } else if (role === "system" && detectSystemPlacementError(status, error) && hasOffHeadSystem(wireBody, openaiWire)) {
+                    roles.developer = "user";
+                } else {
+                    break;
+                }
+                const nextBody = applyCompatRoles(sourceBody, openaiWire, roles).body;
+                if (nextBody === wireBody || deadline?.aborted) break;
+                attempt.clearTimer();
+                wireBody = nextBody;
+                attempt = await send(wireBody);
+                if (attempt.response.ok) {
+                    session.metadata.learnedCompatRoles = { ...(session.metadata.learnedCompatRoles as CompatRoles | undefined), developer: roles.developer };
+                }
+            }
+            const { response } = attempt;
             if (!response.ok) {
                 outcome = { kind: "failed", detail: `HTTP ${response.status}` };
             } else {
@@ -3502,7 +3540,7 @@ export async function runNudgeDecision(args: {
                 outcome = parseDecision(json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text));
             }
         } finally {
-            clearTimer();
+            attempt.clearTimer();
         }
     } catch (e) {
         outcome = { kind: "failed", detail: String(e) };
