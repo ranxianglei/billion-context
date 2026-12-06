@@ -31,7 +31,7 @@ import {
     probeProxyHealth,
     unrouteKimi,
 } from "../src/kimi/native.ts";
-import { portableHookCommand, pluginInstall, pluginRemove, pluginStatusAll } from "../src/plugin-install.ts";
+import { portableHookCommand, pluginInstall, pluginRemove, pluginStatusAll, selfPackageRoot } from "../src/plugin-install.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 // #963: kimi native mode (plugin + per-session bootstrap). The config.toml
@@ -441,24 +441,36 @@ test("pluginInstall / pluginRemove round-trip for kimi under a fake home (#963)"
         const dir = path.join(fake.home, "plugins", "managed", "billion-context");
         interface KimiManifest {
             name: string;
-            mcpServers: { bili: { command: string; args: string[]; cwd: string } };
+            mcpServers: { bili: { command: string; args: string[]; cwd?: string } };
             hooks: Array<{ event: string; command: string; timeout: number }>;
         }
         const manifest = JSON.parse(readFileSync(path.join(dir, "kimi.plugin.json"), "utf8")) as KimiManifest;
         assert.equal(manifest.name, "billion-context");
         assert.equal(manifest.mcpServers.bili.command, "node");
         assert.equal(manifest.mcpServers.bili.args.length, 1);
-        assert.ok(manifest.mcpServers.bili.args[0].endsWith(path.join("dist", "kimi", "native-mcp.js")));
-        assert.equal(manifest.mcpServers.bili.cwd, "./");
+        // #8126: Kimi >= 2.8 refuses any node entry outside KIMI_PLUGIN_ROOT, so
+        // the manifest names root-local shims; the dist path moves into the shim
+        // files and must never appear in the manifest itself.
+        assert.equal(manifest.mcpServers.bili.args[0], "./native-mcp.js");
+        // cwd must stay ABSENT: Kimi then defaults the child's cwd to the
+        // plugin root (config.cwd ?? pluginRoot), keeping the relative arg
+        // inside KIMI_PLUGIN_ROOT; cwd: "./" would resolve against the
+        // session cwd instead.
+        assert.equal(manifest.mcpServers.bili.cwd, undefined);
         assert.equal(manifest.hooks[0].event, "SessionStart");
-        // The MCP args above keep the platform separator (they cross as an argv
-        // array, nothing re-parses them). The hook is the one place kimi hands a
-        // shell a STRING, and a Windows path is eaten there as escapes. Exact
-        // equality against the portable form (derived from the shared root) so
-        // spaced install paths — which quote the argument — still pass.
-        const bootstrapArg = manifest.mcpServers.bili.args[0].replace(/native-mcp\.js$/, "bootstrap-hook.js");
-        assert.equal(manifest.hooks[0].command, portableHookCommand("node", [bootstrapArg]));
+        assert.equal(manifest.hooks[0].command, portableHookCommand("node", ["./bootstrap-hook.js"]));
         assert.ok(!manifest.hooks[0].command.includes("\\"), manifest.hooks[0].command);
+        assert.ok(!JSON.stringify(manifest).includes("dist"), "no dist/ path may appear in the manifest");
+        // The shims sit in the managed root and import THIS install's dist
+        // entries (one authoritative copy, #963) — a global self-update moves
+        // the dist they point at.
+        const root = selfPackageRoot();
+        const mcpShim = readFileSync(path.join(dir, "native-mcp.js"), "utf8");
+        // The shim source embeds the raw dist path as the pathToFileURL() argument
+        // (resolved to a file:// URL at runtime), so assert on that literal.
+        assert.ok(mcpShim.includes(`pathToFileURL(${JSON.stringify(path.join(root, "dist", "kimi", "native-mcp.js"))})`), "mcp shim imports the installed dist entry");
+        const hookShim = readFileSync(path.join(dir, "bootstrap-hook.js"), "utf8");
+        assert.ok(hookShim.includes(`pathToFileURL(${JSON.stringify(path.join(root, "dist", "kimi", "bootstrap-hook.js"))})`), "hook shim imports the installed dist entry");
         interface KimiRegistry { version: number; plugins: Array<{ id: string; root: string; source: string; enabled: boolean }> }
         const reg = JSON.parse(readFileSync(path.join(fake.home, "plugins", "installed.json"), "utf8")) as KimiRegistry;
         assert.equal(reg.version, 1);
