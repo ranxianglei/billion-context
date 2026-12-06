@@ -607,7 +607,7 @@ export function buildEgressViewRows(
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
-        // The kernel core KEEPS its #pN id (compression/CCR need per-core
+        // The kernel core KEEPS its #pN id (compression needs per-core
         // uniqueness); this coarsens the op-log msgid so storage aligns with
         // the protocol (the client resends element ids) and shares one msgid
         // across a message's parts. The shared msgid is safe because

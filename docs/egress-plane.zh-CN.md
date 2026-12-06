@@ -156,7 +156,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 8. **系统提示词保持两种形态**（与 2026-11-25 规则 6 不变）：拼装成品在 flow 的 system 行，客户端原文 `A` 作为固定 `egress-system` 行上的 `sys_in`，egress-on 的 `session_ext inc:system` 粘性副本退役。 |
 9. **arm 时回填**（精神不变）：arm 后的第一次记账对空视图 diff，按视图顺序为整个 live 对话发 `I` 行、各拿新 rid——按行存在幂等。
 
-**为什么对平面其余部分安全。** fork 原样拷贝 flow 行，编号随会话走；前沿 = flow 上的 `MAX(rid)`——fork 子会话继续父会话的编号空间（裁定 7439）；CCR 与块表以 `op_seq`/`msgid` 为键，与编号无关。egress-on 的引用空间与 legacy 边**逐字相同**（`m00001` = 第一条消息，system 行不进 refs），加载重编号机制（#4316）整体退出 egress-on 路径。引用号撞活行的死锁类——以及随之而来的永久记账停止——已经没有代码能表达它。E2E：`tests/egress-rid-restart-e2e.test.ts`（活路径 → 服务端重启 → 客户端重启 → 折叠 → 折叠后再重启；断言视图字节不变、tag 稳定、零 `U` op、编号继续自增）。
+**为什么对平面其余部分安全。** fork 原样拷贝 flow 行，编号随会话走；前沿 = flow 上的 `MAX(rid)`——fork 子会话继续父会话的编号空间（裁定 7439）；块表以 `op_seq`/`msgid` 为键，与编号无关。egress-on 的引用空间与 legacy 边**逐字相同**（`m00001` = 第一条消息，system 行不进 refs），加载重编号机制（#4316）整体退出 egress-on 路径。引用号撞活行的死锁类——以及随之而来的永久记账停止——已经没有代码能表达它。E2E：`tests/egress-rid-restart-e2e.test.ts`（活路径 → 服务端重启 → 客户端重启 → 折叠 → 折叠后再重启；断言视图字节不变、tag 稳定、零 `U` op、编号继续自增）。
 
 ## 11. 扫尾（2026-11-25，讨论 [#7735](https://github.com/ranxianglei/billion-context/discussions/7735)）——身份行、表创建门、kv 策略
 
