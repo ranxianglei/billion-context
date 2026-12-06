@@ -195,8 +195,10 @@ describe("opencodeV1EnvelopeBeforeSend (x_bili_env lane, #8187 follow-up)", () =
         });
     });
 
-    it("egress on + pluginEnvelope absent (7884 shape): legacy header lane, body untouched", async () => {
-        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1" }, async () => {
+    it("egress on + pluginEnvelope off (7884 shape): legacy header lane, body untouched", async () => {
+        // #8279 GA: pluginEnvelope ships percent 100, so "off" is an EXPLICIT
+        // "0" — leaving it absent means ON (which would swap the body).
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" }, async () => {
             harvestOpencodeMsgIds(SID, [hostMsg("msg_e1b00000000001", "user", ["hello"]), hostMsg("msg_e1b00000000002", "assistant", ["hi there"])]);
             const init = initFor(
                 { model: "claude-x", messages: [wireMsg("user", "hello"), wireMsg("assistant", "hi there")] },
