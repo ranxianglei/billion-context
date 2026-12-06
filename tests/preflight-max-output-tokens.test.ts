@@ -522,10 +522,13 @@ function longAnthropicMessages() {
     // misclassifies as a summary call. repeat(235) restored ~700 est-tokens of
     // margin; the when-not-to-compress gate section (~+450 est-tokens on every
     // prompt) ate most of it, so repeat(215) keeps the margin real again so the
-    // guard pins behavior, not a knife-edge.
+    // guard pins behavior, not a knife-edge. #8326: the user-characterization
+    // bullet grew the injected compress prompt ~191 est-tokens and re-eroded that
+    // margin (the fold again left a single anchor message the mock misreads as a
+    // summary), so repeat(200) restores the margin the same way.
     for (let i = 0; i < 12; i++) {
         const role = i % 2 === 0 ? "user" : "assistant";
-        msgs.push({ role, content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(215) });
+        msgs.push({ role, content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(200) });
     }
     return msgs;
 }
