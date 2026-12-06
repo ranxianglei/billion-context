@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { beforeEach, describe, it } from "node:test";
 
-import { createCore, defaultConfig } from "acp-kernel";
+import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { type PluginToolDeps, _resetPluginStateForTest, handlePluginTool, recordPluginSession } from "../src/plugin.ts";
-import { getSession } from "../src/session.ts";
+import { createSession, getSession } from "../src/session.ts";
 import {
     _setToolRingClockForTest,
     _toolRingSizeForTest,
     lookupToolWitness,
+    lookupToolWitnessCallId,
     normalizeToolName,
     recordToolWitness,
     resetToolRingForTest,
@@ -180,6 +181,56 @@ describe("#1685 handlePluginTool routing ladder", () => {
         assert.match(logs.join("\n"), /routed by body, #1685/);
     });
 
+    function foldableSession(tag: string): { session: ReturnType<typeof createSession>; args: Record<string, unknown> } {
+        const core = createCore();
+        const config = defaultConfig(400_000) as Config;
+        config.preserveRecentMessages = 0;
+        config.preserveRecentTokens = 0;
+        config.compress.minCompressRange = 100;
+        const session = getSession(`t-7478-${tag}-${Math.random().toString(36).slice(2)}`);
+        const messages: CoreMessage[] = [
+            { id: "history", role: "assistant", contentType: "text", text: "Historical build output. ".repeat(200) },
+            { id: "current-task", role: "user", contentType: "text", text: "Current task: finish the tests." },
+        ];
+        session.state = core.processTurn({ messages, state: session.state, config, tokenCount: 1000, renderTags: "text-only" }).state;
+        session.pluginSnapshot = messages;
+        const ref = session.state.messageRefs.byRaw["history"];
+        const args = { content: [{ startId: ref, endId: ref, summary: "The historical build completed; nothing is pending from it." }] };
+        (deps as { config: Config }).config = config;
+        return { session, args };
+    }
+
+    it("#7478: an id-less compress POST (MCP shim) takes the wire id the proxy witnessed for that call", async () => {
+        const { session, args } = foldableSession("adopt");
+        // The model called `mcp__bili__compress` on the wire (witnessed under that name); the MCP shim
+        // POSTs the server's own tool name, as codex / zcode / kimi pass it in tools/call.
+        recordToolWitness(session.id, "mcp__bili__compress", JSON.stringify(args), "call_witnessed_1");
+        const r = await post({ conversationId: session.id, tool: "compress", args });
+        assert.equal(r.status, 200, JSON.stringify(r.json));
+        assert.equal(session.state.blocks[0]?.compressCallId, "call_witnessed_1");
+        assert.match(logs.join("\n"), /carrier id taken from the outbound witness \(#7478\): "call_witnessed_1"/);
+    });
+
+    it("#7478 negative: without a witness the fold keeps its synthetic id; a host-sent id is never overridden", async () => {
+        const a = foldableSession("plain");
+        const ra = await post({ conversationId: a.session.id, tool: "compress", args: a.args });
+        assert.equal(ra.status, 200, JSON.stringify(ra.json));
+        assert.match(String(a.session.state.blocks[0]?.compressCallId), /^plugin_/);
+        assert.ok(!logs.join("\n").includes("carrier id taken from the outbound witness"));
+
+        const b = foldableSession("hostid");
+        recordToolWitness(b.session.id, "compress", JSON.stringify(b.args), "call_witnessed_2");
+        const rb = await post({ conversationId: b.session.id, tool: "compress", args: b.args, toolCallId: "call_from_host" });
+        assert.equal(rb.status, 200);
+        assert.equal(b.session.state.blocks[0]?.compressCallId, "call_from_host");
+
+        const c = foldableSession("status");
+        recordToolWitness(c.session.id, "acp_status", {}, "call_status_1");
+        const rc = await post({ conversationId: c.session.id, tool: "acp_status", args: {} });
+        assert.equal(rc.status, 200, JSON.stringify(rc.json));
+        assert.ok(!logs.join("\n").includes("carrier id taken from the outbound witness"), "only compress carries a fold summary");
+    });
+
     it("id-less POST with exactly one fresh conversation routes by arbitration", async () => {
         const a = getSession(`t-1685-aa-${Math.random().toString(36).slice(2)}`);
         recordPluginSession(`conv-1685-only-${Math.random().toString(36).slice(2)}`, a.id);
@@ -293,5 +344,37 @@ describe("#1685 review: duplicate-hash index safety + TTL", () => {
         assert.equal(_toolRingSizeForTest(), 2);
         assert.deepEqual([...lookupToolWitness("compress", shared)], ["fresh"]);
         assert.deepEqual([...lookupToolWitness("compress", { summary: "new witness" })], ["trigger"]);
+    });
+
+    it("#7478: the witnessed wire id is answered newest-first, per session, by (name, args)", () => {
+        const args = JSON.stringify({ content: "m00001–m00002 topic\nsummary of the two" });
+        recordToolWitness("s1", "compress", args, "call_1");
+        assert.equal(lookupToolWitnessCallId("s1", "compress", args), "call_1");
+        assert.equal(lookupToolWitnessCallId("s2", "compress", args), undefined, "the id belongs to the session whose stream carried it");
+        assert.equal(lookupToolWitnessCallId("s1", "compress", JSON.stringify({ content: "m00001–m00002 topic\na different summary" })), undefined);
+        // The same call re-issued under a new id (host-prefixed name, object args): newest wins.
+        const inner = JSON.parse(args) as { content: string };
+        recordToolWitness("s1", "mcp__bili__compress", { content: inner.content }, "call_2");
+        assert.equal(lookupToolWitnessCallId("s1", "compress", args), "call_2");
+        // Same id re-settled (degenerate-turn retry) never forks the entry.
+        recordToolWitness("s1", "compress", args, "call_2");
+        assert.equal(_toolRingSizeForTest(), 1);
+    });
+
+    it("#7478 negative: a lane that carries no id, an expired witness, and bad input answer undefined", () => {
+        const ttl = 10 * 60 * 1000;
+        let now = 1_700_000_000_000;
+        _setToolRingClockForTest(() => now);
+        const args = JSON.stringify({ content: "m00001–m00002 topic\nsummary" });
+        recordToolWitness("s1", "compress", args);
+        assert.equal(lookupToolWitnessCallId("s1", "compress", args), undefined, "google-style lane: the call has no wire id");
+        const later = JSON.stringify({ content: "m00003–m00004 topic\nsummary" });
+        recordToolWitness("s1", "compress", later, "call_9");
+        assert.equal(lookupToolWitnessCallId("s1", "compress", later), "call_9");
+        now += ttl + 1;
+        assert.equal(lookupToolWitnessCallId("s1", "compress", later), undefined, "expired");
+        assert.equal(lookupToolWitnessCallId("s1", "compress", "{not json"), undefined);
+        assert.equal(lookupToolWitnessCallId("never-seen", "compress", args), undefined);
+        _setToolRingClockForTest(undefined);
     });
 });
