@@ -334,6 +334,19 @@ export function recordAuthorityTurn(
     log: LaneLog,
     blockLedger?: EgressBlockLedgerInput,
     armed = false,
+    // #8349 review (Finding A): the envelope `create` command is the
+    // client's fresh truth — the D gate's designed reanchor exemption
+    // (assertEgressOpsInvariants' `if (reanchor) return`). The openai lane
+    // passes `reanchor: envDebug?.cmd === "create"` on its two direct
+    // recordEgressTurn calls; without the same passthrough here, an armed
+    // anthropic/google/responses session whose create view structurally
+    // diverges from the ledger (rows retiring with no fold carrier) hits
+    // EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault → the client
+    // drops its ack → the next create replays the SAME diff → a permanent,
+    // deterministic 500 loop on exactly the recovery path the protocol
+    // exists for. The identity-twin check still runs (it precedes the
+    // reanchor return), so 400-class identity faults are unaffected.
+    reanchor = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -347,6 +360,7 @@ export function recordAuthorityTurn(
             nowMs: Date.now(),
             blockLedger,
             armed,
+            reanchor,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -398,6 +412,10 @@ export function recordEgressTurnSafely(
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
+        /** #8349 review (Finding A): envelope cmd=create is the client's fresh
+          *  truth — forward it so the D gate's reanchor exemption applies (the
+          *  openai lane passes the same; recordAuthorityTurn forwards it too). */
+        reanchor?: boolean;
     },
 ): EgressViewRow[] | null {
     try {
@@ -411,6 +429,7 @@ export function recordEgressTurnSafely(
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,
+            reanchor: args.reanchor,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity

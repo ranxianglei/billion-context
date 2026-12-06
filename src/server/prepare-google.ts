@@ -548,6 +548,7 @@ export async function prepareGoogle(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);

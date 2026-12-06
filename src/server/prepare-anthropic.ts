@@ -730,6 +730,7 @@ export async function prepareAnthropic(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
