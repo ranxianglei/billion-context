@@ -1,9 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
 import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
+import { SessionStore } from "../src/persist.ts";
+import { rmrf } from "./tmp-rm.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };
 
@@ -121,4 +126,24 @@ test("#4700: SAVED column survives full deactivation — mirrors the web derivat
     const displayed = Math.max(ctx.session.stats.tokensSaved ?? 0, blocksSaved);
     assert.equal(displayed, total, "SAVED keeps the lifetime total after deactivation");
     assert.ok(displayed > 0, "column no longer collapses to 0");
+});
+
+test("#4700: credited counter survives a persist → reload round-trip (restart persistence)", async () => {
+    const ctx = makeCompressibleCtx();
+    runApply(ctx, { content: [{ startId: "m00001", endId: "m00002", summary: SUMMARY }] });
+    const credited = ctx.session.stats.tokensSaved;
+    assert.ok(credited > 0, `fold credited (got ${credited})`);
+    const dir = mkdtempSync(join(tmpdir(), "bili-4700-"));
+    try {
+        const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
+        await store.writeNow(ctx.session);
+        await store.flushAll([]);
+        const reloaded = new SessionStore({ dir, debounceMs: 5, enabled: true });
+        const back = reloaded.loadSync(ctx.session.id);
+        assert.ok(back, "session reloaded");
+        assert.equal(back.stats.tokensSaved, credited, "credited counter survives restart");
+        await reloaded.flushAll([]);
+    } finally {
+        rmrf(dir);
+    }
 });
