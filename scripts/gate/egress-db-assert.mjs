@@ -217,6 +217,10 @@ record(
       if (part) {
         const key = `${part[1]}\u0000${part[2]}`;
         for (const rid of flowByKey.get(key) ?? []) out.add(rid);
+        // The product D-gate covers the whole element when any part is folded:
+        // the rendered carrier replaces the element, so uncovered sibling parts
+        // retire with it (#8152).
+        for (const rid of flowByElement.get(part[1]) ?? []) out.add(rid);
       } else {
         for (const rid of flowByElement.get(id) ?? []) out.add(rid);
       }
@@ -224,25 +228,43 @@ record(
     return out;
   };
 
-  // A refold keeps its block id but can replace its summary in place. Include
-  // the latest I/U row per block, not only I rows, so the updated snapshot is
-  // the target for D batches written after that refold.
-  const latestBlockRow = new Map();
+  // Replay block I/U rows in flow order. A refold keeps its block id but can
+  // replace summary and coverage in place, so each D must be checked against
+  // the block set live at its own flow op — not against the final snapshots.
+  const blockEventsByFlow = new Map();
   for (const r of blockFlow) {
     if ((r.row_type !== "I" && r.row_type !== "U") || r.block_id === "b0") continue;
-    latestBlockRow.set(r.block_id, r);
-  }
-  const blockGroups = new Map();
-  for (const r of latestBlockRow.values()) {
     if (r.flow_op_seq === null || r.flow_op_seq === undefined) continue;
-    let p;
-    try { p = JSON.parse(r.payload); } catch { continue; }
-    if (!blockGroups.has(r.flow_op_seq)) blockGroups.set(r.flow_op_seq, new Set());
-    for (const rid of targetRids(Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) {
-      blockGroups.get(r.flow_op_seq).add(rid);
+    if (!blockEventsByFlow.has(r.flow_op_seq)) blockEventsByFlow.set(r.flow_op_seq, []);
+    blockEventsByFlow.get(r.flow_op_seq).push(r);
+  }
+  const liveBlocks = new Map();
+  const blockGroups = new Map();
+  const coverageGroups = new Set();
+  let previousCoverage = "";
+  for (const flowOp of [...blockEventsByFlow.keys()].sort((a, b) => a - b)) {
+    for (const r of blockEventsByFlow.get(flowOp)) liveBlocks.set(r.block_id, r);
+    const target = new Set();
+    for (const r of liveBlocks.values()) {
+      let p;
+      try { p = JSON.parse(r.payload); } catch { continue; }
+      for (const rid of targetRids(Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) target.add(rid);
     }
+    blockGroups.set(flowOp, target);
+    const coverage = [...liveBlocks.entries()]
+      .map(([id, r]) => {
+        let p;
+        try { p = JSON.parse(r.payload); } catch { return `${id}:invalid`; }
+        const ids = Array.isArray(p.effectiveMessageIds) ? [...p.effectiveMessageIds].sort().join(",") : "";
+        return `${id}:${p.startSeq ?? ""}:${p.endSeq ?? ""}:${ids}:${p.active !== false}`;
+      })
+      .sort()
+      .join("\u0000");
+    if (coverage !== previousCoverage) coverageGroups.add(flowOp);
+    previousCoverage = coverage;
   }
   const groupSeqs = [...blockGroups.keys()].sort((a, b) => a - b);
+
   const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
   const carrierInsertAfterRids = new Set();
   for (const r of flowRows) {
@@ -254,7 +276,12 @@ record(
   }
   const live = [];
   const removedByOp = new Map();
-  let corrupt = null;
+  const liveMsgidCountsByOp = new Map();
+  const liveMsgidCounts = () => {
+    const counts = new Map();
+    for (const r of live) counts.set(r.msgid, (counts.get(r.msgid) ?? 0) + 1);
+    return counts;
+  };
   for (const r of flowRows) {
     const p = safeJson(r.payload);
     if (r.row_type === "I") {
@@ -270,6 +297,7 @@ record(
       if (si >= 0 && ei >= 0 && si <= ei) {
         const removed = live.slice(si, ei + 1);
         removedByOp.set(r.op_seq, {
+          rows: removed,
           rids: removed.map((x) => x.rid),
           msgids: removed.map((x) => x.msgid),
           anchorRid: si > 0 ? live[si - 1].rid : null,
@@ -277,50 +305,98 @@ record(
         live.splice(si, ei - si + 1);
       }
     }
+    liveMsgidCountsByOp.set(r.op_seq, liveMsgidCounts());
   }
+  const compressReceiptPrefixes = ["[Compressed", "[Compression FAILED", "[Compression refused", "[Compression no-op"];
+  const compressExchangeOf = (rows) => {
+    const callMsgids = new Set();
+    const callToolIds = new Set();
+    for (const r of rows) {
+      const core = safeJson(r.bytes);
+      if (core.contentType !== "tool-call") continue;
+      const name = core.toolName;
+      if (name !== "compress" && !/^mcp__[a-z0-9]+__compress$/i.test(String(name))) continue;
+      callMsgids.add(r.msgid);
+      if (typeof core.toolCallId === "string" && core.toolCallId) callToolIds.add(core.toolCallId);
+    }
+    return { callMsgids, callToolIds };
+  };
+  const isCompressExchangeRow = (r, exchange) => {
+    if (exchange.callMsgids.has(r.msgid)) return true;
+    const core = safeJson(r.bytes);
+    if (core.contentType !== "tool-result") return false;
+    if (typeof core.text === "string" && compressReceiptPrefixes.some((p) => core.text.startsWith(p))) return true;
+    return typeof core.toolCallId === "string" && exchange.callToolIds.has(core.toolCallId);
+  };
 
   const dRows = flowRows.filter((r) => r.row_type === "D");
-  const dByGroup = new Map();
   let bad = 0;
+  let covered = 0;
   let carrierReplacements = 0;
+  let partTrims = 0;
+  let compressExchanges = 0;
   const badIds = [];
   for (const r of dRows) {
     const groupSeq = groupSeqs.find((seq) => seq >= r.op_seq);
-    if (groupSeq === undefined) {
+    const removed = removedByOp.get(r.op_seq);
+    if (!removed) {
       bad++;
-      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: no later block group`);
+      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: endpoints do not resolve in replay`);
       continue;
     }
-    if (!dByGroup.has(groupSeq)) dByGroup.set(groupSeq, []);
-    dByGroup.get(groupSeq).push(r);
-    const removed = removedByOp.get(r.op_seq) ?? { rids: [], msgids: [], anchorRid: null };
-    const target = blockGroups.get(groupSeq) ?? new Set();
-    const outside = removed.rids.filter((rid) => !target.has(rid));
-    // A kernel refold replaces its old summary carrier and retires the live
-    // slice that the replacement carrier covers. The product D-gate permits
-    // exactly this shape: an inserted carrier anchored at the row before the
-    // deleted run, plus at least one old kernel summary carrier inside it.
-    const carrierReplacement = outside.length > 0
-      && removed.anchorRid !== null
-      && carrierInsertAfterRids.has(removed.anchorRid)
-      && removed.msgids.some((msgid) => typeof msgid === "string" && msgid.startsWith("acp_summary_"));
-    if (carrierReplacement) carrierReplacements++;
-    if (outside.length > 0 && !carrierReplacement) {
+    const target = groupSeq === undefined ? new Set() : blockGroups.get(groupSeq) ?? new Set();
+    const nextMsgidCount = liveMsgidCountsByOp.get(r.op_seq) ?? new Map();
+    const exchange = compressExchangeOf(removed.rows);
+    let payload;
+    try { payload = JSON.parse(r.payload); } catch { payload = {}; }
+    const outside = [];
+    for (const row of removed.rows) {
+      if (target.has(row.rid)) {
+        covered++;
+        continue;
+      }
+      // Kernel summary carriers are reserved projections. The gate keeps the
+      // stricter product shape: the replacement carrier must flank the retired
+      // run and an old carrier must be inside it.
+      if (typeof row.msgid === "string" && row.msgid.startsWith("acp_summary_")) {
+        if (removed.anchorRid !== null && carrierInsertAfterRids.has(removed.anchorRid)) {
+          carrierReplacements++;
+          continue;
+        }
+        outside.push(row);
+        continue;
+      }
+      if (isCompressExchangeRow(row, exchange)) {
+        compressExchanges++;
+        continue;
+      }
+      if ((nextMsgidCount.get(row.msgid) ?? 0) > 0) {
+        partTrims++;
+        continue;
+      }
+      outside.push(row);
+    }
+    if (outside.length > 0) {
       bad++;
-      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: rids outside target ${outside.slice(0, 4).join(",")}`);
+      if (badIds.length < 4) {
+        badIds.push(`D op ${r.op_seq}: rids outside target ${outside.map((x) => x.rid).slice(0, 4).join(",")}`);
+      }
     }
   }
-  for (const [seq, blocks] of blockGroups) {
-    if (!dByGroup.has(seq)) {
+  for (const seq of coverageGroups) {
+    if (!dRows.some((r) => {
+      const groupSeq = groupSeqs.find((s) => s >= r.op_seq);
+      return groupSeq === seq;
+    })) {
       bad++;
       if (badIds.length < 4) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
     }
   }
   record(
-    "each D batch stays within its fold target or is a carrier replacement",
+    "each D batch stays within its fold target or is a designed retirement",
     bad === 0 && dRows.length > 0,
     bad === 0
-      ? `D batches=${dRows.length} block groups=${blockGroups.size} carrier replacements=${carrierReplacements}`
+      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims}`
       : badIds.join(" ; "),
   );
 }
