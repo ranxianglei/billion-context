@@ -143,11 +143,20 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
     // each row aligned to its own ledger row across a re-shift (the diff's
     // spine keys with the same egressStructKeys).
     const prevKeys = egressStructKeys(prev);
-    const ledgerById = new Map<string, EgressViewRow>();
+    // Rows in one group share a structural key (a split element's head and
+    // #pN siblings) — pair them by ARRIVAL ORDER within the group (the diff's
+    // spine pairs the same group by occurrence), not first-wins: first-wins
+    // froze every sibling onto the group's first ledger row — the sibling's
+    // bytes were replaced with the head's, and the diff then saw a byte-drift
+    // U (or, on a single→split reshape, an unmatched key landing on a live
+    // (msgid, partNum) and a spurious identity 400).
+    const ledgerByKey = new Map<string, EgressViewRow[]>();
     const ledgerByWirePosition = new Map<string, EgressViewRow[]>();
     for (let i = 0; i < prev.length; i++) {
         const row = prev[i];
-        if (!ledgerById.has(prevKeys[i])) ledgerById.set(prevKeys[i], row);
+        const group = ledgerByKey.get(prevKeys[i]);
+        if (group) group.push(row);
+        else ledgerByKey.set(prevKeys[i], [row]);
         if (row.msgid !== EGRESS_SYSTEM_MSGID) {
             const positionKey = `${row.msgid}\u0000${row.partNum ?? 0}`;
             const existing = ledgerByWirePosition.get(positionKey);
@@ -155,6 +164,7 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             else ledgerByWirePosition.set(positionKey, [row]);
         }
     }
+    const ledgerCursor = new Map<string, number>();
     const nextKeys = egressStructKeys(next);
     for (let i = 0; i < next.length; i++) {
         const row = next[i];
@@ -162,7 +172,15 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
         // the cache-anchor refresh (a +U carrying the new system text —
         // owner-confirmed 2026-12-02). Freeze only client-message rows.
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const led = ledgerById.get(nextKeys[i]);
+        let led: EgressViewRow | undefined;
+        const group = ledgerByKey.get(nextKeys[i]);
+        if (group) {
+            const occ = ledgerCursor.get(nextKeys[i]) ?? 0;
+            if (occ < group.length) {
+                led = group[occ];
+                ledgerCursor.set(nextKeys[i], occ + 1);
+            }
+        }
         if (led === undefined) {
             // Structural identity may legitimately change (a volatile part is
             // removed and the following `#pN` ordinals shift). But when an
