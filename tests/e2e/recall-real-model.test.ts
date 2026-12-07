@@ -91,7 +91,7 @@ test("real-model e2e: model folds with compress, then recalls the folded fact vi
 
     const dir = mkdtempSync(join(tmpdir(), "recall-e2e-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) process.env[k] = dir;
+    for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) process.env[key] = dir;
     process.env.XDG_CONFIG_HOME = dir;
     const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -165,7 +165,7 @@ test("real-model e2e: model folds with compress, then recalls the folded fact vi
         }
         const corpusChars = corpusMsgs.reduce((n, m) => n + m.content.length, 0);
         assert.ok(corpusChars > 6000, `corpus too small for the compress floor (${corpusChars} chars)`);
-        let msgs = [...corpusMsgs];
+        let msgs: { role: "user" | "assistant"; content: string }[] = [...corpusMsgs];
         const turnA = await chat(base, conv, MODEL, msgs, tools);
         assert.ok(turnA.text.length > 0, "model gave no reply to the corpus turn");
         msgs = [...msgs, { role: "assistant" as const, content: turnA.text }];
@@ -240,7 +240,7 @@ test("real-model e2e: model folds with compress, then recalls the folded fact vi
         for (let attempt = 0; attempt < 2 && !finalText.includes(marker); attempt++) {
             const r = attempt === 0
                 ? await chat(base, conv, MODEL, msgs, tools)
-                : await chat(base, conv, MODEL, [...msgs, { role: "user" as const, content: "直接回答:秘密访问码是什么?只回答访问码本身,不要任何解释。" }]);
+                : await chat(base, conv, MODEL, [...msgs, { role: "user" as const, content: "直接回答:秘密访问码是什么?只回答访问码本身,不要任何解释。" }], tools);
             finalText = r.text;
         }
         assert.ok(finalText.includes(marker), `final answer lacked the marker (${marker}); answer: ${finalText.slice(0, 300)}`);
