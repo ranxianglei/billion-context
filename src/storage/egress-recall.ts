@@ -85,34 +85,10 @@ export function segWords(text: string): string[] {
 }
 
 /** Build an FTS5 MATCH expression from a query (AND of segmented tokens). */
-export function buildMatch(query: string): string {
+function buildMatch(query: string): string {
     const toks = segWords(query);
     if (toks.length === 0) return "";
     return toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(" AND ");
-}
-
-// ── weights ──────────────────────────────────────────────────────────────────
-
-/**
- * Relative importance of a row kind, multiplied into the bm25 score. The
- * user asked for weighting by message type: tool output is noisy and bulky,
- * so it is down-weighted; the system prompt is never indexed at all.
- */
-const WEIGHT: Record<string, number> = {
-    block: 1.0, // a block's folded original — the most valuable recall target
-    user: 1.0,
-    assistant: 1.0,
-    acp_summary: 0.8, // a compress summary (already a digest, slightly demoted)
-    tool: 0.25, // tool output: noisy, bulky
-};
-
-function weightFor(source: string, mtype: string, role: string): number {
-    if (source === "block") return WEIGHT.block!;
-    if (mtype === "acp_summary") return WEIGHT.acp_summary!;
-    if (mtype === "tool" || role === "tool") return WEIGHT.tool!;
-    if (role === "user") return WEIGHT.user!;
-    if (role === "assistant") return WEIGHT.assistant!;
-    return 0.5;
 }
 
 // ── schema (lazy, derived) ────────────────────────────────────────────────────
@@ -149,7 +125,7 @@ CREATE TABLE IF NOT EXISTS egress_recall_state (
 let fts5Probe: boolean | null = null;
 
 /** True when this engine can create/use an FTS5 table (cached probe). */
-export function ftsAvailable(db: SqliteDatabase): boolean {
+function ftsAvailable(db: SqliteDatabase): boolean {
     if (fts5Probe !== null) return fts5Probe;
     try {
         db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS egress_recall_fts_probe USING fts5 (x, tokenize = 'unicode61')`);
@@ -170,7 +146,7 @@ export function ftsAvailable(db: SqliteDatabase): boolean {
  * (it is filtered out before this is ever called). Tolerates the common core
  * shapes and returns "" when nothing textual is present.
  */
-export function flowRowText(bytes: string): string {
+function flowRowText(bytes: string): string {
     if (typeof bytes !== "string" || bytes.length === 0) return "";
     if (bytes.charCodeAt(0) !== 123 /* '{' */) return ""; // bare string (system row) — not indexed
     let obj: unknown;
@@ -389,7 +365,9 @@ export function recallSearch(db: SqliteDatabase, sessionId: string, query: strin
         if (!match) return [];
         // bm25() is negative-is-better in SQLite; negate to get "higher = better",
         // then multiply by the row-kind weight. A 1e-9 floor mirrors search_context's
-        // minScore so a zero-match query yields nothing rather than noise.
+        // minScore so a zero-match query yields nothing rather than noise. Weights:
+        // block/user/assistant 1.0, acp_summary 0.8 (already a digest), tool 0.25
+        // (noisy, bulky); the system prompt is never indexed.
         const rows = db
             .prepare(
                 `SELECT source, ref, msgid, mtype, role, ts, preview,
