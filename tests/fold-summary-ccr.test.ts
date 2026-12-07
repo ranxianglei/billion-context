@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 process.env.BILI_PERSIST = "0";
 import {
     applyRetrieve,
+    BLOCKED_REF,
     buildStoredPlaceholder,
     countMessageTokens,
     createContentStore,
@@ -58,4 +59,27 @@ test("is idempotent on re-egress of an already-stored summary (no re-store)", ()
     const second = foldSummariesToCcrPlaceholders([summaryMsg(PROSE)], state(), first.store, "acp_retrieve");
     assert.equal(second.changed, false);
     assert.equal(second.messages[0].text, first.messages[0].text);
+});
+
+test("skips a rendered summary whose raw id carries no ref — nothing retrievable to store under", () => {
+    const m = summaryMsg(PROSE);
+    const noRefs = { messageRefs: { byRaw: {}, byRef: {} } } as unknown as CompressionState;
+    const res = foldSummariesToCcrPlaceholders([m], noRefs, createContentStore(), "acp_retrieve");
+    assert.equal(res.changed, false);
+    assert.equal(res.messages[0], m);
+    assert.equal(Object.keys(res.store.byRef).length, 0);
+});
+
+test("skips a rendered summary whose resolved ref is the BLOCKED sentinel", () => {
+    const m = summaryMsg(PROSE);
+    const blocked = {
+        messageRefs: {
+            byRaw: { acp_summary_b1: BLOCKED_REF },
+            byRef: { [BLOCKED_REF]: "acp_summary_b1" },
+        },
+    } as unknown as CompressionState;
+    const res = foldSummariesToCcrPlaceholders([m], blocked, createContentStore(), "acp_retrieve");
+    assert.equal(res.changed, false);
+    assert.equal(res.messages[0], m);
+    assert.equal(Object.keys(res.store.byRef).length, 0);
 });
