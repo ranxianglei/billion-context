@@ -44,8 +44,8 @@ ok(s0OcMeta.id === "s0-opencode" && s0OcMeta.host === "opencode" && s0OcMeta.sce
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 672 && c.main.na === 504, "matrix v3: main 672 raw / 504 N-A (dsh GA ingress door removed)", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 218, "total valid cells = 218 (4x4 line-holding; v3 drops the dsh GA ingress door)", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 840 && c.main.na === 672, "matrix v4: main 840 raw / 672 N-A (Interactions IX egress lane; #8401)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 220, "total valid cells = 220 (4x4 line-holding; v4 adds the Interactions IX lane; #8401)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const s0CodexHits = cells.filter(s0CodexMatch).map((x) => x.id).sort();

@@ -32,12 +32,12 @@ const ok = (cond, name, extra) => {
 console.log("matrix data:");
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 672 && c.main.na === 504, "main v3: 672 raw / 504 N-A (dsh GA ingress door removed; line-holding semantics unchanged)", JSON.stringify(c.main));
-ok(c.ext1.total === 64, "ext1: 64", JSON.stringify(c.ext1));
-ok(c.ext2.total === 48, "ext2: 48 (C-A only)", JSON.stringify(c.ext2));
-ok(c.ext3.total === 88, "ext3: 88 (C-A only)", JSON.stringify(c.ext3));
+ok(c.main.total === 840 && c.main.na === 672, "main v4: 840 raw / 672 N-A (Interactions IX egress wire + interactions lane; #8401)", JSON.stringify(c.main));
+ok(c.ext1.total === 90, "ext1: 90", JSON.stringify(c.ext1));
+ok(c.ext2.total === 60, "ext2: 60 (C-A only)", JSON.stringify(c.ext2));
+ok(c.ext3.total === 110, "ext3: 110 (C-A only)", JSON.stringify(c.ext3));
 const valid = expandCells(m).filter((x) => !x.na).length;
-ok(valid === 218, "total valid cells = 218 (line-holding semantics: 168 main + 50 ext; v3 dropped the dsh GA door)", `got ${valid}`);
+ok(valid === 220, "total valid cells = 220 (line-holding semantics: 168 main + 52 ext; v4 added the Interactions IX lane; #8401)", `got ${valid}`);
 const s0layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S0-CA"), m);
 ok(s0layers.includes("A2") && s0layers.includes("B1") && s0layers.includes("D2") && !s0layers.includes("D1"),
   "S0 cell carries A/B/D/G/H bits, D1 excluded (per-host)", s0layers.join(","));
@@ -586,7 +586,7 @@ const sum = renderSummary(g);
 ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summary.md renders cell + overall");
 const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
 const covMd = renderCoverage(m, cov);
-ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("218"), "coverage.md renders table + legend + 218 valid total");
+ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("220"), "coverage.md renders table + legend + 220 valid total");
 
 // ---- case 15: H9 block coord immutability (#8242) + state<->flow reconciliation (#8312) ----
 // Synthetic egress_block_flow: coords are a BIRTH fact — every U/D row must
