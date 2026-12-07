@@ -1,18 +1,20 @@
 {
-  "version": 3,
-  "updated": "2026-12-01",
-  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。** v3（2026-12-04，dsh GA 入站门移除）：dsh ingressWires 4→3（实测 cordis 0.2.0-rc.2 无 google-generative-ai 适配器，见 dsh 宿主 notes），主流 182→168（132 对角稳态 + 36 S6 非对角 CB）+ 扩展 50 = **218（raw 872 / N-A 654）**。**",
+  "version": 4,
+  "updated": "2026-12-07",
+  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。** v3（2026-12-04，dsh GA 入站门移除）：dsh ingressWires 4→3（实测 cordis 0.2.0-rc.2 无 google-generative-ai 适配器，见 dsh 宿主 notes），主流 182→168（132 对角稳态 + 36 S6 非对角 CB）+ 扩展 50 = **218（raw 872 / N-A 654）**。** v4（2026-12-07，Interactions IX 出站 wire + interactions 车道，#8401）：egressWires 增 IX（interactions）；新增 interactions 宿主（ext1，IX 入站门，仅 CB——CA 下 Interactions 请求落回 legacy 路径，不经过本车道）。IX 是按请求形状选中的独立车道（egressPlaneGateOn && isInteractionsRequest），非会话中可切换的出站 wire，故 S6×IX 由新 NA5 规则排除；其余宿主的 IX 非对角格仍由 NA3 排除。主流 168 不变，扩展 50→52（interactions 车道 2 个对角格 S0/S4×CB）= **220（raw 1100 / N-A 880）**。**",
   "egressWires": [
     "IC",
     "IR",
     "AM",
-    "GA"
+    "GA",
+    "IX"
   ],
   "egressWireNames": {
     "IC": "openai-completions",
     "IR": "openai-responses",
     "AM": "anthropic-messages",
-    "GA": "google-generative-ai"
+    "GA": "google-generative-ai",
+    "IX": "interactions"
   },
   "configs": [
     {
@@ -357,6 +359,19 @@
         "CA"
       ],
       "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "interactions",
+      "tier": "ext1",
+      "lane": "interactions",
+      "ingressWires": [
+        "IX"
+      ],
+      "configs": [
+        "CB"
+      ],
+      "wireNote": "SSE-egress Interactions lane (#8401): IX ingress (previous_interaction_id chain, client-proposed interaction_id — bili mints nothing) → IX egress (Interactions CreateInteractionStream upstream); selected by egressPlane gate + isInteractionsRequest; runs the kernel (inbound reconstruct+arm → kernel → outbound stream), not a passthrough",
+      "configNote": "CB only — the lane requires egressPlane on (egressPlaneGateOn); under CA the request falls through to the legacy prepare path, so CA cells would not exercise the Interactions lane"
     }
   ],
   "scenarios": [

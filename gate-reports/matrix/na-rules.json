@@ -20,6 +20,11 @@
       "id": "NA4",
       "where": { "wire": "diagonal", "S": "S6" },
       "reason": "S6 就是会话中切出站 wire 的非对角场景；切到同一 wire 是 no-op"
+    },
+    {
+      "id": "NA5",
+      "where": { "S": "S6", "ew": "IX" },
+      "reason": "IX（Interactions）是按请求形状选中的独立车道（egressPlaneGateOn && isInteractionsRequest，src/server/handle.ts），不是会话中可切换的出站 wire——只有 IX 入站门（interactions 宿主）能到达 IX 出站；其余宿主的 S6×IX 格不是真实场景（#8401）"
     }
   ],
   "note": "其余全部有效。S3（回退/撤回）功能尚缺但按总原则全格保留——回归倒逼功能，功能缺失记红不记 N/A（issue #8062）。非对角稳态格不再作为独立运行格，避免对保线代理制造永不可能的期望。"
