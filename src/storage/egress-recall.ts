@@ -85,7 +85,7 @@ export function segWords(text: string): string[] {
 }
 
 /** Build an FTS5 MATCH expression from a query (AND of segmented tokens). */
-export function buildMatch(query: string): string {
+function buildMatch(query: string): string {
     const toks = segWords(query);
     if (toks.length === 0) return "";
     return toks.map((t) => `"${t.replace(/"/g, '""')}"`).join(" AND ");
@@ -149,7 +149,7 @@ CREATE TABLE IF NOT EXISTS egress_recall_state (
 let fts5Probe: boolean | null = null;
 
 /** True when this engine can create/use an FTS5 table (cached probe). */
-export function ftsAvailable(db: SqliteDatabase): boolean {
+function ftsAvailable(db: SqliteDatabase): boolean {
     if (fts5Probe !== null) return fts5Probe;
     try {
         db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS egress_recall_fts_probe USING fts5 (x, tokenize = 'unicode61')`);
@@ -170,7 +170,7 @@ export function ftsAvailable(db: SqliteDatabase): boolean {
  * (it is filtered out before this is ever called). Tolerates the common core
  * shapes and returns "" when nothing textual is present.
  */
-export function flowRowText(bytes: string): string {
+function flowRowText(bytes: string): string {
     if (typeof bytes !== "string" || bytes.length === 0) return "";
     if (bytes.charCodeAt(0) !== 123 /* '{' */) return ""; // bare string (system row) — not indexed
     let obj: unknown;
