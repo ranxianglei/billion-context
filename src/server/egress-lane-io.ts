@@ -129,16 +129,23 @@ export interface EgressAuthorityOutcome {
 
 /** #7574: the ONE arming rule of the authority seam. The server log may
  * replace the conversation only when (a) the plane is on for this install,
- * (b) the request is a plugin-lane turn, (c) that lane's msgid pin
- * succeeded (ids are stable, so "same id = same row" holds) and (d) the
- * request is not a side request (title generation and the other small
- * utility calls share the session's history but are not the conversation).
+ * (b) the request is a plugin-lane turn OR carries a reliable incremental
+ * identity (owner ruling 2026-12-07, sse-egressplane §7: a stateful
+ * incremental client — threads / Interactions — does not send x-bili-plugin,
+ * but its client-proposed id chain is stable and append-only, so the log may
+ * serve it too), (c) that lane's msgid pin succeeded (ids are stable, so
+ * "same id = same row" holds) and (d) the request is not a side request
+ * (title generation and the other small utility calls share the session's
+ * history but are not the conversation).
  * The OpenAI lane always used this rule; the anthropic / responses /
  * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
  * session could have its conversation replaced by the log. A turn that is
- * not armed is still recorded (the log doubles as the pin ledger). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+ * not armed is still recorded (the log doubles as the pin ledger).
+ * `reliableIncrementalIdentity` is set by the SSE-egress inbound adapter
+ * (threads / Interactions chains only); it is NEVER set for the positional
+ * harvest lane (#8399) until a logged-in measurement proves append-only. */
+export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean; reliableIncrementalIdentity?: boolean }): boolean {
+    return egressPlaneGateOn() && (input.pluginMode || input.reliableIncrementalIdentity === true) && input.pinned && !input.sideRequest;
 }
 
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional

@@ -1,0 +1,287 @@
+// SSE-egress plane tests (owner ruling 2026-12-07, docs/sse-egressplane.md).
+//
+// Covers the three new pieces:
+//   1. inbound adapter (`src/server/sse-egress/inbound.ts`) — reconstruct the
+//      live view from the op-log frontier + client tail, arm under rule (b)
+//      (`pluginMode || reliableIncrementalIdentity`), record into the op log;
+//   2. outbound client (`src/server/sse-egress/outbound.ts`) — drive the
+//      upstream Interactions SSE stream, parse events, handle continuation;
+//   3. the mock stateful upstream (`tests/helpers/interactions-mock.ts`) that
+//      both exercise against.
+//
+// Interactions ONLY (owner ruling): no cloudcode/CCPA path here.
+
+import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { migrateSchema } from "../src/storage/schema.ts";
+import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
+import { parseStreamFrame, streamInteractionTurn, runInteractionTurn } from "../src/server/sse-egress/outbound.ts";
+import { InteractionStatus } from "../src/server/sse-egress/wire.ts";
+import { InteractionsMock } from "./helpers/interactions-mock.ts";
+import type { BiliMessage } from "acp-kernel/wire";
+import type { Session } from "../src/session.ts";
+
+// The egress plane gate (egressPlaneGateOn) reads this env at call time; the
+// arming rule (b) tests need it ON to exercise `pluginMode || reliable-
+// IncrementalIdentity`. Set before any test runs (the gate is read lazily).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+
+const S = "sess-sse-egress";
+const M = (id: string, text: string, role: BiliMessage["role"] = "user"): BiliMessage => ({ id, role, contentType: "text", text });
+
+function open() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-sse-egress-"));
+    const { db } = openSqliteDatabase(path.join(dir, "index.db"));
+    migrateSchema(db);
+    const store: EgressOpLogStore = {
+        egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
+        egressStateView: (sid) => egressStateRead(db, sid),
+        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
+        egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
+        egressStateTruncateAfter: (sid, seq) => {
+            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
+            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
+            return Number(b.changes);
+        },
+        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
+    };
+    return { db, store, dir };
+}
+
+const noopLog = (): void => {};
+
+// ── arming rule (b) ──────────────────────────────────────────────────────────
+
+test("arming rule (b): reliableIncrementalIdentity arms WITHOUT pluginMode", () => {
+    // pluginMode=false but a reliable incremental identity → armed (rule b).
+    assert.equal(
+        egressAuthorityArmed({ pluginMode: false, pinned: true, sideRequest: false, reliableIncrementalIdentity: true }),
+        true,
+        "a stateful incremental client arms via reliableIncrementalIdentity",
+    );
+    // Neither pluginMode nor a reliable identity → NOT armed (the #7574 floor).
+    assert.equal(
+        egressAuthorityArmed({ pluginMode: false, pinned: true, sideRequest: false }),
+        false,
+        "no pluginMode and no reliable identity stays record-only",
+    );
+    // pluginMode alone still arms (regression: the old rule must not break).
+    assert.equal(egressAuthorityArmed({ pluginMode: true, pinned: true, sideRequest: false }), true);
+    // A side request never arms even with a reliable identity.
+    assert.equal(
+        egressAuthorityArmed({ pluginMode: false, pinned: true, sideRequest: true, reliableIncrementalIdentity: true }),
+        false,
+        "side requests stay out of the authority seam",
+    );
+    // Unpinned never arms.
+    assert.equal(
+        egressAuthorityArmed({ pluginMode: false, pinned: false, sideRequest: false, reliableIncrementalIdentity: true }),
+        false,
+        "an unpinned incremental turn stays record-only",
+    );
+});
+
+// ── inbound adapter: reconstruct + arm + record ──────────────────────────────
+
+test("inbound: reconstructLiveView appends the client tail onto the op-log base", () => {
+    const H = open();
+    try {
+        // Seed the op log with a base conversation (m1, m2).
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        // A delta turn: the client sends ONLY the new tail (m3).
+        const full = reconstructLiveView(H.store, S, [M("m3", "gamma")]);
+        assert.ok(full !== null, "a healthy log reconstructs");
+        const ids = full!.map((m) => m.id);
+        assert.deepEqual(ids, ["m1", "m2", "m3"], "live view = base ++ tail");
+    } finally {
+        H.db.close();
+fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("inbound: reconstructLiveView de-dups a create that re-sends known rows", () => {
+    const H = open();
+    try {
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        // A `create` re-sends the WHOLE conversation including known rows.
+        const full = reconstructLiveView(H.store, S, [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")]);
+        assert.ok(full !== null);
+        const ids = full!.map((m) => m.id);
+        assert.deepEqual(ids, ["m1", "m2", "m3"], "re-sent known rows do not double-count");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("inbound: resolveSseEgressTurn arms + returns the full live view (bootstrap)", () => {
+    const H = open();
+    try {
+        const session = { id: S, metadata: {}, state: {}, stats: {} } as unknown as Session;
+        // Turn 1: empty op log → bootstrap. The client's full payload IS the view.
+        const r = resolveSseEgressTurn({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta")], log: noopLog });
+        assert.ok(r !== null, "bootstrap resolves");
+        assert.equal(r!.armed, true, "rule (b) arms the incremental turn");
+        assert.equal(r!.bootstrapping, true, "an empty log bootstraps");
+        assert.deepEqual(r!.fullView.map((m) => m.id), ["m1", "m2"], "bootstrap view = client payload");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("inbound: resolveSseEgressTurn on a delta turn keeps base + tail", () => {
+    const H = open();
+    try {
+        const session = { id: S, metadata: {}, state: {}, stats: {} } as unknown as Session;
+        // Seed turn 1 by RECORDING it (resolveSseEgressTurn only resolves; the
+        // lane records the kernel output via recordAuthorityTurn after the
+        // kernel — here we seed the log directly to simulate a recorded turn 1).
+        recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        // Turn 2: a delta (m2) appended to the recorded base.
+        const r = resolveSseEgressTurn({ session, st: H.store, sessionId: S, core: [M("m2", "beta")], log: noopLog });
+        assert.ok(r !== null);
+        assert.equal(r!.armed, true);
+        assert.equal(r!.bootstrapping, false, "a seeded log is no longer bootstrapping");
+        assert.deepEqual(r!.fullView.map((m) => m.id), ["m1", "m2"], "delta turn = base ++ tail");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// ── outbound client: SSE parsing ─────────────────────────────────────────────
+
+test("outbound: parseStreamFrame reads event + data into a StreamEvent", () => {
+    const frame = `event: interaction.status_update\ndata: ${JSON.stringify({ interaction_id: "i-1", status: 17, continuation_token: "tok-abc" })}\n\n`;
+    const ev = parseStreamFrame(frame);
+    assert.ok(ev !== null);
+    assert.equal(ev!.event, "interaction.status_update");
+    assert.equal(ev!.interaction_id, "i-1");
+    assert.equal(ev!.status, InteractionStatus.REQUIRES_CONTINUATION);
+    assert.equal(ev!.continuation_token, "tok-abc");
+});
+
+test("outbound: parseStreamFrame normalizes legacy event names", () => {
+    const frame = `event: interaction.start\ndata: ${JSON.stringify({ interaction_id: "i-2", status: 2 })}\n\n`;
+    const ev = parseStreamFrame(frame);
+    assert.ok(ev !== null);
+    assert.equal(ev!.event, "interaction.created", "interaction.start → interaction.created");
+});
+
+test("outbound: parseStreamFrame returns null for non-JSON / empty frames", () => {
+    assert.equal(parseStreamFrame(`: keep-alive\n\n`), null);
+    assert.equal(parseStreamFrame(`data: not-json\n\n`), null);
+});
+
+// ── outbound client: end-to-end against the mock ─────────────────────────────
+
+test("outbound: streamInteractionTurn consumes a completed mock turn", async () => {
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        const events = [];
+        const gen = streamInteractionTurn(
+            { interaction_id: "client-proposed-1", previous_interaction_id: undefined, store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        let step = await gen.next();
+        while (!step.done) {
+            events.push(step.value);
+            step = await gen.next();
+        }
+        const result = step.value;
+        assert.ok(events.length >= 3, "the stream yielded created + step + completed events");
+        assert.equal(result.status, InteractionStatus.COMPLETED);
+        assert.equal(result.requiresContinuation, false);
+        // The client-proposed id passes through byte-exact (bili mints nothing).
+        assert.equal(result.interactionId, "client-proposed-1");
+    } finally {
+        await mock.stop();
+    }
+});
+
+test("outbound: runInteractionTurn aggregates a completed turn", async () => {
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        const result = await runInteractionTurn(
+            { interaction_id: "agg-1", store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        assert.equal(result.status, InteractionStatus.COMPLETED);
+        assert.equal(result.interactionId, "agg-1");
+        assert.equal(result.requiresContinuation, false);
+    } finally {
+        await mock.stop();
+    }
+});
+
+test("outbound: REQUIRES_CONTINUATION surfaces the token + flag", async () => {
+    const mock = new InteractionsMock({ forceContinuationOnce: true });
+    const base = await mock.start();
+    try {
+        const result = await runInteractionTurn(
+            { interaction_id: "cont-1", store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        assert.equal(result.status, InteractionStatus.REQUIRES_CONTINUATION);
+        assert.equal(result.requiresContinuation, true);
+        assert.ok(typeof result.continuationToken === "string" && result.continuationToken.startsWith("mock-cont-"), "a continuation token was issued");
+    } finally {
+        await mock.stop();
+    }
+});
+
+// ── mock server: stateful chain ──────────────────────────────────────────────
+
+test("mock: a continue turn sees the prior interaction's steps", async () => {
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        await runInteractionTurn(
+            { interaction_id: "chain-1", store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        // The mock recorded chain-1.
+        assert.ok(mock.interactions.has("chain-1"), "the first interaction is stored");
+        const first = mock.interactions.get("chain-1")!;
+        assert.ok(first.steps.length >= 2, "the first interaction has user + model steps");
+        // A continue turn references chain-1.
+        await runInteractionTurn(
+            { interaction_id: "chain-2", previous_interaction_id: "chain-1", store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        const second = mock.interactions.get("chain-2")!;
+        assert.ok(second.steps.length > first.steps.length, "the continue turn appended to the chain");
+        assert.equal(second.previousId, "chain-1");
+    } finally {
+        await mock.stop();
+    }
+});
+
+test("mock: serves an OpenAI-compatible completions shape", async () => {
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        const res = await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: "gpt-mock", messages: [{ role: "user", content: "hi" }] }),
+        });
+        assert.equal(res.status, 200);
+        const json = (await res.json()) as { choices: Array<{ message: { content: string } }> };
+        assert.equal(json.choices[0]!.message.content, "mock openai reply");
+    } finally {
+        await mock.stop();
+    }
+});
