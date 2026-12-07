@@ -129,6 +129,13 @@ export class EgressInvariantFaultError extends Error {
  *    f81c9761/995a1de2 shape — a tool result's id re-minted onto a new
  *    assistant message). Recording it would overwrite the live row and lose
  *    content; the 400 forces a reanchor instead.
+ *  - structural key moved but the element SURVIVES in the same
+ *    (role, type, contentType) family             → reshape, not reuse: a
+ *    volatile part drop (the host converter sends reasoning_content only for
+ *    the LATEST turn) collapses a split element onto one row; the record
+ *    emits D (part-trim-exempt) + I, append-only. Identity reuse ACROSS
+ *    families (a tool result's id re-minted onto assistant text, a different
+ *    contentType on a live ordinal) still faults (#8098).
  *
  * Rows absent from the ledger are left alone — the post-diff gates
  * (assertEgressOpsInvariants) check the ones that enter as I. */
@@ -152,6 +159,7 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
     // (msgid, partNum) and a spurious identity 400).
     const ledgerByKey = new Map<string, EgressViewRow[]>();
     const ledgerByWirePosition = new Map<string, EgressViewRow[]>();
+    const ledgerByElement = new Map<string, Array<{ row: EgressViewRow; key: string }>>();
     for (let i = 0; i < prev.length; i++) {
         const row = prev[i];
         const group = ledgerByKey.get(prevKeys[i]);
@@ -162,6 +170,9 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             const existing = ledgerByWirePosition.get(positionKey);
             if (existing) existing.push(row);
             else ledgerByWirePosition.set(positionKey, [row]);
+            const entries = ledgerByElement.get(row.msgid);
+            if (entries) entries.push({ row, key: prevKeys[i]! });
+            else ledgerByElement.set(row.msgid, [{ row, key: prevKeys[i]! }]);
         }
     }
     const ledgerCursor = new Map<string, number>();
@@ -189,10 +200,37 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             // identity rather than reshaping the element (#8098 collision).
             const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
             if (candidates && candidates.length > 0) {
-                const candidate = candidates[0]!;
-                throw new EgressIdentityFaultError(
-                    `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${candidate.role}/${candidate.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
-                );
+                // Before faulting: is this a LEGITIMATE RESHAPE of the element?
+                // The host's converter drops volatile parts on re-send (pi sends
+                // reasoning_content only for the LATEST assistant turn — the
+                // D-gate's part-trim carve-out documents the same wire quirk),
+                // collapsing a split element onto one row: the structural key
+                // moves (split→single) so the occurrence queue cannot pair it,
+                // but the incoming row is still the element's own message — the
+                // same (role, type, contentType) family as a ledger row. That is
+                // a reshape, not a reuse: the record emits D (part-trim-exempt)
+                // + I, append-only, nothing overwritten; the incoming
+                // kernel-canonical bytes stand (freezing to the retired part's
+                // bytes would stamp a stale #pN id onto the single row). A reuse
+                // ACROSS families (tool result → assistant text, a different
+                // contentType on a live ordinal) still faults (#8098).
+                const entries = ledgerByElement.get(row.msgid);
+                const nextKey = nextKeys[i]!;
+                const nextKeyCt = nextKey.slice(nextKey.lastIndexOf("\u0000") + 1);
+                const reshape =
+                    entries !== undefined &&
+                    entries.some(
+                        (e) =>
+                            e.row.role === row.role &&
+                            e.row.type === row.type &&
+                            e.key.slice(e.key.lastIndexOf("\u0000") + 1) === nextKeyCt,
+                    );
+                if (!reshape) {
+                    const candidate = candidates[0]!;
+                    throw new EgressIdentityFaultError(
+                        `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${candidate.role}/${candidate.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
+                    );
+                }
             }
             continue;
         }
