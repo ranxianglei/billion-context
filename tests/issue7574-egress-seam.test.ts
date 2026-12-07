@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { EgressConcurrentWriteError, EgressStateCorruptError, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { EgressAuthorityRejectError, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { egressAuthorityArmed, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
@@ -35,7 +35,7 @@ class MemStore implements EgressOpLogStore {
     egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number): EgressViewRow[] {
         if (this.race) throw new EgressConcurrentWriteError(sessionId, baseSeq, baseSeq + 2);
         this.seq += ops.length;
-        this.rows = egressReplay(this.rows, ops, undefined, sessionId);
+        this.rows = egressReplay(this.rows, ops, sessionId);
         return this.rows;
     }
     egressStateView(): EgressViewRow[] {
@@ -167,4 +167,39 @@ test("the side-request budget test for lanes without a title flag", () => {
     assert.equal(egressTinyBudget({ max_tokens: 0 }), false);
     assert.equal(egressTinyBudget({}), false);
     assert.equal(egressTinyBudget("not an object"), false);
+});
+
+// #8349 review (Finding A): the three lanes that record through this seam
+// (anthropic / google / responses) must forward the envelope `create`
+// reanchor exemption exactly like the openai lane's two direct
+// recordEgressTurn calls (`reanchor: envDebug?.cmd === "create"`). Without
+// it, an armed session whose create view structurally diverges from the
+// ledger hits EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault →
+// the client keeps its ack → the next create replays the same diff → a
+// permanent 500 loop on the protocol's own recovery path.
+test("recordAuthorityTurn forwards reanchor: an armed create turn retires diverging rows instead of bricking the session", () => {
+    const st = new MemStore();
+    const session = { metadata: {} } as Session;
+    const quiet = () => undefined;
+    // turn 1: the authority records [a, b, c].
+    const out1 = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true });
+    recordAuthorityTurn(st, "s", out1, "sys", quiet);
+    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
+    // turn 2: the client re-anchors (create) with a structurally diverged
+    // view — "b" is gone with no fold carrier, no suffix run, no flank:
+    // exactly the D shape the reanchor exemption exists for.
+    const diverged = resolveEgressAuthority({ session, st, sessionId: "s", core: [M("a", "1"), M("c", "3")], log: quiet, armed: true });
+    // Without the passthrough (the pre-fix default): the armed D gate fires —
+    // and the fault is atomic (nothing recorded), so a retry replays it.
+    assert.throws(
+        () => recordAuthorityTurn(st, "s", diverged, "sys", quiet, undefined, true),
+        (e: unknown) => e instanceof EgressInvariantFaultError,
+        "a diverging create without the reanchor exemption must still fault (the gate itself is not weakened)",
+    );
+    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"], "the fault recorded nothing");
+    // With the passthrough: the create turn converges — the diverging row
+    // retires by diff, the flow advances, the session serves the new view.
+    const served = recordAuthorityTurn(st, "s", diverged, "sys", quiet, undefined, true, true);
+    assert.deepEqual(served?.map((m) => m.id), ["a", "c"], "the turn serves the converged core");
+    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "c"], "the diverging row retired (create = the client's fresh truth)");
 });
