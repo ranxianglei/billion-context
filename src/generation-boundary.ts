@@ -30,6 +30,7 @@
 // live ref for the rest of the session (#6061, #5589).
 
 import { markDirty, markNativeCompactionBoundary, type Session } from "./session.js";
+import { egressPlaneGateOn } from "./knobs.js";
 import type { CoreMessage } from "acp-kernel";
 
 /** Session-metadata key for the one-shot detection record. */
@@ -90,6 +91,18 @@ export function detectGenerationBoundary(
     messages: readonly CoreMessage[],
     log?: (level: string, msg: string) => void,
 ): boolean {
+    // #8372: egress-on sessions keep their canonical history and row identity in
+    // the egress ledger, so there is no client-side ref ledger that can restart at
+    // m00001 on a model/upstream switch — the text-citation heuristic has nothing
+    // authoritative to detect against. Worse, after a service restart the session's
+    // stats.requests resets to 0/1, disabling the mid-session guard below, and any
+    // document/log number (m00134, m01840 …) sitting above the ref frontier is
+    // misread as previous-generation residue: the standing system prompt gains a
+    // boundary note (breaking the prefix cache) and a spurious system `U` lands in
+    // the egress ledger. Short-circuit the WHOLE detection for egress-on sessions —
+    // no scan, no metadata write, no note, no system `U`. egress-off keeps the
+    // heuristic unchanged.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) return false;
     if (readGenerationBoundary(session)) return true;
     // A generation boundary only exists at the start of a new session generation
     // (first request after a model/upstream switch restarts the ref ledger at m00001).

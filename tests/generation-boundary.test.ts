@@ -166,3 +166,51 @@ test("#4305: mid-session turns (stats.requests > 1) never newly latch a generati
     assert.equal(detectGenerationBoundary(s, midSessionMessages), false, "must not flip mid-session and mutate the standing system prompt");
     assert.equal(readGenerationBoundary(s), undefined);
 });
+
+// #8372: egress-on sessions keep their canonical history in the egress ledger,
+// so the text-citation heuristic has nothing authoritative to detect against.
+// After a service restart stats.requests resets to 0/1 (mid-session guard inert)
+// and document/log numbers above the ref frontier are misread as generation
+// residue — appending a boundary note to the standing system prompt (breaking
+// the prefix cache) and writing a spurious system `U` into the egress ledger.
+
+const DOC_NUMBER_MESSAGES = (): CoreMessage[] => [
+    msg("u1", "inspect the log"),
+    {
+        id: "tool-1",
+        role: "tool",
+        contentType: "tool-result",
+        text: "log excerpt: m00134 and m01840 appear in the document",
+    },
+];
+
+test("#8372: egress-on (latch + plane gate) short-circuits detection — doc numbers in history are not generation residue", () => {
+    const prevEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    try {
+        const s = sessionWithFrontier(83);
+        s.metadata!.egressAuthority = true;
+        s.stats.requests = 0; // cold start right after a service restart
+        const active = detectGenerationBoundary(s, DOC_NUMBER_MESSAGES());
+        assert.equal(active, false, "egress-on: detection short-circuited — the standing note must not ride");
+        assert.equal(readGenerationBoundary(s), undefined, "egress-on: no metadata written (no system-U source, no note append)");
+    } finally {
+        if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEnv;
+    }
+});
+
+test("#8372: egress latch set but plane gate OFF keeps the heuristic — short-circuit requires BOTH", () => {
+    const prevEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    try {
+        const s = sessionWithFrontier(83);
+        s.metadata!.egressAuthority = true;
+        s.stats.requests = 0;
+        const active = detectGenerationBoundary(s, DOC_NUMBER_MESSAGES());
+        assert.equal(active, true, "gate off: heuristic still runs — a latch alone must not suppress detection");
+        assert.ok(readGenerationBoundary(s), "gate off: verdict still persists as before");
+    } finally {
+        if (prevEnv !== undefined) process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEnv;
+    }
+});
