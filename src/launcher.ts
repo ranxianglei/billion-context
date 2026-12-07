@@ -58,7 +58,7 @@ import {
     type ProxyInstanceFile,
     type ProxyStartingMarker,
 } from "./instance.js";
-import { sessionsDir, stateDir } from "./paths.js";
+import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
 import { tcpConnectable } from "./liveness.js";
 import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings } from "./plugin-install.js";
@@ -480,12 +480,12 @@ export interface DiscoveredRoutes {
 
 export function resolveCaCertPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "root-ca.pem");
+    return path.join(base, dataDirName(), "ca", "root-ca.pem");
 }
 
 export function resolveCombinedCaPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "combined-ca.pem");
+    return path.join(base, dataDirName(), "ca", "combined-ca.pem");
 }
 
 export function extractDomains(upstreams: string[]): string[] {
@@ -5951,6 +5951,28 @@ export async function ensureProxyRunning(
         sleepImpl,
     );
 
+    // #8002: the last gate before the spawn ladder — hosts without real child
+    // processes (e.g. the iOS dsh runtime's child_process simulation layer)
+    // make a spawn FATAL TO THE HOST: the shim's simulated stdin pipe throws
+    // ENXIO asynchronously inside its own stream internals, an
+    // uncaughtException no try/catch around spawn() can reach, which kills
+    // the engine and trips the host's safe mode. A spawn is never the right
+    // answer on such a host: when the user declared "my proxies are
+    // external" (attachExternal), every attach alternative above is
+    // exhausted — refuse the spawn with an actionable error instead. Every
+    // native lane's bootstrap catch degrades to passthrough + warn + a
+    // periodic recovery retry, which re-probes and attaches the moment an
+    // external proxy appears. Default (unset) behavior is untouched: the
+    // gate only fires behind the explicit opt-in.
+    if (attachExternal) {
+        throw new Error(
+            `bili: native.attachExternal=true (or BILI_NATIVE_ATTACH_EXTERNAL=1) but no attachable bili proxy instance exists — ` +
+                `attach-only mode refuses to spawn a session-owned proxy (on hosts without real child processes a spawn can crash the host itself). ` +
+                `Start an external proxy (e.g. bili start) and this lane will attach to it on its next retry; until then model traffic goes direct (uncompressed). ` +
+                `Remove the setting to allow a session-owned spawn again.`,
+        );
+    }
+
     // #407: no probe-release-rebind. The child binds the preferred port
     // itself and retries on EADDRINUSE, reporting the real origin through
     // the instance file via this launchToken.
@@ -7397,7 +7419,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         const usesProxyEnv = routes.httpsDomains.length > 0 || routes.httpEnvRoutes.length > 0;
         env = usesProxyEnv ? stripInheritedProxy(process.env) : stripInternalLauncherChannels(process.env);
         env.BILLION_CONTEXT_PROXY = origin;
-        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com");
+        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com/anthropic");
         if (usesProxyEnv) {
             const caBundle = resolveCombinedCaPath(process.env);
             env.HTTPS_PROXY = origin;

@@ -172,6 +172,19 @@ export const LIVE_FILES = [
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
     // for the tripwire, like #5046/#4612.
     "tests/storage-backup-repair.test.ts",
+    // #8167: two real `node --import tsx` store children on one mkdtemp
+    // index.db (cross-process lock ownership); binds no ports, no servers,
+    // children SIGKILL'd in t.after, so the zone band is irrelevant — the
+    // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
+    "tests/issue8167-lock-lifecycle.test.ts",
+    // #8314: egress restart-survival e2e — spawns ONE real bili proxy child
+    // (dist/index.js start) on a fixed port (EGRESS_E2E_PROXY_PORT, default
+    // 19942, re-probed free before every restart); gated on real-model
+    // reachability so CI skips it, per-run mkdtemp XDG sandbox, child detached
+    // and SIGTERM'd → process-group SIGKILL'd in teardown. No zone band is
+    // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
+    // tripwire alone, like #5631's restart-survival rows.
+    "tests/egress-restart-e2e.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

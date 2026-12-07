@@ -6,9 +6,12 @@
 // Keeping the protocol logic here means the two modes cannot drift apart.
 //
 // No acp-kernel, no compression logic — the proxy is the single compression
-// authority. Structural types only (no @opencode/plugin import) so this file
-// stays loadable under both host generations via the object exports above it
-// (V2 validates `{ id, setup }`; V1 >= 1.18.29 calls `.server()`).
+// authority. (The envelope SDK — envelope-attach.ts — is the one wire-format
+// touchpoint: it detects the wire to stamp `x_bili_env` id lists; it carries
+// no compression logic and this file adds none.) Structural types only (no
+// @opencode/plugin import) so this file stays loadable under both host
+// generations via the object exports above it (V2 validates `{ id, setup }`;
+// V1 >= 1.18.29 calls `.server()`).
 //
 // Runtime API facts — VERSION-SPECIFIC (the 2.x plugin surface changes between
 // builds; do not generalize beyond the build named):
@@ -55,15 +58,22 @@ import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
+import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
+import { replaceRequestPayload } from "./native-intercept.js";
 
-// OpenCode V2 TUI renders a synthetic message as a visible Notice row only when its display text fits the
-// timeline cap (~1KB): longer text renders nothing (#880). Under the cap, panels go to description verbatim;
+// OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
+// length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
+// The ~1KB timeline cap was observed ONLY on 2026-09 2.x dev builds, which disagreed with each other
+// (#877/#880); it does not exist in stable releases. Under the cap, panels go to description verbatim;
 // over it, fitNoticeDescription hoists the Web UI deep link and keeps whole leading lines (#1602).
 // Body-rendering clients also receive the full report, excluded from outgoing context by its message ID.
-const V2_SYNTHETIC_VISIBLE_MAX = 1024;
+const V2_SYNTHETIC_VISIBLE_MAX = 16384;
 // /acp-cache renders a report the user explicitly asked to read — unlike the
 // status panel whose leading lines carry the essence, its tail (LINE ITEMS)
-// is the payload, so it gets a wider visible cap than V2_SYNTHETIC_VISIBLE_MAX.
+// is the payload, so it carries its own dedicated visible cap.
 const V2_CACHE_REPORT_VISIBLE_MAX = 8192;
 // #5315: dedicated id namespace of the auto-generated /acp + /acp-cache report messages — the
 // outgoing hooks filter by this exact id shape, so manually pasted reports can never be caught.
@@ -388,6 +398,108 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             reportDerived(sid);
         };
 
+        // #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) — the
+        // wire-level id protocol for egress-plane sessions, wired into BOTH
+        // host modes through this shared factory (launcher + native). Per
+        // instance state: the SDK's ack machine (create/append shaping), plus
+        // once-per-(session,reason) log dedup sets (cap 64, same discipline
+        // as the pi/dsh lanes).
+        const envelopeAttach = createEnvelopeAttach();
+        const envelopeBailLogged = new Set<string>();
+        const envelopeFaultLogged = new Set<string>();
+        const envelopeStampedSids = new Set<string>();
+
+        /** Once per (session, reason) — a silent bail cost a live pi a whole
+         *  workday on the legacy lane (#8098 T1 finding 5). Steady-state
+         *  bails (gate off / no sid) are SILENT by SDK design (lastBail ""). */
+        const logEnvelopeBail = (sid: string, why: string): void => {
+            const key = `${sid}\u0000${why}`;
+            if (envelopeBailLogged.has(key)) return;
+            if (envelopeBailLogged.size > 64) envelopeBailLogged.clear();
+            envelopeBailLogged.add(key);
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
+        };
+
+        /** The envelope stamp for one http.request turn. Runs LAST in the
+         *  hook (see the call site): routing/stamping/fork/incremental all
+         *  had their say first. The gate mirror is checked BEFORE any body
+         *  parse — a gate-off install pays nothing per turn (and the SDK's
+         *  own mirror stays the authoritative one). A turn the incremental
+         *  lane owns (marker header) is never re-stamped; the ws handshake's
+         *  bodyless synthetic request degrades at the empty-text check. */
+        const maybeAttachEnvelope = async (e: V2HttpRequestEvent): Promise<void> => {
+            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
+            const sid = typeof e.sessionID === "string" ? e.sessionID : "";
+            if (sid.length === 0) return;
+            // The structural type cannot know the runtime shape; opencode
+            // hands the hook a real fetch Request (probed on 2.0.x, same
+            // finding as the fork adoption above).
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.clone !== "function" || typeof req.headers?.get !== "function") return;
+            if (req.headers.get(INCREMENTAL_TURN_MARKER_HEADER) !== null) return;
+            let text: string;
+            try {
+                text = await req.clone().text();
+            } catch {
+                return;
+            }
+            if (text.length === 0) return;
+            let payload: unknown;
+            try {
+                payload = JSON.parse(text);
+            } catch {
+                return;
+            }
+            if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
+            const body = payload as Record<string, unknown>;
+            // The entries: the SDK zip (wire detection + conversation key +
+            // length/role hard checks) over the SAME core-aligned host id
+            // list the x-bili-msg-ids stamp above uses — one proof source,
+            // no second walker. undefined ids = whole-turn degrade (the
+            // legacy header lane carries the pin).
+            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, opencodeV2MsgIdList(e.messages)));
+            if (env === undefined) {
+                if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
+                return;
+            }
+            // The stamped x-bili-msg-ids header rides along (replaceRequestPayload
+            // preserves it) but is INERT: the server pins from the envelope
+            // (envPinHandoff overwrites the legacy ids). One line per session,
+            // never per turn.
+            replaceRequestPayload(e, JSON.stringify(env));
+            if (!envelopeStampedSids.has(sid)) {
+                envelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+            }
+        };
+
+        /** Envelope ack bookkeeping from the http.response event: the
+         *  conversation header is stamped by the client on every envelope
+         *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
+         *  set is a second guard). ANY non-200 must reach the SDK too: its
+         *  contract (envelope-client.ts noteResponse) is "any failure →
+         *  forget the ack — create is the ONLY recovery path", so gating on
+         *  the ack header (stamped only on 200) kept a dead anchor after a
+         *  hard 400 and looped envelope_reanchor forever. A host without the
+         *  seam never records acks — every turn re-creates (the universal
+         *  recovery, still correct, just no append anchors). */
+        const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
+            const response = e.response;
+            if (response === undefined) return;
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.headers?.get !== "function") return;
+            const sid = req.headers.get("x-bili-plugin-conversation");
+            if (sid === null || sid.length === 0) return;
+            envelopeAttach.noteResponse(sid, response.status, response.headers);
+            const err = envelopeAttach.client.lastError;
+            if (err.length === 0) return;
+            const key = `${sid}\u0000${err}`;
+            if (envelopeFaultLogged.has(key)) return;
+            if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
+            envelopeFaultLogged.add(key);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+        };
+
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
             if (pluginDisabled()) return;
             const url = e.request?.url;
@@ -449,6 +561,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     // never break the host's request on adapter failure
                 }
             }
+            // Envelope LAST: it must see the final body (incremental may have
+            // swapped it) and must not re-stamp a turn the incremental lane
+            // owns (the marker-header guard inside).
+            try {
+                await maybeAttachEnvelope(e);
+            } catch {
+                // never break the host's request on envelope failure
+            }
         };
 
         const hookReg = await ctx.session?.hook?.("http.request", httpRequestHook);
@@ -459,20 +579,32 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // above, same event, so there is deliberately NO separate `context`
         // hook here (that seam fired pre-request in older builds and could
         // race the wire; reading this event can't).
-        if (options.onResponse !== undefined) {
-            const onResponse = options.onResponse;
-            try {
-                const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+        // http.response: the incremental adapter's ack seam (native mode only)
+        // AND the envelope's ack bookkeeping (EVERY mode — launcher included:
+        // the envelope client state needs the ack to shape append vs create
+        // on the next turn). Registered unconditionally; the incremental
+        // callback stays optional. Two independent try/catches — one adapter
+        // failing must never starve the other.
+        try {
+            const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+                if (options.onResponse !== undefined) {
                     try {
-                        await onResponse(e, state);
+                        await options.onResponse(e, state);
                     } catch {
                         // observability only — never break the host's response
                     }
-                });
-                if (respReg) registrations.push(respReg);
-            } catch {
-                // hosts without an http.response seam keep the 30s pending TTL fallback
-            }
+                }
+                try {
+                    noteEnvelopeResponse(e);
+                } catch {
+                    // observability only — never break the host's response
+                }
+            });
+            if (respReg) registrations.push(respReg);
+        } catch {
+            // hosts without an http.response seam keep the 30s pending TTL
+            // fallback (incremental); the envelope re-creates every turn
+            // (the universal recovery — still correct, just no append anchors)
         }
 
         try {
