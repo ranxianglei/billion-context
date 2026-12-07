@@ -37,11 +37,16 @@ export function _resetSlowSessionWarnedForTest(): void {
     SLOW_SESSION_WARNED.clear();
 }
 
-export function logRequestCost(log: (level: string, msg: string) => void, sessionId: string, msgs: number | null, inboundBytes: number, t0: number, outbound?: string | Buffer): void {
+export function logRequestCost(log: (level: string, msg: string) => void, sessionId: string, msgs: number | null, inboundBytes: number, t0: number, outbound?: string | Buffer, decodedBytes?: number): void {
     const ms = Math.max(0, Math.round(performance.now() - t0));
     const outboundField = outbound !== undefined ? `, outbound=${formatBytes(Buffer.byteLength(outbound))}` : "";
+    // #8396: inboundBytes is the RAW wire size; on compressed lanes the decoded
+    // size (what the admission gate and ingest cost actually see) can be far
+    // larger. Print it only when it differs, so identity bodies keep the exact
+    // historical line (and the #903 cost-line contract stays byte-identical).
+    const decodedField = decodedBytes !== undefined && decodedBytes !== inboundBytes ? `, decoded=${formatBytes(decodedBytes)}` : "";
     const view = currentFetchTransport() ? ", view=ws-expanded" : "";
-    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${outboundField}, local=${ms}ms${view}`);
+    log("info", `[${sessionId}] request: ${msgs ?? "?"} msgs, inbound=${formatBytes(inboundBytes)}${decodedField}${outboundField}, local=${ms}ms${view}`);
     // #5408: this line is THE observation point — a hot-at-attach session that
     // never produces one is silent compression loss (the incident signature).
     noteRequest(sessionId);
