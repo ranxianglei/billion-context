@@ -851,7 +851,7 @@ jobs:
       - name: Side-lane test discipline (#2170)
         run: |
           set -euo pipefail
-          LANE_SUITE_RE='tests/(fork-side-request-lane|side-lane-truth-table|side-lane-invariants|side-request-isolation)\.test\.ts'
+          LANE_SUITE_RE='tests/(fork-side-request-lane|fork-side-request-inheritance|side-lane-truth-table|side-lane-invariants|side-request-isolation)\.test\.ts'
           # Lane logic = src/server/side-request.ts, or lane-symbol lines in
           # src/server.ts / src/server/handle.ts (#1440 extraction moved the
           # lane region into handle.ts — #2554 review closed that blind spot).
@@ -876,7 +876,7 @@ jobs:
             exit 0
           fi
           echo "::error::Side-lane logic changed without updating any dedicated side-lane suite ($LANE_SUITE_RE)."
-          echo "The lane gates are truth-table-pinned (tests/side-lane-truth-table.test.ts) and behavior-pinned (tests/side-lane-invariants.test.ts, fork-side-request-lane, side-request-isolation) — a gate edit must land with the suite edit. See #2170."
+          echo "The lane gates are truth-table-pinned (tests/side-lane-truth-table.test.ts) and behavior-pinned (tests/side-lane-invariants.test.ts, fork-side-request-lane, fork-side-request-inheritance, side-request-isolation) — a gate edit must land with the suite edit. See #2170."
           exit 1
 
   # #1440 P6: mechanical defense against export bloat — fails when a non-entry
