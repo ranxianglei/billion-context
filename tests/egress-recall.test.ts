@@ -128,7 +128,7 @@ test("2-char CJK words that trigram drops are recalled", () => {
         const hits = recall(h, S, "网关");
         assert.equal(hits.length, 1);
         assert.equal(hits[0]!.msgid, "m1");
-        // single char too
+        // a second 2-char word, embedded in a longer sentence
         egressStateAppend(h.db, S, [flowMsg(2, "m2", 1, "user", "text", "这是一段关于缓存淘汰的说明")], 2000);
         const single = recall(h, S, "缓存");
         assert.ok(single.some((x) => x.msgid === "m2"));
