@@ -5,14 +5,16 @@
 // slot, stripping host msgids and logging "legacy id lane bail" once per
 // session. The lane is now picked by detectWireFormat (wire protocol — the
 // same judgment the envelope path resolveEnvelopeIdsForFullResend uses).
-// These tests pin the wiring in BOTH directions: pure-text OpenAI wires
-// resolve through the openai resolver (no bail), genuine anthropic wires
-// still ride the anthropic resolver, and genuine drift still bails loudly
-// (#8098 observability stays intact).
+//
+// Coverage (acceptance shapes from the #8385 Windows-repro comment): each
+// wire shape is pinned BOTH ways — selection (the pf block resolves, i.e. no
+// bail logged, or bails loudly for genuine drift) AND alignment (the selected
+// resolver stamps the EXACT ids for that shape — not merely "no warning").
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createBiliPlugin } from "../src/agent/pi.js";
+import { laneMsgIdsForOpenAiWire, laneMsgIdsForWire } from "../src/agent/pi-msgids.js";
 
 process.env.NODE_ENV = "test";
 
@@ -54,6 +56,10 @@ async function withBailLogCapture(fn: () => Promise<void>): Promise<string[]> {
 }
 
 const mUser = (id: string, text: string) => ({ type: "message", id, message: { role: "user", content: text } });
+const mAsst = (id: string, blocks: unknown[]) => ({ type: "message", id, message: { role: "assistant", content: blocks } });
+const mTool = (id: string, callId: string) => ({ type: "message", id, message: { role: "toolResult", toolCallId: callId, content: [{ type: "text", text: "ok" }] } });
+const txt = (t: string) => ({ type: "text", text: t });
+const call = (id: string) => ({ type: "toolCall", id, name: "read", arguments: {} });
 
 function makeCtx(sid: string, branch: unknown[]) {
     return {
@@ -63,49 +69,73 @@ function makeCtx(sid: string, branch: unknown[]) {
     };
 }
 
-test("#8385: pure-text OpenAI first turn (system+user) resolves ids — no legacy lane bail", async () => {
+/** Fire one before_provider_request with the given payload/branch; return the captured bail lines. */
+async function fireOne(sid: string, payload: unknown, branch: unknown[]): Promise<string[]> {
     const pi = makeFakePi();
     createBiliPlugin("pi")(pi as never);
-    const branch = [mUser("a", "hi")];
-    const lines = await withBailLogCapture(async () => {
-        await fireBeforeProviderRequest(pi, {
-            payload: { model: "deepseek-flash", messages: [{ role: "system", content: "S" }, { role: "user", content: "hi" }] },
-        }, makeCtx("sid-8385-openai-first-turn", branch));
+    return withBailLogCapture(async () => {
+        await fireBeforeProviderRequest(pi, { payload }, makeCtx(sid, branch));
     });
-    const bails = lines.filter((l) => l.includes("legacy id lane bail"));
-    assert.deepEqual(bails, [], `first turn must ride WITH host msgids (the openai resolver stamps the leading system run as bili-ps slots), got: ${JSON.stringify(bails)}`);
+}
+
+const bailLines = (lines: string[]) => lines.filter((l) => l.includes("legacy id lane bail"));
+
+// --- selection: the pf block resolves (no bail) or bails loudly -----------
+
+test("#8385: pure-text OpenAI first turn (leading system+user) resolves — no legacy lane bail", async () => {
+    const wire = [{ role: "system", content: "S" }, { role: "user", content: "hi" }];
+    const lines = await fireOne("sid-8385-openai-first-turn", { model: "deepseek-flash", messages: wire }, [mUser("a", "hi")]);
+    assert.deepEqual(bailLines(lines), [], `first turn must ride WITH host msgids (the openai resolver stamps the leading system run as bili-ps slots), got: ${JSON.stringify(lines)}`);
+    // alignment: the selected (openai) resolver stamps exactly these ids
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, [mUser("a", "hi")]), ["bili-ps-0", "a"]);
+});
+
+test("#8385: leading developer role (OpenAI family) resolves — no legacy lane bail", async () => {
+    const wire = [{ role: "developer", content: "D" }, { role: "user", content: "hi" }];
+    const lines = await fireOne("sid-8385-openai-developer", { model: "deepseek-flash", messages: wire }, [mUser("a", "hi")]);
+    assert.deepEqual(bailLines(lines), [], `a leading developer run is an OpenAI-family shape — it must resolve, got: ${JSON.stringify(lines)}`);
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, [mUser("a", "hi")]), ["bili-ps-0", "a"]);
+});
+
+test("#8385: plain user/assistant wire without protocol markers resolves — no legacy lane bail", async () => {
+    const wire = [{ role: "user", content: "hi" }, { role: "assistant", content: "hello" }];
+    const branch = [mUser("a", "hi"), mAsst("b", [txt("hello")])];
+    const lines = await fireOne("sid-8385-openai-plain", { model: "deepseek-flash", messages: wire }, branch);
+    assert.deepEqual(bailLines(lines), [], `marker-less plain text resolves on either lane with identical ids — no bail expected, got: ${JSON.stringify(lines)}`);
+    // alignment: identical output on both resolvers (the detectWireFormat switch must not diverge here)
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["a", "b"]);
+    assert.deepEqual(laneMsgIdsForWire(wire, branch), ["a", "b"]);
+});
+
+test("#8385: OpenAI tool history (tool_calls + role:tool) resolves — no legacy lane bail", async () => {
+    const wire = [
+        { role: "system", content: "S" },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "t1", content: "ok" },
+        { role: "user", content: "next" },
+    ];
+    const branch = [mUser("a", "hi"), mAsst("b", [txt("working"), call("t1")]), mTool("c", "t1"), mUser("d", "next")];
+    const lines = await fireOne("sid-8385-openai-tool-history", { model: "deepseek-flash", messages: wire }, branch);
+    assert.deepEqual(bailLines(lines), [], `tool-bearing OpenAI history must resolve on the openai lane, got: ${JSON.stringify(lines)}`);
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["bili-ps-0", "a", "b", "c", "d"]);
 });
 
 test("#8385: genuine anthropic wire (top-level system) still rides the anthropic resolver", async () => {
-    const pi = makeFakePi();
-    createBiliPlugin("pi")(pi as never);
-    const branch = [mUser("a", "hi")];
-    const lines = await withBailLogCapture(async () => {
-        await fireBeforeProviderRequest(pi, {
-            payload: { model: "claude-test", system: "top-level", messages: [{ role: "user", content: "hi" }] },
-        }, makeCtx("sid-8385-anthropic", branch));
-    });
-    const bails = lines.filter((l) => l.includes("legacy id lane bail"));
-    assert.deepEqual(bails, [], `anthropic wire must resolve through laneMsgIdsForWire, got: ${JSON.stringify(bails)}`);
+    const wire = [{ role: "user", content: "hi" }];
+    const lines = await fireOne("sid-8385-anthropic", { model: "claude-test", system: "top-level", messages: wire }, [mUser("a", "hi")]);
+    assert.deepEqual(bailLines(lines), [], `anthropic wire must resolve through laneMsgIdsForWire, got: ${JSON.stringify(lines)}`);
+    assert.deepEqual(laneMsgIdsForWire(wire, [mUser("a", "hi")]), ["a"]);
 });
 
 test("#8385: genuine drift (mid-body system on an openai wire) still bails loudly", async () => {
-    const pi = makeFakePi();
-    createBiliPlugin("pi")(pi as never);
-    const branch = [mUser("a", "hi"), mUser("b", "next")];
-    const lines = await withBailLogCapture(async () => {
-        await fireBeforeProviderRequest(pi, {
-            payload: {
-                model: "deepseek-flash",
-                messages: [
-                    { role: "user", content: "hi" },
-                    { role: "system", content: "UPDATED INSTRUCTIONS" },
-                    { role: "user", content: "next" },
-                ],
-            },
-        }, makeCtx("sid-8385-drift", branch));
-    });
-    const bails = lines.filter((l) => l.includes("legacy id lane bail"));
+    const wire = [
+        { role: "user", content: "hi" },
+        { role: "system", content: "UPDATED INSTRUCTIONS" },
+        { role: "user", content: "next" },
+    ];
+    const lines = await fireOne("sid-8385-drift", { model: "deepseek-flash", messages: wire }, [mUser("a", "hi"), mUser("b", "next")]);
+    const bails = bailLines(lines);
     assert.equal(bails.length, 1, `a mid-body system has no journal source — the walker must bail and log (#8098 observability), got: ${JSON.stringify(lines)}`);
     assert.match(bails[0] ?? "", /openai lane walker bail/);
 });
