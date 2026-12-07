@@ -24,7 +24,7 @@ import {
 } from "acp-kernel/wire";
 import type { CreateInteractionRequest, InteractionStep } from "./wire.js";
 
-export interface InteractionsCore {
+interface InteractionsCore {
     msgs: BiliMessage[];
     systemText: string;
 }
