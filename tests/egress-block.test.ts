@@ -32,6 +32,7 @@ import {
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
 import { egressAppendTurn, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
+import type { CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
@@ -328,6 +329,41 @@ test("diffBlockSet: I for new, U for changed, D for live→gone (snapshot reaped
     assert.equal(byBlock.get("b2")!.type, "D");
     assert.equal(byBlock.get("b2")!.snapshot.reaped, true);
     assert.equal(byBlock.get("b2")!.snapshot.tier, 2, "the D snapshot is the full final state of the block");
+});
+
+test("diffBlockSet: a refold that changes only its summary emits U", () => {
+    const block = (summary: string, runId: string): CompressionBlock => ({
+        blockId: "b1",
+        runId,
+        tier: 1,
+        summary,
+        directMessageIds: ["a", "b"],
+        effectiveMessageIds: ["a", "b"],
+        directBlockIds: [],
+        compressedTokens: 20,
+        createdAt: 1_000,
+        survivedCount: 0,
+        generation: "young",
+        active: true,
+    });
+    const prev = new Map<string, EgressBlockSnapshot>([["b1", snap({
+        summaryText: "first summary",
+        runId: "run-1",
+        effectiveMessageIds: ["a", "b"],
+        block: block("first summary", "run-1"),
+    })]]);
+    const next = new Map<string, EgressBlockSnapshot>([["b1", snap({
+        summaryText: "refolded summary",
+        runId: "run-2",
+        effectiveMessageIds: ["a", "b"],
+        block: block("refolded summary", "run-2"),
+    })]]);
+
+    const ops = diffBlockSet(prev, next);
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0]!.type, "U");
+    assert.equal(ops[0]!.blockId, "b1");
+    assert.equal(ops[0]!.snapshot.summaryText, "refolded summary");
 });
 
 test("corrupt: duplicate I throws", () => {
