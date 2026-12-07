@@ -10,7 +10,7 @@
  * loses: retry chains, agentless side-calls, disposed initiator scopes.
  */
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -25,6 +25,7 @@ import {
     apply,
     forkChildVerdict,
     _resetRegisterForTest,
+    _resetCompactionCoverageNoteForTest,
     _settleNativeForTest,
     _stateBeforeSendForTest,
     _nativeStateForTest,
@@ -449,5 +450,128 @@ test("#6880: the dispatch purpose is captured into the scope and stamped per fet
             assert.equal(stamps.at(-1)?.["x-bili-plugin-purpose"], "conversation", `junk purpose ${JSON.stringify(String(junk).slice(0, 20))} degrades to the sentinel, never the raw value`);
             assert.equal(stamps.at(-1)?.["x-bili-plugin-conversation"], "sess-junk");
         }
+    });
+});
+
+// #6770: the durable profile note that used to carry the coverage reading stays
+// silent wherever profileContext.startedBundles cannot be read (the observed
+// state on every host we checked), so the reading rides the first routed
+// request instead. This pins the wiring itself — that it fires, and that it
+// fires exactly once per process.
+test("#6770: compaction overlay coverage is logged once on the first routed request", { timeout: 15_000 }, async () => {
+    await withSetup(async (handle) => {
+        const previousState = process.env.XDG_STATE_HOME;
+        const state = mkdtempSync(join(tmpdir(), "dsh-coverage-note-"));
+        process.env.XDG_STATE_HOME = state;
+        const logFile = join(state, "billion-context", "bili.log");
+        const coverageLines = (): number =>
+            existsSync(logFile) ? readFileSync(logFile, "utf8").split("compaction overlay coverage").length - 1 : 0;
+        const gate = _stateTakeoverGateForTest();
+        assert.ok(gate, "takeover gate is installed after apply()");
+        const base = async function* (): AsyncIterable<number> {
+            await gate(MODEL_URL, { bytes: 200 }, { headers: {} });
+            yield 1;
+        };
+        try {
+            _resetCompactionCoverageNoteForTest();
+            handle.setInitiator("sess-coverage");
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "sess-coverage" }, base)) {
+                /* drain */
+            }
+            assert.equal(coverageLines(), 1, "the first routed request carries the coverage readout");
+            assert.match(
+                readFileSync(logFile, "utf8"),
+                /no preset entry rewritten in this process/,
+                "an untouched overlay reports the lazy-resolution frame, not a bare zero",
+            );
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "sess-coverage" }, base)) {
+                /* drain */
+            }
+            assert.equal(coverageLines(), 1, "a second routed request must not repeat the reading (once per process)");
+        } finally {
+            if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+            else process.env.XDG_STATE_HOME = previousState;
+            rmSync(state, { recursive: true, force: true });
+        }
+    });
+});
+
+// =====================================================================
+// #6880 × envelope (egressplane gate finding 2026-12-05): declared-purpose
+// (auxiliary) dispatches ride the server's SIDE LANE — passthrough + tag
+// strip only, no envelope splice. The client must not attach the envelope
+// there: the minimal body carries no vendor conversation, so the side
+// relay would leak the bili-only fields upstream and 400 the call. Positive
+// and negative in one file: the main turn attaches, the side turn does not.
+// =====================================================================
+function withEnvelopeGates(fn: () => Promise<void>): Promise<void> {
+    const xdgKeys = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] as const;
+    const saved: Record<string, string | undefined> = {};
+    for (const k of xdgKeys) saved[k] = process.env[k];
+    const tmp = mkdtempSync(join(tmpdir(), "dsh-env-gates-"));
+    for (const k of xdgKeys) process.env[k] = join(tmp, k);
+    const savedGates: Record<string, string | undefined> = {
+        BILI_ROLLOUT_EGRESS_PLANE: process.env.BILI_ROLLOUT_EGRESS_PLANE,
+        BILI_ROLLOUT_PLUGIN_ENVELOPE: process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE,
+    };
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
+    return fn().finally(() => {
+        for (const k of xdgKeys) {
+            if (saved[k] === undefined) delete process.env[k];
+            else process.env[k] = saved[k];
+        }
+        for (const [k, v] of Object.entries(savedGates)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        rmSync(tmp, { recursive: true, force: true });
+    });
+}
+
+test("side dispatches (declared purpose) never ride the envelope; the main turn does (#6880 × envelope)", async () => {
+    await withSetup(async (handle, proxy) => {
+        await withEnvelopeGates(async () => {
+            const beforeSend = _stateBeforeSendForTest();
+            assert.ok(beforeSend, "beforeSend hook is installed after apply()");
+            // Host messages with usable ids — exactly the shape the envelope
+            // WOULD attach on (openai wire, ids align positionally).
+            const hostMsgs = [{ id: "u1", role: "user", content: "hello", timestamp: 1 }];
+            const wire = { model: "deepseek-chat", messages: [{ role: "user", content: "hello" }] };
+
+            // 1. MAIN turn (no declared purpose) → the control case: the
+            //    envelope attaches and the body is swapped to the minimal
+            //    form (no vendor conversation, x_bili_env create).
+            let init: { headers?: Record<string, string>; body?: string } = {
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(wire),
+            };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-main-1", messages: hostMsgs }, async function* () {
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
+                yield 1;
+            })) { /* drain */ }
+            const mainBody = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.ok(mainBody["x_bili_env"] && typeof mainBody["x_bili_env"] === "object",
+                `main turn: envelope attached — got ${JSON.stringify(Object.keys(mainBody))}`);
+            const env = mainBody["x_bili_env"] as { cmd: string; entries: Array<{ id: string }> };
+            assert.equal(env.cmd, "create");
+            assert.equal(env.entries.length, 1);
+            assert.equal(env.entries[0].id, "u1");
+            assert.equal(mainBody["messages"], undefined, "main turn: vendor conversation dropped (minimal body)");
+
+            // 2. SIDE turn (declared purpose) → the fix: no envelope, no
+            //    legacy id stamp — the full vendor body rides the side lane
+            //    verbatim (byte-identical to a passthrough request).
+            const sideOriginal = JSON.stringify({ model: "deepseek-chat", messages: [{ role: "user", content: "title me" }] });
+            init = { headers: { "content-type": "application/json" }, body: sideOriginal };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-side-1", messages: hostMsgs, purpose: "session-title" }, async function* () {
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
+                yield 1;
+            })) { /* drain */ }
+            const sideBody = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal(sideBody["x_bili_env"], undefined, "side turn: envelope NOT attached (the side lane would 400 it)");
+            assert.equal(sideBody["biliMsgIds"], undefined, "side turn: no legacy id stamp either (nothing on that lane reads it)");
+            assert.deepEqual(sideBody["messages"], [{ role: "user", content: "title me" }], "side turn: full vendor body rides verbatim");
+        });
     });
 });

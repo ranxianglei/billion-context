@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { PathLike } from "node:fs";
 import { rmrf } from "./tmp-rm.ts";
+import { acquireDistFixtureLock } from "./dist-fixture-lock.ts";
 import { supportsFileSymlink } from "./platform-capabilities.ts";
 type SymlinkKind = "dir" | "file" | "junction";
 import net from "node:net";
@@ -20,6 +21,7 @@ import {
     type ProxyInstanceFile as InstanceFile,
 } from "../src/instance.ts";
 import { resolveNonHttpProviders } from "../src/config.js";
+import { dataDirName } from "../src/paths.js";
 import {
     LAUNCHER_DEFAULT_HOST,
     findLiveAttachableInstance,
@@ -372,14 +374,14 @@ test("discoverDomains: empty config → [] for pi/codex", () => {
 test("resolveCaCertPath: honors XDG_DATA_HOME", () => {
     assert.equal(
         resolveCaCertPath({ XDG_DATA_HOME: "/custom/data" }),
-        path.join("/custom/data", "billion-context", "ca", "root-ca.pem"),
+        path.join("/custom/data", dataDirName(), "ca", "root-ca.pem"),
     );
 });
 
 test("resolveCaCertPath: falls back to ~/.local/share", () => {
     assert.equal(
         resolveCaCertPath({}),
-        path.join(os.homedir(), ".local", "share", "billion-context", "ca", "root-ca.pem"),
+        path.join(os.homedir(), ".local", "share", dataDirName(), "ca", "root-ca.pem"),
     );
 });
 
@@ -469,6 +471,7 @@ test("runLaunch pi: native -e plugin injected only when not installed", async ()
     // when running tests from a checkout without a prior build.
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const stubbed = !fs.existsSync(distAgent);
     if (stubbed) {
         fs.mkdirSync(path.dirname(distAgent), { recursive: true });
@@ -553,6 +556,7 @@ test("runLaunch pi: native -e plugin injected only when not installed", async ()
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (stubbed) fs.rmSync(distAgent, { force: true });
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -585,6 +589,7 @@ test("runLaunch pi #5428: -s posture override reaches the child env over a hosti
     // when running tests from a checkout without a prior build.
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const stubbed = !fs.existsSync(distAgent);
     if (stubbed) {
         fs.mkdirSync(path.dirname(distAgent), { recursive: true });
@@ -646,6 +651,7 @@ test("runLaunch pi #5428: -s posture override reaches the child env over a hosti
         if (prevInline === undefined) delete process.env.BILI_PI_INLINE;
         else process.env.BILI_PI_INLINE = prevInline;
         if (stubbed) fs.rmSync(distAgent, { force: true });
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -664,6 +670,7 @@ test("runLaunch pi #535: refuses launch when http rewrites needed and extension 
 
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const distBackup = `${distAgent}.bak-test`;
     const distExisted = fs.existsSync(distAgent);
     if (distExisted) fs.renameSync(distAgent, distBackup);
@@ -724,6 +731,7 @@ test("runLaunch pi #535: refuses launch when http rewrites needed and extension 
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (distExisted) fs.renameSync(distBackup, distAgent);
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -870,9 +878,19 @@ test("runLaunch hermes #535: proxy env routing, no HERMES_HOME overlay, real con
         assert.match(childEnv!.HTTPS_PROXY ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
         assert.ok(childEnv!.HERMES_CA_BUNDLE, "CA bundle exported");
         assert.ok(
-            String(childEnv!.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")),
+            String(childEnv!.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")),
             "combined CA bundle exported (#1375)",
         );
+        // #6862: hermes' own toolchain children (git/uv/npm update runners, shell tasks) inherit
+        // HTTPS_PROXY and must not ride the lane for code/dependency hosts — the default NO_PROXY
+        // keeps loopback + those hosts direct. Model hosts are not listed, so model traffic still
+        // rides the lane.
+        assert.ok(
+            (childEnv!.NO_PROXY ?? "").includes("github.com") && (childEnv!.NO_PROXY ?? "").includes("pypi.org")
+                && (childEnv!.NO_PROXY ?? "").includes("127.0.0.1"),
+            "#6862: default NO_PROXY keeps loopback + non-model code/dependency hosts direct",
+        );
+        assert.equal(childEnv!.no_proxy, childEnv!.NO_PROXY, "lowercase NO_PROXY variant matches");
         assert.equal(childEnv!.HERMES_HOME, hermesHome, "user-set real home survives to the child");
         assert.equal(fs.existsSync(`${hermesHome}-bili`), false, "no hermes overlay dir");
         const after = fs.statSync(path.join(hermesHome, "config.yaml"));
@@ -910,6 +928,7 @@ test("runLaunch pi #535: refuses launch when ONLY https (hand-wrapped) rewrites 
 
     const root = selfPackageRoot();
     const distAgent = path.join(root, "dist", "agent", "pi.js");
+    const releaseFixture = await acquireDistFixtureLock(distAgent);
     const distBackup = `${distAgent}.bak-test`;
     const distExisted = fs.existsSync(distAgent);
     if (distExisted) fs.renameSync(distAgent, distBackup);
@@ -927,6 +946,7 @@ test("runLaunch pi #535: refuses launch when ONLY https (hand-wrapped) rewrites 
         if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
         else process.env.PI_CODING_AGENT_DIR = prevPiDir;
         if (distExisted) fs.renameSync(distBackup, distAgent);
+        releaseFixture();
         rmrf(home);
     }
 });
@@ -1601,6 +1621,11 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
             },
             sleep: () => new Promise((r) => setTimeout(r, 0)),
             scriptPath: FP_SCRIPT,
+            // #7156: the mock "daemon" never really ran here — nothing is
+            // actually listening on 8787, so the second-writer gate must not
+            // wait out the drain grace for a process that is, for gate
+            // purposes, already gone.
+            isPidAlive: () => false,
         },
     );
     assert.equal(spawnCalls, 1, "self-managed proxy spawned instead of attaching to the unarmed lane'd daemon");
@@ -1611,31 +1636,38 @@ test("ensureProxyRunning: unarmed LANE'D listener is not attached by default —
 
 // #2877 flipped the default: an unarmed USER-ZONE daemon (manual `bili start`,
 // no lane) is no longer ridden by a LANEd launch — every agent converging on one
-// manual proxy was the bug (#2877). The hook now spawns its own session proxy.
-test("ensureProxyRunning: unarmed USER-ZONE daemon (manual `bili start`) is NOT ridden by default — spawns its own (#2877)", async () => {
+// manual proxy was the bug (#2877). Pre-#7675 the hook then spawned its own
+// session proxy, which in the field laddered to base+1 behind the live manual
+// daemon — a silent second writer over the shared store (#7156 class). #7675
+// closes that drift: the lane launch REFUSES with an actionable error instead
+// (the manual daemon's own port zone, or stop it); the explicit legacy policy
+// (attachPolicy=global-fallback) still rides it (next row).
+test("ensureProxyRunning: unarmed USER-ZONE daemon (manual `bili start`) is NOT ridden by default — the launch refuses instead of drifting a second writer (#2877 → #7675)", async () => {
     let spawnCalls = 0;
-    let childToken = "";
-    let spawned = false;
-    const handle = await ensureProxyRunning(
-        { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
-        {
-            spawnImpl: (_cmd, _args, options) => {
-                spawned = true;
-                childToken = options.env?.BILI_LAUNCH_TOKEN ?? "";
-                spawnCalls++;
-                return makeFakeChild(42505);
+    let err: unknown;
+    try {
+        await ensureProxyRunning(
+            { host: "127.0.0.1", port: 8787, passthrough: false, debug: false, lane: "pi" },
+            {
+                spawnImpl: (_cmd, _args, options) => {
+                    spawnCalls++;
+                    return makeFakeChild(42505);
+                },
+                fetchImpl: async () => ({ ok: true }),
+                fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-1", watchdog: { armed: false } }),
+                readInstanceFile: () => recordedInstance({ instanceId: "manual-1" }),
+                registerWatcher: async () => "ok",
+                sleep: () => new Promise((r) => setTimeout(r, 0)),
+                scriptPath: FP_SCRIPT,
             },
-            fetchImpl: async () => ({ ok: true }),
-            fetchHealthInfo: async () => ({ ok: true, instanceId: "manual-1", watchdog: { armed: false } }),
-            readInstanceFile: () => (spawned ? recordedInstance({ launchToken: childToken }) : recordedInstance({ instanceId: "manual-1" })),
-            registerWatcher: async () => "ok",
-            sleep: () => new Promise((r) => setTimeout(r, 0)),
-            scriptPath: FP_SCRIPT,
-        },
-    );
-    assert.equal(spawnCalls, 1, "the manual user-zone daemon is no longer ridden by default (#2877)");
-    assert.ok(handle.child);
-    assert.equal(handle.attached, undefined);
+        );
+    } catch (e) {
+        err = e;
+    }
+    assert.equal(spawnCalls, 0, "no second writer may drift behind a live manual daemon (#7675)");
+    assert.ok(err instanceof Error && err.message.includes("refusing to spawn a second writer"),
+        `actionable refusal: ${err instanceof Error ? err.message : String(err)}`);
+    assert.ok(err instanceof Error && err.message.includes("no lane declared"), "the refusal names the holder's origin");
 });
 
 // The pre-#2877 behavior (ride the user-maintained daemon) is preserved behind
@@ -1771,6 +1803,49 @@ test("ensureProxyRunning: attachExternal escape hatch restores attaching to an u
     );
     assert.equal(spawnCalls, 0);
     assert.equal(handle.attached, true, "deliberate setups keep the old behavior via the opt-in");
+});
+
+test("ensureProxyRunning: attachExternal=true with no attachable instance refuses the spawn instead of crashing spawn-broken hosts (#8002)", async () => {
+    let spawnCalls = 0;
+    await assert.rejects(
+        ensureProxyRunning(
+            { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "dsh" },
+            {
+                spawnImpl: () => {
+                    spawnCalls++;
+                    return makeFakeChild(42601);
+                },
+                fetchImpl: async () => ({ ok: false }),
+                readInstanceFile: () => undefined,
+                resolveAttachExternal: () => true,
+                sleep: () => Promise.resolve(),
+                scriptPath: FP_SCRIPT,
+            },
+        ),
+        /attach-only mode refuses to spawn/,
+    );
+    assert.equal(spawnCalls, 0, "no spawn attempt on a host where the shim's stdin write would kill the engine");
+});
+
+test("ensureProxyRunning: attachExternal=false with no attachable instance still spawns (gate negative direction, #8002)", async () => {
+    let spawnCalls = 0;
+    const handle = await ensureProxyRunning(
+        { host: "127.0.0.1", port: 0, passthrough: false, debug: false, lane: "dsh" },
+        {
+            spawnImpl: () => {
+                spawnCalls++;
+                return makeFakeChild(42602);
+            },
+            fetchImpl: async () => ({ ok: false }),
+            fetchHealthInfo: async () => ({ ok: true, pid: 42602 }),
+            readInstanceFile: () => undefined,
+            resolveAttachExternal: () => false,
+            sleep: () => Promise.resolve(),
+            scriptPath: FP_SCRIPT,
+        },
+    );
+    assert.equal(spawnCalls, 1, "default behavior is untouched — the gate only fires behind the explicit opt-in");
+    assert.ok(handle.child);
 });
 
 test("ensureProxyRunning: strictPort launch fails fast when its pinned port is held by an unarmed LANE'D proxy (#1335/#964/#1660)", async () => {
@@ -3706,6 +3781,62 @@ test("ensureProxyRunning: #3521 inherited launcher channels never reach the spaw
     }
 });
 
+test("ensureProxyRunning: a peer serving a DIFFERENT sessions dir is not rideable (#7861)", async () => {
+    const savedDir = process.env.BILI_SESSIONS_DIR;
+    const OURS = path.join(os.tmpdir(), `bili-7861-ours-${process.pid}`);
+    const THEIRS = path.join(os.tmpdir(), `bili-7861-theirs-${process.pid}`);
+    // Fixture pid for the fake spawned child — the post-spawn wait loop
+    // settles when the (injected) health report's pid equals the child pid;
+    // the spawned child's own record carries that same pid, exactly as a
+    // real child's handshake record would (a dead pid is fine here: the
+    // wait loop's stale check deliberately tolerates it).
+    const FAKE_CHILD_PID = 42781;
+    let liveInst: InstanceFile | undefined;
+    let spawns = 0;
+    const spawnImpl: SpawnFn = (_cmd, _args) => {
+        spawns++;
+        liveInst = recordedInstance({ pid: FAKE_CHILD_PID, sessionsDir: OURS });
+        return makeFakeChild(FAKE_CHILD_PID);
+    };
+    const deps = {
+        spawnImpl,
+        fetchImpl: async () => ({ ok: true }),
+        fetchHealthInfo: async () => ({ ok: true, instanceId: liveInst?.instanceId ?? "inst-1", pid: liveInst?.pid, watchdog: { armed: true } }),
+        readInstanceFile: () => liveInst,
+        sleep: () => new Promise<void>((r) => setTimeout(r, 0)),
+        scriptPath: FP_SCRIPT,
+    };
+    try {
+        process.env.BILI_SESSIONS_DIR = OURS;
+        await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 1, "first launch spawns");
+
+        // The repro: a same-build peer serving a DIFFERENT store (plain
+        // `bili pi` default dir vs a `-c eg` proxy) must not be ridden —
+        // riding would write this client's sessions into the other store.
+        liveInst = recordedInstance({ sessionsDir: THEIRS });
+        const h2 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "sessions-dir-mismatch forces a fresh spawn (spawns=1)");
+        assert.notEqual(h2.attached, true, "the foreign-store peer is not attached");
+
+        // ...a peer serving the SAME store still attaches...
+        liveInst = recordedInstance({ sessionsDir: OURS });
+        const h3 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "same sessions dir still attaches");
+        assert.equal(h3.attached, true);
+
+        // ...and a pre-#5046 peer that recorded no dir stays attachable
+        // (conservative: isolation cannot be claimed for old markers).
+        liveInst = recordedInstance();
+        const h4 = await ensureProxyRunning({ host: "127.0.0.1", port: 8787, passthrough: false, debug: false }, deps);
+        assert.equal(spawns, 2, "peer without a recorded dir still attaches");
+        assert.equal(h4.attached, true);
+    } finally {
+        if (savedDir === undefined) delete process.env.BILI_SESSIONS_DIR;
+        else process.env.BILI_SESSIONS_DIR = savedDir;
+    }
+});
+
 test("parseOmpYaml: reads providers.<name>.baseUrl (skips non-matching)", () => {
     const yml = [
         "providers:",
@@ -4789,7 +4920,7 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
         const seenEnv = envSeen[0];
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)));
-        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com`);
+        assert.equal(seenEnv.DEEPSEEK_BASE_URL, `${origin}/bili/https://api.deepseek.com/anthropic`);
         // Session identity for the proxy: forces dsh's pi-ai stack to stamp
         // prompt_cache_key (the dsh session id) on every request.
         assert.equal(seenEnv.PI_CACHE_RETENTION, "long");
@@ -4798,10 +4929,10 @@ test("runLaunch dsh: non-loopback upstreams ride proxy envs, loopback keeps the 
         // vars are fully stripped (same contract as hermes): dsh's loopback
         // exclusion comes from its built-in policy, not from NO_PROXY.
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")));
         // #710: Windows official Node ignores SSL_CERT_FILE and reads only
         // NODE_EXTRA_CA_CERTS — both must carry the combined bundle.
-        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "combined-ca.pem")));
+        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")));
         assert.equal(seenEnv.HTTP_PROXY, undefined);
         assert.equal(seenEnv.NO_PROXY, undefined);
         // Loopback sglang stays on the /bili/ rewrite path via the persistent
@@ -6523,7 +6654,7 @@ test("runLaunch qoder: cert-MITM envs, transport forced, budget aligned, default
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+        assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
         assert.equal(seenEnv.HTTP_PROXY, undefined, "inherited HTTP_PROXY stripped");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
         assert.equal(seenEnv.QODER_MODEL_TRANSPORT, "http");
@@ -7037,7 +7168,7 @@ test("runLaunch trae: cert-MITM envs (SSL_CERT_FILE combined bundle), no budget/
         const origin = seenEnv.BILLION_CONTEXT_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
         assert.equal(seenEnv.HTTPS_PROXY, origin);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined, "trae uses SSL_CERT_FILE, not NODE_EXTRA_CA_CERTS");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "inherited HTTP_PROXY stripped");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7159,7 +7290,7 @@ test("runLaunch opencode: inherited proxy vars stripped so traffic cannot bypass
     const seenEnv = await captureLaunchedClientEnv("opencode");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7167,7 +7298,7 @@ test("runLaunch pi: inherited proxy vars stripped so traffic cannot bypass bili 
     const seenEnv = await captureLaunchedClientEnv("pi");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7175,7 +7306,7 @@ test("runLaunch omp: inherited proxy vars stripped so traffic cannot bypass bili
     const seenEnv = await captureLaunchedClientEnv("omp");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
 
@@ -7191,7 +7322,7 @@ test("runLaunch codex: inherited proxy vars stripped so traffic cannot bypass bi
     }
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined, "codex uses SSL_CERT_FILE, not NODE_EXTRA_CA_CERTS");
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7200,7 +7331,7 @@ test("runLaunch codebuddy: inherited proxy vars stripped so loopback traffic can
     const seenEnv = await captureLaunchedClientEnv("codebuddy");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join("billion-context", "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CERTS));
+    assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(path.join(dataDirName(), "ca", "root-ca.pem")), String(seenEnv.NODE_EXTRA_CERTS));
     // #3446: codebuddy's base URL is bili's own /bili/ loopback form, so the launcher
     // injects the loopback NO_PROXY triple; the inherited ".corp" entries stay stripped.
     assertInheritedProxyStripped(seenEnv, String(origin), {
@@ -7286,7 +7417,7 @@ test("runLaunch aider: nothing declared → default hosts whitelisted for cert-M
     const origin = String(client.BILLION_CONTEXT_PROXY);
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin), `origin: ${origin}`);
     assert.equal(client.HTTPS_PROXY, origin);
-    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
+    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
     assert.equal(client.REQUESTS_CA_BUNDLE, client.SSL_CERT_FILE, "requests reads REQUESTS_CA_BUNDLE");
     assert.equal(client.HTTP_PROXY, undefined, "no plaintext-http route → HTTP_PROXY unset");
     assert.equal(client.NO_PROXY, "localhost,127.0.0.1,::1");
@@ -7306,7 +7437,7 @@ test("runLaunch aider: env endpoints discovered — https MITM-whitelisted, http
     const origin = String(client.BILLION_CONTEXT_PROXY);
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin), `origin: ${origin}`);
     assert.equal(client.HTTPS_PROXY, origin);
-    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
+    assert.ok(String(client.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(client.SSL_CERT_FILE));
     assert.equal(client.REQUESTS_CA_BUNDLE, client.SSL_CERT_FILE);
     assert.equal(client.HTTP_PROXY, origin, "plaintext-http route present → HTTP_PROXY set");
     assert.equal(client.http_proxy, undefined, "inherited http_proxy stripped");
@@ -7501,7 +7632,7 @@ test("runLaunch kimi: cert-MITM envs (combined CA on SSL_CERT_FILE + NODE_EXTRA_
         const seenEnv = clientEnvs[0]!;
         const origin = seenEnv.HTTPS_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, seenEnv.SSL_CERT_FILE, "combined bundle on both CA vars");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "no plain-http routes → no HTTP_PROXY");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7769,7 +7900,7 @@ test("runLaunch mcode: cert-MITM envs (combined CA on SSL_CERT_FILE + NODE_EXTRA
         const seenEnv = clientEnvs[0]!;
         const origin = seenEnv.HTTPS_PROXY;
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+        assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
         assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, seenEnv.SSL_CERT_FILE, "combined bundle on both CA vars");
         assert.equal(seenEnv.HTTP_PROXY, undefined, "no plain-http routes → no HTTP_PROXY");
         assert.equal(seenEnv.NO_PROXY, undefined, "inherited NO_PROXY stripped");
@@ -7903,7 +8034,7 @@ test("runLaunch copilot: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), i
     const seenEnv = await captureLaunchedClientEnv("copilot");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7912,7 +8043,7 @@ test("runLaunch kiro: cert-MITM env (HTTPS_PROXY + combined CA on SSL_CERT_FILE 
     const seenEnv = await captureLaunchedClientEnv("kiro");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    const combined = path.join("billion-context", "ca", "combined-ca.pem");
+    const combined = path.join(dataDirName(), "ca", "combined-ca.pem");
     assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(combined), String(seenEnv.SSL_CERT_FILE));
     assert.ok(String(seenEnv.NODE_EXTRA_CA_CERTS).endsWith(combined), String(seenEnv.NODE_EXTRA_CA_CERTS));
     assertInheritedProxyStripped(seenEnv, String(origin), { NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1" });
@@ -7922,7 +8053,7 @@ test("runLaunch amp: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), inher
     const seenEnv = await captureLaunchedClientEnv("amp");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7931,7 +8062,7 @@ test("runLaunch crush: cert-MITM env (HTTPS_PROXY + combined SSL_CERT_FILE), inh
     const seenEnv = await captureLaunchedClientEnv("crush");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     assertInheritedProxyStripped(seenEnv, String(origin));
 });
@@ -7940,7 +8071,7 @@ test("runLaunch zed: cert-MITM env + NO_PROXY loopback bypass, inherited proxy s
     const seenEnv = await captureLaunchedClientEnv("zed");
     const origin = seenEnv.BILLION_CONTEXT_PROXY;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(String(origin)), `origin: ${origin}`);
-    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join("billion-context", "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
+    assert.ok(String(seenEnv.SSL_CERT_FILE).endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")), String(seenEnv.SSL_CERT_FILE));
     assert.equal(seenEnv.NODE_EXTRA_CA_CERTS, undefined);
     // loopback providers (ollama/lmstudio) stay direct
     assert.equal(seenEnv.NO_PROXY, "localhost,127.0.0.1,::1");

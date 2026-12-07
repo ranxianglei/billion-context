@@ -228,6 +228,12 @@ function degradeReason(): string {
         // stays EXACTLY in place (no move, no copy, no rebuild) and bili
         // starts WITHOUT it — envelope-served until an operator repairs the
         // files or moves them aside by hand; the reason carries that fix.
+        // 2026-11-21 policy layer: in the pure-sqlite stance the same finding
+        // REFUSES instead (the envelopes are not a durable copy) — the open
+        // failure is over-recorded with a distinct prefix, say so here.
+        if (/REFUSING TO START \(pure-sqlite stance\)/.test(state.sidecarOpenError)) {
+            return `index database failed its integrity check and was left UNTOUCHED (${e}) — bili REFUSES TO START (pure-sqlite stance: the JSON envelopes are not a durable copy of your sessions); fix: back up index.db{,-wal,-shm}, move those files aside by hand, start again — or set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 to consciously accept the envelope-served view`;
+        }
         if (/StorageIntegrityError|integrity quick_check failed/i.test(state.sidecarOpenError)) {
             return `index database failed its integrity check and was left UNTOUCHED (${e}) — bili is starting WITHOUT the index (envelope-served); fix: back up index.db{,-wal,-shm}, move those files aside by hand, start again`;
         }
@@ -293,6 +299,8 @@ interface StorageRuntimeStatus {
     frozenEnvelopeSessions: number;
     /** #5408: per-session detail behind the count — which sessions and since when. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    /** #8210: current consecutive-ingest-failure streak (0 = healthy). */
+    ingestFailures: number;
 }
 
 function getStorageRuntimeStatus(): StorageRuntimeStatus {
@@ -361,6 +369,7 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
         backup: state.backup,
         frozenEnvelopeSessions: sidecar?.frozenEnvelopeIds.size ?? 0,
         frozenEnvelopeDetails: sidecar?.frozenEnvelopeDetails() ?? [],
+        ingestFailures: sidecar?.ingestFailures ?? 0,
     };
 }
 
@@ -390,6 +399,15 @@ interface StorageStatusWire {
     frozenEnvelopeSessions: number;
     /** #5408: which sessions are frozen and since when — a bare count cannot be acted on. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    /** #8210: current consecutive-ingest-failure streak (0 = healthy). The
+     *  per-failure log line is deduped, so this is what makes a long
+     *  persistence death visible on the panel without re-reading the log. */
+    ingestFailures: number;
+    /** #8210: the latest sidecar error (an ingest-failure detail OR a digest
+     *  drift message — stats.lastError is written by both paths). Already
+     *  carried by the runtime status; now on the wire so the panel can show
+     *  WHY the sidecar is failing, not just that it is. */
+    sidecarLastError: string | null;
 }
 
 function splitBrainWire(cur: SplitBrainContestInput | null): { sessionId: string; title?: string; self: SplitBrainIdentity; peer: SplitBrainIdentity; at: number } | null {
@@ -419,6 +437,8 @@ export function storageStatusWire(): StorageStatusWire {
         backup: st.backup,
         frozenEnvelopeSessions: st.frozenEnvelopeSessions,
         frozenEnvelopeDetails: st.frozenEnvelopeDetails,
+        ingestFailures: st.ingestFailures,
+        sidecarLastError: st.sidecarLastError,
     };
 }
 
