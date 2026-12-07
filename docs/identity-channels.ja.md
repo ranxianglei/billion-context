@@ -35,7 +35,8 @@ stamped inbound ids (body fields / turn envelope)   ──▶  same consumer pat
 | gemini-cli | 最も近いアイデンティティはインストールレベル（`installationId`、セッション毎ではなくマシン毎；テレメトリー切替依存） | transcript uuid は存在するがセッション毎安定ワイヤキーがない | — | セッション毎ワイヤキーが存在するまでクローズメモ |
 | hermes-agent | ワイヤアイデンティティ信号が全くない（ブランディングヘッダーのみ）、強力な sqlite スキーマにもかかわらず | id AUTOINCREMENT + active/compacted 列 | — | クローズメモ：クライアント変更なしでは結合対象がない |
 | iflow | ワイヤ可能セッションヘッダー + claude 風 JSONL を持っていた | ダブル ID 空間の曖昧性（ワイヤ getSessionId vs `session-<hash>` ファイル名） | — | クローズメモ：製品終了（repo README 閉鎖通知；npm 最終リリース）——表面の価値なし |
-| antigravity / qoder / copilot | クライアント毎キー（antigravity はワイヤ上にない） | transcript レイアウトは部分的に証明済み（#5825 スレッド） | — | アダプト前にログイン済み計測ラン 1 回が必要 |
+| antigravity | リクエストボディ内セッション UUID（systemInstruction `<user_information>` ブロック、v1ConvId として抽出——ワイヤ上にヘッダなし） | brain transcript `<appData>/brain/<conv>/.system_generated/logs/transcript.jsonl`、`step_index` キー（append-only・位置ベース；CHECKPOINT = クライアント側圧縮境界；コンテンツ切り詰めは ID を落とさない） | `src/identity-antigravity.ts` | 配線済み **増分のみ**（2026-12-07 オーナー裁定：agy に全再送 ID モードはない——transcript が唯一の msgid 源；step-type→role マップはベスト(guess)、ログイン済み計測ラン 1 回で再検証まで） |
+| qoder / copilot | クライアント毎キー | transcript レイアウトは部分的に証明済み（#5825 スレッド） | — | アダプト前にログイン済み計測ラン 1 回が必要 |
 | zcode | `x-zcode-*` 帰属セット（今日は memory aux レーン用に認識） | 証明されたメッセージ毎ワイヤ半分はまだない | — | アダプト前にログイン済み計測ラン 1 回が必要 |
 | grok-shell / kiro | 認識済み | モデルワイヤ上に使えるメッセージ毎エンティティなし（ソース証明） | n/a | セッション半分のみ——クローズノート付きでクローズ |
 | aider / jcode / kimi | 安定のものなし | 使えるものなし | n/a | コンテンツハッシュフォールバックこそ最適解——クローズ |

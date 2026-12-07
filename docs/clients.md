@@ -704,6 +704,18 @@ the four have a base-URL env hook; one doesn't:
   The desktop app and the IDE extension share this same language_server
   channel; the launcher drives the CLI specifically — desktop users can export
   `CLOUD_CODE_URL` manually or use the MITM recipe.
+ - **Message identity is incremental-only on this lane** (owner ruling
+   2026-12-07). The v1internal wire carries no per-message ids and no session
+   header (the session UUID rides in the request body), so there is no
+   full-resend mode to fall back on. Instead bili harvests the client's own
+   append-only transcript — `<appData>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+   — via `src/identity-antigravity.ts` (roster: docs/identity-channels.md §2).
+   Consequences for users: the Antigravity app-data dir must live on the same
+   machine as the proxy (harvest is loopback-only), and alignment is
+   whole-turn-or-nothing — a turn whose transcript tail cannot be aligned
+   simply loses this turn's pinning (compression itself is unaffected). The
+   step-type→role mapping is a best guess until one logged-in measurement run
+   against a live wire re-validates it.
 
 None of the four has a native mode: none exposes an in-loop tool injection
 seam (gemini-cli extensions reach custom commands only; the forks inherit

@@ -1655,12 +1655,23 @@ async function handleRequest(
             : undefined;
         let inboundMsgIds = stampedInboundMsgIds ?? headerStampedMsgIds;
         if (inboundMsgIds === undefined && zcodeParentIdentity?.clientProvided) {
-            const openaiLike = protocol === "openai" || protocol === "anthropic" ? (parsed as { messages?: unknown }).messages : undefined;
-            if (Array.isArray(openaiLike) && openaiLike.length > 0) {
-                const messageRoles = (openaiLike as Array<{ role?: unknown }>).map((m) => (typeof m?.role === "string" ? m.role : ""));
+            // openai/anthropic carry `messages[]`; the google wire (v1internal /
+            // Gemini) carries `contents[]` with role=user|model (#3129). The
+            // google branch is what lets the antigravity harvest lane — the only
+            // message-id source agy has, its wire carrying none — reach the
+            // shared seam. expectedLen is the raw wire array length, exactly as
+            // the openai/anthropic path uses it; any hoist/count mismatch is
+            // re-validated (and bailed) downstream at the pin, never leaked.
+            const wireMsgs = protocol === "openai" || protocol === "anthropic"
+                ? (parsed as { messages?: unknown }).messages
+                : protocol === "google"
+                    ? (parsed as { contents?: unknown }).contents
+                    : undefined;
+            if (Array.isArray(wireMsgs) && wireMsgs.length > 0) {
+                const messageRoles = (wireMsgs as Array<{ role?: unknown }>).map((m) => (typeof m?.role === "string" ? m.role : ""));
                 const harvested = harvestIdentity({
                     sessionId: zcodeParentIdentity.value,
-                    expectedLen: openaiLike.length,
+                    expectedLen: wireMsgs.length,
                     remoteAddress: req.socket.remoteAddress,
                     headers: req.headers as Record<string, string | string[] | undefined>,
                     messageRoles,
