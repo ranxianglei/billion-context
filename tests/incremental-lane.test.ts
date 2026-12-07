@@ -549,6 +549,12 @@ test("wireMessagesLookAnthropic: anthropic shapes pass, OpenAI-tool shapes fall 
     assert.equal(wireMessagesLookAnthropic([{ role: "assistant", content: "x", tool_calls: [{ id: "c", type: "function", function: { name: "f" } }] }]), false, "tool_calls cannot ride anthropicToCore");
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: "hi", tool_call_id: "c" }]), false);
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: 42 }]), false, "content must be string or array");
+    // #8385: system/developer inside messages is an OpenAI-family signal —
+    // Anthropic carries the system prompt top-level. A pure-text OpenAI wire
+    // (system+user, no tool fields yet) must not misroute into the anthropic
+    // lane, where the id walker bails on the system slot.
+    assert.equal(wireMessagesLookAnthropic([{ role: "system", content: "S" }, { role: "user", content: "hi" }]), false, "leading system role = OpenAI wire (#8385)");
+    assert.equal(wireMessagesLookAnthropic([{ role: "user", content: "hi" }, { role: "developer", content: "D" }]), false, "developer role = OpenAI wire (#8385)");
 });
 
 test("incrementalTurnBodyShape accepts the incremental payload and rejects anthropic/garbage", async () => {
@@ -583,6 +589,16 @@ test("#3433: lane rejects non-anthropic message shapes with 400, never half-conv
         ] });
         assert.equal(toolCalls.status, 400);
         assert.match((toolCalls.body as { error?: string }).error ?? "", /anthropic wire shape/);
+
+        // #8385: system/developer inside messages is an OpenAI-family shape —
+        // the boundary rejects it like the tool shapes (the client-side
+        // predicate mirror excludes them too).
+        const sysRole = await h.turn({ sinceSeq: 0, resync: true, messages: [
+            { role: "system", content: "S" },
+            { role: "user", content: "hi" },
+        ] });
+        assert.equal(sysRole.status, 400);
+        assert.match((sysRole.body as { error?: string }).error ?? "", /anthropic wire shape/);
 
         // the rejections applied nothing — a valid anthropic seed still lands
         const seed = await h.turn({ sinceSeq: 0, resync: true, messages: [{ role: "user", content: "hello" }] });
