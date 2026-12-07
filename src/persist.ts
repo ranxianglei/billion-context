@@ -41,6 +41,7 @@ import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
+import { type RecallHit } from "./storage/egress-recall.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
@@ -2254,6 +2255,18 @@ export class SessionStore {
             return this.shadow.getCcr(id);
         } catch {
             return null;
+        }
+    }
+
+    /** Egress-plane lexical recall over the session's folded history (flow
+     *  messages + block originals). Best-effort: [] when the unified shadow is
+     *  unavailable or the recall index is not built. */
+    recallSearch(sessionId: string, query: string, limit: number): RecallHit[] {
+        if (!this.shadow?.readsUnified) return [];
+        try {
+            return this.shadow.recallSearch(sessionId, query, limit);
+        } catch {
+            return [];
         }
     }
 

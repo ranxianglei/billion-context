@@ -35,6 +35,7 @@ import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, Legacy
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
+import { type RecallHit } from "./egress-recall.js";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
@@ -1324,6 +1325,14 @@ export class UnifiedShadow {
      *  exactly as it does when no sidecar opened. */
     egressOpLogSync(): UnifiedStore | null {
         return this.sync;
+    }
+
+    /** Egress-plane lexical recall over the session's folded history (flow
+     *  messages + block originals). Best-effort: [] on non-full backends or
+     *  when the recall index is unavailable. See src/storage/egress-recall.ts. */
+    recallSearch(sessionId: string, query: string, limit: number): RecallHit[] {
+        if (!this.readsUnified) return [];
+        return this.sync?.egressRecallSearch(sessionId, query, limit) ?? [];
     }
 
     /** #6181 M3: persisted R3 breaker latch (see UnifiedStore.snapR3Latched). */
