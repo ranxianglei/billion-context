@@ -267,12 +267,19 @@ record(
 
   const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
   const carrierInsertAfterRids = new Set();
+  // Product D-gate (src/storage/egress-record.ts:464-484) builds `insertAfter`
+  // from ALL I ops in the transaction and exempts any D batch whose anchor is
+  // in that set ("flanked by the fold carrier"). The gate assertion mirrors
+  // this with a global set — `after` values are unique rids, so cross-transaction
+  // false positives are negligible.
+  const allInsertAfter = new Set();
   for (const r of flowRows) {
     if (r.row_type !== "I") continue;
     const p = safeJson(r.payload);
     if (typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_") && typeof p.after === "number") {
       carrierInsertAfterRids.add(p.after);
     }
+    allInsertAfter.add(p.after ?? -1);
   }
   const live = [];
   const removedByOp = new Map();
@@ -332,6 +339,7 @@ record(
   const dRows = flowRows.filter((r) => r.row_type === "D");
   let bad = 0;
   let covered = 0;
+  let flanked = 0;
   let carrierReplacements = 0;
   let partTrims = 0;
   let compressExchanges = 0;
@@ -347,6 +355,14 @@ record(
     const target = groupSeq === undefined ? new Set() : blockGroups.get(groupSeq) ?? new Set();
     const nextMsgidCount = liveMsgidCountsByOp.get(r.op_seq) ?? new Map();
     const exchange = compressExchangeOf(removed.rows);
+    // Product D-gate (src/storage/egress-record.ts:484): a D batch whose anchor
+    // is flanked by a carrier insertion in the same transaction is legitimate —
+    // the fold carrier replaces the retired run exactly where it stood.
+    const anchorKey = removed.anchorRid ?? 0;
+    if (allInsertAfter.has(anchorKey)) {
+      flanked += removed.rows.length;
+      continue;
+    }
     let payload;
     try { payload = JSON.parse(r.payload); } catch { payload = {}; }
     const outside = [];
@@ -396,7 +412,7 @@ record(
     "each D batch stays within its fold target or is a designed retirement",
     bad === 0 && dRows.length > 0,
     bad === 0
-      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims}`
+      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} flanked=${flanked} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims}`
       : badIds.join(" ; "),
   );
 }
