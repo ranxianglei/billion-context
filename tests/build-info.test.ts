@@ -11,6 +11,7 @@ import type { PinRecord } from "../src/update-pin.js";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distEntry = path.join(root, "dist", "index.js");
+const buildInfoStamp = path.join(root, "dist", "build-info.json");
 // ci.yml runs `npm test` BEFORE `npm run build` — the two end-to-end tests
 // below need a built dist, so they skip when absent (same convention as
 // writeDshClientShim's "tests running before a build" no-op). The unit-level
@@ -72,7 +73,7 @@ test("git fallback probe is silent when the dir is not a git checkout (#2834)", 
     assert.equal(r.stderr, "", "a failing probe must not reach the host terminal");
 });
 
-test("--version prints semver plus commit, then build time and channel", { skip: !fs.existsSync(distEntry) && "dist not built yet (npm run build)" }, () => {
+test("--version prints semver plus commit, then build time and channel", { skip: (!fs.existsSync(distEntry) || !fs.existsSync(buildInfoStamp)) && "dist not built/stamped yet (npm run build)" }, () => {
     const entry = distEntry;
     assert.ok(fs.existsSync(entry), "dist/index.js must exist (run npm run build first)");
     const r = spawnSync(process.execPath, [entry, "--version"], { encoding: "utf8", timeout: 60_000 });
