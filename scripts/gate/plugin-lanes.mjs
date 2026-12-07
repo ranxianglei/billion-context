@@ -54,9 +54,11 @@
 //      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE)
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
@@ -124,10 +126,11 @@ const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
 const MID_WINDOW = Number(process.env.GATE_MID_WINDOW || 58368);
 const SMALL_WINDOW = Number(process.env.GATE_SMALL_WINDOW || 24576);
 // phase-4 fold marathon (the egress-plane DB verdict): the lane's own session
-// answers one FRESH file-read turn per chunk at a small window, so folds fire
-// repeatedly, then scripts/gate/egress-db-assert.mjs checks the plane's rows
-// row-for-row (>= MARATHON_MIN_FOLDS folds booked with joinable coords, no
-// h_ ids, state==flow replay — the #8098/#8152 failure classes).
+// runs three cycles of fresh file reads, post-fold chats, and whole-service
+// restarts at a small window. scripts/gate/egress-db-assert.mjs then checks
+// the plane's rows row-for-row (>= MARATHON_MIN_FOLDS folds booked with
+// joinable coords, D coverage inside each fold target, retained summaries,
+// zero U including system rows, no h_ ids, state==flow replay).
 const MARATHON_WINDOW = Number(process.env.GATE_MARATHON_WINDOW || 12288);
 const MARATHON_MIN_FOLDS = Number(process.env.GATE_MARATHON_MIN_FOLDS || 5);
 const CORPUS_TOKENS = Number(process.env.GATE_CORPUS_TOKENS || 25000);
@@ -175,6 +178,38 @@ function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
     .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+}
+
+function dbAll(dbPath, sql, params = []) {
+  if (!fs.existsSync(dbPath)) return [];
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare(sql).all(...params); } finally { db.close(); }
+}
+
+function dbText(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8");
+  return String(value);
+}
+
+function latestEgressSession(dbPath) {
+  const rows = dbAll(dbPath, "SELECT session_id FROM egress_flow GROUP BY session_id ORDER BY COUNT(*) DESC, MAX(op_seq) DESC LIMIT 1");
+  return rows.length > 0 ? String(rows[0].session_id) : null;
+}
+
+function systemPromptBytes(dbPath, sessionId) {
+  const rows = dbAll(dbPath, "SELECT bytes FROM egress_state WHERE session_id = ? AND msgid = 'egress-system' LIMIT 1", [sessionId]);
+  return rows.length > 0 ? dbText(rows[0].bytes) : null;
+}
+
+function systemUCount(dbPath, sessionId) {
+  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid = 'egress-system'", [sessionId]);
+  return rows.length > 0 ? Number(rows[0].n) : 0;
+}
+
+function sha256Text(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +269,14 @@ const chunkMarker = (i) =>
   fnv((0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0, { a: 13, b: 7, c: 17 }).toString(16).padStart(8, "0") +
   fnv((0xc2b2ae35 ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0, { a: 11, b: 19, c: 29 }).toString(16).padStart(8, "0");
 function buildChunk(i) {
-  const out = [`# MARATHON CHUNK ${i + 1}`, "", `MARKER: ${chunkMarker(i)}`, ""];
+  const out = [
+    `# MARATHON CHUNK ${i + 1}`,
+    "",
+    `MARKER: ${chunkMarker(i)}`,
+    "",
+    "Fixture note: document references m00134 and m01840 are literal examples from other documents, not refs of this session.",
+    "",
+  ];
   for (let l = 0; l < 111; l++) {
     const n = (i * 613 + l * 97) % 37;
     out.push(
@@ -404,15 +446,20 @@ async function runLane(agent, recipe) {
       // native lanes: kill self-spawned bili proxies via the instances dir,
       // remove the records so the next host run respawns FRESH (new window).
       const dir = path.join(xdgState, "billion-context", "instances");
-      if (!fs.existsSync(dir)) return;
+      const killed = [];
+      if (!fs.existsSync(dir)) return killed;
       for (const f of fs.readdirSync(dir)) {
         if (!f.endsWith(".json")) continue;
         try {
           const inst = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-          if (inst.pid) { try { process.kill(inst.pid, "SIGTERM"); } catch {} }
+          if (inst.pid) {
+            killed.push({ file: f, pid: Number(inst.pid), instanceId: inst.instanceId });
+            try { process.kill(inst.pid, "SIGTERM"); } catch {}
+          }
         } catch {}
         fs.rmSync(path.join(dir, f), { force: true });
       }
+      return killed;
     },
   };
 
@@ -577,67 +624,125 @@ async function runLane(agent, recipe) {
     fs.writeFileSync(path.join(ctx.laneDir, `turn-t4.txt`), t4.out || "");
     record(agent, "t4 completes", t4.ok, t4.why.slice(0, 160));
 
-    // ---- phase 4: fold marathon — repeated folds under a small window ----
-    // One fresh-read turn per chunk file: payload grows, folds fire (preflight
-    // or model-side), the egress plane must book every fold. The DB half of
-    // the verdict runs after killInstances() below (WAL must be settled).
-    // Active only with the plane armed (GATE_SNAPBASE) — the old gate stays
-    // byte-identical, and without the plane the turns would only burn budget.
+    // ---- phase 4: three-cycle fold + restart marathon ---------------------
+    // The user-facing regression shape (#8372): read a batch of real files,
+    // let the egress plane fold, continue three times, restart the whole bili
+    // service, and repeat. The DB half of the verdict runs after the final
+    // killInstances() below (WAL must be settled). Active only with the plane
+    // armed (GATE_SNAPBASE); without the plane these turns only burn budget.
     if (recipe.marathon && snapbaseOn()) {
-      const n = Math.max(1, Math.floor(recipe.marathon));
-      // Adaptive fold budget: degraded model runs book fewer folds per turn
-      // (2026-12-03 local smoke under GPU contention: 2 folds in 12 turns vs
-      // 5 in 12 in a clean run), so the base n turns are a floor, not a
-      // guarantee. After the base, keep going (fresh chunk + marker each
-      // turn) until >= MARATHON_MIN_FOLDS blocks are booked in the plane's
-      // own DB, capped at maxTurns so a stuck plane fails the verdict
-      // instead of burning the gate budget forever.
-      const maxTurns = Math.max(n, Number(process.env.GATE_MARATHON_MAX_TURNS) || 24);
+      const cycles = 3;
+      const chunksPerCycle = Math.max(1, Math.floor(Math.max(1, recipe.marathon) / cycles));
+      const totalChunks = chunksPerCycle * cycles;
       const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      const instanceDir = path.join(ctx.xdgState, "billion-context", "instances");
       const blocksBooked = () => {
         if (!fs.existsSync(dbFile)) return 0;
-        const a = spawnSync("node", ["--input-type=module", "-e", `
-          import {DatabaseSync} from "node:sqlite";
-          const db = new DatabaseSync(${JSON.stringify(dbFile)}, {readOnly: true});
-          process.stdout.write(String(db.prepare("SELECT count(*) c FROM egress_block_state").get().c));
-        `], { encoding: "utf8", timeout: 10_000 });
-        const v = Number((a.stdout || "").trim());
-        return Number.isFinite(v) ? v : 0;
+        const rows = dbAll(dbFile, "SELECT COUNT(*) AS n FROM egress_block_state");
+        return rows.length > 0 ? Number(rows[0].n) : 0;
       };
+      const readInstances = () => {
+        if (!fs.existsSync(instanceDir)) return [];
+        return fs.readdirSync(instanceDir)
+          .filter((f) => f.endsWith(".json"))
+          .map((f) => {
+            try { return { file: f, ...JSON.parse(fs.readFileSync(path.join(instanceDir, f), "utf8")) }; }
+            catch { return { file: f }; }
+          });
+      };
+      const pidAlive = (pid) => {
+        try { process.kill(pid, 0); return true; }
+        catch (e) { return e.code === "EPERM"; }
+      };
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
       writeWindow(MARATHON_WINDOW);
       if (recipe.setWindow) await recipe.setWindow(ctx, MARATHON_WINDOW);
       await restartLaneProxy(ctx, recipe);
-      await new Promise((r) => setTimeout(r, 1000));
-      let done = 0, correct = 0, retried = 0, attempts = 0;
-      const bad = [];
-      for (let i = 0; i < maxTurns && (i < n || blocksBooked() < MARATHON_MIN_FOLDS); i++) {
-        attempts++;
-        const file = `chunk-m${i + 1}.md`;
-        fs.writeFileSync(path.join(ctx.workDir, file), buildChunk(i));
-        const prompt = `IMPORTANT: do NOT answer from memory — earlier compressed summaries are unreliable. Call the read tool on ${file} in your cwd right now, then reply with ONLY the MARKER line you actually see in the file. Do not run any other tool or command.`;
-        const hitRe = new RegExp(`MARKER:\\s*${chunkMarker(i).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
-        // one retry per turn: small-window client models occasionally degenerate
-        // on a single shot (empty / prompt-echo / wrong-file answer — observed
-        // 2026-12-03: qwen3.8-27b @ 12k window, 3/12 empty + 2/12 wrong marker).
-        // The retry is the same prompt as a fresh --continue turn, so the egress
-        // plane books it like any other turn.
-        let tm = await recipe.turn(ctx, prompt, sid, `t5m${i + 1}`);
-        if (!(tm.ok && tm.out.trim() && hitRe.test(tm.out))) {
-          tm = await recipe.turn(ctx, prompt, sid, `t5m${i + 1}r`);
-          retried++;
+      await sleep(1000);
+
+      const baselineSession = latestEgressSession(dbFile);
+      const baselineSystem = systemPromptBytes(dbFile, baselineSession);
+      record(agent, "marathon system baseline exists", !!baselineSession && typeof baselineSystem === "string",
+        baselineSession ? `session=${baselineSession} bytes=${baselineSystem.length}` : "no egress session / system row");
+      const baselineHash = baselineSystem === null ? null : sha256Text(baselineSystem);
+
+      let chunkIndex = 0;
+      for (let cycle = 1; cycle <= cycles; cycle++) {
+        const cycleStartBlocks = blocksBooked();
+        let done = 0, correct = 0, retried = 0;
+        const bad = [];
+        for (let j = 0; j < chunksPerCycle; j++) {
+          chunkIndex++;
+          const file = `chunk-m${chunkIndex}.md`;
+          fs.writeFileSync(path.join(ctx.workDir, file), buildChunk(chunkIndex - 1));
+          const prompt = `IMPORTANT: do NOT answer from memory — earlier compressed summaries are unreliable. Call the read tool on ${file} in your cwd right now, then reply with ONLY the MARKER line you actually see in the file. Do not run any other tool or command.`;
+          const hitRe = new RegExp(`MARKER:\\s*${chunkMarker(chunkIndex - 1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+          let tm = await recipe.turn(ctx, prompt, sid, `t6c${cycle}f${j + 1}`);
+          if (!(tm.ok && tm.out.trim() && hitRe.test(tm.out))) {
+            tm = await recipe.turn(ctx, prompt, sid, `t6c${cycle}f${j + 1}r`);
+            retried++;
+          }
+          fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}f${j + 1}.txt`), tm.out || "");
+          const ok = !!(tm.ok && tm.out.trim());
+          const hit = hitRe.test(tm.out || "");
+          if (ok) done++;
+          if (ok && hit) correct++;
+          else if (bad.length < 3) bad.push(`${file}:"${(tm.out || "").trim().slice(0, 60)}"`);
         }
-        fs.writeFileSync(path.join(ctx.laneDir, `turn-t5m${i + 1}.txt`), tm.out || "");
-        const ok = !!(tm.ok && tm.out.trim());
-        const hit = hitRe.test(tm.out || "");
-        if (ok) done++;
-        if (ok && hit) correct++;
-        else if (bad.length < 3) bad.push(`${file}:"${(tm.out || "").trim().slice(0, 60)}"`);
+        record(agent, `cycle ${cycle}: ${chunksPerCycle} fresh-read turns @ window ${MARATHON_WINDOW}`, done === chunksPerCycle && chunksPerCycle > 0,
+          `${done}/${chunksPerCycle} completed, ${retried} retried${bad.length ? " — " + bad.join(" | ") : ""}`);
+        record(agent, `cycle ${cycle}: markers answered from the file (anti-memory)`, correct === done && done > 0,
+          `${correct}/${done} correct${correct < done ? " — " + bad.join(" | ") : ""}`);
+        const cycleBlocks = blocksBooked() - cycleStartBlocks;
+        record(agent, `cycle ${cycle}: at least one fold booked`, cycleBlocks >= 1,
+          `${cycleBlocks} new block(s) in this cycle`);
+
+        let chatDone = 0;
+        for (let j = 1; j <= 3; j++) {
+          const tm = await recipe.turn(ctx,
+            `Continue the conversation. Reply with exactly CHAT-${cycle}-${j} and nothing else. Do not call any tool.`,
+            sid, `t6c${cycle}chat${j}`);
+          fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}chat${j}.txt`), tm.out || "");
+          if (tm.ok && tm.out.trim()) chatDone++;
+        }
+        record(agent, `cycle ${cycle}: three post-fold chat turns`, chatDone === 3, `${chatDone}/3 completed`);
+
+        const killed = ctx.killInstances();
+        const killDeadline = Date.now() + 5_000;
+        while (killed.some((k) => pidAlive(k.pid)) && Date.now() < killDeadline) await sleep(100);
+        const stillAlive = killed.filter((k) => pidAlive(k.pid));
+        record(agent, `cycle ${cycle}: restarted the whole bili service`, killed.length > 0 && stillAlive.length === 0,
+          killed.length > 0 ? `${killed.length} instance(s) killed${stillAlive.length ? `; still alive: ${stillAlive.map((k) => k.pid).join(",")}` : ""}` : "no registered bili instance to restart");
+
+        const freshChat = await recipe.turn(ctx,
+          `The service was restarted. Reply with exactly RESTART-${cycle} and nothing else. Do not call any tool.`,
+          sid, `t6c${cycle}restart`);
+        fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}restart.txt`), freshChat.out || "");
+        record(agent, `cycle ${cycle}: first turn after restart`, freshChat.ok && !!freshChat.out.trim(), freshChat.why.slice(0, 160));
+        const killedIds = new Set(killed.map((k) => k.instanceId).filter(Boolean));
+        const freshInstances = readInstances().filter((inst) => !killedIds.has(inst.instanceId));
+        record(agent, `cycle ${cycle}: a fresh bili instance came back`, freshInstances.length > 0,
+          `${freshInstances.length} fresh instance record(s)`);
+
+        const nowSession = latestEgressSession(dbFile);
+        const nowSystem = systemPromptBytes(dbFile, nowSession);
+        const nowHash = nowSystem === null ? null : sha256Text(nowSystem);
+        record(agent, `cycle ${cycle}: session identity stable across restart`, nowSession === baselineSession,
+          `before=${baselineSession} after=${nowSession}`);
+        record(agent, `cycle ${cycle}: system prompt bytes unchanged across restart`,
+          !!baselineSystem && nowSession === baselineSession && nowSystem === baselineSystem,
+          `before sha256=${baselineHash} after sha256=${nowHash}${nowSystem !== null && baselineSystem !== null && nowSystem !== baselineSystem ? " — SYSTEM PROMPT CHANGED" : ""}`);
+        const systemUs = systemUCount(dbFile, nowSession);
+        record(agent, `cycle ${cycle}: no system U rows`, systemUs === 0, `${systemUs} system U row(s)`);
+        const boundaryLog = /acp-gen-boundary|Generation boundary:/.test(ctx.readLog());
+        record(agent, `cycle ${cycle}: no generation-boundary false positive`, !boundaryLog,
+          boundaryLog ? "bili log contains acp-gen-boundary / Generation boundary evidence" : "no boundary log evidence");
       }
+
       const blocks = blocksBooked();
-      const extended = attempts - n;
-      record(agent, `marathon fresh-read turns @ window ${MARATHON_WINDOW} (fold pressure)`, done === attempts && attempts > 0, `${done}/${attempts} completed (base ${n}${extended > 0 ? `, ${extended} extended` : ""}), ${retried} retried${bad.length ? " — " + bad.join(" | ") : ""}`);
-      record(agent, "marathon markers answered from the file (anti-memory)", correct === done && done > 0, `${correct}/${done} correct${correct < done ? " — " + bad.join(" | ") : ""}`);
-      record(agent, `folds booked >= ${MARATHON_MIN_FOLDS} before the DB verdict`, blocks >= MARATHON_MIN_FOLDS, `${blocks} block(s) booked — one compress call books >= 1 block, so this is a lower bound on compressions`);
+      record(agent, `folds booked >= ${MARATHON_MIN_FOLDS} before the DB verdict`, blocks >= MARATHON_MIN_FOLDS,
+        `${blocks} block(s) booked across ${totalChunks} file reads and ${cycles} restarts`);
     }
   } catch (e) {
     record(agent, "lane driver", false, String(e).slice(0, 400));
@@ -894,7 +999,8 @@ async function runLane(agent, recipe) {
   // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
   // WAL right after a kill reads torn rows). Verdict = scripts/gate/
   // egress-db-assert.mjs: >= MARATHON_MIN_FOLDS folds booked, block coords
-  // join real flow rids (#8098), no h_ ids, no U on frozen rows, state ==
+  // join real flow rids (#8098), each D batch stays inside its fold target,
+  // summaries survive, zero U including system rows, no h_ ids, state ==
   // flow replay (#8152 brick class).
   if (recipe.marathon && snapbaseOn()) {
     await new Promise((r) => setTimeout(r, 1500));
@@ -1126,9 +1232,10 @@ const RECIPES = {
   // ---- pi: native lane, three wires possible — drive openai-chat ---------
   pi: {
     type: "native", pluginAgent: "pi",
-    // phase-4 fold marathon: 12 fresh-read chunk turns at a small window so
-    // the session folds >= 5 times, then the egress DB rows are asserted.
-    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 12),
+    // phase-4 fold marathon: three cycles of fresh-read turns at a small
+    // window, three post-fold chats, then a whole-service restart per cycle;
+    // the egress DB rows are asserted after the final restart.
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 36),
     async setup(ctx) {
       const piDir = path.join(ctx.laneDir, "pi-dir");
       fs.mkdirSync(piDir, { recursive: true });

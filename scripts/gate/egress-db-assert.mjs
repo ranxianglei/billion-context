@@ -180,6 +180,120 @@ record(
   );
 }
 
+// ---- fold content retention: the compressed summary must survive -----------
+{
+  const missing = [];
+  for (const r of blockFlow) {
+    if (r.row_type !== "I" || r.block_id === "b0") continue;
+    let p;
+    try { p = JSON.parse(r.payload); } catch { missing.push(`${r.block_id}:payload-not-json`); continue; }
+    const summary = typeof p.summaryText === "string" ? p.summaryText.trim() : "";
+    const full = typeof p.full === "string" ? p.full.trim() : "";
+    if (!summary || !full) missing.push(`${r.block_id}:summary=${summary.length}/full=${full.length}`);
+  }
+  record(
+    "every fold block retains non-empty summaryText and full.text",
+    missing.length === 0,
+    missing.length === 0 ? `checked ${bornBlocks.filter((b) => b !== "b0").length} blocks` : missing.slice(0, 4).join(" ; "),
+  );
+}
+
+// ---- fold coverage: every D batch stays inside its compression target ------
+{
+  const flowByKey = new Map();
+  const flowByElement = new Map();
+  for (const r of flowRows) {
+    if (r.row_type !== "I" || r.msgid === null) continue;
+    const key = `${r.msgid}\u0000${r.part_num ?? ""}`;
+    if (!flowByKey.has(key)) flowByKey.set(key, []);
+    flowByKey.get(key).push(r.rid);
+    if (!flowByElement.has(r.msgid)) flowByElement.set(r.msgid, []);
+    flowByElement.get(r.msgid).push(r.rid);
+  }
+  const targetRids = (ids) => {
+    const out = new Set();
+    for (const id of ids) {
+      const part = /^(.*)#p(\d+)$/.exec(id);
+      if (part) {
+        const key = `${part[1]}\u0000${part[2]}`;
+        for (const rid of flowByKey.get(key) ?? []) out.add(rid);
+      } else {
+        for (const rid of flowByElement.get(id) ?? []) out.add(rid);
+      }
+    }
+    return out;
+  };
+
+  const blockGroups = new Map();
+  for (const r of blockFlow) {
+    if (r.row_type !== "I" || r.block_id === "b0" || r.flow_op_seq === null || r.flow_op_seq === undefined) continue;
+    let p;
+    try { p = JSON.parse(r.payload); } catch { continue; }
+    if (!blockGroups.has(r.flow_op_seq)) blockGroups.set(r.flow_op_seq, new Set());
+    for (const rid of targetRids(Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) {
+      blockGroups.get(r.flow_op_seq).add(rid);
+    }
+  }
+  const groupSeqs = [...blockGroups.keys()].sort((a, b) => a - b);
+  const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
+  const live = [];
+  const removedByOp = new Map();
+  let corrupt = null;
+  for (const r of flowRows) {
+    const p = safeJson(r.payload);
+    if (r.row_type === "I") {
+      const entry = { rid: r.rid, msgid: r.msgid, part_num: r.part_num };
+      if (p.after === null || p.after === undefined) live.unshift(entry);
+      else {
+        const at = live.findIndex((x) => x.rid === p.after);
+        if (at >= 0) live.splice(at + 1, 0, entry);
+      }
+    } else if (r.row_type === "D") {
+      const si = live.findIndex((x) => x.rid === p.start);
+      const ei = live.findIndex((x) => x.rid === p.end);
+      if (si >= 0 && ei >= 0 && si <= ei) {
+        removedByOp.set(r.op_seq, live.slice(si, ei + 1).map((x) => x.rid));
+        live.splice(si, ei - si + 1);
+      }
+    }
+  }
+
+  const dRows = flowRows.filter((r) => r.row_type === "D");
+  const dByGroup = new Map();
+  let bad = 0;
+  const badIds = [];
+  for (const r of dRows) {
+    const groupSeq = groupSeqs.find((seq) => seq >= r.op_seq);
+    if (groupSeq === undefined) {
+      bad++;
+      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: no later block group`);
+      continue;
+    }
+    if (!dByGroup.has(groupSeq)) dByGroup.set(groupSeq, []);
+    dByGroup.get(groupSeq).push(r);
+    const removed = removedByOp.get(r.op_seq) ?? [];
+    const target = blockGroups.get(groupSeq) ?? new Set();
+    const outside = removed.filter((rid) => !target.has(rid));
+    if (outside.length > 0) {
+      bad++;
+      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: rids outside target ${outside.slice(0, 4).join(",")}`);
+    }
+  }
+  for (const [seq, blocks] of blockGroups) {
+    if (!dByGroup.has(seq)) {
+      bad++;
+      if (badIds.length < 4) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
+    }
+  }
+  record(
+    "each D batch stays within the effectiveMessageIds target of its fold block",
+    bad === 0 && dRows.length > 0,
+    bad === 0
+      ? `D batches=${dRows.length} block groups=${blockGroups.size}`
+      : badIds.join(" ; "),
+  );
+}
+
 // ---- message flow integrity ------------------------------------------------
 {
   // d1: op_seq dense from 1 (a gap = a lost/overwritten op, the #8098
@@ -196,11 +310,13 @@ record(
     stateRows.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("h_")).length;
   record("no h_ msgids in flow/state (#8098 identity invariant)", hCount === 0, `h_ rows=${hCount}`);
 
-  // d3: the U freeze — non-system rows are frozen on arrival; U may only
-  // touch the SYSTEM sentinel (rid 0). Any other U is a 500-class fault.
-  const badU = flowRows.filter((r) => r.row_type === "U" && r.rid !== 0 && r.rid !== null);
-  record("no U ops on non-system rows (freeze)", badU.length === 0,
-    badU.length === 0 ? "all U ops hit rid 0" : `bad U: ${badU.slice(0, 3).map((r) => `rid=${r.rid} op=${r.op_seq}`).join(", ")}`);
+  // d3: this marathon is an append-only fold workload: no message row may be
+  // updated, including the system sentinel. A system U here means bili rewrote
+  // the standing prompt (#8372 generation-boundary false positive), which is
+  // both a prefix-cache break and a violation of the egress op-log contract.
+  const badU = flowRows.filter((r) => r.row_type === "U");
+  record("no U ops at all (append-only fold workload, including system)", badU.length === 0,
+    badU.length === 0 ? "zero U rows" : `bad U: ${badU.slice(0, 3).map((r) => `rid=${r.rid} msgid=${r.msgid} op=${r.op_seq}`).join(", ")}`);
 }
 
 // ---- replay egress_flow -> live view, compare with egress_state -----------
