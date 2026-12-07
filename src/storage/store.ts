@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
+import type { CompressionBlock } from "../../kernel/src/types.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
@@ -2351,15 +2352,18 @@ export class UnifiedStore {
                 }
             }
 
-            // #7577: EGRESS BLOCK LIFECYCLE LOG — record the block set for
-            // egress-on sessions (dual clocks: the block table numbers itself;
-            // each row carries the flow watermark pointer). Snapshots are
-            // built from the incoming blocks + the transcript-resolved
-            // coordinates collected above. Gated on the egress-on latch (set
-            // by resolveEgressAuthority) AND a non-envelope save (envelope
-            // imports preserve the stored lineage — the block flow is not
-            // updated for them). A live block leaving the set emits a terminal
-            // reaped U (D6), not a DELETE + orphan_blocks copy.
+            // #7577: EGRESS BLOCK LIFECYCLE LOG on the unified-index leg.
+            // Egress-on sessions normally record their block ledger inside
+            // recordEgressTurn (see egress-lane-io.ts); this path covers
+            // unified ingest that still runs while the egress latch is set
+            // (notably a plane rollback), so both recorders must emit the
+            // same full snapshot shape. Dual clocks remain: the block table
+            // numbers itself and every row carries the flow watermark pointer.
+            // Snapshots are built from the incoming blocks plus the
+            // transcript-resolved coordinates collected above. Gated on the
+            // egress-on latch AND a non-envelope save (envelope imports
+            // preserve the stored lineage). A live block leaving the set emits
+            // a terminal reaped U (D6), not a DELETE + orphan_blocks copy.
             if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
                     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
@@ -2379,6 +2383,12 @@ export class UnifiedStore {
                             ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
                             : blockCoords.get(b.blockId);
                         if (!coords) continue;
+                        let kernelBlock: CompressionBlock | null = null;
+                        try {
+                            kernelBlock = b.payloadJson ? JSON.parse(b.payloadJson) as CompressionBlock : null;
+                        } catch {
+                            kernelBlock = null;
+                        }
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
                             startMsgid: coords.startMsgid,
@@ -2390,6 +2400,17 @@ export class UnifiedStore {
                             reaped: false,
                             one: b.one,
                             full: b.summary,
+                            summaryText: typeof kernelBlock?.summary === "string" ? kernelBlock.summary : null,
+                            runId: typeof kernelBlock?.runId === "string" ? kernelBlock.runId : null,
+                            effectiveMessageIds: Array.isArray(kernelBlock?.effectiveMessageIds) ? [...kernelBlock.effectiveMessageIds] : null,
+                            directMessageIds: Array.isArray(kernelBlock?.directMessageIds) ? [...kernelBlock.directMessageIds] : null,
+                            directBlockIds: Array.isArray(kernelBlock?.directBlockIds) ? [...kernelBlock.directBlockIds] : null,
+                            compressedTokens: typeof kernelBlock?.compressedTokens === "number" ? kernelBlock.compressedTokens : null,
+                            createdAt: typeof kernelBlock?.createdAt === "number" ? kernelBlock.createdAt : null,
+                            survivedCount: typeof kernelBlock?.survivedCount === "number" ? kernelBlock.survivedCount : null,
+                            generation: null,
+                            expanded: kernelBlock?.expanded === true ? true : null,
+                            block: kernelBlock,
                         });
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);

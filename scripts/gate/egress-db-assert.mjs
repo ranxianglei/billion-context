@@ -224,9 +224,17 @@ record(
     return out;
   };
 
-  const blockGroups = new Map();
+  // A refold keeps its block id but can replace its summary in place. Include
+  // the latest I/U row per block, not only I rows, so the updated snapshot is
+  // the target for D batches written after that refold.
+  const latestBlockRow = new Map();
   for (const r of blockFlow) {
-    if (r.row_type !== "I" || r.block_id === "b0" || r.flow_op_seq === null || r.flow_op_seq === undefined) continue;
+    if ((r.row_type !== "I" && r.row_type !== "U") || r.block_id === "b0") continue;
+    latestBlockRow.set(r.block_id, r);
+  }
+  const blockGroups = new Map();
+  for (const r of latestBlockRow.values()) {
+    if (r.flow_op_seq === null || r.flow_op_seq === undefined) continue;
     let p;
     try { p = JSON.parse(r.payload); } catch { continue; }
     if (!blockGroups.has(r.flow_op_seq)) blockGroups.set(r.flow_op_seq, new Set());
@@ -236,6 +244,14 @@ record(
   }
   const groupSeqs = [...blockGroups.keys()].sort((a, b) => a - b);
   const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
+  const carrierInsertAfterRids = new Set();
+  for (const r of flowRows) {
+    if (r.row_type !== "I") continue;
+    const p = safeJson(r.payload);
+    if (typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_") && typeof p.after === "number") {
+      carrierInsertAfterRids.add(p.after);
+    }
+  }
   const live = [];
   const removedByOp = new Map();
   let corrupt = null;
@@ -252,7 +268,12 @@ record(
       const si = live.findIndex((x) => x.rid === p.start);
       const ei = live.findIndex((x) => x.rid === p.end);
       if (si >= 0 && ei >= 0 && si <= ei) {
-        removedByOp.set(r.op_seq, live.slice(si, ei + 1).map((x) => x.rid));
+        const removed = live.slice(si, ei + 1);
+        removedByOp.set(r.op_seq, {
+          rids: removed.map((x) => x.rid),
+          msgids: removed.map((x) => x.msgid),
+          anchorRid: si > 0 ? live[si - 1].rid : null,
+        });
         live.splice(si, ei - si + 1);
       }
     }
@@ -261,6 +282,7 @@ record(
   const dRows = flowRows.filter((r) => r.row_type === "D");
   const dByGroup = new Map();
   let bad = 0;
+  let carrierReplacements = 0;
   const badIds = [];
   for (const r of dRows) {
     const groupSeq = groupSeqs.find((seq) => seq >= r.op_seq);
@@ -271,10 +293,19 @@ record(
     }
     if (!dByGroup.has(groupSeq)) dByGroup.set(groupSeq, []);
     dByGroup.get(groupSeq).push(r);
-    const removed = removedByOp.get(r.op_seq) ?? [];
+    const removed = removedByOp.get(r.op_seq) ?? { rids: [], msgids: [], anchorRid: null };
     const target = blockGroups.get(groupSeq) ?? new Set();
-    const outside = removed.filter((rid) => !target.has(rid));
-    if (outside.length > 0) {
+    const outside = removed.rids.filter((rid) => !target.has(rid));
+    // A kernel refold replaces its old summary carrier and retires the live
+    // slice that the replacement carrier covers. The product D-gate permits
+    // exactly this shape: an inserted carrier anchored at the row before the
+    // deleted run, plus at least one old kernel summary carrier inside it.
+    const carrierReplacement = outside.length > 0
+      && removed.anchorRid !== null
+      && carrierInsertAfterRids.has(removed.anchorRid)
+      && removed.msgids.some((msgid) => typeof msgid === "string" && msgid.startsWith("acp_summary_"));
+    if (carrierReplacement) carrierReplacements++;
+    if (outside.length > 0 && !carrierReplacement) {
       bad++;
       if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: rids outside target ${outside.slice(0, 4).join(",")}`);
     }
@@ -286,10 +317,10 @@ record(
     }
   }
   record(
-    "each D batch stays within the effectiveMessageIds target of its fold block",
+    "each D batch stays within its fold target or is a carrier replacement",
     bad === 0 && dRows.length > 0,
     bad === 0
-      ? `D batches=${dRows.length} block groups=${blockGroups.size}`
+      ? `D batches=${dRows.length} block groups=${blockGroups.size} carrier replacements=${carrierReplacements}`
       : badIds.join(" ; "),
   );
 }
