@@ -37,8 +37,23 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
-import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
+
+// #7981: the kernel's content-hash mint shape (deriveMessageId: "h_" + 16
+// lowercase hex, optional within-pass cluster suffix "_k" — the ledger row
+// for a reminted cluster; fastpath.ts carries the same pattern). Used ONLY
+// for the namespace-jump fingerprint in tryIncrementalPin below: a drifted
+// overlap row whose LEDGER side is server-minted content is a namespace
+// jump, not a shared-namespace drift.
+const MINTED_ROW_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
+// #7981: bounded once-per-session warn guard for the namespace-jump notice
+// (a session on hit-turn-only flow can fire the jump branch every turn —
+// the warn stays once, the debug line lands per turn). Cleared whole when
+// the cap is exceeded: the set only gates log noise, never pin semantics.
+const jumpWarnedSids = new Set<string>();
 
 export interface Stage0Input {
     sessionId: string;
@@ -126,6 +141,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // anthropic clients go incremental with NO new server channel — they
     // just stop sending the full list in steady state (the client derives
     // the tail from its own previous full list, pfIdTailForm).
+    // RETIRE (#8279 §8.4, deferred): the length-discriminated two-form hack
+    // is the interim transport. Once the envelope is the id protocol (eg-on
+    // GA), this collapses to EXPLICIT incomingMsgIds (full) / incomingTailIds
+    // (tail) fields — no length guessing. Removal is deferred because the
+    // legacy biliMsgIds carriers (eg-on-off installs) still rely on the
+    // length form; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.4.
     const declaredIds = Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null;
     // #7439 follow-up (cross-lane switching): WIRE-granularity form — the
     // host stamps one id per wire ELEMENT even when the kernel splits an
@@ -372,7 +393,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
 // body list on carrier-off turns: the overlap then spans hundreds–2047
 // rows and the pin PROVES MORE, not less — so a degraded "full" turn can
 // still pin and re-upgrade the client; the full list is never a
-// requirement any client must be able to produce. Exported: the anthropic
+// requirement any client must be able to produce. The ONE tolerated
+// exception is the #7981 namespace jump (host-uuid wire space over an
+// all-content-hash ledger — see the drift loop below): there the
+// row-by-row match deadlocks forever, and the egress ledger already
+// answers the identical situation with REANCHOR_NOW (never null).
+// Exported: the anthropic
 // lane's inline pin reuses it (two-form rule).
 export function tryIncrementalPin(
     sessionId: string,
@@ -391,6 +417,17 @@ export function tryIncrementalPin(
         } catch {
             return null; // a store fault degrades — never a 500 on the pin path
         }
+    }
+    // #B2: egress-on sessions (the op-log ledger, element-granular under Path A)
+    // take the ID-anchored, never-null pin instead of the positional tail-align
+    // below — the positional model deadlocks post-fold (the client's full list
+    // outruns the folded view, L > T, and the fold-summary row sits in the
+    // ledger while the client can never echo it, so the overlap drifts on every
+    // fold and the pin degrades to null forever → new rows record as h_). See
+    // tryEgressPin. Non-egress sessions keep the positional contract below (its
+    // null-degrade expectations are pinned by tests/issue5874-2x2-p3 I2/I3).
+    if (isEgressPinLedger(sessionId)) {
+        return tryEgressPin(sessionId, lane, msgs, tailIds, log, liveIds);
     }
     // #7439 follow-up (Part 2): the ledger is CORE-granular (a multi-core
     // wire element carries derived `#pN` ids on its siblings) while the host
@@ -427,12 +464,57 @@ export function tryIncrementalPin(
     // >2048 sessions can only ever send their retained tail) carries up to
     // the client's window of overlap rows and proves MORE. ANY drift row
     // degrades to the full signal — D1: never a reject.
+    //
+    // #7981 exception — the NAMESPACE JUMP. When the wire id space moves
+    // from content hashes to host ids (the dsh 0.1.217 client upgrade:
+    // every message gets a stable host uuid), the ledger — write-once per
+    // position (INSERT OR IGNORE) — keeps its h_ rows while EVERY
+    // client-declared id is a fresh uuid: every overlap row drifts
+    // (uuid vs h_) and the row-by-row match deadlocks the pin forever. Each
+    // null turn re-mints the whole prefix as h_, and fold blocks recorded
+    // under the churn re-anchor onto "churned bytes" every turn → the
+    // double cache cold per fold the issue reports. The egress ledger hits
+    // the identical jump and answers it with REANCHOR_NOW (never null);
+    // the legacy positional pin gets the same answer under a conservative
+    // fingerprint: EVERY drifted row must be a content-hash LEDGER row
+    // carrying a VALID client id that is FOREIGN to the whole ledger. A
+    // drift row whose ledger side already holds a host id (or whose client
+    // id appears somewhere in the ledger) = shared namespace = ordinary
+    // drift = the legacy null degrade (I2/I3). A "?" client slot proves no
+    // namespace and degrades. Why the tolerant branch is safe: a ledger
+    // whose rows are all content mints has NEVER held the client's ids, so
+    // no position is being rewritten IN ITS OWN namespace — stamping the
+    // declared ids converges in one round (miss turns ingest RAW: the
+    // sweep retires the un-presented h_ rows and appends the host ids,
+    // #3285/#4390) instead of oscillating forever. The stamped view
+    // ({h_ prefix restamped from the ledger, host-uuid tail}) is stable
+    // across turns, so fold coverage stops churning after it.
     const overlapEnd = L - n; // first slot that is a NEW core (>= C)
+    const ledgerRows = new Set(liveIds);
+    let jump = false;
     for (let j = 0; j < overlapEnd; j++) {
-        if (tailIds[j] !== ledgerEl[T - L + j]) {
-            log("info", `[${sessionId}] [2x2:${lane}] incremental tail drift at overlap row ${T - L + j} (got=${tailIds[j]}, ledger=${ledgerEl[T - L + j]}) — full signal (reanchor next turn)`);
+        if (tailIds[j] === ledgerEl[T - L + j]) continue;
+        const ledgerRow = ledgerEl[T - L + j]!;
+        const declared = tailIds[j]!;
+        const jumpRow =
+            declared !== "?" &&
+            MINTED_ROW_RE.test(ledgerRow) &&
+            !ledgerRows.has(declared);
+        if (!jumpRow) {
+            log("info", `[${sessionId}] [2x2:${lane}] incremental tail drift at overlap row ${T - L + j} (got=${declared}, ledger=${ledgerRow}) — full signal (reanchor next turn)`);
             return null;
         }
+        if (!jump) {
+            jump = true;
+            if (!jumpWarnedSids.has(sessionId)) {
+                if (jumpWarnedSids.size > 4096) jumpWarnedSids.clear();
+                jumpWarnedSids.add(sessionId);
+                log("warn", `[${sessionId}] [2x2:${lane}] namespace jump: every drifted overlap row is a content-hash ledger row carrying a client id the ledger has never recorded (host-uuid wire space over an h_ ledger) — pinning onto the declared ids, one round (#7981)`);
+            }
+        }
+    }
+    if (jump) {
+        log("debug", `[${sessionId}] [2x2:${lane}] namespace-jump pin applied (overlap rows=${overlapEnd}, new cores=${n}, view=${T}, ledger=${C}) — prefix restamps from the ledger, new cores take the declared ids`);
     }
     // Entry screening on the NEW cores (same rules as msgid-pin
     // validateMsgIds — a bad id must never reach the ledger's unique index).
@@ -476,7 +558,19 @@ export function tryIncrementalPin(
         }
     }
     const out: BiliMessage[] = new Array(msgs.length);
-    for (let i = 0; i < C0; i++) out[i]! = { ...msgs[i]!, id: liveIds[i]! };
+    // #7836 Path A: the egress ledger stores a message's parts under ONE
+    // element msgid ("no #pN in the log") while the kernel keeps per-core
+    // uniqueness (compression/CCR need per-core ids). A run of consecutive
+    // identical ledger rows is one split element — re-derive the parts' ids
+    // with the SAME renderCoreId scheme as applyWireMsgIdPin and the
+    // new-core loop below. Legacy ledgers never repeat an id → the restamp
+    // is byte-identical to the old positional copy.
+    let partRun = 0;
+    for (let i = 0; i < C0; i++) {
+        const id = liveIds[i]!;
+        partRun = i > 0 && liveIds[i - 1] === id ? partRun + 1 : 0;
+        out[i]! = { ...msgs[i]!, id: partRun === 0 ? id : renderCoreId(id, partRun) };
+    }
     let slot = 0;
     let sibling = 0;
     let leaderId = "";
@@ -500,6 +594,164 @@ export function tryIncrementalPin(
             slot += 1;
             leaderId = t === "?" ? m.id : renderCoreId(t, 0);
             out[i]! = t === "?" ? { ...m } : { ...m, id: leaderId };
+        }
+    }
+    return out;
+}
+
+// #B2: true when this sid's pin ledger is the egress op-log (the plane is on
+// for this install AND the materialized live view is populated) — mirrors the
+// source pick in store.snapPinLiveIds, so the branch agrees with which ledger
+// the caller already read. An empty/corrupt view falls back to the legacy
+// (messages) ledger = the positional path above, exactly as pre-#B2.
+function isEgressPinLedger(sessionId: string): boolean {
+    if (!egressPlaneGateOn()) return false;
+    try {
+        // Non-empty AFTER dropping the system row — a system-only view means
+        // snapPinLiveIds reads the empty (messages) ledger, so stay legacy.
+        return (getStore()?.egressOpLogStore()?.egressStateView(sessionId) ?? []).some((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    } catch {
+        return false; // corrupt view → the legacy messages ledger is in play
+    }
+}
+
+// #B2: the egress-branch pin — ID-anchored, element-granular, and NEVER null.
+// egress = server authority, so an unsatisfiable claim re-anchors (the next
+// recordEgressTurn diff rebuilds the ledger under the host ids); it is not a
+// 400 (the R3 400 stays on the separate full-form validateMsgIds path). Every
+// incoming shape is one classification:
+//   · ANCHORED — the client's list shares a consistent uniform offset d with
+//     the ledger (a matched id at list index j sits at ledger rank p, d = j-p;
+//     every matched must agree). View element k ↔ ledger element at rank k-d,
+//     restamped with the ledger's canonical host id; ranks past the ledger are
+//     fresh increments (the client's id for that view element, 1:1 by index).
+//   · REANCHOR_NOW — zero matched (an h_-poisoned ledger, a restart, a
+//     rolled-back host): every declared id is a fresh increment stamped 1:1 by
+//     view index; the #7851 occurrence-aware flow diff (−old / +new) rebuilds
+//     the ledger, so the turn after that anchors for real.
+// The fold-summary row OCCUPIES a ledger rank (the client's "?" slot does too —
+// that is what keeps the offset uniform) but is excluded from identity
+// matching (validateIdEntries rejects the reserved prefix, so the client can
+// never echo it); the corresponding view element keeps its content-derived id.
+// The id-set reconciliation (snapStage0 egress-on is pure id-set algebra;
+// diffEgressView #7851 is occurrence-aware) is what makes the pin's single job
+// — "no h_ re-enters the ledger" — sufficient: a residual mis-stamp heals on
+// the next turn's diff, it is never a hard failure.
+function tryEgressPin(
+    sessionId: string,
+    lane: string,
+    msgs: BiliMessage[],
+    tailIds: string[],
+    log: (level: string, msg: string) => void,
+    liveIds: string[],
+): BiliMessage[] {
+    // The fold-summary reserved prefix (msgid-pin keeps its own unexported copy).
+    const SUMMARY_PREFIX = "acp_summary_";
+    const valid = (id: unknown): id is string =>
+        typeof id === "string" && id.length > 0 && id.length <= 512 &&
+        id !== "?" &&
+        !id.startsWith(SUMMARY_PREFIX) && !id.startsWith(SIBMARK) &&
+        !/[\s\p{C}]/u.test(id);
+
+    // 1. Ledger element sequence: first-seen, consecutive-deduped (Path A
+    //    shares one msgid across a split element's part-rows). A fold-summary
+    //    occupies a rank but is out of identity matching.
+    const ledgerEls: string[] = [];
+    const elRank = new Map<string, number>();
+    const elHostId = new Map<string, string>();
+    for (const id of liveIds) {
+        const { element } = elementOfCore(id);
+        // #8208: register each element at the rank of its FIRST live row, whatever
+        // ordinal that row is. The old `ordinal !== 0` guard assumed the head row
+        // (ordinal 0) is always live — but part-trim retires volatile rows (e.g. a
+        // long reasoning head) and may leave ONLY #pN part rows for an element.
+        // Skipped, the element vanished from the ledger element sequence, shifting
+        // every later rank by one: the anchor offset then mis-stamped the entire
+        // downstream view (each core took its NEIGHBOR's ledger id), so a surviving
+        // row — e.g. the assistant reply after a compress — appeared to "disappear"
+        // and the D-gate correctly hard-faulted (500, retried into a deadlock).
+        // Consecutive part rows of one element still collapse to a single rank
+        // (parts are contiguous in the ledger), and the element base (no #pN) is
+        // the render host, so ordinal-0 heads behave byte-identically to before.
+        if (ledgerEls[ledgerEls.length - 1] === element) continue; // consecutive part-row dedupe
+        ledgerEls.push(element);
+        if (!element.startsWith(SUMMARY_PREFIX)) {
+            elRank.set(element, ledgerEls.length - 1);
+            if (!elHostId.has(element)) elHostId.set(element, element); // element base (no #pN)
+        }
+    }
+
+    // 2. Elementize the view: a wire group (shared wireIndex) is one element,
+    //    its cores in order (head + #pN siblings); a lone core is its own element.
+    const groups = wirePinGroups(msgs);
+    const viewEls: { cores: number[]; summary: boolean }[] = [];
+    if (groups) {
+        const wires = [...groups.groups.keys()].sort((a, b) => a - b);
+        for (const w of wires) {
+            const cores = groups.groups.get(w)!;
+            viewEls.push({ cores, summary: msgs[cores[0]!]!.id.startsWith(SUMMARY_PREFIX) });
+        }
+    } else {
+        for (let i = 0; i < msgs.length; i++) viewEls.push({ cores: [i], summary: msgs[i]!.id.startsWith(SUMMARY_PREFIX) });
+    }
+
+    // 3. Classify the client's list against the ledger.
+    const matched: { j: number; p: number }[] = [];
+    for (let j = 0; j < tailIds.length; j++) {
+        const id = tailIds[j]!;
+        if (!valid(id)) continue;
+        const { element } = elementOfCore(id);
+        if (element.startsWith(SUMMARY_PREFIX)) continue;
+        const p = elRank.get(element);
+        if (p !== undefined) matched.push({ j, p });
+    }
+
+    // 4. The uniform offset d; an inconsistent match set (a rewritten /
+    //    rolled-back host) falls through to REANCHOR_NOW — never null.
+    let d = 0;
+    let anchored = false;
+    if (matched.length > 0) {
+        d = matched[0]!.j - matched[0]!.p;
+        if (matched.every((m) => m.j - m.p === d)) {
+            anchored = true;
+        } else {
+            log("info", `[${sessionId}] [2x2:${lane}] egress pin: inconsistent client/ledger offset (matched=${matched.length}) — reanchor now`);
+        }
+    }
+    if (!anchored) {
+        log("debug", `[${sessionId}] [2x2:${lane}] egress pin: no consistent overlap (list=${tailIds.length}, view=${viewEls.length}, ledger=${ledgerEls.length}) — reanchor now (append-all)`);
+    }
+
+    // 5. Pick each view element's id. The view mirrors the ledger's element
+    //    sequence (view element k ↔ ledgerEls[k] — a fold keeps its rank, so a
+    //    summary view element lands on the summary ledger rank → content-
+    //    derived). When the overlap anchors, the aligned prefix takes the
+    //    ledger's CANONICAL host id (server authority). The client's list
+    //    covers [anchor..end] (tail form, d<0) or [0..end] (full form, d=0),
+    //    so the list slot for view element k is k+d — used for fresh
+    //    increments past the ledger, and (when nothing anchors) for the whole
+    //    view under REANCHOR_NOW, where it REPLACES the ledger's (possibly
+    //    h_-poisoned) ids; the #7851 occurrence-aware diff then rebuilds the
+    //    ledger under the host ids. L > view surplus trailing ids are simply
+    //    unused — the diff prunes them.
+    const idFor = (k: number): string | undefined => {
+        const el = viewEls[k]!;
+        if (el.summary) return undefined; // fold summary keeps its content-derived id
+        if (anchored && k < ledgerEls.length) {
+            return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
+        }
+        // REANCHOR_NOW (no overlap) or a fresh increment past the ledger.
+        const t = tailIds[k + d];
+        return t !== undefined && valid(t) ? elementOfCore(t).element : undefined;
+    };
+
+    const out: BiliMessage[] = new Array(msgs.length);
+    for (let k = 0; k < viewEls.length; k++) {
+        const el = viewEls[k]!;
+        const id = idFor(k);
+        for (let ord = 0; ord < el.cores.length; ord++) {
+            const ci = el.cores[ord]!;
+            out[ci]! = id !== undefined ? { ...msgs[ci]!, id: renderCoreId(id, ord) } : msgs[ci]!;
         }
     }
     return out;

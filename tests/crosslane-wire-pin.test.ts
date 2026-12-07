@@ -11,8 +11,13 @@
 //      switch — the op-log swap matches by id, the op-log is served, and
 //      the upstream body keeps correct tool_use/tool_result PLACEMENT
 //      (the original symptom: 切换后消息错位).
-//   C. a declared id array that matches NEITHER form degrades (200, no
-//      pin) — drift class, never a 400.
+//   C. a declared id array that matches NEITHER form: on an UNSTAMPED
+//      session this degrades (200, no pin). On a STAMPED session the
+//      no-form turn mints h_ ids over IDENTICAL ledger content — the
+//      #8098 identity-swap shape — so the hard gate rejects it: 400 with
+//      x-bili-env-fault: egress_identity, ledger untouched (the client
+//      re-pins on its next turn). #8098 supersedes #7439's "degrade,
+//      never a 400" for stamped sessions (owner ruling, 2026-12-02).
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -100,14 +105,14 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
             path: string,
             sessionId: string,
             body: Record<string, unknown>,
-        ): Promise<{ status: number; body: string }> => {
+        ): Promise<{ status: number; body: string; headers: Headers }> => {
             const resp = await fetch(`${base}${path}`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-acp-session": sessionId },
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(30_000),
             });
-            return { status: resp.status, body: await resp.text() };
+            return { status: resp.status, body: await resp.text(), headers: resp.headers };
         };
         const settle = async (sessionId: string): Promise<void> => {
             const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
@@ -131,7 +136,10 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         assert.equal(r1.status, 200, `bootstrap turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         await settle("conv-split");
         const pinIds = store!.snapPinLiveIds("conv-split");
-        for (const id of ["host-0", "host-1", "host-1#p1", "host-2"]) {
+        // Path A (coarsened op-log, #7855): a split element's part-rows share
+        // ONE element id in the ledger — the #pN sibling is a core-internal
+        // detail, not a ledger row. Assert the element ids.
+        for (const id of ["host-0", "host-1", "host-2"]) {
             assert.ok(pinIds.includes(id), `flow ledger must carry ${id} (got: ${JSON.stringify(pinIds)})`);
         }
         assert.ok(!logs.some((l) => l.includes("conv-split") && l.includes("pin rejected")), "the wire-form pin must not hit the reject path");
@@ -157,7 +165,7 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         );
         await settle("conv-split");
         const pinIds2 = store!.snapPinLiveIds("conv-split");
-        for (const id of ["host-0", "host-1", "host-1#p1", "host-2", "host-3"]) {
+        for (const id of ["host-0", "host-1", "host-2", "host-3"]) {
             assert.ok(pinIds2.includes(id), `post-switch ledger must carry ${id} (got: ${JSON.stringify(pinIds2)})`);
         }
         // Upstream placement: assistant [text, tool_use] ONE message, then a
@@ -178,10 +186,18 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         assert.ok(toolResultIdx >= 0, `the tool_result block must be present (got: ${JSON.stringify(umsgs).slice(0, 400)})`);
         assert.ok(newIdx >= toolResultIdx, `the NEW client message must come after the tool_result (new=${newIdx} toolResult=${toolResultIdx})`);
 
-        // C. Neither form (2 ids for 5 elements / 6 cores): degrade, never
-        //    reject.
+        // C. Neither form (2 ids for 4 elements / 5 cores): on a STAMPED
+        //    session the no-form turn mints h_ ids over IDENTICAL ledger
+        //    content — the #8098 identity-swap shape. The hard gate must
+        //    reject it loudly (400, x-bili-env-fault: egress_identity)
+        //    and leave the ledger untouched (no silent h_ rebase). #8098
+        //    supersedes #7439's "degrade, never a 400" here (owner
+        //    ruling, 2026-12-02).
         const r3 = await post("/v1/chat/completions", "conv-split", { model: MODEL, stream: false, messages: [...oaiHist, { role: "user", content: "again" }], biliMsgIds: ["x1", "x2"] });
-        assert.equal(r3.status, 200, `the no-form turn must degrade to 200 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.status, 400, `the h_ re-mint over ledger content must be a loud 400 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.headers.get("x-bili-env-fault"), "egress_identity", `fault header must name the identity gate (headers: ${JSON.stringify([...r3.headers.entries()])})`);
+        assert.match(r3.body, /re-minted over ledger row/);
+        assert.deepEqual(store!.snapPinLiveIds("conv-split").filter((id) => id && !id.startsWith("h_") && id !== "egress-system").sort(), ["host-0", "host-1", "host-1#p1", "host-2", "host-3"], "the ledger must be untouched by the rejected turn (no silent h_ rebase)");
 
         // D. The pi/qwen regression shape: a REASONING conversation on the
         //    openai wire (assistant text + reasoning_content from turn 2
@@ -206,15 +222,30 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         const { DatabaseSync } = await import("node:sqlite");
         const db = new DatabaseSync(join(dir, "sessions", "index.db"), { readOnly: true });
         try {
-            const rows = db.prepare("SELECT pos, msgid FROM egress_state WHERE session_id = ? ORDER BY pos").all("conv-reason") as Array<{ pos: number; msgid: string }>;
+            // #7855 (Path A, discussions/7836): the STORED msgid is the client's
+            // ELEMENT id — one response's parts (reasoning + content) share it
+            // across their rows — while each row keeps its distinct core id (the
+            // #pN-deriving ordinal) inside its bytes JSON. The re-home is
+            // asserted at both granularities: element ids present, per-core ids
+            // still unique (the split kept, not collapsed).
+            const rows = db.prepare("SELECT pos, msgid, bytes FROM egress_state WHERE session_id = ? ORDER BY pos").all("conv-reason") as Array<{ pos: number; msgid: string; bytes: string }>;
             const ids = rows.map((r) => r.msgid);
+            const coreIdOf = (r: { msgid: string; bytes: string }): string | undefined => {
+                if (r.msgid === "egress-system") return undefined;
+                try {
+                    const j = JSON.parse(r.bytes) as { id?: string };
+                    return typeof j.id === "string" && j.id !== "" ? j.id : r.msgid;
+                } catch {
+                    return r.msgid;
+                }
+            };
+            const coreIds = rows.map(coreIdOf).filter((x): x is string => x !== undefined);
+            console.error(`[crosslane] ROWDUMP ${JSON.stringify(rows.map((r) => ({ pos: r.pos, msgid: r.msgid })))} CORES ${JSON.stringify(coreIds)}`);
             for (const want of ["pi-u1", "pi-a1", "pi-u2"]) {
-                // Path A (#7836): a split element's parts share the client
-                // element id in the log, so a declared id may appear once
-                // per part — present, never absent, and never as a #pN id.
-                assert.ok(ids.filter((x) => x === want).length >= 1, `egress_state must carry the declared host id ${want} (rows: ${JSON.stringify(rows)})`);
+                assert.ok(ids.includes(want), `egress_state must carry the declared host element id ${want} (ids: ${JSON.stringify(ids)})`);
             }
-            assert.ok(!ids.some((x) => x.includes("#p")), `egress_state stores element ids only, no #pN core ids (rows: ${JSON.stringify(rows)})`);
+            assert.equal(new Set(coreIds).size, coreIds.length, `per-core ids stay unique under Path A element storage (cores: ${JSON.stringify(coreIds)})`);
+            assert.ok(coreIds.includes("pi-a1#p1"), `the re-home keeps the split core's derived ordinal (cores: ${JSON.stringify(coreIds)})`);
             // The turn-1 response was minted by the server; turn 2's pin
             // re-homes it onto the host's own id for that message — no
             // orphaned mint may survive for a message the host declared.

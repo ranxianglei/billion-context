@@ -7,6 +7,13 @@
 // with colliding or unstable keys. Reserved prefixes stay out: `acp_summary_`
 // is the kernel's synthetic-anchor namespace (rendered fold anchors carry
 // those ids; a client id claiming one would misattribute decompress lookups).
+//
+// RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
+// pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
+// envelope is the id protocol (eg-on GA), these carriers are removed and the
+// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// because deleting them now would yank identity out from under every default
+// (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -167,9 +174,18 @@ export function wirePinGroups(msgs: BiliMessage[]): WirePinGroups | null {
  * the host resends; a '#' -free head decodes to itself — the legacy behavior.
  */
 export function wireElementIds(ledgerIds: readonly string[]): string[] {
-    return ledgerIds
-        .filter((id) => elementOfCore(id).ordinal === 0)
-        .map((id) => elementOfCore(id).element);
+    const els: string[] = [];
+    for (const id of ledgerIds) {
+        const el = elementOfCore(id);
+        if (el.ordinal !== 0) continue;
+        // #7836 Path A: the egress ledger stores a message's parts under ONE
+        // element msgid (every part row decodes to ordinal 0) — count the
+        // element once. Legacy ledgers never repeat an element id, so this
+        // changes nothing for them.
+        if (els[els.length - 1] === el.element) continue;
+        els.push(el.element);
+    }
+    return els;
 }
 
 /** Wire-form validation: same entry rules as the per-core path, length

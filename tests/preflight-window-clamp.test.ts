@@ -28,7 +28,17 @@ afterEach(() => {
 // 16898), which made every summary attempt unusable and dead-ended preflight.
 // The cap must hold on EVERY summary call: input(system+chunk) + max_tokens <= window.
 test("#987 summary max_tokens clamped to window headroom on small windows", async () => {
-    const window = 8000;
+    // 8000 was knife-edge once the when-not-to-compress gate section joined the
+    // summary system prompt (~+450 est-tokens): the summary's input alone then
+    // exceeded the window and the clamp's headroom<=0 fallback returned the
+    // unclamped 32k default. 9500 restored the fixture's intended shape
+    // (input < window, clamp engages).
+    // #8326's user-characterization bullet (+191 est-tokens, #8325 summary-rule
+    // amendment) then put 9500 on the SAME knife-edge: sys 3544 + chunk 5700 +
+    // 256 scaffolding = 9500 exactly, headroom 0 -> unclamped 32k default.
+    // 10000 restores the intended shape with real margin on both sides (chunk
+    // 6000, headroom 200 vs the 64 floor; filler 10500 still over the window).
+    const window = 10000;
     const bodies: Record<string, unknown>[] = [];
     const server = http.createServer((req, res) => {
         let raw = "";
@@ -47,7 +57,7 @@ test("#987 summary max_tokens clamped to window headroom on small windows", asyn
 
     try {
         const session = getSession(`window-clamp-${randomUUID()}`);
-        // ~10.5k tokens of filler over the 8k window forces the preflight walk;
+        // ~10.5k tokens of filler over the 10k window forces the preflight walk;
         // each chunk is <= 0.6 x window tokens, so input+output genuinely can
         // exceed the window unless clamped.
         const messages: CoreMessage[] = [
