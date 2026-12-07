@@ -82,6 +82,7 @@ import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouch
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
 import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
 import { logHostEvent } from "./host-log.js";
@@ -303,6 +304,17 @@ export function _resetOpencodeDeclaredWindowForTest(): void {
 const V1_ENVELOPE_MSG_IDS_HEADER = "x-bili-msg-ids"; // == the server's header channel (handle.ts)
 const V1_ENVELOPE_MAX_IDS = 4096;      // == server parser budget (msgid-pin.ts)
 const V1_ENVELOPE_MAX_BYTES = 16 * 1024; // == stampedMsgIdsHeaderFromMessages budget
+
+// #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) client for
+// the V1 lane — the wire-level id protocol for egress-plane sessions (same
+// SDK instance-per-lane as pi/dsh/opencode-V2). ANTHROPIC WIRE ONLY: the
+// token-level pairing proof above (alignedMsgIdsForWire) is the only one
+// this lane has for V1 bodies; IC/IR/GA V1 turns keep the legacy header
+// lane (their V2 twins stamp the envelope — every wire is covered per mode).
+const v1Envelope = createEnvelopeAttach();
+const v1EnvelopeStampedSids = new Set<string>();
+const v1EnvelopeBailLogged = new Set<string>();
+const v1EnvelopeFaultLogged = new Set<string>();
 export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestInit | undefined): Promise<void> {
     try {
         if (init === undefined || typeof init.body !== "string" || init.body.length === 0) return;
@@ -326,6 +338,43 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         // (This replaces the dead host-shaped pfCaptureIds call that sat in
         // harvestMsgIdsTransform and could only ever clear the slot.)
         pfChannel.pfCaptureIds(sid.trim(), ids);
+        // #8187 follow-up (owner 2026-12-05): Envelope (x_bili_env) — the
+        // wire-level id protocol for egress-plane sessions. The SAME proven
+        // list feeds the SDK zip (length + role hard checks; the server
+        // re-proves before pinning). Success ⇒ the minimal envelope body
+        // replaces the vendor body and the legacy header stamp below is
+        // skipped for this turn (dsh precedent: "legacy msg-id stamp
+        // disabled"); any doubt ⇒ whole-turn bail and the legacy header lane
+        // continues unchanged (it stays the pin fallback; gate-off installs
+        // are silent + byte-identical by SDK design). #3304 safety: the
+        // minimal body is lane-only (the proxy owns the conversation), so the
+        // swap stashes the original under a turn id stamped ATOMICALLY with
+        // it — a degraded direct-send fall-back restores or refuses instead
+        // of shipping lane-only bytes upstream. The turn id is pure
+        // host↔bili bookkeeping (stripped at egress, server/headers.ts);
+        // opencodeIncrementalOnResponse ignores unknown turn ids, so the
+        // incremental collector is unaffected.
+        const env = v1Envelope.attach(b as Record<string, unknown>, sid.trim(), () => envelopeWireEntries(b as Record<string, unknown>, ids));
+        if (env !== undefined) {
+            const turnId = newIncrementalTurnId();
+            rememberOriginalBody(turnId, init.body);
+            headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
+            init.headers = headers;
+            init.body = JSON.stringify(env);
+            if (!v1EnvelopeStampedSids.has(sid)) {
+                v1EnvelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+            }
+            return;
+        }
+        if (v1Envelope.lastBail.length > 0) {
+            const key = `${sid}\u0000${v1Envelope.lastBail}`;
+            if (!v1EnvelopeBailLogged.has(key)) {
+                if (v1EnvelopeBailLogged.size > 64) v1EnvelopeBailLogged.clear();
+                v1EnvelopeBailLogged.add(key);
+                logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${v1Envelope.lastBail} — this turn rides the legacy x-bili-msg-ids lane`);
+            }
+        }
         // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns ride the
         // TAIL form on this same header (anchor + new cores from the
         // previous full list) — the server's two-form rule accepts it and
@@ -1219,7 +1268,38 @@ export function opencodeIncrementalOnResponse(_url: string, response: Response, 
     }
 }
 
-state.onResponse = opencodeIncrementalOnResponse;
+state.onResponse = (url, response, headers) => {
+    // #8187 follow-up (owner 2026-12-05): Envelope ack bookkeeping (dsh
+    // precedent, dsh-native.ts onResponse) — the proxy stamps x-bili-ack on
+    // every envelope turn's 200; the conversation id rides in the request
+    // headers (chat.headers hook). ANY non-200 must reach the SDK too: its
+    // contract (envelope-client.ts noteResponse) is "any failure → forget the
+    // ack — create is the ONLY recovery path", so gating on the ack header
+    // (stamped only on 200) kept a dead anchor after a hard 400 and looped
+    // envelope_reanchor forever. The conversation header is stamped by the
+    // client on every envelope turn and the SDK's `sent` set filters to
+    // envelope dispatches, so it alone is the gate (pi precedent). The
+    // incremental collector below keeps its own turn-id attribution; the two
+    // never read each other's state.
+    const conversationId = headers?.["x-bili-plugin-conversation"];
+    if (conversationId !== undefined) {
+        try {
+            v1Envelope.noteResponse(conversationId, response.status, response.headers);
+            const err = v1Envelope.client.lastError;
+            if (err.length > 0) {
+                const key = `${conversationId}\u0000${err}`;
+                if (!v1EnvelopeFaultLogged.has(key)) {
+                    if (v1EnvelopeFaultLogged.size > 64) v1EnvelopeFaultLogged.clear();
+                    v1EnvelopeFaultLogged.add(key);
+                    logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${conversationId} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+                }
+            }
+        } catch {
+            // observability only
+        }
+    }
+    opencodeIncrementalOnResponse(url, response, headers);
+};
 
 /** V2 http.response adapter: forwards the SENT request's headers (the turn id
  *  stamped by maybeIncrementalOpencode rides there) and the upstream response

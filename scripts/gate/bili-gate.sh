@@ -78,6 +78,7 @@ AGENTS_R=$(jget agentsR "dsh,pi")
 SNAPBASE=$(jget snapBase "")
 LANE_SCRIPT=$(jget laneScript "")
 SNAP_RENDER=$(jget snapshotRender "")
+ENVELOPE=$(jget envelope "")
 R_CORPUS=$(jget r.corpusTokens "80000")
 R_WINDOW=$(jget r.window "16384")
 R_CAP=$(jget r.capRatio "0.4")
@@ -132,6 +133,10 @@ if [ -n "$LANE_SCRIPT" ]; then RUN+=(-e GATE_LANE_SCRIPT="$LANE_SCRIPT"); fi
 # plane live in the P/R lane bili.json (config tier — the env tier never
 # reaches the lane proxies because cleanEnv() strips BILI_* by design).
 if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
+# GATE_ENVELOPE: the x_bili_env lane (rollout.features.pluginEnvelope).
+# Defaults ON whenever GATE_SNAPBASE is set (the egressplane gate exercises
+# the envelope); set "0" for the pre-envelope contrast run.
+if [ -n "$ENVELOPE" ]; then RUN+=(-e GATE_ENVELOPE="$ENVELOPE"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else
