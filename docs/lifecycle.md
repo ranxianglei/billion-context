@@ -31,7 +31,7 @@
 | `BILI_CODEX_COMPACT` | #3008 | codex compaction 拦截 kill-switch（intercept/pass）；intercept 覆盖显式与内联 auto-compact（SUMMARIZATION_PROMPT 识别） | intercept-by-default 站稳后评估 pass 模式是否还有人需要 | 默认 intercept |
 | `BILI_CODEX_STATE_MODE` | #2222/#3321 | codex 状态库策略逃生舱：`auto`（默认，二进制支持 CODEX_SQLITE_HOME 则 shared，否则 legacy）/ `legacy`（始终旧拷贝路径）/ `shared`（请求 shared，二进制太旧时降级 legacy 并告警）；非法值告警后按 auto（src/launcher.ts:3674） | shared/auto 策略站稳（#3321 并发车道落地后观察）后评估去留 | 在用（默认 auto） |
 | `BILI_SQLITE_AUTO_DOWNLOAD` | #2833 | sqlite 引擎自下载开关（严格 1/0 > 文件 > 默认 true；被拒时仍用缓存副本） | —（转正为常设安全阀则移 §2） | 在用（默认 true） |
-| `BILI_NATIVE_ATTACH_EXTERNAL` | #1322/#1335 | 外部 attach opt-in：默认拒绝 attach 到会长命于会话的实例（拒绝文案见 launcher.ts:3561） | —（长期安全姿态则移 §2） | opt-in（默认 false） |
+| `BILI_NATIVE_ATTACH_EXTERNAL` | #1322/#1335/#8002 | 外部 attach opt-in：默认拒绝 attach 到会长命于会话的实例（拒绝文案见 launcher.ts:3561）；#8002 起为 attach-only —— 无可附着实例时拒绝派生会话代理（降级直连+重试） | —（长期安全姿态则移 §2） | opt-in（默认 false） |
 | `BILI_LAUNCHER_DIRECT` | launcher direct-URL 模式 | `=1` 进入直通 URL 模式：LLM 流量不过代理 ⇒ 无压缩（只有 bili MCP 调用可用）；默认 MITM | —（两种模式都是正式入口则移 §2） | opt-in（`=1`） |
 | `BILI_LAUNCHER_PLUGIN` | launcher plugin 车道 | `=0` kill switch 回 wire 注入工具；`=1` 强制 plugin 车道；缺省自动 | plugin 车道成为唯一车道后退役 kill switch | 默认 auto |
 | `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_RESIGN_BENEFIT` / `BILI_CODEARTS_REF` | #1884 / #2090 | 签名上游重签特性族：`=0` 整族下线（回到 #1884 前重写行为）；passthrough 是「此链路不带压缩」的显式确认通道 | 特性族定型后各成员转 §2 | 特性族在用（`=0` 可整族下线） |
@@ -39,6 +39,7 @@
 | `BILI_FAKE_COMPLETION_RETRIES` | fake-completion fallback | 假完成重试（opt-in，默认 0 = 禁用） | fallback 机制定型后转 §2 | opt-in |
 | `BILI_NO_CACHE_CONTROL` | compat | 历史 no-cache-control 怪癖保留（knobs.ts:458 明言 "Historical quirk preserved in the env"） | 兼容窗口结束后退役 | 默认 off |
 | `BILI_STREAM_ERROR_SHAPE` | compat | 给无法带内上报错误的 SDK 的流错误形状兼容 | 兼容保留（长期） | 常设兼容旋钮 |
+| `BILI_DEGENERATE_TURN` | #4913 compat | plugin chat 车道退化回合重试耗尽后的终局：`error` 默认（#870 带内报错）/ `passthrough`（pre-#870 放行空回合为正常完成） | 确认无人用 passthrough 后退役（与 BILI_STREAM_ERROR_SHAPE 同类） | 默认 error |
 | `BILI_SUBAGENT_SPLIT` | #970 | subagent 拆分（默认 on） | 成为既定行为后移 §2 | 默认 ON（`=0` 退出） |
 | `BILI_PERSONA_SPLIT` | Responses personaSplit | Responses 线路 instructions 指纹分叉（默认 on；`=0` / `personaSplit: false` 关闭，剥 `instructionsFingerprintKeyed`、保留 identity） | 成为既定行为后移 §2 | 默认 ON（`=0` 退出） |
 | `BILI_RESUME_INHERITANCE` | resume inheritance | resume 继承行为（默认 on） | 同上 | 默认 ON（`=0` 退出） |
@@ -55,6 +56,7 @@
 | `BILI_INLINE_DEBUG` | #4669 | 仅 inline 车道：引擎 stderr 日志腿默认静默（stderr 是 pi 的交互终端，日志会挤掉输入框；默认只写 bili.log），设 1 恢复 stderr 输出用于排查 | 随 inline 车道（#3278）走 | 排查逃生口 |
 | 测试钩子：`BILI_DSH_RECOVERY_INTERVAL_MS` / `BILI_DSH_RETRY_INTERVAL_MS` / `BILI_MODEL_INFO_RETRY_MS` | #2082 等 | 缩短测试/运维节奏（dsh-native.ts；NODE_TEST_CONTEXT 感知，避免生产误缩） | 永久测试设施，随宿主代码走 | 测试钩子 |
 | `BILI_PF_RENDER_WINDOW` / `BILI_PF_RENDER_AUDIT_EVERY` | #5664 v6 render-snapshot plane | 实验性渲染快照车道可调项（默认 OFF，嵌套于 watermarkV6MsgId cohort）：W = 稳态轮回放的冻结核数（默认 8）；N = 计划全量审计节奏（默认 8）；读点 src/server/fastpath-v6-render.ts:50-60 | render 平面转正（rollout 100% 且审计计数归稳）后移 §2 常设面，或随车道退役删除 | opt-in（默认 OFF；仅由显式 rollout 开启） |
+| `BILI_PREFLIGHT_EMERGENCY_DIGEST` | PR #7549 | #2383 emergency digest regime（超窗 >19.2× 的确定性摘要折叠 = 模型可见的硬截断）默认关（owner decision 2026-11-22）；`=1` 或 file `network.emergencyDigest: true` 恢复旧行为（读点 src/knobs.ts preflightEmergencyDigestEnabled） | default-off dogfood 站稳后随 regime 一起退役（或转 §2 常设） | 默认 off（opt-in 恢复） |
 | `BILI_IDENTITY_HARVEST` | #5825 / PR #5842 | 身份信道采集 kill/scope 开关（src/identity-harvest.ts）：缺省=OFF（接线以惰性状态出厂）；`1`/`all`=全部已登记来源；逗号列表=按 roster 名圈定；须与 rollout `pluginLaneServerHistory` 及仅回环来源同时放行才生效 | harvest 车道（claude-code/codebuddy/mcode）站稳后按 #2028 模式退役 env（转 file 键）或移 §2 | opt-in（默认 off；rollout 0% 起灰度） |
 
 ## 2. 常设面全量登记表（src/ 实际读取的其余 BILI_* 环境变量）
@@ -109,9 +111,7 @@
 | `BILI_CA_FILE` | network.caFile，默认无——附加 PEM 根证书与内置根 **MERGE**（企业 MITM/DLP 重签上游证书被拒 SELF_SIGNED_CERT_IN_CHAIN 时，#3776；不替换内置根） |
 | `BILI_RECEIVE_BODY_BYTES` / `BILI_DECODED_BODY_BYTES` | network.receive/decodedBodyBytes，5 GiB / 10 GiB——单请求入站/解码后内存上限（#3128：曾硬编码 100 MiB，多 GB 单请求被 reset） |
 | `BILI_OUTBOUND_BODY_BYTES` | network.outboundBodyBytes，5 GiB——重建后转发上游的硬上限（#3128） |
-| `BILI_WS_OUTBOUND_BYTES` | network.wsOutboundBytes，10 MiB——WS 车道出站软预算：超限先把旧的非保护图归档/降采样再发送（#3701：网关对大帧 close 1009；0 关闭预发送削减；HTTP 车道不受影响） |
-| `BILI_HTTP_OUTBOUND_BYTES` | network.httpOutboundBytes，10 MiB——普通/代理/pi 原生 HTTP 中继车道出站软预算：超限先把旧的非保护图归档/降采样再发送（#3909：图片密集会话按字节/像素解码 CPU 被上游拒收、token 折叠不触发；仅在无受管传输时生效，受管 HTTP/dsh-inline 从不裁减 #3701 Finding 1；0 关闭） |
-| `BILI_INGEST_BODY_BYTES` | network.ingestBodyBytes，32 MiB——解码后进入 JSON.parse+归一化清扫的成本带（#5794：51.2 MiB 体每轮吞 5.5–7.2s 事件循环 → 747s FATAL；超带的**文本为主**体即 413，因为任何可解析的 32 MiB+ 文本体 ≥ ~8M token、超过一切真实窗口；带图片的体豁免——像素按设计不进 token 计量，由槽位预算/收件上限/车道 shed 治理（#496/#3909/#3701）；0 关闭） |
+| `BILI_INGEST_BODY_BYTES` | network.ingestBodyBytes，0（#7426 起默认对所有车道关闭；重发车道原始入站字节≠上下文）——解码后进入 JSON.parse+归一化清扫的成本带（#5794：51.2 MiB 体每轮吞 5.5–7.2s 事件循环 → 747s FATAL；超带的**文本为主**体即 413，因为任何可解析的 32 MiB+ 文本体 ≥ ~8M token、超过一切真实窗口；带图片的体豁免——像素按设计不进 token 计量，由槽位预算/收件上限治理（#496；过大帧现在直接面对上游字节判定，代理按真实尺寸报告诊断，#3909 / #3701）；0 关闭） |
 | `BILI_MAX_MESSAGES` | network.maxMessages，默认 0（关闭）——单上游 messages[] 数组长度硬限（COUNT 维度，任何字节/token 估算都表达不了；#5000：26,903 条消息体清掉所有尺寸闸仍在上游死掉；超限 413 提示 restart/rewind，不做折叠；按上游各自设置） |
 | `BILI_CACHE_KEEPALIVE`（#3376） | unset（false；同 `cacheKeepalive.enabled` 层级 env 覆盖） |
 | `BILI_CACHE_KEEPALIVE_ASSUME_TTL` | unset（从 body cache_control 断点探测） |
@@ -141,8 +141,14 @@
 | `BILI_SESSIONS_DIR` | 状态目录重定位 |
 | `BILI_STORAGE_ARCHIVE_AFTER_DAYS` | storage.archiveAfterDays，默认 365 天——超龄会话由 gc 归档（export + tombstone + CAS 释放；0 关闭年龄清扫，#3901/#3463） |
 | `BILI_STORAGE_QUICK_CHECK` | 默认开——index.db 开库在迁移前跑 PRAGMA quick_check 自检；失败=影子层隔离文件组（.corrupt-<ts>）+重建新库（JSON 信封为恢复源）；=0 跳过（超大库启动时间敏感场景，#4175） |
+| `BILI_STORAGE_ALLOW_LEGACY_DEGRADE` | 纯 SQLite 姿态下证实损坏拒启的逃生阀（#7156）：设 1/true/on 恢复旧契约（响亮告警后不挂索引启动、以 JSON 路径服务，尽管此时损坏索引是唯一持久副本）；缺省 off、不被任何配置值隐含 |
+| `BILI_TEST_FORCE_FULL_DDL` | TEST-ONLY 逃生口（KDD #25 / #7735）：egressPlane 开的实例设 1 时强制创建全部 12 张 legacy 表（测试套件在 eg 实例上走 legacy 读路径用）；生产永不设置；无配置文件键（刻意测试面） |
 | `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES` | storage.walJournalSizeLimitBytes——SQLite WAL 回收字节上限（#3250；垃圾/非正值落回文件/默认层，不让 typo 崩 boot） |
+| `BILI_FOLD_MAX_ORDER` | compress.foldMaxOrder，默认 32768（下限 1024）——持久化的 fold 顺序主干/锚点窗口长度；主干随每次保存整块重写，按会话规模控制写放大 |
+| `BILI_FOLD_FAST_RESEND_DELTA` | compress.foldFastResendDelta，默认 512——干净重发快路径允许的最大追加尾巴（条消息）；超出则退回完整对账阶梯 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
+| `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
 
 ### 2.5 诊断
 
@@ -151,7 +157,7 @@
 | `BILI_DUMP_4XX` | `=1` 或 diagnostics.dump4xx：4xx 时落盘精确重放 body（#762/#276，默认 off） |
 | `BILI_DUMP_4XX_MAX_BYTES` | dump 单文件上限，2 MiB（floor 1 KiB） |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | dump 总量上限，默认 off(null) |
-| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 off(null) |
+| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 3 天（#2412 默认开启；0/负数 = 关闭；启动时还有一次清扫，捕获关闭时也回收陈旧 dump） |
 | `BILI_FAKE_BUF_CAP` | fake-completion 缓冲上限，16 MiB |
 | `BILI_CONFLICT_SCAN` | thirdparty-scan 冲突扫描开关 |
 | `BILI_INVARIANT_JUDGE` | diagnostics.invariantJudge，默认 on——I1/I2 出站不变量法官（L1 顾问：violation 只 warn、流量永不拦；`=0` 解除武装，#3938 decision ②） |
@@ -175,6 +181,7 @@
 | `BILI_CLAUDE_NATIVE_PORT` / `BILI_ZCODE_PORT` | 显式 zone 端口覆盖（strict-port 语义，#1660） |
 | `BILI_ATTACH_EVIDENCE_GRACE_MS` / `BILI_ATTACH_HEALTH_DEADLINE_MS` | native attach 证据宽限窗 / 健康截止窗 |
 | `BILI_SPAWN_WAIT_MS` / `BILI_SLOW_START_GRACE_MS` | launcher spawn 初始健康等待窗 / LIVE 子进程慢启动宽限；总 spawn 预算 = 两者之和（#4947） |
+| `BILI_PREDECESSOR_DRAIN_GRACE_MS` | spawn 前第二写者闸（#7156）内的有界宽限：前任监听器消失后等待进程真正退出的时长（排空期最终 flush 仍写 index.db）；默认 10s，非法值回落默认（envMillis，#1365） |
 | `BILI_SILENT_DIRECT_MAX_MB` | silent-direct 超大请求守卫上限（MiB，默认 8；非法值回退默认，#5405/#5826） |
 | `BILI_DSH_BIN` / `BILI_PI_BIN` | dsh / pi 可执行文件覆盖 |
 | `BILI_PLUGIN_AGENT` | `--plugin` 目标 agent 选择（默认 claude） |
@@ -182,6 +189,9 @@
 | `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS` | 私有 http provider 放行（CGNAT 100.64/10 恒拒） |
 | `BILI_MITM` | MITM 功能总开关（env > 文件 mitm.enabled > 默认开；`=0` 整体关闭；与内部通道 `BILI_MITM_HOSTS`/`BILI_MITM_DOMAINS` 不同） |
 | `BILI_CLAUDE_UPSTREAM` | direct-URL 模式下绕过预置 relay 的上游 URL（OAuth 订阅流量需 MITM 模式） |
+| `BILI_REGISTRY_SNAPSHOT` | 内置模型快照文件路径覆盖（缺省 = 随包分发的 registry-snapshot.json，按入口深度解析 dist/ 与 dist/agent/ 两级；读不到降级为空快照，同 zod/jimp 纪律；#8131/KDD#26 起快照不再内联进入口 bundle） |
+| `BILI_WORKBUDDY_PROXY` | workbuddy 车道（#7456）钉死的 proxy origin（缺省常驻 http://127.0.0.1:8787） |
+| `BILI_WORKBUDDY_UPSTREAM` | workbuddy 车道（#7456）钉死的上游 URL（缺省 https://www.workbuddy.ai；改包自建 relay 用） |
 | `BILI_PLUGIN_BYPASS` | x-bili-plugin-bypass 透传判定的运维覆盖（#6220，env-only）：三态 unset/auto=现状（入站头逐请求决定，legacy opencode-acp 会话透传）/ `1`·`on`·`true`=强制透传（所有请求原样转发，不进管线、不绑会话）/ `0`·`off`·`false`=永不透传（忽略入站头）；无法识别的取值按 auto（现状）处理；逐请求读取无需重启（src/server/handle.ts 单点判定） |
 
 ### 2.7 更新器 / 公告

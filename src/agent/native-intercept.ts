@@ -6,12 +6,14 @@
 // at extension load always wins. The patch is surgical — it rewrites ONLY
 // model-API shaped URLs and leaves every other request untouched.
 
-import { installFetchChain, isDeadClosureError, resetFetchChainForTest } from "./fetch-chain/index.js";
+import { installFetchChain, isDeadClosureError, isInlineOriginUrl, resetFetchChainForTest } from "./fetch-chain/index.js";
 import { logHostEvent } from "./host-log.js";
+import { serveInlineOrigin } from "./pi-inline.js";
 
 import { envMillis } from "./native-bootstrap.js";
 import { matchModelEndpoint, type ModelEndpointPattern } from "../model-endpoints.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
+import { promptMassOfWireBody } from "./prompt-mass.js";
 import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
@@ -24,7 +26,7 @@ import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, 
  *  (protocol-shaped 422, the #2709 precedent) because forwarding it
  *  uncompressed cannot succeed — the body provably exceeds the model's
  *  context window. */
-export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed";
+export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed" | "refuse-host-dying";
 
 /** #3304: prepareDirectSend's verdict for one fall-back send to the real
  *  upstream (see the state field). */
@@ -156,10 +158,10 @@ export interface NativeInterceptState {
      *  stamped with the passthrough marker instead. Undefined (hosts without
      *  an attribution signal) keeps URL-shape claiming for every caller.
      *  #2924: the verdict may be a Promise (dsh-native's `threw` path retries
-     *  attribution before deciding) and may be `"refuse-oversized"` — a local,
-     *  recoverable refusal for a body that provably cannot fit the model's
-     *  window; the fetch lane answers it with a protocol-shaped 422 instead
-     *  of an upstream 400. The optional body size lets the gate make that
+     *  attribution before deciding) and may be `"refuse-oversized"`,
+     *  `"refuse-oversized-unattributed"` or `"refuse-host-dying"` (#8051) —
+     *  local policy refusals the transport answers with a 422 instead of a
+     *  direct send. The optional body size lets the gate make that
      *  call without re-reading the request. */
     takeoverGate?: (url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>;
     /** How long a pre-ready model request waits for the bootstrap before
@@ -522,8 +524,8 @@ function isLoopbackTarget(url: string): boolean {
     } catch {
         return false;
     }
-    const h = u.hostname;
-    return h === "localhost" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+    const h = u.hostname; // URL.hostname brackets IPv6 literals ([::1])
+    return h === "localhost" || h === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
 }
 
 const droppedHopsLogged = new Set<string>();
@@ -587,7 +589,9 @@ function envHopForUrl(url: string, env: NodeJS.ProcessEnv): string | undefined {
  *  the base values are captured lazily on the first hold and restored EXACTLY
  *  on the last release. Bun honors runtime NO_PROXY changes immediately
  *  (probed on bun 1.4.0); node hosts treat these vars as inert for their
- *  fetch — a harmless no-op there. */
+ *  fetch. The mutation is process-wide — children spawned during the hold
+ *  window inherit the entries forever — so only NO_PROXY-safe hosts are ever
+ *  held (no IPv6 literals; #7319). */
 const noProxyHolds = new Map<string, number>();
 let noProxyBase: { upper: string | undefined; lower: string | undefined } | undefined;
 
@@ -829,7 +833,7 @@ async function streamBytesCapped(stream: ReadableStream<Uint8Array>, cap: number
  *  restart (session state is persisted on disk), not another attempt (#3589). */
 function oversizeRefusal(url: string): Response {
     const message =
-        "billion-context refused this request locally: the host's attribution lookup threw mid-request (its agent scope is disposed/closing), and this body is priced over the model's context window under the calibrated size check (conservative text pricing — every declared byte counts as text, and the bar is the larger of the client-declared window and 1,000,000 tokens) — forwarding it uncompressed would be rejected upstream (#2924). " +
+        "billion-context refused this request locally: the host's attribution lookup threw mid-request (its agent scope is disposed/closing), and this body is priced over the model's context window under the calibrated size check (conservative text pricing — every declared byte of prompt mass counts as text (transport-only fields are excluded when the body parses, #7106), and the bar is the larger of the client-declared window and 1,000,000 tokens) — forwarding it uncompressed would be rejected upstream (#2924). " +
         "While that scope stays dead, retrying this same call will keep failing; restart the client host once (its session state is persisted on disk, so nothing is lost) so the oversized history can be folded back under the window. If you cannot restart, start a fresh session instead. If the model's real window is larger than the client host declared, fix the host's model declaration and restart — the direct path reopens.";
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal" };
     if (url.endsWith("/messages")) {
@@ -849,13 +853,31 @@ function oversizeRefusal(url: string): Response {
  *  (there is no broken scope to restart). */
 function unattributedOversizeRefusal(url: string): Response {
     const message =
-        "billion-context refused this request locally: it is not attributed to any bili-managed session, and its core text is priced over the model's context window (conservative text pricing — every declared byte counts as text, and the bar is never assumed below the larger of the client-declared window and 1,000,000 tokens) — sending it directly to the provider can only be rejected (every retry re-sends the same oversized history, #4068). " +
+        "billion-context refused this request locally: it is not attributed to any bili-managed session, and its core text is priced over the model's context window (conservative text pricing — every declared byte of prompt mass counts as text (transport-only fields are excluded when the body parses, #7106), and the bar is never assumed below the larger of the client-declared window and 1,000,000 tokens) — sending it directly to the provider can only be rejected (every retry re-sends the same oversized history, #4068). " +
         "If the model's real window is larger than the client host declared, fix the host's model declaration and restart — the direct path reopens. Otherwise, route the conversation through a bili-managed session so it can be compressed (check the client's bili plugin attribution), or trim/remove the oversized content (e.g. a giant paste or tool result), or start a fresh session.";
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal-unattributed" };
     if (url.endsWith("/messages")) {
         return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
     }
     return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed", message, retryable: false } }), { status: 422, headers });
+}
+
+/** #8051: local refusal when the HOST ITSELF is tearing down — its service
+ *  context that carries session identity is disposed (host quit / self-update
+ *  / runtime rebuild). Distinct from every other refusal: size is irrelevant,
+ *  and the identity loss CANNOT recover in-process (a disposed context never
+ *  self-heals, #3578) — so bili stops managing model requests for this host
+ *  and hands every one back with the full-restart remedy instead of riding
+ *  the dying host direct. The latch clears on the first ok attribution
+ *  (plugin re-apply after an in-process rebuild), which is the self-heal leg. */
+function hostDyingRefusal(url: string): Response {
+    const message =
+        "billion-context refused this request locally: your host app is quitting or restarting (its session identity is no longer available), so bili cannot bind this turn to the saved session. Fully quit and reopen the app to continue — your conversation is saved on disk and will come back after the restart. This refusal repeats for every model request until the app is restarted.";
+    const headers = { "content-type": "application/json", "x-bili-gate": "host-dying-refusal" };
+    if (url.endsWith("/messages")) {
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
+    }
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_host_dying_refusal", message, retryable: false } }), { status: 422, headers });
 }
 
 /** #5686: local refusal for a MARKER-DECISIVE dsh native-compaction summarize
@@ -905,7 +927,9 @@ function emptySlotOversizeRefusal(
           : `against the ${doom.window.toLocaleString("en-US")} token local bar (${doom.declaredWindow.toLocaleString("en-US")} resolved by the active lane; the bar never assumes below ${MIN_ASSUMED_WINDOW_TOKENS.toLocaleString("en-US")}, #4079)`;
     const basis = doom === undefined
         ? "this model request is larger than the silent-direct byte ceiling"
-        : `this model request's core text prices at ~${doom.estTokens.toLocaleString("en-US")} tokens (optimistic floor ${doom.floorTokens.toLocaleString("en-US")}) ${barNote}`;
+        : doom.promptTokens === undefined
+          ? `this model request's core text prices at ~${doom.estTokens.toLocaleString("en-US")} tokens (optimistic floor ${doom.floorTokens.toLocaleString("en-US")}) ${barNote}`
+          : `this model request's prompt prices at ~${doom.estTokens.toLocaleString("en-US")} tokens (optimistic floor ${doom.floorTokens.toLocaleString("en-US")}; transport-only fields excluded on the ${doom.protocol ?? "detected"} lane, #7106) ${barNote}`;
     const message =
         "billion-context refused this request locally: the native interceptor's live-state slot is empty (the plugin is between activations or was deactivated), and " + basis + " — forwarding it would send the prompt to the provider uncompressed (#5405/#5996). " +
         "The slot normally rebinds on the next plugin activation; retry shortly. If it persists, restart the host so the interceptor can rebind.";
@@ -918,16 +942,36 @@ function emptySlotOversizeRefusal(
 
 /** #5405: same byte ceiling for an unattributed gate verdict. This is not a
  *  window-doom verdict (the 1M floor may still allow the body), so it needs
- *  its own marker and wording; retryable:true because attribution can return. */
-function unattributedByteOversizeRefusal(url: string): Response {
+ *  its own marker and wording; retryable:true because attribution can return —
+ *  EXCEPT the media-only-oversize case (#8147): when the inline media alone
+ *  already exceeds the ceiling, no retry or re-attribution can bring it under
+ *  (folding acts on text, not media), so the flag is false to stop the host
+ *  from treating a terminal refusal as a transient upstream error.
+ *  #7450: the ceiling is on TOTAL bytes but compression only acts on text —
+ *  when the media split is known, name it in the message so the user can tell
+ *  at a glance whether any folding could ever bring this body under the cap. */
+export function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
+    const basis = `its body (${detail.bytes.toLocaleString("en-US")} B) is larger than the silent-direct byte ceiling (${detail.cap.toLocaleString("en-US")} B)`;
+    // #8147: the media-only-oversize case is unrecoverable — the media alone
+    // exceeds the ceiling, so no retry (or re-attribution, which would not
+    // remove the media) can bring it under. The remedy text already says so;
+    // the retryable flag must agree, or the host treats a terminal refusal as
+    // a transient upstream error and burns a futile retry loop.
+    const mediaOnly = detail.mediaBytes !== undefined && detail.mediaBytes >= detail.cap;
+    const retryable = !mediaOnly;
+    const remedy = detail.mediaBytes !== undefined && detail.mediaBytes > 0
+        ? detail.mediaBytes >= detail.cap
+            ? `Of those bytes, ${detail.mediaBytes.toLocaleString("en-US")} B is inline media (images/audio) that no compression can shrink — the media alone already exceeds the ceiling, so this conversation cannot fit under it as-is: start a fresh session or attach smaller images. Routing through a bili session will not remove the media.`
+            : `Of those bytes, ${detail.mediaBytes.toLocaleString("en-US")} B is inline media that compression cannot shrink; the rest is text a bili-managed session can fold. Route the conversation through a bili-managed session so the text can be compressed under the ceiling, or retry after the host re-establishes attribution.`
+        : "Route the conversation through a bili-managed session so it can be compressed, or retry after the host re-establishes attribution.";
     const message =
-        "billion-context refused this request locally: it is not attributed to a bili-managed session and its body is larger than the silent-direct byte ceiling, so forwarding it would send a multi-megabyte prompt to the provider uncompressed (#5405). " +
-        "Route the conversation through a bili-managed session so it can be compressed, or retry after the host re-establishes attribution.";
+        "billion-context refused this request locally: it is not attributed to a bili-managed session and " + basis + ", so forwarding it would send a multi-megabyte prompt to the provider uncompressed (#5405). " +
+        remedy;
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal-unattributed-bytes" };
     if (url.endsWith("/messages")) {
-        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable: true } }), { status: 422, headers });
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable } }), { status: 422, headers });
     }
-    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable: true } }), { status: 422, headers });
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable } }), { status: 422, headers });
 }
 
 // ———— Oversized doom math (#2924/#4068, media-aware since #4111) ——————
@@ -958,18 +1002,44 @@ export function bodyOverWindowDetail(
     bodyBytes: number | undefined,
     rawBody: string | undefined,
     declaredWindow: number | undefined,
-): { coreBytes: number; mediaBytes: number; floorTokens: number; estTokens: number; provablyOver: boolean; window: number; declaredWindow: number } | undefined {
+): { coreBytes: number; mediaBytes: number; floorTokens: number; estTokens: number; provablyOver: boolean; window: number; declaredWindow: number; promptTokens?: number; protocol?: string } | undefined {
     if (bodyBytes === undefined || declaredWindow === undefined) return undefined;
     const window = Math.max(declaredWindow, MIN_ASSUMED_WINDOW_TOKENS);
     // Worst case: zero media credits → core = full mass. If even THAT fits
     // the calibrated bar, no raw body can refuse — skip the JSON walk.
-    if (Math.ceil(Math.ceil(bodyBytes / 4) * CALIBRATED_TEXT_TOKEN_RATIO) <= window) return undefined;
+    // #7106: bytes/3 bounds CJK-dense text (1 token per 3-byte char) from above;
+    // bytes/4 is only the ASCII bound and would skip this check for CJK bodies.
+    if (Math.ceil((bodyBytes / 3) * CALIBRATED_TEXT_TOKEN_RATIO) <= window) return undefined;
     const mediaBytes = rawBody === undefined ? 0 : mediaBytesOfWireBody(rawBody);
     const coreBytes = Math.max(bodyBytes - mediaBytes, 0);
-    const floorTokens = Math.ceil(coreBytes / 4);
-    const estTokens = Math.ceil(floorTokens * CALIBRATED_TEXT_TOKEN_RATIO);
+    // #7106: when the body parses, price the PROMPT mass instead of the whole
+    // wire body. DSH stamps transport-only top-level fields (dsh_session_log up
+    // to 8 MiB, dsh_plugin_packages) that never reach the model, so whole-body
+    // byte pricing refuses healthy in-window requests before the provider ever
+    // sees them. Byte pricing stays the fallback for bodies we cannot price by
+    // shape (non-JSON, or no recognizable prompt key).
+    const promptMass = promptMassOfWireBody(rawBody);
+    const floorTokens = promptMass === undefined
+        ? Math.ceil(coreBytes / 4)
+        : promptMass.promptTokens; // media stays excluded, as the byte math has since #4111
+    // A shape-priced prompt is a direct token count (CJK-aware, same walker as the
+    // server gates), not a byte heuristic: compare it to the window as-is. Only the
+    // byte fallback keeps the 1.14 calibration bias.
+    // #4111 two-tier contract unchanged: the calibrated tier is floor x 1.14 and
+    // the bare floor is the provably-over tier — #7106 only changes what the
+    // floor PRICES (prompt mass when the body parses, whole-body bytes otherwise).
+    // #7106 review: apply the 1.14 calibration ONLY to the byte heuristic. A
+    // shape-priced prompt is already a token count, so multiplying it would
+    // double-calibrate and refuse at ~0.877 x window (the wrong direction for
+    // the false-refusal this issue fixes).
+    const estTokens = promptMass === undefined
+        ? Math.ceil(floorTokens * CALIBRATED_TEXT_TOKEN_RATIO)
+        : floorTokens;
     if (estTokens <= window) return undefined;
-    return { coreBytes, mediaBytes, floorTokens, estTokens, provablyOver: floorTokens > window, window, declaredWindow };
+    return {
+        coreBytes, mediaBytes, floorTokens, estTokens, provablyOver: floorTokens > window, window, declaredWindow,
+        ...(promptMass === undefined ? {} : { promptTokens: promptMass.promptTokens, protocol: promptMass.protocol }),
+    };
 }
 
 /** The model context window every plugin lane stamps onto its model requests
@@ -1568,7 +1638,25 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
     // network again. Only ever contains origins we ourselves observed dying.
     const replacedOrigins = new Set<string>();
 
-    installFetchChain((send) => async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    installFetchChain((chainSend) => async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        // #6841 rework: never hand pseudo-origin traffic to a downstream
+        // that may be a foreign wrapper. The pi-web-access wrapper sits
+        // ABOVE the inline link; with its proxy scope on it curls an
+        // INLINE_ORIGIN URL before bili's chain ever sees it, so the #1662
+        // depth-1 fix never runs on that path. Bili cannot observe the
+        // wrapper's scope state from outside, so the rule is unconditional:
+        // every INLINE_ORIGIN send from this dispatch is served in-process
+        // by the inline transport instead. Non-inline sends pass through
+        // untouched, and when the inline transport was never installed the
+        // serve returns undefined and the send goes down the chain as today.
+        const send = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+            const url = fetchUrlOf(input);
+            if (url !== undefined && isInlineOriginUrl(url)) {
+                const served = await serveInlineOrigin(input, init);
+                if (served !== undefined) return served;
+            }
+            return chainSend(input, init);
+        };
         const url = fetchUrlOf(input);
         // #3394: resolve the ACTIVE state per request instead of capturing the
         // first installer's — a hot-reimport swapped in a fresh instance whose
@@ -1712,7 +1800,15 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     } catch {
                         // no parseable host → nothing to scope
                     }
-                    if (host !== undefined && !hostExemptedByNoProxy(host, process.env)) {
+                    // #7319: never write an IPv6 literal into NO_PROXY — URL.hostname
+                    // brackets it ([::1]) and Python httpx (trust_env) crashes at
+                    // client construction on bracketed/bare IPv6 entries (InvalidURL:
+                    // Invalid port). No bracket convention satisfies both Node's URL
+                    // output and httpx's parsing, so IPv6 hosts skip the hold: a
+                    // fallback send to one rides the env hop on Bun (Node fetch is
+                    // env-inert) — accepted over poisoning every child of the host
+                    // process.
+                    if (host !== undefined && !host.includes(":") && !hostExemptedByNoProxy(host, process.env)) {
                         heldHost = host;
                         acquireNoProxyHold(host);
                     }
@@ -1833,8 +1929,17 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                       : await outgoingBodyBytesCapped(defaultInput, init, cap);
                 if (silentBytes !== undefined && silentBytes > cap) {
                     state.onDispatch?.(dispatchUrl, "refused");
-                    logHostEvent("error", "[native-client]", `bili-native: unattributed oversized model request refused locally with a 422 (${silentBytes.toLocaleString("en-US")} B > ${cap.toLocaleString("en-US")} B); would be sent uncompressed (#5405/#5408)`);
-                    return unattributedByteOversizeRefusal(dispatchUrl);
+                    // #7450: the ceiling is on TOTAL bytes but compression only
+                    // acts on text — bill the incompressible media share (when
+                    // the raw body is cheaply at hand) so the refusal and the
+                    // log say whether any folding could ever bring this body
+                    // under the cap.
+                    const silentRaw = prep.outcome === "restored"
+                        ? prep.body
+                        : measured?.raw ?? (typeof init?.body === "string" ? init.body : undefined);
+                    const silentMediaBytes = silentRaw !== undefined ? mediaBytesOfWireBody(silentRaw) : undefined;
+                    logHostEvent("error", "[native-client]", `bili-native: unattributed oversized model request refused locally with a 422 (${silentBytes.toLocaleString("en-US")} B > ${cap.toLocaleString("en-US")} B${silentMediaBytes !== undefined && silentMediaBytes > 0 ? `; ${silentMediaBytes.toLocaleString("en-US")} B inline media, incompressible` : ""}); would be sent uncompressed (#5405/#5408)`);
+                    return unattributedByteOversizeRefusal(dispatchUrl, { bytes: silentBytes, cap, mediaBytes: silentMediaBytes });
                 }
             }
             // #4566: clean the stale hops only when a real send follows — the
@@ -1874,15 +1979,17 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // carries unattributed riders along (still passthrough-marked).
             if (state.takeoverGate !== undefined) {
                 const verdict = await state.takeoverGate(routedTarget, bodyByteSizeOf(init), init);
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     // #2924 direction 1 (routed lane): an already-routed body
                     // the gate could not claim and that provably cannot fit
                     // fails LOCALLY here too — the #1117 passthrough marker
                     // would forward it verbatim into the very upstream 400 the
                     // raw lane already refuses. The unattributed variant
-                    // (#4068) covers the same shape without a broken scope.
+                    // (#4068) covers the same shape without a broken scope;
+                    // the host-dying verdict (#8051) covers a host whose
+                    // session identity is gone for good (teardown in flight).
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 if (verdict !== true) {
                     const stamped = withHeaders(input, init, { [BILI_PASSTHROUGH_HEADER]: "1" });
@@ -2086,9 +2193,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // riding #1117's direct send into a guaranteed upstream 400 —
                 // on a >window local history that 400 kills the whole session,
                 // because every later request carries the same history.
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                // #8051: a host-dying attribution fails locally too — the
+                // identity loss cannot recover in-process, so direct would
+                // ride the dying host with an unbound session.
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 return directSendOrRefuse(url, input, init);
             }

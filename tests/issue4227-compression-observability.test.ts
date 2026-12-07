@@ -6,6 +6,7 @@ import type { Session } from "../src/session.ts";
 import { getCacheLedger } from "../src/cache-ledger.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
+import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import { ConfiguredSummaryPlan } from "../src/external-summary-runtime.js";
 
@@ -38,7 +39,7 @@ type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] 
 
 function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): Ctx {
     const logs: string[] = [];
-    return {
+    const ctx: Ctx = {
         core: createCore(),
         config: defaultConfig(200000, overrides as never),
         messages,
@@ -58,6 +59,10 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
         log: (m: string) => { logs.push(m); },
         logs,
     };
+    // #7318: these tests assert the legacy recommendation tail — opt into
+    // compress.postComPressTail (default is now OFF).
+    storeUnpromptedGate(ctx.session, { nudgeInjected: false, requireNudge: false, requireRecommendation: false, postComPressTail: true });
+    return ctx;
 }
 
 function withRefs(ctx: Ctx): Ctx {
@@ -115,7 +120,7 @@ test("#4227 metric: postCtx/cumulative count EVERY active block's covered mass, 
     assert.ok(ctx.session.state.blocks.some((b) => b.blockId === "b0" && b.active), "precondition: the pre-existing block survived the apply");
     const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]")) ?? "";
     assert.ok(obs.includes("shrink 44% this-fold (~10000/22500 tok)"), `this-fold meter missing/mislabelled:\n${obs}`);
-    assert.ok(obs.includes("cumulative 67% (~15000/22500 tok)"), `cumulative meter missing (both blocks' 15000 tok covered):\n${obs}`);
+    assert.ok(obs.includes("cumulative 67% (~15000/22500 tok on-wire covered)"), `cumulative meter missing (both blocks' 15000 tok covered):\n${obs}`);
     assert.ok(obs.includes("postCtx≈7500"), `postCtx must be the rendered post-fold size (raw_3..raw_8 left), not this-fold-only 12500:\n${obs}`);
     const fold = getCacheLedger(ctx.session).folds[0];
     assert.equal(fold?.V, 22500, "ledger V = full pre-fold view");
@@ -139,8 +144,57 @@ test("#4227 metric: single-block sessions stay byte-identical to the old meter",
     assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
     const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]")) ?? "";
     assert.ok(obs.includes("shrink 62% this-fold (~10000/16250 tok)"), obs);
-    assert.ok(obs.includes("cumulative 62% (~10000/16250 tok)"), `with one block cumulative must equal this-fold:\n${obs}`);
+    assert.ok(obs.includes("cumulative 62% (~10000/16250 tok on-wire covered)"), `with one block cumulative must equal this-fold:\n${obs}`);
     assert.ok(obs.includes("postCtx≈6250"), obs);
+});
+
+test("#8219 meter: client-pruned covered ids surface as a separate row (native-fold lane)", () => {
+    // #1685 shape: the client natively applied a fold and DELETED the folded
+    // originals from its own resend — the covered ids are ABSENT from the live
+    // view, so coveredTok reads 0 and the cumulative ratio is structurally ~0%.
+    // The meter must surface the client-pruned count so the structural artifact
+    // is visible next to the on-wire covered tokens.
+    const msgs = [
+        textMsg("raw_1", "user", "x".repeat(20000)),
+        textMsg("raw_2", "assistant", "x".repeat(20000)),
+        textMsg("raw_3", "user", "x".repeat(5000)),
+        textMsg("raw_4", "assistant", "x".repeat(5000)),
+        textMsg("raw_5", "user", "x".repeat(5000)),
+        textMsg("raw_6", "assistant", "x".repeat(5000)),
+        textMsg("raw_7", "user", "x".repeat(5000)),
+    ];
+    const ctx = withRefs(makeCtx(msgs));
+    // A pre-existing active block covers raw_1..raw_2 — but the client has
+    // already pruned them from its resend (native fold), so they are NOT in
+    // the live view. Remove them from ctx.messages to simulate the prune.
+    ctx.session.state.blocks.push({
+        blockId: "b0",
+        runId: "r-seed",
+        tier: 1,
+        summary: "S".repeat(40),
+        directMessageIds: ["raw_1", "raw_2"],
+        effectiveMessageIds: ["raw_1", "raw_2"],
+        directBlockIds: [],
+        compressedTokens: 5000,
+        createdAt: Date.now(),
+        survivedCount: 0,
+        generation: 1,
+        active: true,
+    } as never);
+    // Remove the pruned ids from the live view (the client deleted them).
+    ctx.messages = msgs.filter((m) => m.id !== "raw_1" && m.id !== "raw_2");
+    // Re-assign refs over the pruned view (the client's resend is shorter).
+    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
+    ctx.session.state.messageRefs = res.map;
+    // Apply a fold that removes raw_3..raw_4 (still in the live view).
+    const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "OBS-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx).text;
+    assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
+    const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]")) ?? "";
+    // The client-pruned count must surface: raw_1..raw_2 are covered by b0 but
+    // absent from the live view (the client pruned them).
+    assert.ok(obs.includes("client-pruned 2 covered id(s) off the wire"), `client-pruned row missing:\n${obs}`);
+    // The cumulative ratio reads on-wire only (the pruned ids don't count).
+    assert.ok(obs.includes("on-wire covered"), `on-wire covered label missing:\n${obs}`);
 });
 
 function filler(chars: number, tag: string): string {
@@ -178,6 +232,9 @@ test("#4227 wiring: internal-lane receipts judge on the round's own offer, not t
         pendingRetrievals: [], createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     session.stats.lastInputTokensSource = "usage"; // usage-grade: statusInputBaseline returns it verbatim
+    // #7318: the recommendation tail is opt-in (default OFF) — this suite asserts the
+    // legacy tail, so enable compress.postComPressTail on the wiring session.
+    storeUnpromptedGate(session, { nudgeInjected: false, requireNudge: false, requireRecommendation: false, postComPressTail: true });
     const logs: string[] = [];
     const deps: PreflightDeps = {
         core, session, config, prompts: defaultPrompts, protocol: "responses",
@@ -188,7 +245,18 @@ test("#4227 wiring: internal-lane receipts judge on the round's own offer, not t
         unknownBaseline: true,
         log: (_l, m) => { logs.push(m); },
     };
-    const result = await preflightCompress(deps, messages);
+    const result = await (async () => {
+        // #2383's deterministic-digest regime is DEFAULT OFF (owner decision
+        // 2026-11-22). This marathon is DESIGNED to run inside it (port 9:
+        // the digest must never bill a model call) — opt in explicitly.
+        const prevDigest = process.env.BILI_PREFLIGHT_EMERGENCY_DIGEST;
+        process.env.BILI_PREFLIGHT_EMERGENCY_DIGEST = "1";
+        try { return await preflightCompress(deps, messages); }
+        finally {
+            if (prevDigest === undefined) delete process.env.BILI_PREFLIGHT_EMERGENCY_DIGEST;
+            else process.env.BILI_PREFLIGHT_EMERGENCY_DIGEST = prevDigest;
+        }
+    })();
     assert.ok(result.compressedRanges >= 2, `the marathon must fold at least twice (got ${result.compressedRanges}; ${JSON.stringify(result.failure)})`);
     const receipts = logs.filter((l) => l.startsWith("[acp-proxy: [Compressed"));
     assert.ok(receipts.length >= 2, `expected >=2 committed folds (got ${receipts.length})\n${logs.join("\n")}`);

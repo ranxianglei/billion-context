@@ -1,12 +1,12 @@
 import type { PriceProfile } from "acp-kernel";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { cacheDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { fetchWithTimeout } from "./fetch-util.js";
-import bundledSnapshot from "./registry-snapshot.json" with { type: "json" };
 
 // catalog.json (not models.json): models.json carries no pricing fields at
 // all; the per-model $/Mtok cost rows live nested under
@@ -34,20 +34,33 @@ type LoadedRegistry = { reg: RegistryShape; costs: CostsShape | null };
 let cache: RegistryShape | null = null;
 let costCache: CostsShape | null = null;
 let loading: Promise<RegistryShape | null> | null = null;
+const FAILED_FETCH_BACKOFF_MS = 10 * 60 * 1000;
+let lastFailedFetchMs = 0;
+let requestPathBudgetMs = 3_000;
+export function _setRequestPathBudgetForTest(ms: number | undefined): void {
+    requestPathBudgetMs = ms ?? 3_000;
+}
 const warnedConflicts = new Set<string>();
 const warnedPriceConflicts = new Set<string>();
 // Case-folded key indexes for the roster maps (#2074): models.dev keys are
 // mixed-case ("minimax/MiniMax-M3", "google/gemma-4-E2B-it") while relay ids
 // often arrive lowercased — exact-key hits and suffix scans were case-
 // sensitive on both sides, so any case drift silently fell back to the
-// built-in table / default window. One slot per source object; identity-
-// checked, so loadRegistry / _setForTest swaps invalidate automatically.
+// built-in table / default window. Identity-checked, so loadRegistry /
+// _setForTest swaps invalidate automatically. regLowerIdx is a single slot
+// (one model registry at a time); costLowerIdx is a small Map because the
+// billing path scans TWO cost tables per lookup (the overrides table, then the
+// registry fallback) and a single slot evicted one on the other, rebuilding
+// the large registry index on every overrides-miss lookup (#7278).
 let regLowerIdx: { reg: RegistryShape; idx: LowerKeyIndex<ModelEntry> } | null = null;
-let costLowerIdx: { costs: CostsShape; idx: LowerKeyIndex<CostRow> } | null = null;
+let costLowerIdx: Map<CostsShape, LowerKeyIndex<CostRow>> | null = null;
 
 /** Full models.dev snapshot committed at src/registry-snapshot.json
- *  (refresh with `npm run registry:snapshot`) and inlined into dist at build
- *  time — the ENTIRE registry (all fields models.dev ships: name,
+ *  (refresh with `npm run registry:snapshot`) and SHIPPED AS A FILE —
+ *  dist/registry-snapshot.json, copied into dist at build time (scripts/
+ *  write-build-info.mjs) — instead of being JSON-imported: inlining the
+ *  ~1 MB literal into every bundled entry added ~6 MB across the 15 entries.
+ *  The snapshot is the ENTIRE registry (all fields models.dev ships: name,
  *  description, reasoning, tool_call, modalities, limits, benchmarks, …),
  *  not a projection. Today only limit.context is consumed; the rest rides
  *  along so future features get the offline floor for free. Covers the
@@ -59,9 +72,40 @@ type SnapshotShape = { fetchedAt?: unknown; models?: Record<string, ModelEntry>;
 let snapshotReg: RegistryShape | null = null;
 let snapshotCosts: CostsShape | null = null;
 let snapshotMs = 0;
+// Read once, cache forever (even the null outcome). Under the split build
+// the registry module lands in a shared chunk (dist/chunks/), under tsx it
+// is src/registry.ts — try the snapshot next to the file AND one level up,
+// which covers both depths (dist/chunks/ -> dist/registry-snapshot.json);
+// BILI_REGISTRY_SNAPSHOT overrides both (tests). Missing file degrades to "no bundled snapshot"
+// (live fetch + disk cache only), the same shape of degradation the lazy
+// external deps use (zod, jimp).
+let rawSnapshot: SnapshotShape | null | undefined;
+function loadBundledSnapshot(): SnapshotShape | null {
+    if (rawSnapshot !== undefined) return rawSnapshot;
+    const override = process.env.BILI_REGISTRY_SNAPSHOT?.trim();
+    const here = fileURLToPath(import.meta.url);
+    const candidates = [
+        override,
+        path.resolve(path.dirname(here), "registry-snapshot.json"),
+        path.resolve(path.dirname(here), "..", "registry-snapshot.json"),
+    ].filter((p): p is string => typeof p === "string" && p.length > 0);
+    for (const p of candidates) {
+        try {
+            const snap = JSON.parse(readFileSync(p, "utf8")) as SnapshotShape;
+            if (snap && typeof snap === "object") {
+                rawSnapshot = snap;
+                return rawSnapshot;
+            }
+        } catch {
+            // missing/unreadable candidate: try the next one
+        }
+    }
+    rawSnapshot = null;
+    return null;
+}
 function bundledSnapshotRegistry(): RegistryShape | null {
     if (snapshotReg) return snapshotReg;
-    const snap = bundledSnapshot as SnapshotShape;
+    const snap = loadBundledSnapshot();
     if (!snap || typeof snap !== "object" || !snap.models || typeof snap.models !== "object") return null;
     // Full entries are structurally valid ModelEntry (extra fields beyond
     // the declared shape ride along harmlessly — registryLookup only reads
@@ -242,6 +286,7 @@ export async function loadRegistry(): Promise<RegistryShape | null> {
     if (loading) return loading;
     const pending = (async () => {
         const fresh = await fetchFresh();
+        lastFailedFetchMs = fresh ? 0 : Date.now();
         if (fresh) {
             cache = fresh.reg;
             costCache = fresh.costs;
@@ -358,8 +403,23 @@ export function providerFromHost(host: string): string | undefined {
 }
 
 export async function contextFromRegistry(model: string, host?: string): Promise<number | undefined> {
-    const reg = await loadRegistry();
-    return registryLookup(reg, model, host);
+    // Request path (server/handle.ts awaits this for a model the warm cache
+    // misses). The fetch watchdog is an idle timer, so a models.dev that
+    // trickles bytes holds the load open far past its 15 s budget, and a
+    // failed fetch leaves `cache` on a fallback so loadRegistry() fetches
+    // again on every call. Wait at most requestPathBudgetMs (the load keeps
+    // warming the cache in the background) and skip the wait entirely during
+    // the backoff after a failure; loadRegistry() itself still retries per call.
+    if (cache && Date.now() - lastFailedFetchMs < FAILED_FETCH_BACKOFF_MS) return registryLookup(cache, model, host);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const budget = new Promise<RegistryShape | null>((resolve) => {
+        timer = setTimeout(() => resolve(cache), requestPathBudgetMs);
+    });
+    try {
+        return registryLookup(await Promise.race([loadRegistry(), budget]), model, host);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 /** Synchronous cache-only lookup: returns the window when the models.dev
@@ -446,8 +506,7 @@ export function scanRegistryCostRow(
             let chosen: { row: CostRow; key: string; profile: PriceProfile } | undefined;
             const seen = new Set<string>();
             const parts: string[] = [];
-            for (const { lower, key, value: row } of idx.entries) {
-                if (!lower.endsWith(suffix)) continue;
+            for (const { key, value: row } of suffixEntries(idx, suffix)) {
                 const profile = priceProfileFromRow(row);
                 if (!profile) continue;
                 const sig = `${profile.w}|${profile.r}|${profile.q}`;
@@ -539,20 +598,42 @@ export function modelVariants(name: string): string[] {
 // byLower keeps only the FIRST original key per lowercased form (case-only
 // collisions in one roster are degenerate); entries keeps every key so the
 // relay scan still sees all providers.
+type LowerKeyEntry<T> = { lower: string; key: string; value: T };
 type LowerKeyIndex<T> = {
-    byLower: Map<string, { key: string; value: T }>;
-    entries: Array<{ lower: string; key: string; value: T }>;
+    byLower: Map<string, LowerKeyEntry<T>>;
+    entries: Array<LowerKeyEntry<T>>;
+    bySuffix?: Map<string, Array<LowerKeyEntry<T>>>;
 };
 
 function buildLowerKeyIndex<T>(obj: Record<string, T>): LowerKeyIndex<T> {
-    const byLower = new Map<string, { key: string; value: T }>();
-    const entries: Array<{ lower: string; key: string; value: T }> = [];
+    const byLower = new Map<string, LowerKeyEntry<T>>();
+    const entries: Array<LowerKeyEntry<T>> = [];
     for (const [key, value] of Object.entries(obj)) {
         const lower = key.toLowerCase();
-        if (!byLower.has(lower)) byLower.set(lower, { key, value });
-        entries.push({ lower, key, value });
+        const entry = { lower, key, value };
+        if (!byLower.has(lower)) byLower.set(lower, entry);
+        entries.push(entry);
     }
     return { byLower, entries };
+}
+
+// Relay lookups match a slash-delimited suffix, including nested model ids.
+// Build the index only when that fallback is used; known-provider/exact hits
+// do not need it. Buckets retain every original row in snapshot key order.
+function suffixEntries<T>(index: LowerKeyIndex<T>, suffix: string): ReadonlyArray<LowerKeyEntry<T>> {
+    if (!index.bySuffix) {
+        const bySuffix = new Map<string, Array<LowerKeyEntry<T>>>();
+        for (const entry of index.entries) {
+            for (let slash = entry.lower.indexOf("/"); slash >= 0; slash = entry.lower.indexOf("/", slash + 1)) {
+                const key = entry.lower.slice(slash);
+                const bucket = bySuffix.get(key);
+                if (bucket) bucket.push(entry);
+                else bySuffix.set(key, [entry]);
+            }
+        }
+        index.bySuffix = bySuffix;
+    }
+    return index.bySuffix.get(suffix) ?? [];
 }
 
 function registryLowerIndex(reg: RegistryShape): LowerKeyIndex<ModelEntry> {
@@ -561,10 +642,27 @@ function registryLowerIndex(reg: RegistryShape): LowerKeyIndex<ModelEntry> {
     return regLowerIdx.idx;
 }
 
+// Cap is exactly the two cost tables that ever flow through the billing path
+// (the overrides table and the registry snapshot); evict the least-recently-
+// used on a new table so both stay hot across overrides-miss lookups (#7278).
+const COST_IDX_CAP = 2;
 function costLowerIndex(costs: CostsShape): LowerKeyIndex<CostRow> {
-    if (costLowerIdx && costLowerIdx.costs === costs) return costLowerIdx.idx;
-    costLowerIdx = { costs, idx: buildLowerKeyIndex(costs) };
-    return costLowerIdx.idx;
+    if (!costLowerIdx) costLowerIdx = new Map();
+    const cached = costLowerIdx.get(costs);
+    if (cached) {
+        // Refresh recency (Map preserves insertion order; re-set moves to end).
+        costLowerIdx.delete(costs);
+        costLowerIdx.set(costs, cached);
+        return cached;
+    }
+    const idx = buildLowerKeyIndex(costs);
+    costLowerIdx.set(costs, idx);
+    while (costLowerIdx.size > COST_IDX_CAP) {
+        const oldest = costLowerIdx.keys().next().value;
+        if (oldest === undefined) break;
+        costLowerIdx.delete(oldest);
+    }
+    return idx;
 }
 
 function registryLookup(reg: RegistryShape | null, model: string, host: string | undefined, field: "context" | "output"): number | undefined;
@@ -615,8 +713,7 @@ function registryLookup(reg: RegistryShape | null, model: string, host?: string,
             let max: number | undefined;
             const distinct = new Set<number>();
             const parts: string[] = [];
-            for (const { lower, key, value: entry } of idx.entries) {
-                if (!lower.endsWith(suffix)) continue;
+            for (const { key, value: entry } of suffixEntries(idx, suffix)) {
                 const value = entry.limit?.[field];
                 if (typeof value !== "number" || value <= 0) continue;
                 if (max === undefined || value > max) max = value;
@@ -639,6 +736,7 @@ export function _resetForTest(): void {
     cache = null;
     costCache = null;
     loading = null;
+    lastFailedFetchMs = 0;
     regLowerIdx = null;
     costLowerIdx = null;
     warnedConflicts.clear();

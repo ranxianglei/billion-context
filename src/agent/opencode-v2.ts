@@ -6,9 +6,12 @@
 // Keeping the protocol logic here means the two modes cannot drift apart.
 //
 // No acp-kernel, no compression logic — the proxy is the single compression
-// authority. Structural types only (no @opencode/plugin import) so this file
-// stays loadable under both host generations via the object exports above it
-// (V2 validates `{ id, setup }`; V1 >= 1.18.29 calls `.server()`).
+// authority. (The envelope SDK — envelope-attach.ts — is the one wire-format
+// touchpoint: it detects the wire to stamp `x_bili_env` id lists; it carries
+// no compression logic and this file adds none.) Structural types only (no
+// @opencode/plugin import) so this file stays loadable under both host
+// generations via the object exports above it (V2 validates `{ id, setup }`;
+// V1 >= 1.18.29 calls `.server()`).
 //
 // Runtime API facts — VERSION-SPECIFIC (the 2.x plugin surface changes between
 // builds; do not generalize beyond the build named):
@@ -50,20 +53,27 @@
 
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
-import { stampedMsgIdsHeaderFromMessages } from "./opencode-v2-msgids.js";
+import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
+import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
-import { createForkAdopter } from "./fork-adopt.js";
-import { harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
+import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
+import { replaceRequestPayload } from "./native-intercept.js";
 
-// OpenCode V2 TUI renders a synthetic message as a visible Notice row only when its display text fits the
-// timeline cap (~1KB): longer text renders nothing (#880). Under the cap, panels go to description verbatim;
+// OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
+// length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
+// The ~1KB timeline cap was observed ONLY on 2026-09 2.x dev builds, which disagreed with each other
+// (#877/#880); it does not exist in stable releases. Under the cap, panels go to description verbatim;
 // over it, fitNoticeDescription hoists the Web UI deep link and keeps whole leading lines (#1602).
 // Body-rendering clients also receive the full report, excluded from outgoing context by its message ID.
-const V2_SYNTHETIC_VISIBLE_MAX = 1024;
+const V2_SYNTHETIC_VISIBLE_MAX = 16384;
 // /acp-cache renders a report the user explicitly asked to read — unlike the
 // status panel whose leading lines carry the essence, its tail (LINE ITEMS)
-// is the payload, so it gets a wider visible cap than V2_SYNTHETIC_VISIBLE_MAX.
+// is the payload, so it carries its own dedicated visible cap.
 const V2_CACHE_REPORT_VISIBLE_MAX = 8192;
 // #5315: dedicated id namespace of the auto-generated /acp + /acp-cache report messages — the
 // outgoing hooks filter by this exact id shape, so manually pasted reports can never be caught.
@@ -89,13 +99,21 @@ export interface V2HttpRequestEvent {
     response?: Response;
 }
 
+interface V2ToolContext {
+    sessionID: string;
+    // opencode 2.x passes `id`: the tool-call id of the model stream's call, the
+    // same id the host resends as `tool_calls[].id`. Forwarded so the server
+    // keys the fold block on it and drops the redundant inline anchor (#7478).
+    id?: string;
+}
+
 interface V2ToolEditor {
     add(tool: {
         name: string;
         description?: string;
         input: unknown;
         options?: { namespace?: string; permission?: string; codemode?: boolean; pinned?: boolean };
-        execute: (input: Record<string, unknown>, ctx: { sessionID: string }) => Promise<{ content: string }>;
+        execute: (input: Record<string, unknown>, ctx: V2ToolContext) => Promise<{ content: string }>;
     }): void;
 }
 
@@ -287,9 +305,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         const registrations: V2Registration[] = [];
 
         // #1362: derived-session inheritance for the V2 lane (same register
-        // channel as pi/omp/V1, #1333). Parents are learned from
-        // session.created events (wire shape probed on @opencode/cli 2.0.3:
-        // data.sessionID + optional data.parentID); each derived sid is then
+        // channel as pi/omp/V1, #1333). Parents are learned from session events:
+        // session.created (wire shape probed on @opencode/cli 2.0.3:
+        // data.sessionID + optional data.parentID) covers agent-spawned child
+        // sessions; session.forked (#5509, verified on @opencode/cli 2.x:
+        // data.sessionID + data.parentID + data.boundary {type:"before"|"through",
+        // messageID}) covers UI user forks — those rows carry parent_id NULL, so
+        // session.created alone never learns them and the child silently starts
+        // with zero inherited folds. Each derived sid is then
         // identity-registered once by its first stamped request. Fire-and-forget
         // with per-sid cooldown after failure; root sessions never report.
         // #2399 stage 3: fork-child adoption. derivedParent (below) is the
@@ -303,7 +326,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // identity register in reportDerived may claim the child id first —
         // the proxy's fork endpoint tolerates a same-parent claim (#2399 B).
         const forkAdopter = createForkAdopter((line) => logHostEvent("error", "[native-client]", `[bili-opencode] ${line}`));
-        const derivedParent = new Map<string, string>();
+        const derivedParent = new Map<string, { parent: string; boundary?: ForkBoundary }>();
         const derivedReported = new Map<string, "pending" | "done">();
         const derivedRetryAt = new Map<string, number>();
         const derivedRetryMs = options.derivedRetryMs ?? 10000;
@@ -312,10 +335,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!base || !sid || derivedReported.has(sid)) return;
             const retryAt = derivedRetryAt.get(sid);
             if (retryAt !== undefined && Date.now() < retryAt) return;
-            const parent = derivedParent.get(sid);
-            if (parent === undefined) return;
+            const lineage = derivedParent.get(sid);
+            if (lineage === undefined) return;
             derivedReported.set(sid, "pending");
-            void postIdentityRegister(base, sid, "opencode", parent).then(
+            void postIdentityRegister(base, sid, "opencode", lineage.parent).then(
                 () => {
                     derivedReported.set(sid, "done");
                 },
@@ -341,7 +364,19 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // ids ride only when every one carries a usable host id, else no
             // header); the server re-proves exact count parity vs the wire
             // before trusting them, so drift degrades instead of misaligning.
-            const msgIdsHeader = stampedMsgIdsHeaderFromMessages(e.messages);
+            // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns send
+            // only the TAIL (anchor + new cores, derived from this session's
+            // previous full list — pfIdTailForm). The server's two-form rule
+            // accepts the short list on this same header channel and pins
+            // the prefix from the ledger; the mode signal (x-bili-msgid-mode
+            // on the response, learned at the shared fetch chokepoint) is
+            // what flips this switch on. This releases the 16KiB header
+            // ceiling past ~1000 messages that made the full form die
+            // permanently on long sessions.
+            const msgIdList = opencodeV2MsgIdList(e.messages);
+            pfChannel.pfCaptureIds(sid, msgIdList);
+            const pfTail = msgIdList !== undefined && msgIdList.length > 0 ? pfChannel.pfIdTailForm(sid, msgIdList) : undefined;
+            const msgIdsHeader = stampedMsgIdsHeaderFromList(pfTail ?? msgIdList);
             if (msgIdsHeader !== undefined) headers.set("x-bili-msg-ids", msgIdsHeader);
             // #1699: forward the host's per-request persona so the proxy can classify
             // side requests by intent — opencode v2 title-gen carries no max_tokens, so
@@ -361,6 +396,108 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 reportRuntimeInfoOnChange(state.proxyBase, { agent: "opencode", model: model.id, contextWindow: window, maxOutput: output, source: "client-config" });
             }
             reportDerived(sid);
+        };
+
+        // #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) — the
+        // wire-level id protocol for egress-plane sessions, wired into BOTH
+        // host modes through this shared factory (launcher + native). Per
+        // instance state: the SDK's ack machine (create/append shaping), plus
+        // once-per-(session,reason) log dedup sets (cap 64, same discipline
+        // as the pi/dsh lanes).
+        const envelopeAttach = createEnvelopeAttach();
+        const envelopeBailLogged = new Set<string>();
+        const envelopeFaultLogged = new Set<string>();
+        const envelopeStampedSids = new Set<string>();
+
+        /** Once per (session, reason) — a silent bail cost a live pi a whole
+         *  workday on the legacy lane (#8098 T1 finding 5). Steady-state
+         *  bails (gate off / no sid) are SILENT by SDK design (lastBail ""). */
+        const logEnvelopeBail = (sid: string, why: string): void => {
+            const key = `${sid}\u0000${why}`;
+            if (envelopeBailLogged.has(key)) return;
+            if (envelopeBailLogged.size > 64) envelopeBailLogged.clear();
+            envelopeBailLogged.add(key);
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
+        };
+
+        /** The envelope stamp for one http.request turn. Runs LAST in the
+         *  hook (see the call site): routing/stamping/fork/incremental all
+         *  had their say first. The gate mirror is checked BEFORE any body
+         *  parse — a gate-off install pays nothing per turn (and the SDK's
+         *  own mirror stays the authoritative one). A turn the incremental
+         *  lane owns (marker header) is never re-stamped; the ws handshake's
+         *  bodyless synthetic request degrades at the empty-text check. */
+        const maybeAttachEnvelope = async (e: V2HttpRequestEvent): Promise<void> => {
+            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
+            const sid = typeof e.sessionID === "string" ? e.sessionID : "";
+            if (sid.length === 0) return;
+            // The structural type cannot know the runtime shape; opencode
+            // hands the hook a real fetch Request (probed on 2.0.x, same
+            // finding as the fork adoption above).
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.clone !== "function" || typeof req.headers?.get !== "function") return;
+            if (req.headers.get(INCREMENTAL_TURN_MARKER_HEADER) !== null) return;
+            let text: string;
+            try {
+                text = await req.clone().text();
+            } catch {
+                return;
+            }
+            if (text.length === 0) return;
+            let payload: unknown;
+            try {
+                payload = JSON.parse(text);
+            } catch {
+                return;
+            }
+            if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
+            const body = payload as Record<string, unknown>;
+            // The entries: the SDK zip (wire detection + conversation key +
+            // length/role hard checks) over the SAME core-aligned host id
+            // list the x-bili-msg-ids stamp above uses — one proof source,
+            // no second walker. undefined ids = whole-turn degrade (the
+            // legacy header lane carries the pin).
+            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, opencodeV2MsgIdList(e.messages)));
+            if (env === undefined) {
+                if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
+                return;
+            }
+            // The stamped x-bili-msg-ids header rides along (replaceRequestPayload
+            // preserves it) but is INERT: the server pins from the envelope
+            // (envPinHandoff overwrites the legacy ids). One line per session,
+            // never per turn.
+            replaceRequestPayload(e, JSON.stringify(env));
+            if (!envelopeStampedSids.has(sid)) {
+                envelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+            }
+        };
+
+        /** Envelope ack bookkeeping from the http.response event: the
+         *  conversation header is stamped by the client on every envelope
+         *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
+         *  set is a second guard). ANY non-200 must reach the SDK too: its
+         *  contract (envelope-client.ts noteResponse) is "any failure →
+         *  forget the ack — create is the ONLY recovery path", so gating on
+         *  the ack header (stamped only on 200) kept a dead anchor after a
+         *  hard 400 and looped envelope_reanchor forever. A host without the
+         *  seam never records acks — every turn re-creates (the universal
+         *  recovery, still correct, just no append anchors). */
+        const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
+            const response = e.response;
+            if (response === undefined) return;
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.headers?.get !== "function") return;
+            const sid = req.headers.get("x-bili-plugin-conversation");
+            if (sid === null || sid.length === 0) return;
+            envelopeAttach.noteResponse(sid, response.status, response.headers);
+            const err = envelopeAttach.client.lastError;
+            if (err.length === 0) return;
+            const key = `${sid}\u0000${err}`;
+            if (envelopeFaultLogged.has(key)) return;
+            if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
+            envelopeFaultLogged.add(key);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
         };
 
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
@@ -394,8 +531,8 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // #2399 stage 3: adopt the fork child before its first request
             // reaches the proxy (see the forkAdopter comment above).
             const forkChild = typeof e.sessionID === "string" ? e.sessionID : "";
-            const forkParent = derivedParent.get(forkChild);
-            if (forkChild.length > 0 && forkParent !== undefined && state.proxyBase) {
+            const forkLineage = derivedParent.get(forkChild);
+            if (forkChild.length > 0 && forkLineage !== undefined && state.proxyBase) {
                 let forkBody: unknown;
                 try {
                     // The structural type cannot know the runtime shape; opencode
@@ -406,7 +543,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 } catch {
                     forkBody = undefined;
                 }
-                await forkAdopter.maybeAdopt({ base: state.proxyBase, parent: forkParent, child: forkChild, body: forkBody });
+                // #6785 owner ruling (2026-11-17): the fork branch point is the
+                // host-msgid prefix — feed the SAME ids the turn stamp sends
+                // (x-bili-msg-ids above), so the child compares against exactly
+                // the ids the parent ledger was pinned with. Unresolvable →
+                // undefined → tryForkAdoption degrades (hash track deleted).
+                // #5509: forkLineage carries the host-declared boundary on top.
+                await forkAdopter.maybeAdopt({ base: state.proxyBase, parent: forkLineage.parent, child: forkChild, body: forkBody, msgIds: opencodeV2MsgIdList(e.messages), boundary: forkLineage.boundary });
             }
             // #3248 phase 2: incremental-turn divert (native adapters only —
             // the body swap must land after routing/stamping so the marker
@@ -418,6 +561,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     // never break the host's request on adapter failure
                 }
             }
+            // Envelope LAST: it must see the final body (incremental may have
+            // swapped it) and must not re-stamp a turn the incremental lane
+            // owns (the marker-header guard inside).
+            try {
+                await maybeAttachEnvelope(e);
+            } catch {
+                // never break the host's request on envelope failure
+            }
         };
 
         const hookReg = await ctx.session?.hook?.("http.request", httpRequestHook);
@@ -428,20 +579,32 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // above, same event, so there is deliberately NO separate `context`
         // hook here (that seam fired pre-request in older builds and could
         // race the wire; reading this event can't).
-        if (options.onResponse !== undefined) {
-            const onResponse = options.onResponse;
-            try {
-                const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+        // http.response: the incremental adapter's ack seam (native mode only)
+        // AND the envelope's ack bookkeeping (EVERY mode — launcher included:
+        // the envelope client state needs the ack to shape append vs create
+        // on the next turn). Registered unconditionally; the incremental
+        // callback stays optional. Two independent try/catches — one adapter
+        // failing must never starve the other.
+        try {
+            const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+                if (options.onResponse !== undefined) {
                     try {
-                        await onResponse(e, state);
+                        await options.onResponse(e, state);
                     } catch {
                         // observability only — never break the host's response
                     }
-                });
-                if (respReg) registrations.push(respReg);
-            } catch {
-                // hosts without an http.response seam keep the 30s pending TTL fallback
-            }
+                }
+                try {
+                    noteEnvelopeResponse(e);
+                } catch {
+                    // observability only — never break the host's response
+                }
+            });
+            if (respReg) registrations.push(respReg);
+        } catch {
+            // hosts without an http.response seam keep the 30s pending TTL
+            // fallback (incremental); the envelope re-creates every turn
+            // (the universal recovery — still correct, just no append anchors)
         }
 
         try {
@@ -470,7 +633,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("warn", "[native-client]", "[bili-opencode] WebSocket handshake hook unavailable; Responses WebSocket traffic is not intercepted by this host");
         }
 
-        const makeToolExecutor = (toolName: string): ((input: Record<string, unknown>, c: { sessionID: string }) => Promise<{ content: string }>) => async (args, tctx) => {
+        const makeToolExecutor = (toolName: string): ((input: Record<string, unknown>, c: V2ToolContext) => Promise<{ content: string }>) => async (args, tctx) => {
             if (pluginDisabled()) return { content: "bili: disabled (BILLION_CONTEXT_PLUGIN=0)" };
             const base = state.proxyBase ?? proxyBaseFromEnv();
             if (!base) return { content: "bili: no proxy detected (launch opencode through `bili opencode`, or point the provider baseURL at the bili proxy)" };
@@ -481,7 +644,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     const panel = status?.["panel"];
                     if (typeof panel === "string" && panel.length > 0) return { content: panel };
                 }
-                const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true);
+                const result = await forwardTool(base, tctx.sessionID, toolName, args, undefined, true, tctx.id);
                 // #2204: the V2 tool shape carries no error flag — a business failure rides the "[decompress FAILED:" receipt text the model reads.
                 return { content: result.text };
             } catch (err) {
@@ -717,7 +880,19 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             const data = evt.data;
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const parent = data && typeof data.parentID === "string" ? data.parentID : "";
-                            if (sid && parent && parent !== sid) derivedParent.set(sid, parent);
+                            if (sid && parent && parent !== sid) derivedParent.set(sid, { parent });
+                            continue;
+                        }
+                        // #5509: UI user forks announce themselves here — their
+                        // session rows carry parent_id NULL, so only this event
+                        // (plus Session.Info.fork on the V1 SDK) exposes the
+                        // lineage. The boundary rides along for branch-point
+                        // capping when its message is locatable by rawId.
+                        if (evt?.type === "session.forked") {
+                            const data = evt.data;
+                            const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
+                            const parent = data && typeof data.parentID === "string" ? data.parentID : "";
+                            if (data !== undefined && sid && parent && parent !== sid) derivedParent.set(sid, { parent, boundary: normalizeForkBoundary(data.boundary) });
                             continue;
                         }
                         if (evt?.type !== "session.compaction.ended" || pluginDisabled()) continue;

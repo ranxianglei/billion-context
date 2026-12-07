@@ -1,6 +1,7 @@
 import { clampPrefix } from "./truncate.js";
 import { BLOCKED_REF } from "./refs.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tools.js";
+import { parseCompressArgs } from "./parse-compress-input.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 // Orphaned compress calls (no matching block — failed attempts, or historical
@@ -35,54 +36,18 @@ function rangeKey(startRef: string, endRef: string): string {
 // #3769: does this call's args quote the folded range of an ACTIVE block? Such a
 // re-sent pair IS that block's summary carrier — the host strips the in-place
 // anchor only while it rides the history (stripKernelSummaries, #1567/#2042) —
-// so the fold-gated sweep must leave it alone. Both arg shapes are accepted to
-// mirror the host index ({content:[…]} AND the flat {startId,endId} models emit
-// natively); parseCallText alone misses the flat form. Unparseable args fail
-// safe as NOT a carrier (under-sweep is safe, over-sweep is not).
+// so the fold-gated sweep must leave it alone. Recognition delegates to
+// quotedRangeKeys, whose canonical-parser leg covers the current line form
+// ("m00150–m00220 topic\n<summary>") that the legacy field extraction cannot
+// see — a call the kernel will execute is a call the sweep recognizes.
+// Unparseable args fail safe as NOT a carrier (under-sweep is safe,
+// over-sweep is not).
 function quotesActiveBlock(
   text: string | undefined,
   activeRangeKeys: Set<string>,
 ): boolean {
-  const raw = text ?? "";
-  const start = raw.indexOf("{");
-  if (start < 0) return false;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw.slice(start));
-  } catch {
-    return false;
-  }
-  if (!parsed || typeof parsed !== "object") return false;
-  const obj = parsed as Record<string, unknown>;
-  let entries: unknown[];
-  if (Array.isArray(obj.content)) {
-    entries = obj.content;
-  } else if (typeof obj.content === "string") {
-    try {
-      const inner: unknown = JSON.parse(obj.content);
-      entries = Array.isArray(inner) ? inner : [];
-    } catch {
-      return false;
-    }
-  } else {
-    entries = [obj];
-  }
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object") continue;
-    const e = entry as Record<string, unknown>;
-    const s =
-      typeof e.startId === "string"
-        ? e.startId
-        : typeof e.messageId === "string"
-          ? e.messageId
-          : "";
-    const end =
-      typeof e.endId === "string"
-        ? e.endId
-        : typeof e.messageId === "string"
-          ? e.messageId
-          : "";
-    if (s && end && activeRangeKeys.has(rangeKey(s, end))) return true;
+  for (const key of quotedRangeKeys(text)) {
+    if (activeRangeKeys.has(key)) return true;
   }
   return false;
 }
@@ -142,29 +107,47 @@ function parseCallText(text: string | undefined): ParsedCallText | null {
   return { prefix: raw.slice(0, start), obj, content, contentWasString };
 }
 
-// Range keys a compress call's args quote, using the same startId/endId
-// (messageId fallback) extraction as rewriteCompressText so identity-by-range
-// resolves against exactly what the live-range compaction compares.
+// Range keys a compress call's args quote. Two recognizers, unioned:
+// the field extraction (startId/endId, messageId fallback) covers exactly
+// what rewriteCompressText consumes, and the canonical compress-args parser
+// covers every wire shape applyCompression accepts — including the current
+// line form ("m00150–m00220 topic\n<summary>") that field extraction cannot
+// see. Reusing the eligibility grammar keeps quote recognition from drifting
+// off what the kernel will actually execute (#7487: the dsh line-form call
+// was invisible here, so a carrier could be swept into a zero-carrier fold).
 function quotedRangeKeys(text: string | undefined): Set<string> {
-  const parsed = parseCallText(text);
-  if (!parsed) return new Set<string>();
   const out = new Set<string>();
-  for (const entry of parsed.content) {
-    if (!entry || typeof entry !== "object") continue;
-    const e = entry as Record<string, unknown>;
-    const s =
-      typeof e.startId === "string"
-        ? e.startId
-        : typeof e.messageId === "string"
-          ? e.messageId
-          : "";
-    const end =
-      typeof e.endId === "string"
-        ? e.endId
-        : typeof e.messageId === "string"
-          ? e.messageId
-          : "";
-    if (s && end) out.add(rangeKey(s, end));
+  const parsed = parseCallText(text);
+  if (parsed) {
+    for (const entry of parsed.content) {
+      if (!entry || typeof entry !== "object") continue;
+      const e = entry as Record<string, unknown>;
+      const s =
+        typeof e.startId === "string"
+          ? e.startId
+          : typeof e.messageId === "string"
+            ? e.messageId
+            : "";
+      const end =
+        typeof e.endId === "string"
+          ? e.endId
+          : typeof e.messageId === "string"
+            ? e.messageId
+            : "";
+      if (s && end) out.add(rangeKey(s, end));
+    }
+  }
+  if (text !== undefined && text.length > 0) {
+    try {
+      // Adapters (pi) persist the rendered ref tag in front of the tool-call
+      // text; the args start at the first "{".
+      const start = text.indexOf("{");
+      const { ranges } = parseCompressArgs(start >= 0 ? text.slice(start) : text);
+      for (const range of ranges) out.add(rangeKey(range.startRef, range.endRef));
+    } catch {
+      // Unparseable: the field extraction above already ran; recognizing
+      // nothing more keeps the fail-safe direction (under-sweep).
+    }
   }
   return out;
 }
@@ -246,6 +229,110 @@ function compactCompressText(text: string | undefined): string | null {
   return changed ? prefix + out : null;
 }
 
+// #8122: true when the tool-call at index i is the SIGNATURE ANCHOR of its
+// parallel-call group — the FIRST consecutive tool-call, carrying a thought
+// signature, with at least one sibling tool-call following it.
+//
+// Gemini (and the signed-thinking family generally) verifies the turn's
+// thought signature on the FIRST functionCall part of a model turn. Hiding
+// that anchor while an unsigned sibling survives orphans the signature: the
+// surviving group now starts at an unsigned call and the next native-Gemini
+// request 400s ("Function call is missing a thought_signature"). The hide pass
+// must therefore keep the anchor visible. The signature sidecar rides the core
+// verbatim (the BiliMessage contract — the kernel's `{ ...message }` copies
+// carry it through) and is read STRUCTURALLY here, the same way protected.ts
+// reads the media sidecars, so the kernel stays free of a src/wire/ import.
+function isSignatureAnchorAt(
+  messages: CoreMessage[],
+  i: number,
+): boolean {
+  // Not the first of its consecutive tool-call group: an earlier call already
+  // fronts the group, so hiding this one cannot orphan the leading signature.
+  if (i > 0 && messages[i - 1]!.contentType === "tool-call") return false;
+  const m = messages[i]! as CoreMessage & {
+    googleThoughtSignature?: string;
+    thinkingSignature?: string;
+  };
+  const signed =
+    (typeof m.googleThoughtSignature === "string" &&
+      m.googleThoughtSignature.length > 0) ||
+    (typeof m.thinkingSignature === "string" &&
+      m.thinkingSignature.length > 0);
+  if (!signed) return false;
+  // A sibling tool-call follows: with none, the group is empty after the hide
+  // and there is nothing to orphan (a standalone compress exchange still hides).
+  return (
+    i + 1 < messages.length && messages[i + 1]!.contentType === "tool-call"
+  );
+}
+
+// #8153: the LINE FORM is the current compress contract ("m00150–m0220 topic\n
+// <summary>" as one `content` string). It is a fold's SUMMARY CARRIER exactly
+// like the array form, but every legacy path in this file (parseCallText,
+// rewrite/compact) only sees the array form — so a successful line-form pair
+// lands in history verbatim and stays there for the life of the session:
+// the cached prefix ratchets ~10-45KB per fold (measured: 44 pairs, 172KB of
+// args + 49KB of receipts standing in one session's every outgoing request).
+// Recognition MUST use the canonical compress-args grammar (parseCompressArgs)
+// so carrier recognition cannot drift off what the kernel executes (#7487),
+// and unparseable args fail safe as NOT a carrier (under-retire is safe,
+// over-retire is not — a retired pair the model still needs is content loss).
+function isLineFormCall(text: string | undefined): boolean {
+  const raw = text ?? "";
+  const start = raw.indexOf("{");
+  if (start < 0) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.content !== "string") return false;
+  const content = obj.content;
+  if (content.trim().length === 0) return false;
+  // A stringified JSON array is the qwen #230 shape, not the line form.
+  try {
+    if (Array.isArray(JSON.parse(content))) return false;
+  } catch {
+    // not JSON at all — line-form candidate; the grammar below decides.
+  }
+  try {
+    // The grammar takes the FULL args text (same input shape as
+    // quotedRangeKeys' canonical leg), not the bare content string.
+    // MESSAGE refs only: a b-ref range ("b1–b3 topic") is a TIER-DISTILL
+    // call, not a raw-range summary carrier — its args summarize blocks, and
+    // retiring one would strip a record this ledger view cannot map to a
+    // fold. Under-retire is the safe direction (see header).
+    const ranges = parseCompressArgs(raw.slice(start)).ranges;
+    return (
+      ranges.length > 0 &&
+      ranges.every((r) => r.startRef.startsWith("m") && r.endRef.startsWith("m"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+// #8153: recall-pointer rewrites for an AGED successful line-form pair. The
+// call args become a stub pointing at the block ledger (decompress restores
+// the exact summary text), and the receipt keeps the success prefix the
+// carrier regime reads (invariant-judge COMPRESS_RECEIPT_PREFIX, #4401) while
+// dropping the per-block lines that duplicate the block ledger. Both stubs
+// are byte-stable: a stub is not re-recognized as a line-form carrier (its
+// content quotes no refs), so the next pass leaves it untouched.
+function staleCallStub(blockIds: string): string {
+  const first = blockIds.split(", ")[0] ?? "";
+  return JSON.stringify({
+    content: `[stale compress — summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}${first ? `; restore with decompress({ blockId: "${first}" })` : ""}]`,
+  });
+}
+
+function staleResultStub(blockIds: string): string {
+  return `[Compressed — stale pair retired to a recall pointer; summary archived${blockIds ? ` in block(s) ${blockIds}` : ""}, restore with decompress; see the block ledger above for the full record`;
+}
+
 export function hideConsumedCompressCalls(
   state: CompressionState,
   messages: CoreMessage[],
@@ -281,6 +368,30 @@ export function hideConsumedCompressCalls(
       liveRangeKeysByCallId.set(block.compressCallId, keys);
     }
     keys.add(rangeKey(block.startRef, block.endRef));
+  }
+
+  // #8312 (refined): which blocks were CONSUMED by a higher tier — i.e. appear
+  // in some block's directBlockIds (distilled into a parent). Mirrors sync.ts's
+  // consumedBlockIds. A compress call whose block is consumed is a REDUNDANT
+  // carrier: the summary now lives in the distill block, and the distill call is
+  // the visible receipt. A block that is merely presence-lost / expanded /
+  // retired is NOT consumed; hiding its call is the #8319 one-way ratchet (the
+  // call is the block's only reactivation signal), so those stay visible.
+  const consumedBlockIds = new Set<string>();
+  for (const block of state.blocks) {
+    for (const consumedId of block.directBlockIds) consumedBlockIds.add(consumedId);
+  }
+  // callId -> true only when EVERY block it claims is consumed (hide only then;
+  // a single presence-lost claim keeps the call visible to protect #8319).
+  const consumedCarrierByCallId = new Map<string, boolean>();
+  for (const block of state.blocks) {
+    if (!block.compressCallId) continue;
+    const consumed = consumedBlockIds.has(block.blockId);
+    const prev = consumedCarrierByCallId.get(block.compressCallId);
+    consumedCarrierByCallId.set(
+      block.compressCallId,
+      prev === undefined ? consumed : prev && consumed,
+    );
   }
 
   type Fate = "active" | "inactive" | "orphan";
@@ -330,7 +441,21 @@ export function hideConsumedCompressCalls(
     const callId = messages[i]!.toolCallId;
     if (!info.isCompressCall || !callId) continue;
     let hide = false;
-    if (info.fate === "inactive") {
+    // #8312 (refined): a compress call whose block was CONSUMED by a higher
+    // tier (distilled into a parent block) is a redundant carrier — its summary
+    // now lives in the distill block and the distill call is the visible
+    // receipt, so the aged pair is pure context noise. Hide it (this is the
+    // t1-distilled-into-t2 cleanup; master hid ALL inactive calls here, which
+    // also hid presence-lost carriers and caused the #8319 ratchet). A block
+    // that is merely presence-lost / expanded / retired is NOT consumed: hiding
+    // its call drops hasVisibleCompressCall(view) to false, syncBlocks' freshFold
+    // exemption lapses and the block can never recover its activity, leaving the
+    // summary only in an inactive block decompress refuses to read (#8319). So
+    // keep those visible. Orphans (#3769 — a failed / re-issued compress with no
+    // block behind it) are swept below. #8153 still retires AGED line-form pairs
+    // to recall pointers, and it only ever sees calls that are NOT in
+    // hiddenCallIds.
+    if (info.fate === "inactive" && consumedCarrierByCallId.get(callId) === true) {
       hide = true;
     } else if (info.fate === "orphan") {
       const ref = state.messageRefs.byRaw[messages[i]!.id];
@@ -356,11 +481,166 @@ export function hideConsumedCompressCalls(
     else keepCallIds.add(callId);
   }
 
+  // #8122: a hidden compress call that fronts its parallel group AND carries
+  // the turn's thought signature is the signature anchor — hiding it orphans
+  // the signature and 400s the next native-Gemini request. Move such anchors
+  // back to the kept set so the signed call (and its result) stay visible and
+  // the signature replays on its original part.
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.contentType !== "tool-call" || !message.toolCallId) continue;
+    if (!hiddenCallIds.has(message.toolCallId)) continue;
+    if (!isSignatureAnchorAt(messages, i)) continue;
+    hiddenCallIds.delete(message.toolCallId);
+    keepCallIds.add(message.toolCallId);
+  }
+
   const fateByCallId = new Map<string, Fate>();
   for (let i = 0; i < messages.length; i++) {
     const info = infos[i]!;
     const callId = messages[i]!.toolCallId;
     if (info.isCompressCall && callId) fateByCallId.set(callId, info.fate);
+  }
+
+  // #8153: recall-pointer retirement of AGED successful line-form pairs.
+  // The LATEST successful pair stays intact — its receipt is how the model
+  // confirms its own compress worked, and stripping it makes the next model
+  // turn re-issue the call believing it failed. A pair is stubbed ONLY when
+  // its claim on every block is UNIQUE: the call is the sole claimant of each
+  // block it touches, whether by the ledger's direct id (block.compressCallId,
+  // recorded from the call's toolCallId in every lane — proxy and plugin,
+  // #2970) or by the block's quoted range. #8082 invariant: two visible calls
+  // can quote the same range (a legacy fold the host resends twice) — then
+  // nothing is guessed and the record is left alone, even if the ledger has
+  // since attributed the block to the first of them. Under-stubbing only
+  // costs the savings on those rare pairs.
+  const blockIdsByCallId = new Map<string, string[]>();
+  const blockIdsByRangeKey = new Map<string, string[]>();
+  const activeBlockIds = new Set<string>();
+  for (const block of state.blocks) {
+    if (!block.blockId) continue;
+    if (block.active) activeBlockIds.add(block.blockId);
+    if (block.compressCallId) {
+      const byId = blockIdsByCallId.get(block.compressCallId) ?? [];
+      byId.push(block.blockId);
+      blockIdsByCallId.set(block.compressCallId, byId);
+    }
+    if (block.startRef !== undefined && block.endRef !== undefined) {
+      const k = rangeKey(block.startRef, block.endRef);
+      const byRange = blockIdsByRangeKey.get(k) ?? [];
+      byRange.push(block.blockId);
+      blockIdsByRangeKey.set(k, byRange);
+    }
+  }
+  // Pointers name LIVE blocks first: a range key can carry a superseded
+  // (inactive) block beside the one that replaced it, and a recall pointer
+  // leading with the dead row is recoverable-but-wrong. The inactive fallback
+  // keeps the pointer when the ledger holds nothing active for the claim.
+  const preferActive = (ids: string[]): string[] => {
+    const act = ids.filter((bid) => activeBlockIds.has(bid));
+    return act.length > 0 ? act : ids;
+  };
+  const pairedResultText = (
+    index: number,
+    callId: string,
+  ): string | undefined => {
+    // The pair's result carries the call's unique toolCallId; the search is
+    // over the whole remainder of the view, so no early-break is needed.
+    for (let j = index + 1; j < messages.length; j++) {
+      const m = messages[j]!;
+      if (m.contentType !== "tool-result") continue;
+      if (m.toolCallId === callId) return m.text;
+    }
+    return undefined;
+  };
+  // Bare-name only: foreign-name (MCP-dialect) receipts are host-shaped and
+  // stay under the existing array-form/visibility rules.
+  const isSuccessfulLineForm = (
+    index: number,
+    message: CoreMessage,
+  ): boolean =>
+    message.toolName === COMPRESS_TOOL_NAME &&
+    !!message.toolCallId &&
+    isLineFormCall(message.text) &&
+    (pairedResultText(index, message.toolCallId!) ?? "").startsWith(
+      "[Compressed ",
+    );
+  const staleBlockIds = (callId: string): string => {
+    const direct = blockIdsByCallId.get(callId);
+    return direct && direct.length > 0 ? preferActive(direct).join(", ") : "";
+  };
+  const claimedBlocks = (index: number, callId: string): string[] => {
+    const out: string[] = [];
+    const direct = blockIdsByCallId.get(callId);
+    if (direct) for (const bid of direct) if (!out.includes(bid)) out.push(bid);
+    for (const k of quotedRangeKeys(messages[index]!.text)) {
+      const byRange = blockIdsByRangeKey.get(k);
+      if (byRange) for (const bid of byRange) if (!out.includes(bid)) out.push(bid);
+    }
+    return out;
+  };
+  let newestLineFormSuccess = -1;
+  const successLineFormIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const info = infos[i]!;
+    if (!info.isCompressCall || hiddenCallIds.has(messages[i]!.toolCallId ?? ""))
+      continue;
+    if (isSuccessfulLineForm(i, messages[i]!)) {
+      newestLineFormSuccess = i;
+      successLineFormIndices.push(i);
+    }
+  }
+  // Per-block claimants across ALL visible successful line-form calls (direct
+  // ledger id or quoted block range), used for the #8082 uniqueness gate.
+  const claimants = new Map<string, Set<string>>();
+  for (const i of successLineFormIndices) {
+    const callId = messages[i]!.toolCallId!;
+    for (const bid of claimedBlocks(i, callId)) {
+      const s = claimants.get(bid) ?? new Set<string>();
+      s.add(callId);
+      claimants.set(bid, s);
+    }
+  }
+  const staleLineFormCallIds = new Set<string>();
+  const staleBlockIdsByCall = new Map<string, string>();
+  if (newestLineFormSuccess >= 0) {
+    for (let i = 0; i < newestLineFormSuccess; i++) {
+      const info = infos[i]!;
+      const message = messages[i]!;
+      if (!info.isCompressCall || hiddenCallIds.has(message.toolCallId ?? ""))
+        continue;
+      if (!isSuccessfulLineForm(i, message)) continue;
+      // #8122/#8153: never rewrite the args of a SIGNED call (KDD#10).
+      // Gemini verifies the turn's thought signature on the first
+      // functionCall part; whether it also binds the argument bytes is
+      // unknown, so the conservative rule is to leave signed calls full
+      // (same posture as #8124's anchor-keep: signed calls are not the
+      // place to burn cache bytes).
+      const signed = message as CoreMessage & {
+        googleThoughtSignature?: string;
+        thinkingSignature?: string;
+      };
+      if (
+        (typeof signed.googleThoughtSignature === "string" &&
+          signed.googleThoughtSignature.length > 0) ||
+        (typeof signed.thinkingSignature === "string" &&
+          signed.thinkingSignature.length > 0)
+      )
+        continue;
+      const callId = message.toolCallId!;
+      const blocks = claimedBlocks(i, callId);
+      // #8082: stub only when this call is the SOLE claimant of every block it
+      // claims — a shared claimant (e.g. a clone quoting the same range of a
+      // resent legacy fold) means the record is left alone.
+      if (blocks.length === 0) continue;
+      const unique = blocks.every((bid) => {
+        const s = claimants.get(bid);
+        return s !== undefined && s.size === 1 && s.has(callId);
+      });
+      if (!unique) continue;
+      staleLineFormCallIds.add(callId);
+      staleBlockIdsByCall.set(callId, staleBlockIds(callId) || preferActive(blocks).join(", "));
+    }
   }
 
   let hidden = 0;
@@ -394,6 +674,37 @@ export function hideConsumedCompressCalls(
     ) {
       hidden++;
       rememberHiddenRef(message);
+      continue;
+    }
+    // #8153: retire an AGED successful line-form pair to a recall pointer
+    // (boundary and recognition above). The call's args become a stub; the
+    // receipt keeps the "[Compressed " success prefix the carrier regime
+    // reads (invariant-judge, #4401) so the fold's regime marking survives.
+    if (
+      info.isCompressCall &&
+      message.toolCallId &&
+      staleLineFormCallIds.has(message.toolCallId)
+    ) {
+      // Preserve any pre-JSON prefix (adapters persist the rendered ref tag
+      // in front of the args, same as parseCallText's prefix handling).
+      const raw = message.text ?? "";
+      const start = raw.indexOf("{");
+      const prefix = start > 0 ? raw.slice(0, start) : "";
+      result.push({
+        ...message,
+        text: prefix + staleCallStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
+      continue;
+    }
+    if (
+      message.contentType === "tool-result" &&
+      message.toolCallId &&
+      staleLineFormCallIds.has(message.toolCallId)
+    ) {
+      result.push({
+        ...message,
+        text: staleResultStub(staleBlockIdsByCall.get(message.toolCallId) ?? ""),
+      });
       continue;
     }
     if (

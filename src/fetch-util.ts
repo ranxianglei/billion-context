@@ -1,3 +1,4 @@
+import net from "node:net";
 import { Agent } from "undici";
 import { currentFetchTransport } from "./fetch-transport.js";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
@@ -85,32 +86,71 @@ export function upstreamTimeoutMs(): number {
     return knobUpstreamTimeoutMs();
 }
 
+// Node's Happy Eyeballs (autoSelectFamily, on by default since Node 20) tries
+// each candidate address in sequence and abandons an attempt after
+// net.getDefaultAutoSelectFamilyAttemptTimeout() (250 ms) — below the handshake
+// RTT on a slow or saturated uplink, so a dual-stack upstream (Cloudflare: 2 A
+// + 2 AAAA) fails the whole connect with ETIMEDOUT even though the host is
+// reachable (#8065). Raise the per-attempt budget to a 1000 ms floor (4× Node's
+// default) while respecting a higher operator-set global (NODE_OPTIONS
+// --network-family-autoselection-attempt-timeout). Set per-connect, not via
+// net.setDefaultAutoSelectFamilyAttemptTimeout, so we never mutate a
+// process-wide default other subsystems may rely on.
+const AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_FLOOR_MS = 1000;
+
+export function autoSelectFamilyAttemptTimeoutMs(): number {
+    return Math.max(net.getDefaultAutoSelectFamilyAttemptTimeout(), AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_FLOOR_MS);
+}
+
 // Direct (non-proxied) requests go through Node's hidden global agent, whose
 // undici headersTimeout/bodyTimeout defaults are both 300s — that cap silently
 // killed long prefills before this watchdog ever got a chance (#551). Inject an
 // explicit Agent per timeout value so the transport layer matches the watchdog
 // instead of firing first.
 const directDispatchers = new Map<string, Agent>();
+let directCaIdentity: string | undefined;
 
 function directDispatcher(timeoutMs: number): Agent {
     // #3776: key on the CA identity too so a configured/rotated network.caFile
     // rotates the cached Agent (and its connect.ca) instead of reusing a stale trust set.
-    const key = `${timeoutMs}\u0000${upstreamCaIdentity()}`;
+    const caIdentity = upstreamCaIdentity();
+    if (caIdentity !== directCaIdentity) {
+        // Retire the old identity's pools without aborting their in-flight responses.
+        // Keeping every rotated identity here otherwise retains Agents and CA material forever.
+        closeDirectDispatchers();
+        directCaIdentity = caIdentity;
+    }
+    const key = `${timeoutMs}\u0000${caIdentity}`;
     let agent = directDispatchers.get(key);
     if (!agent) {
         const ca = upstreamExtraCa();
-        agent = new Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs, ...(ca ? { connect: { ca } } : {}) });
+        agent = new Agent({
+            headersTimeout: timeoutMs,
+            bodyTimeout: timeoutMs,
+            connect: { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) },
+        });
         directDispatchers.set(key, agent);
     }
     return agent;
 }
 
-export function _resetFetchUtilForTest(): void {
+function closeDirectDispatchers(): void {
     for (const agent of directDispatchers.values()) {
         try { void agent.close().catch(() => undefined); } catch { /* already closed */ }
     }
     directDispatchers.clear();
+    directCaIdentity = undefined;
+}
+
+export function _resetFetchUtilForTest(): void {
+    closeDirectDispatchers();
     _resetUpstreamCaForTest();
+}
+
+// Test seam (#8065): the cached direct Agent (created on demand), so a test can
+// assert the Happy Eyeballs per-attempt budget is wired into its connect bag.
+export function _directDispatcherForTest(timeoutMs: number): Agent {
+    return directDispatcher(timeoutMs);
 }
 
 /** undici's fetch accepts a `dispatcher` option (its own Dispatcher type) that
@@ -359,9 +399,40 @@ function armIdleBody(body: ReadableStream<Uint8Array>, rearm: () => void): Reada
     });
 }
 
+const REPLAY_ERROR_BODY_BYTES = 1 << 20;
+
+async function readReplayErrorBody(response: Response): Promise<string> {
+    const reader = response.body?.getReader();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let kept = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+                parts.push(decoder.decode());
+                return parts.join("");
+            }
+            const take = Math.min(value.byteLength, REPLAY_ERROR_BODY_BYTES - kept);
+            parts.push(decoder.decode(value.subarray(0, take), { stream: true }));
+            kept += take;
+            if (take < value.byteLength) {
+                // Cancellation can await a tee sibling that never consumes its body.
+                void reader.cancel().catch(() => undefined);
+                // Do not flush an incomplete UTF-8 code point cut by the byte budget.
+                return `[upstream error body truncated after ${REPLAY_ERROR_BODY_BYTES} bytes]\n${parts.join("")}`;
+            }
+        }
+    } finally {
+        reader.releaseLock();
+    }
+}
+
 /** Upstream HTTP failure after all retry attempts are exhausted (or a
  *  non-transient error that fails fast). `attempts` is the number of requests
- *  actually made; `body` is the upstream error body (already read). */
+ *  actually made; `body` is the decoded error body, or a marked prefix when
+ *  a replay error exceeds its byte budget. */
 export class UpstreamHttpError extends Error {
     readonly status: number;
     readonly body: string;
@@ -551,7 +622,7 @@ export async function fetchWithRetry(
         if (result.response.ok) return result;
         let errText: string;
         try {
-            errText = await result.response.text();
+            errText = await readReplayErrorBody(result.response);
         } finally {
             result.clearTimer();
         }
