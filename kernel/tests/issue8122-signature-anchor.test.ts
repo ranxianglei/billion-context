@@ -150,7 +150,7 @@ test("signed compress + unsigned sibling: the signature anchor stays visible and
   assert.equal(first?.thoughtSignature, "SIG_REAL");
 });
 
-test("standalone signed compress (no sibling) still hides — no signature to orphan", () => {
+test("standalone signed compress (no sibling) is RETAINED as the summary carrier (#8312)", () => {
   const state = inactiveCompressState("compress-call");
   const messages: SigMessage[] = [
     compressCall("compress-call", "SIG_REAL"),
@@ -162,12 +162,17 @@ test("standalone signed compress (no sibling) still hides — no signature to or
     messages,
   );
 
-  // A standalone compress exchange still hides as before.
-  assert.equal(hidden, 2);
-  assert.equal(out.length, 0);
+  // #8312: the block is presence-lost (inactive), not an orphan — the call is
+  // its summary carrier, so it stays. (The #8122 signature-anchor concern is
+  // moot here: nothing is hidden, so no signature can be orphaned.)
+  assert.equal(hidden, 0, "inactive block's call is its carrier — not hidden");
+  assert.equal(out.length, 2);
+  const ids = out.map((m) => m.id);
+  assert.ok(ids.includes("mc-compress-call"), "signed compress call kept");
+  assert.ok(ids.includes("mr-compress-call"), "compress result kept");
 });
 
-test("unsigned compress + unsigned sibling still hides — no behavior change without a signature", () => {
+test("unsigned compress + unsigned sibling: the compress pair is RETAINED as the summary carrier (#8312)", () => {
   const state = inactiveCompressState("compress-call");
   const messages: SigMessage[] = [
     compressCall("compress-call"), // no signature
@@ -181,21 +186,23 @@ test("unsigned compress + unsigned sibling still hides — no behavior change wi
     messages,
   );
 
-  // Without a signature there is nothing to orphan, so the compress exchange
-  // hides exactly as it did before the fix.
-  assert.equal(hidden, 2);
+  // #8312: no signature to orphan AND the block is presence-lost (not an
+  // orphan) — the compress call is its summary carrier, so the pair stays.
+  assert.equal(hidden, 0, "inactive block's call is its carrier — not hidden");
   const ids = out.map((m) => m.id);
-  assert.ok(!ids.includes("mc-compress-call"), "unsigned compress call hidden");
-  assert.ok(!ids.includes("mr-compress-call"), "compress result hidden");
+  assert.ok(ids.includes("mc-compress-call"), "unsigned compress call kept");
+  assert.ok(ids.includes("mr-compress-call"), "compress result kept");
   assert.ok(ids.includes("mc-codemode-call"), "sibling kept");
   assert.ok(ids.includes("mr-codemode-call"), "sibling result kept");
 });
 
-test("a signed compress call that is NOT the group front is still hidden (the guard keeps only the front anchor)", () => {
+test("a signed compress call that is NOT the group front is RETAINED as the summary carrier (#8312)", () => {
   // The real Gemini wire signs only the FIRST functionCall part, so a signed
-  // call deeper in the group cannot arise from it. This pins the guard's
-  // precision: only the front signed call is preserved, a signed call at a
-  // deeper position is hidden as before.
+  // call deeper in the group cannot arise from it. Under #8122 the guard kept
+  // only the front signed call and hid a deeper one; under #8312 the block is
+  // presence-lost (inactive), so the call is its summary carrier and is
+  // RETAINED regardless of group position — the signature-anchor guard only
+  // still matters for ORPHAN calls (no block), which continue to be hidden.
   const state = inactiveCompressState("compress-call");
   const messages: SigMessage[] = [
     workCall("codemode-call", "codemode"),
@@ -209,8 +216,8 @@ test("a signed compress call that is NOT the group front is still hidden (the gu
     messages,
   );
 
-  assert.equal(hidden, 2);
+  assert.equal(hidden, 0, "inactive block's call is its carrier — not hidden");
   const ids = out.map((m) => m.id);
-  assert.ok(!ids.includes("mc-compress-call"), "non-anchor compress call hidden");
-  assert.ok(!ids.includes("mr-compress-call"), "compress result hidden");
+  assert.ok(ids.includes("mc-compress-call"), "non-anchor compress call kept");
+  assert.ok(ids.includes("mr-compress-call"), "compress result kept");
 });

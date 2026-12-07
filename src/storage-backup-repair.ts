@@ -635,14 +635,23 @@ function salvageTable(src: RoDb, fresh: ReturnType<typeof openSqliteDatabase>["d
             // "succeeds" with 0 rows.)
             const colList = cols.map(quoteId).join(", ");
             const ph = cols.map(() => "?").join(", ");
-            const pkCols = withoutRowidPkColumns(src, table) ?? [];
+            const pkColsRaw = withoutRowidPkColumns(src, table);
+            const pkCols = pkColsRaw ?? [];
+            // Without readable pk columns we cannot build a trustworthy
+            // dedup key: a collapsed key ("") would mark every row after the
+            // first a duplicate and drop them. Skip the pre-check and let the
+            // table's own primary key reject true duplicates at insert — a
+            // WITHOUT ROWID table always has one, so no row is lost.
+            const dedupByKey = pkCols.length > 0;
             const seenPk = new Set<string>();
             const stmt = fresh.prepare(`INSERT INTO ${quoteId(table)} (${colList}) VALUES (${ph})`);
             // Returns 1 landed / 0 insert-failed / -1 duplicate key.
             const landRow = (row: Record<string, unknown>): number => {
-                const k = pkCols.map((c) => JSON.stringify(row[c])).join("\u0000");
-                if (seenPk.has(k)) return -1;
-                seenPk.add(k);
+                if (dedupByKey) {
+                    const k = pkCols.map((c) => JSON.stringify(row[c])).join("\u0000");
+                    if (seenPk.has(k)) return -1;
+                    seenPk.add(k);
+                }
                 try {
                     fresh.transaction(() => stmt.run(...cols.map((c) => row[c])));
                     return 1;
