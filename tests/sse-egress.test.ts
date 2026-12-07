@@ -24,7 +24,7 @@ import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egre
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
 import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest } from "../src/server/sse-egress/outbound.ts";
 import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
-import { InteractionStatus, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
+import { InteractionStatus, isInteractionsRequest, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
@@ -453,4 +453,48 @@ test("convert: a core→Interactions→core round-trip preserves text-step ids",
         first.msgs.map((m) => [m.id, m.role, m.contentType, m.text]),
         "the round-trip is identity for text steps",
     );
+});
+
+// ── request detection: isInteractionsRequest (the lane-routing discriminator) ──
+//
+// handle.ts routes an inbound body to prepareInteractions ONLY when
+// `egressPlaneGateOn() && isInteractionsRequest(body)`, checked BEFORE the
+// anthropic/openai/responses/google protocol branches. These cases pin the
+// contract both ways: every Interactions shape matches, and NO legacy wire
+// body does — a false positive here would misroute a legacy lane into the
+// Interactions prepare path (which forwards with a placeholder protocol and
+// compressInjected:false), so the negative cases are the load-bearing ones.
+
+test("detect: isInteractionsRequest matches every Interactions request shape", () => {
+    // REST create with a fresh step list.
+    assert.equal(isInteractionsRequest({ initial_steps: [{ type: "user_input", content: "hi" }] }), true);
+    // REST create keyed by a prior interaction to continue.
+    assert.equal(isInteractionsRequest({ previous_interaction_id: "int-1", initial_steps: [] }), true);
+    // The legacy step_list alias.
+    assert.equal(isInteractionsRequest({ step_list: [{ type: "user_input", content: "hi" }] }), true);
+    // A client-proposed interaction id on its own is enough to identify the wire.
+    assert.equal(isInteractionsRequest({ interaction_id: "client-1" }), true);
+    // Bidi client-event wrappers (create / continue).
+    assert.equal(isInteractionsRequest({ interaction: { type: "create" } }), true);
+    assert.equal(isInteractionsRequest({ interaction: { type: "continue" } }), true);
+});
+
+test("detect: isInteractionsRequest never matches a legacy wire body (misroute guard)", () => {
+    // OpenAI chat completions.
+    assert.equal(isInteractionsRequest({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }], stream: true }), false);
+    // Anthropic messages.
+    assert.equal(isInteractionsRequest({ model: "claude-x", messages: [{ role: "user", content: "hi" }], max_tokens: 1024, stream: true }), false);
+    // Google generateContent (contents + system_instruction, no Interactions keys).
+    assert.equal(isInteractionsRequest({ contents: [{ role: "user", parts: [{ text: "hi" }] }], system_instruction: "be helpful" }), false);
+    // OpenAI Responses (input array).
+    assert.equal(isInteractionsRequest({ model: "gpt-4o", input: [{ role: "user", content: "hi" }], stream: true }), false);
+    // Non-objects and empties.
+    assert.equal(isInteractionsRequest(null), false);
+    assert.equal(isInteractionsRequest(undefined), false);
+    assert.equal(isInteractionsRequest("initial_steps"), false);
+    assert.equal(isInteractionsRequest(42), false);
+    assert.equal(isInteractionsRequest([]), false);
+    assert.equal(isInteractionsRequest({}), false);
+    // A bidi wrapper whose type is neither create nor continue.
+    assert.equal(isInteractionsRequest({ interaction: { type: "ping" } }), false);
 });
