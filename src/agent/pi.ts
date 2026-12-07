@@ -619,7 +619,12 @@ function logLegacyLaneBail(sid: string, why: string): void {
     if (loggedLegacyBails.has(key)) return;
     if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
     loggedLegacyBails.add(key);
-    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
+    // #8388: this runs INSIDE the host agent process where stderr IS the
+    // interactive TUI — console.error lands on the physical screen (appended
+    // to the input-box draft) bypassing the host renderer. Route it through
+    // logHostEvent: same durable record in bili.log (masked), zero terminal
+    // traffic. Message content and the per-(sid,reason) dedup are unchanged.
+    logHostEvent("warn", "[native-client]", `bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
 }
 
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
