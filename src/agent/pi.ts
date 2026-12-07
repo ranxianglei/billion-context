@@ -605,7 +605,10 @@ function logEnvelopeBail(): void {
     if (loggedEnvelopeBails.has(why)) return;
     loggedEnvelopeBails.add(why);
     if (loggedEnvelopeBails.size > 32) loggedEnvelopeBails.clear();
-    console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
+    // #8388 drive-by: same TUI-stderr mechanism as the legacy-lane bail below
+    // — route through logHostEvent (durable bili.log record, zero terminal
+    // traffic). Message content and the per-reason dedup are unchanged.
+    logHostEvent("warn", "[native-client]", `bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
 }
 
 // #8098 (T1 review finding 5, legacy-lane analogue): the watermark
@@ -767,7 +770,10 @@ function noteEnvelopeResponse(event: unknown, sid: string): void {
         if (loggedEnvelopeFaults.has(key)) return;
         loggedEnvelopeFaults.add(key);
         if (loggedEnvelopeFaults.size > 64) loggedEnvelopeFaults.clear();
-        console.error(`bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
+        // #8388 drive-by: same TUI-stderr mechanism as the bail logs above —
+        // route through logHostEvent (durable bili.log record, zero terminal
+        // traffic). Message content and the per-(sid,fault) dedup unchanged.
+        logHostEvent("error", "[native-client]", `bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
     }
 }
 
