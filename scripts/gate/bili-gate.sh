@@ -137,6 +137,10 @@ if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
 # Defaults ON whenever GATE_SNAPBASE is set (the egressplane gate exercises
 # the envelope); set "0" for the pre-envelope contrast run.
 if [ -n "$ENVELOPE" ]; then RUN+=(-e GATE_ENVELOPE="$ENVELOPE"); fi
+# GATE_MARATHON_CHUNKS: bounded P-lane fold-marathon subset for fast validation.
+# The full default remains 36 files / 3 restart cycles; an explicit small value
+# still runs every cycle, only with fewer fresh-read files per cycle.
+if [ -n "${GATE_MARATHON_CHUNKS:-}" ]; then RUN+=(-e GATE_MARATHON_CHUNKS="$GATE_MARATHON_CHUNKS"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else
@@ -170,7 +174,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1
