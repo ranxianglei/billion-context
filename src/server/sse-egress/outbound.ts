@@ -18,6 +18,8 @@ import {
     STATUS_NAMES,
     normalizeEventName,
     type CreateInteractionRequest,
+    type InteractionReference,
+    type InteractionStep,
     type StreamEvent,
 } from "./wire.js";
 
@@ -180,6 +182,37 @@ export async function runInteractionTurn(
     let step = await gen.next();
     while (!step.done) step = await gen.next();
     return step.value;
+}
+
+/** Build a reforge request for a stateful upstream (docs/sse-egressplane.md
+ *  §3.1 — the universal compression primitive: "不压缩的时候增量转发,压缩的时候
+ *  create"). Forks the PRIOR interaction's server state at a step boundary into a
+ *  fresh interaction and carries the folded prefix + verbatim tail + new delta as
+ *  the opening `initial_steps`. The live upstream chain is never mutated.
+ *
+ *  bili MINTS NO IDENTITY (owner ruling 2026-12-07): `interactionId` is the
+ *  caller's/client's proposal for the NEW interaction (omit → upstream mints its
+ *  own). The `prior` reference and the folded `steps` are carried byte-exact. */
+export function buildReforgeRequest(opts: {
+    /** Prior interaction to fork (server state), at a step boundary. */
+    prior: InteractionReference;
+    /** Client-proposed id for the NEW interaction (omit → upstream mints). */
+    interactionId?: string;
+    /** Opening payload: folded-prefix summary … verbatim tail … new delta. */
+    steps: InteractionStep[];
+    /** Interaction-scoped config (resent every turn). */
+    systemInstruction?: unknown;
+    tools?: unknown[];
+    generationConfig?: unknown;
+}): CreateInteractionRequest {
+    return {
+        interaction_id: opts.interactionId,
+        forked_interaction: opts.prior,
+        initial_steps: opts.steps,
+        system_instruction: opts.systemInstruction,
+        tools: opts.tools,
+        generation_config: opts.generationConfig,
+    };
 }
 
 /** Human-readable status name for logs (falls back to the numeric value). */

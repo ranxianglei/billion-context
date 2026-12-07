@@ -126,17 +126,18 @@ const WAIVERS = new Map([
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
     // #8401 sse-egress (docs/sse-egressplane.md §8): the sse-egress modules +
     // their mock helper are a NEW production path. The inbound-half wiring
-    // (prepare-interactions + handle.ts routing) now imports the request
-    // detection (isInteractionsRequest) and the step type (InteractionStep), so
-    // those waivers are gone. What remains is the surface the OUTBOUND leg
-    // (relay streaming, not yet landed) will consume — the reforge primitive
-    // type (InteractionReference), the event-name enum (StreamEventName), the
-    // client opts/result shapes, the log helper (statusName), and the mock's
-    // typed handles. Remove these waivers together with the outbound.ts
-    // whitelist entry in check-test-import-graph.mjs when the outbound leg lands.
+    // (prepare-interactions + handle.ts routing) imports the request detection
+    // (isInteractionsRequest) and the step type (InteractionStep); the outbound
+    // reforge leg (buildReforgeRequest) imports the reforge primitive type
+    // (InteractionReference) — so those waivers are gone. What remains is the
+    // surface a future streaming-relay consumer will use: the event-name enum
+    // (StreamEventName), the client opts/result shapes, the log helper
+    // (statusName), and the mock's typed handles. Remove these waivers together
+    // with the outbound.ts whitelist entry in check-test-import-graph.mjs when
+    // the relay streaming leg lands.
     ["src/server/sse-egress/inbound.ts", new Set(["SseInboundResult"])],
     ["src/server/sse-egress/outbound.ts", new Set(["InteractionsClientOpts", "InteractionTurnResult", "statusName"])],
-    ["src/server/sse-egress/wire.ts", new Set(["InteractionReference", "StreamEventName"])],
+    ["src/server/sse-egress/wire.ts", new Set(["StreamEventName"])],
     ["tests/helpers/interactions-mock.ts", new Set(["MockInteraction", "InteractionsMockOpts"])],
 ]);
 

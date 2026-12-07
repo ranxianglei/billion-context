@@ -22,7 +22,7 @@ import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressSta
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
-import { parseStreamFrame, streamInteractionTurn, runInteractionTurn } from "../src/server/sse-egress/outbound.ts";
+import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest } from "../src/server/sse-egress/outbound.ts";
 import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
 import { InteractionStatus, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
@@ -265,6 +265,70 @@ test("mock: a continue turn sees the prior interaction's steps", async () => {
         const second = mock.interactions.get("chain-2")!;
         assert.ok(second.steps.length > first.steps.length, "the continue turn appended to the chain");
         assert.equal(second.previousId, "chain-1");
+    } finally {
+        await mock.stop();
+    }
+});
+
+// ── reforge / fork (the outbound reforge primitive, docs/sse-egressplane.md §3.1) ──
+
+test("reforge: buildReforgeRequest carries the fork ref + folded steps; bili mints no id", () => {
+    const req = buildReforgeRequest({
+        prior: { interaction_id: "prior-1", step_filter: { max_step_index: 3 } },
+        interactionId: "reforge-1",
+        steps: [
+            { type: "user_input", content: "[folded summary of turns 1-3]" },
+            { type: "user_input", content: "new delta" },
+        ],
+        systemInstruction: "sys",
+    });
+    assert.equal(req.interaction_id, "reforge-1", "the caller's proposed id passes through (bili mints nothing)");
+    assert.deepEqual(req.forked_interaction, { interaction_id: "prior-1", step_filter: { max_step_index: 3 } }, "the fork reference is carried byte-exact");
+    assert.equal(req.initial_steps!.length, 2, "the folded payload rides as initial_steps");
+    assert.equal(req.system_instruction, "sys");
+});
+
+test("mock: a fork seeds a NEW interaction from its source and never mutates the source", async () => {
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        // Seed a prior interaction (2 steps: user + model).
+        await runInteractionTurn(
+            { interaction_id: "prior-1", store: true },
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        const prior = mock.interactions.get("prior-1")!;
+        assert.equal(prior.steps.length, 2, "the prior has user + model steps");
+
+        // A sliced fork: max_step_index=0 seeds only the prior's first step.
+        const slicedResult = await runInteractionTurn(
+            buildReforgeRequest({
+                prior: { interaction_id: "prior-1", step_filter: { max_step_index: 0 } },
+                interactionId: "reforge-sliced",
+                steps: [{ type: "user_input", content: "[folded summary]" }],
+            }),
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        assert.equal(slicedResult.status, InteractionStatus.COMPLETED);
+        const sliced = mock.interactions.get("reforge-sliced")!;
+        assert.ok(sliced, "the fork created a NEW interaction");
+        assert.deepEqual(sliced.steps[0], prior.steps[0], "the fork's opening step is seeded from the fork source");
+        assert.notEqual(sliced.interactionId, prior.interactionId, "the fork is a distinct interaction");
+
+        // The source is untouched by the fork (reforge never rewrites a live chain).
+        assert.equal(mock.interactions.get("prior-1")!.steps.length, 2, "the fork source is not mutated");
+
+        // A full fork (no step_filter) seeds the source's ENTIRE state → longer.
+        await runInteractionTurn(
+            buildReforgeRequest({
+                prior: { interaction_id: "prior-1" },
+                interactionId: "reforge-full",
+                steps: [{ type: "user_input", content: "[folded summary]" }],
+            }),
+            { streamPath: `${base}/v1beta1/interactions:streamCreate`, fetchImpl: fetch },
+        );
+        const full = mock.interactions.get("reforge-full")!;
+        assert.ok(full.steps.length > sliced.steps.length, "the full fork seeds more of the source than the sliced fork");
     } finally {
         await mock.stop();
     }

@@ -78,6 +78,12 @@ export interface CreateInteractionRequest {
     /** Chain to a prior interaction (history-only; tools/system/generation_config
      *  are interaction-scoped and resent every turn). */
     previous_interaction_id?: string;
+    /** Reforge primitive (docs/sse-egressplane.md §3.1): fork a PRIOR interaction's
+     *  server state at a step boundary into a fresh interaction, instead of mutating
+     *  the live chain. Paired with `initial_steps` carrying the folded prefix. The
+     *  exact combine-with-initial_steps semantics are a flagged runtime uncertainty
+     *  (§5.2); the mock models "seed from the fork source". */
+    forked_interaction?: InteractionReference;
     /** Server-stateful (default true) vs stateless full-resend. */
     store?: boolean;
     background?: boolean;
