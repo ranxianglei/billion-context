@@ -2351,6 +2351,7 @@ async function handleRequest(
                 || (hasSingleShotBudget(parsed) && isDshSingleShotSidecar(protocol, parsed))))
             || (pluginAgent !== undefined && zcodeMemory === undefined && !pluginLaneDegraded(session)
                 && !pluginCompressionProxyHeader(req.headers)
+                && !(pluginAgent === "pi" && piSubagentChannelFallback(bodyBuffer, parsed).present)
                 && req.headers["x-bili-ws-lane"] === undefined
                 && hasLeakedBiliToolsOnly(parsed)
                 && detectAcpArtifacts(bodyBuffer, parsed) === null)

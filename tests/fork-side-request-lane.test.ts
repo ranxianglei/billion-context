@@ -723,6 +723,33 @@ test("bound-plugin leaked-tools title sidecar (no live plugin header) defers inh
     }
 });
 
+test("pi subagent-channel child with leaked non-injectable bili tool first still inherits on main turn", async () => {
+    muteStderrLeg();
+    const rig = await startOpenaiRig();
+    try {
+        const parentId = `pisub-parent-${randomUUID().slice(0, 8)}`;
+        const childId = `pisub-child-${randomUUID().slice(0, 8)}`;
+        const history = await rig.growParent(parentId);
+        await rig.registerFork(childId, parentId, "pi");
+
+        // Leaked-tools-only, but the pi-subagents child marker + no injectable
+        // ACP tool flips pluginMode off (#2268): the side passthrough does NOT
+        // demote this, so the full pipeline counts it. Inheritance must run here.
+        await rig.send(childId, {
+            max_tokens: 1024,
+            tools: [{ type: "function", function: { name: "acp_read_original_image", parameters: { type: "object", properties: {} } } }],
+            messages: [
+                { role: "system", content: '\x3cactive_agent name="scout"/\x3e You are scout.' },
+                ...history,
+                { role: "user", content: `pi child first turn: ${FILLER.repeat(12)}` },
+            ],
+        });
+        assertInheritedFromParent(parentId, childId);
+    } finally {
+        await rig.closeAll();
+    }
+});
+
 test("#4264 skip log: silent on title side request, still logs real skip once on first main turn", async () => {
     muteStderrLeg();
     const rig = await startOpenaiRig({ resumeInheritance: false });
