@@ -1,0 +1,435 @@
+{
+  "version": 3,
+  "updated": "2026-12-01",
+  "provenance": "bili gate 完整回归矩阵 v2（discussion 8043）的数据化：最细测试 = 运行格 5 元组 (host, ingress wire, egress wire, scenario, config)。门数/场景/N-A 规则的裁定见 discussion 8043 的 v2 评论。计数更正（2026-12-01，discussion 8043 第三条评论）：v2 文档的扩展宿主公式 S0+S4 × 4 EW × 2 C 实际 = 16 格/宿主（文档误写 8）；按提案待定问 3 的默认值——一档双配置（16 格/宿主）、二三档先 C-A（8 格/宿主）。**4×4 保线语义（2026-12-01 用户确认，discussion 8043 第五条评论）：bili 是保线代理（protocol 为入站分类器，src 无转线代码），稳态格只跑对角线（NA3），非对角 wire 对由 S6 会话中切换覆盖（NA4 排除同 wire no-op）——有效格总计 = 主流 182（143 对角稳态 + 39 S6 非对角 CB）+ 扩展 50 = 232（raw 928 / N-A 696）。** v3（2026-12-04，dsh GA 入站门移除）：dsh ingressWires 4→3（实测 cordis 0.2.0-rc.2 无 google-generative-ai 适配器，见 dsh 宿主 notes），主流 182→168（132 对角稳态 + 36 S6 非对角 CB）+ 扩展 50 = **218（raw 872 / N-A 654）**。**",
+  "egressWires": [
+    "IC",
+    "IR",
+    "AM",
+    "GA"
+  ],
+  "egressWireNames": {
+    "IC": "openai-completions",
+    "IR": "openai-responses",
+    "AM": "anthropic-messages",
+    "GA": "google-generative-ai"
+  },
+  "configs": [
+    {
+      "id": "CA",
+      "name": "基线配置（egressPlane 关，出厂默认）",
+      "env": {
+        "rollout.features.egressPlane": false
+      }
+    },
+    {
+      "id": "CB",
+      "name": "egressPlane 开（bili -c b 形态）",
+      "env": {
+        "rollout.features.egressPlane": true
+      }
+    }
+  ],
+  "hosts": [
+    {
+      "id": "dsh",
+      "tier": "main",
+      "lane": "dsh",
+      "ingressWires": [
+        "IC",
+        "IR",
+        "AM"
+      ],
+      "extraDoors": [
+        {
+          "id": "PRX",
+          "shape": "IC",
+          "activation": "proxy"
+        }
+      ],
+      "notes": "唯一 plugin+proxy 双激活宿主；ingress wire 按实测能力 = IC/IR/AM（GA 入站门 2026-12-04 移除：dsh 0.2.0-rc.2 的 cordis SDK 无 google-generative-ai 适配器，dsh-GA 门 cell 实测崩于 'no adapter registered for provider'，此前 ENV-BLOCKED 记录系误诊，真因宿主不会说 GA 入站）；PRX = /bili/ 前缀 proxy 模式；GA 出站（ew=GA）保留在 IC/IR/AM/PRX 门的 S6 格"
+    },
+    {
+      "id": "pi",
+      "tier": "main",
+      "lane": "pi",
+      "ingressWires": [
+        "IC",
+        "IR",
+        "AM"
+      ],
+      "notes": "recipe 注释 three wires possible；现 gate 只驱动 IC"
+    },
+    {
+      "id": "codex",
+      "tier": "main",
+      "lane": "codex",
+      "ingressWires": [
+        "IR",
+        "IC"
+      ],
+      "notes": "wire_api responses|chat；现 gate 只驱动 IR"
+    },
+    {
+      "id": "opencode",
+      "tier": "main",
+      "lane": "opencode",
+      "ingressWires": [
+        "IC"
+      ],
+      "notes": "V1 native 插件，openai-chat"
+    },
+    {
+      "id": "opencode2",
+      "tier": "main",
+      "lane": "opencode2",
+      "ingressWires": [
+        "IR"
+      ],
+      "notes": "V2 Responses-over-WS"
+    },
+    {
+      "id": "claude",
+      "tier": "main",
+      "lane": "claude",
+      "ingressWires": [
+        "AM"
+      ],
+      "notes": "proxy 模式，anthropic-messages"
+    },
+    {
+      "id": "omp",
+      "tier": "ext1",
+      "lane": "omp",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "假定 openai-completions（pi factory），建档时核对",
+      "configNote": "一档双配置（16 格/宿主）"
+    },
+    {
+      "id": "zcode",
+      "tier": "ext1",
+      "lane": "zcode",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "假定 openai-completions，建档时核对",
+      "configNote": "一档双配置（16 格/宿主）"
+    },
+    {
+      "id": "kimi",
+      "tier": "ext1",
+      "lane": "kimi",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "假定 openai-completions（native+MITM），建档时核对",
+      "configNote": "一档双配置（16 格/宿主）"
+    },
+    {
+      "id": "hermes",
+      "tier": "ext1",
+      "lane": "hermes",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "假定 openai-completions（python plugin），建档时核对",
+      "configNote": "一档双配置（16 格/宿主）"
+    },
+    {
+      "id": "gemini",
+      "tier": "ext2",
+      "lane": "gemini",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher，OpenAI 兼容",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "qwen",
+      "tier": "ext2",
+      "lane": "qwen",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher/MITM，OpenAI 兼容，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "goose",
+      "tier": "ext2",
+      "lane": "goose",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher，OpenAI 兼容，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "iflow",
+      "tier": "ext2",
+      "lane": "iflow",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "antigravity",
+      "tier": "ext2",
+      "lane": "antigravity",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher closed，additive-only #2115；MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "workbuddy",
+      "tier": "ext2",
+      "lane": "workbuddy",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "config seam #7456，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "copilot",
+      "tier": "ext3",
+      "lane": "copilot",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher closed Go，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "aider",
+      "tier": "ext3",
+      "lane": "aider",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "crush",
+      "tier": "ext3",
+      "lane": "crush",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "zed",
+      "tier": "ext3",
+      "lane": "zed",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "jcode",
+      "tier": "ext3",
+      "lane": "jcode",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM no plugin seam #962，大概率整行 N/A",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "qoder",
+      "tier": "ext3",
+      "lane": "qoder",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM/launcher closed，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "codebuddy",
+      "tier": "ext3",
+      "lane": "codebuddy",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "launcher closed，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "trae",
+      "tier": "ext3",
+      "lane": "trae",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM closed，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "mcode",
+      "tier": "ext3",
+      "lane": "mcode",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM event hooks #1050，建档时核对",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "amp",
+      "tier": "ext3",
+      "lane": "amp",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM closed Go #1049，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    },
+    {
+      "id": "kiro",
+      "tier": "ext3",
+      "lane": "kiro",
+      "ingressWires": [
+        "IC"
+      ],
+      "wireNote": "MITM closed，MITM 断言可行性待评估",
+      "configs": [
+        "CA"
+      ],
+      "configNote": "二三档先只 C-A（discussion 8043 待定问 3 的默认值，待用户确认后可放开 CB）"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "S0",
+      "name": "基线对话",
+      "shape": "长会话：大窗读 corpus → 缩窗 → 逼 fold → 回忆标记词 → 稳定前缀轮",
+      "layers": [
+        "A1",
+        "A2",
+        "A3",
+        "A7",
+        "A9",
+        "H1",
+        "H2"
+      ]
+    },
+    {
+      "id": "S1",
+      "name": "fork",
+      "shape": "point fork + fork-to-now（POST /__bili/replicas）",
+      "layers": [],
+      "naOn": [
+        "CA"
+      ]
+    },
+    {
+      "id": "S2",
+      "name": "切模型",
+      "shape": "fold 后切不同上游，lineage 保留",
+      "layers": [
+        "B5"
+      ]
+    },
+    {
+      "id": "S3",
+      "name": "回退（撤回，新功能先红）",
+      "shape": "撤回最后一条消息，会话回退 + 后续字节稳定 + 缓存不永久塌方",
+      "layers": [
+        "B7"
+      ],
+      "featureMissing": true
+    },
+    {
+      "id": "S4",
+      "name": "反复重启",
+      "shape": "长会话先过 fold，再 kill -15/-9/clean 反复杀",
+      "layers": [
+        "B4",
+        "H5"
+      ]
+    },
+    {
+      "id": "S5",
+      "name": "压缩注入",
+      "shape": "高频 turn / 超阈值 / 故障注入 / 低上下文四组",
+      "layers": [
+        "A4",
+        "A5",
+        "A6",
+        "A8"
+      ]
+    },
+    {
+      "id": "S6",
+      "name": "出站切换",
+      "shape": "会话中切出站 wire ×2（t1→t4）",
+      "layers": [
+        "B6"
+      ],
+      "naOn": [
+        "CA"
+      ]
+    }
+  ]
+}

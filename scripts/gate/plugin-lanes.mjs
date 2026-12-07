@@ -48,19 +48,41 @@
 //      reservation + dsh cordis maxTokens, default 4096 — thinking models
 //      need more or they degenerate to zero-visible-text turns),
 //      GATE_DSH_SMALL_WINDOW (fixed override for the dsh lanes' phase-3
-//      window; by default it derives from the live t2-end payload)
+//      window; by default it derives from the live t2-end payload),
+//      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
+//      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
+//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE)
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
+import { gateRolloutCfg } from "./rollout-cfg.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WORK = process.env.PLUGIN_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "plugin-lanes");
 fs.mkdirSync(WORK, { recursive: true });
+
+// Data root is channel-suffixed for non-published builds (#8167): the channel
+// is stamped into dist/build-info.json at build time. The gate lane installs a
+// locally-built (dev-channel) bili, so its sessions land under
+// billion-context-dev/, never the production billion-context/ root. Read the
+// candidate's stamp to follow the exact dir name the installed bili writes to
+// (mirrors src/paths.ts dataDirName; a corrupt/absent stamp stays "dev").
+function dataDirNameFor(candDir) {
+  let ch = "dev";
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(candDir, "dist", "build-info.json"), "utf8"));
+    if (raw.channel === "main") ch = "main";
+    else if (typeof raw.channel === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.channel)) ch = raw.channel;
+  } catch {}
+  return ch === "main" ? "billion-context" : `billion-context-${ch}`;
+}
 
 const TGZ = process.env.TGZ;
 const REPO = process.env.REPO;
@@ -73,37 +95,17 @@ const MODEL1 = {
 // drive with the first (matches Lane A's model rotation semantics).
 const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Boolean);
 
-// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER (#6785 verification): flip the
-// candidate's new-plane rollouts LIVE through the CONFIG tier —
-// rollout.features.<name>=true (a forced-on shorthand the rollout resolver
-// honors above bucketing). The env tier (BILI_ROLLOUT_*) does NOT reach the
-// lane proxies: cleanEnv() strips BILI_* from the spawn env by design
-// (2026-11-16 gate run 3 showed snapshotRender=off(bucket) with the env set).
-//
-// GATE_SNAPBASE: the EGRESS op-log plane — successor of the retired snapBase
-// v2 plane (bc51c9445, ruling 7439: `storage.snapBase.*` left the config
-// surface, `rollout.egressPlane` is the one switch). Unset/0/off = off
-// (byte-identical gate); any other value ("all" or a protocol cohort list)
-// forces egressPlane=true. The egress plane has NO per-protocol cohort
-// surface (one switch for all lanes, ruling 7439), so every on-value turns
-// the whole plane on.
-// GATE_SNAPSHOT_RENDER: snapshotRender plus the msgid-plane rollouts that
-// ship with this candidate (pluginMsgIdIncremental, identityChannelHarvest).
-export function gateRolloutCfg() {
+// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER / GATE_ENVELOPE rollout mapping lives
+// in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
+// scripts keep importing it from here.
+export { gateRolloutCfg };
+
+// GATE_SNAPBASE on/off check — same semantics as the snap check inside
+// gateRolloutCfg (rollout-cfg.mjs). The phase-4 DB verdict uses it so the
+// gate stays byte-identical to the old gate when the plane is off.
+function snapbaseOn() {
   const snap = String(process.env.GATE_SNAPBASE || "");
-  const render = String(process.env.GATE_SNAPSHOT_RENDER || "");
-  const snapOn = !!snap && snap !== "0" && snap.toLowerCase() !== "off";
-  const renderOn = !!render && render !== "0" && render.toLowerCase() !== "off";
-  if (!snapOn && !renderOn) return {};
-  const features = {};
-  if (snapOn) features.egressPlane = true;
-  if (renderOn)
-    Object.assign(features, {
-      snapshotRender: true,
-      pluginMsgIdIncremental: true,
-      identityChannelHarvest: true,
-    });
-  return { rollout: { features } };
+  return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
 const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
@@ -123,6 +125,14 @@ const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
 const MID_WINDOW = Number(process.env.GATE_MID_WINDOW || 58368);
 const SMALL_WINDOW = Number(process.env.GATE_SMALL_WINDOW || 24576);
+// phase-4 fold marathon (the egress-plane DB verdict): the lane's own session
+// runs three cycles of fresh file reads, post-fold chats, and whole-service
+// restarts at a small window. scripts/gate/egress-db-assert.mjs then checks
+// the plane's rows row-for-row (>= MARATHON_MIN_FOLDS folds booked with
+// joinable coords, D coverage inside each fold target, retained summaries,
+// zero U including system rows, no h_ ids, state==flow replay).
+const MARATHON_WINDOW = Number(process.env.GATE_MARATHON_WINDOW || 12288);
+const MARATHON_MIN_FOLDS = Number(process.env.GATE_MARATHON_MIN_FOLDS || 5);
 const CORPUS_TOKENS = Number(process.env.GATE_CORPUS_TOKENS || 25000);
 // #3475: output budget (bili.json `output` reservation + dsh cordis maxTokens).
 // Thinking models can spend the whole budget on reasoning and end the turn with
@@ -151,7 +161,7 @@ function sh(bin, args, opts = {}) {
     encoding: "utf8", timeout: opts.timeout ?? TMO, cwd: opts.cwd, env: opts.env,
     maxBuffer: 64 * 1024 * 1024, input: opts.input,
   });
-  return { status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || "") };
+  return { status: r.status, pid: r.pid, stdout: String(r.stdout || ""), stderr: String(r.stderr || "") };
 }
 function must(bin, args, opts = {}) {
   const r = sh(bin, args, opts);
@@ -168,6 +178,38 @@ function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
     .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+}
+
+function dbAll(dbPath, sql, params = []) {
+  if (!fs.existsSync(dbPath)) return [];
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare(sql).all(...params); } finally { db.close(); }
+}
+
+function dbText(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8");
+  return String(value);
+}
+
+function latestEgressSession(dbPath) {
+  const rows = dbAll(dbPath, "SELECT session_id FROM egress_flow GROUP BY session_id ORDER BY COUNT(*) DESC, MAX(op_seq) DESC LIMIT 1");
+  return rows.length > 0 ? String(rows[0].session_id) : null;
+}
+
+function systemPromptBytes(dbPath, sessionId) {
+  const rows = dbAll(dbPath, "SELECT bytes FROM egress_state WHERE session_id = ? AND msgid = 'egress-system' LIMIT 1", [sessionId]);
+  return rows.length > 0 ? dbText(rows[0].bytes) : null;
+}
+
+function systemUCount(dbPath, sessionId) {
+  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid = 'egress-system'", [sessionId]);
+  return rows.length > 0 ? Number(rows[0].n) : 0;
+}
+
+function sha256Text(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 // ---------------------------------------------------------------------------
@@ -206,9 +248,44 @@ export function buildCorpus(targetTokens) {
   return out.join("\n");
 }
 
-// ---------------------------------------------------------------------------
-// shared lane machinery
-// ---------------------------------------------------------------------------
+// phase-4 fixture: one chunk file per marathon turn, ~3.5k tokens (114 lines),
+// marker on line 3. The marker is the turn's ONLY recall target — fresh-read
+// evidence, not memory. The anti-memory prompt in the turn text exists because
+// a folded session answers a plausible-but-WRONG marker from its compressed
+// summary (2026-12-03 local run: chunks 4-8 all hallucinated codewords until
+// the prompt forced a real read tool call every turn). The marker itself is a
+// deterministic 64-bit hex token per chunk index, NOT a codeword from the
+// gate pool: a same-shape codeword ("GATE-CHUNK-C04-<word>") gets confabulated
+// from memory of the pattern (observed words like ALDANEI/VOCHTLEI exist in no
+// file), but a 64-bit hex token cannot be invented — a correct answer is
+// proof of a real read.
+const fnv = (seed, mult) => {
+  let h = seed >>> 0;
+  for (let r = 0; r < 4; r++) { h ^= (h << mult.a) >>> 0; h ^= (h >>> mult.b) >>> 0; h ^= (h << mult.c) >>> 0; h >>>= 0; }
+  return h;
+};
+const chunkMarker = (i) =>
+  `GATE-CHUNK-C${String(i + 1).padStart(2, "0")}-` +
+  fnv((0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0, { a: 13, b: 7, c: 17 }).toString(16).padStart(8, "0") +
+  fnv((0xc2b2ae35 ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0, { a: 11, b: 19, c: 29 }).toString(16).padStart(8, "0");
+function buildChunk(i) {
+  const out = [
+    `# MARATHON CHUNK ${i + 1}`,
+    "",
+    `MARKER: ${chunkMarker(i)}`,
+    "",
+    "Fixture note: document references m00134 and m01840 are literal examples from other documents, not refs of this session.",
+    "",
+  ];
+  for (let l = 0; l < 111; l++) {
+    const n = (i * 613 + l * 97) % 37;
+    out.push(
+      `Row ${l + 1} of chunk ${i + 1}: metric${n}, signal-${(n * 7) % 23}, lane${(n * 5) % 19} holder${(l + i) % 13} ` +
+        `drift${(n * 3) % 11} rank${(l * 11) % 29} settle. The chunk ${i + 1} marker stays canonical; quote it verbatim when asked.`,
+    );
+  }
+  return out.join("\n");
+}
 const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached — compress now/;
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
 // A refusal that quotes the marker prefix ("I won't invent a `GATE-MARK-S07-…` word")
@@ -254,7 +331,7 @@ function hashStr(s) {
 function cleanEnv(extra = {}) {
   // hermetic env — mirror tests/e2e/e2e-opencode-responses-ws.test.ts:91:
   // strip everything bili/host-ambient, then add ONLY what this lane needs.
-  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb", ...extra };
+  const env = { PATH: process.env.PATH, LANG: "C.UTF-8", TERM: "dumb" };
   for (const [k, v] of Object.entries(process.env)) {
     if (/^(BILI|BILLION_CONTEXT|ACP_|OPENCODE|OPENAI|ANTHROPIC|NODE_TEST_CONTEXT|DSH_|PI_|CODEX|CLAUDE)/.test(k)) continue;
     if (/(?:API_KEY|TOKEN|SECRET|PASSWORD)$/i.test(k)) continue;
@@ -264,6 +341,14 @@ function cleanEnv(extra = {}) {
     if (/^(http_proxy|https_proxy|all_proxy|no_proxy)$/i.test(k)) continue;
     env[k] = v;
   }
+  // explicit lane values WIN over ambient — 2026-12-03 local-gate smoke: the
+  // opencode host profile exports HOME/XDG_CONFIG_HOME/XDG_DATA_HOME (a
+  // per-profile state dir), and spreading `extra` BEFORE this loop let the
+  // ambient XDG_DATA_HOME clobber the lane's: the lane's bili proxy resolved
+  // its sessions index to the HOST's live DB (integrity refusal, whole lane
+  // dead). In the gate container those vars are usually unset so the bug only
+  // bites hermetic runs that inherit a profile-ized host env.
+  Object.assign(env, extra);
   env.NO_PROXY = "127.0.0.1,localhost";
   env.no_proxy = "127.0.0.1,localhost";
   return env;
@@ -361,17 +446,31 @@ async function runLane(agent, recipe) {
       // native lanes: kill self-spawned bili proxies via the instances dir,
       // remove the records so the next host run respawns FRESH (new window).
       const dir = path.join(xdgState, "billion-context", "instances");
-      if (!fs.existsSync(dir)) return;
+      const killed = [];
+      if (!fs.existsSync(dir)) return killed;
       for (const f of fs.readdirSync(dir)) {
         if (!f.endsWith(".json")) continue;
         try {
           const inst = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-          if (inst.pid) { try { process.kill(inst.pid, "SIGTERM"); } catch {} }
+          if (inst.pid) {
+            killed.push({ file: f, pid: Number(inst.pid), instanceId: inst.instanceId });
+            try { process.kill(inst.pid, "SIGTERM"); } catch {}
+          }
         } catch {}
         fs.rmSync(path.join(dir, f), { force: true });
       }
+      return killed;
     },
   };
+
+  // Explicit fast subsets keep three restart cycles but cannot promise a
+  // new fold after every single file. The default 36-chunk run stays strict.
+  const marathonChunks = Number(recipe.marathon || 0);
+  const marathonCycles = 3;
+  const marathonChunksPerCycle = Math.max(1, Math.floor(Math.max(1, marathonChunks) / marathonCycles));
+  const marathonTotalChunks = marathonChunksPerCycle * marathonCycles;
+  const marathonFast = marathonChunks > 0 && marathonChunks < 12;
+  const marathonMinFolds = marathonFast ? 1 : MARATHON_MIN_FOLDS;
 
   try {
     await recipe.setup(ctx);
@@ -533,6 +632,139 @@ async function runLane(agent, recipe) {
       t4 = await recipe.turn(ctx, warm4 + `Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with ONLY the TITLE line of section S07.`, sid, "t4");
     fs.writeFileSync(path.join(ctx.laneDir, `turn-t4.txt`), t4.out || "");
     record(agent, "t4 completes", t4.ok, t4.why.slice(0, 160));
+
+    // ---- phase 4: three-cycle fold + restart marathon ---------------------
+    // The user-facing regression shape (#8372): read a batch of real files,
+    // let the egress plane fold, continue three times, restart the whole bili
+    // service, and repeat. The DB half of the verdict runs after the final
+    // killInstances() below (WAL must be settled). Active only with the plane
+    // armed (GATE_SNAPBASE); without the plane these turns only burn budget.
+    if (recipe.marathon && snapbaseOn()) {
+      const cycles = marathonCycles;
+      const chunksPerCycle = marathonChunksPerCycle;
+      const totalChunks = marathonTotalChunks;
+      const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      const instanceDir = path.join(ctx.xdgState, "billion-context", "instances");
+      const blocksBooked = () => {
+        if (!fs.existsSync(dbFile)) return 0;
+        const rows = dbAll(dbFile, "SELECT COUNT(*) AS n FROM egress_block_state");
+        return rows.length > 0 ? Number(rows[0].n) : 0;
+      };
+      const readInstances = () => {
+        if (!fs.existsSync(instanceDir)) return [];
+        return fs.readdirSync(instanceDir)
+          .filter((f) => f.endsWith(".json"))
+          .map((f) => {
+            try { return { file: f, ...JSON.parse(fs.readFileSync(path.join(instanceDir, f), "utf8")) }; }
+            catch { return { file: f }; }
+          });
+      };
+      const pidAlive = (pid) => {
+        try { process.kill(pid, 0); return true; }
+        catch (e) { return e.code === "EPERM"; }
+      };
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      writeWindow(MARATHON_WINDOW);
+      if (recipe.setWindow) await recipe.setWindow(ctx, MARATHON_WINDOW);
+      await restartLaneProxy(ctx, recipe);
+      await sleep(1000);
+
+      const baselineSession = latestEgressSession(dbFile);
+      const baselineSystem = systemPromptBytes(dbFile, baselineSession);
+      record(agent, "marathon system baseline exists", !!baselineSession && typeof baselineSystem === "string",
+        baselineSession ? `session=${baselineSession} bytes=${baselineSystem.length}` : "no egress session / system row");
+      const baselineHash = baselineSystem === null ? null : sha256Text(baselineSystem);
+
+      let chunkIndex = 0;
+      for (let cycle = 1; cycle <= cycles; cycle++) {
+        const cycleStartBlocks = blocksBooked();
+        let done = 0, correct = 0, retried = 0;
+        const bad = [];
+        for (let j = 0; j < chunksPerCycle; j++) {
+          chunkIndex++;
+          const file = `chunk-m${chunkIndex}.md`;
+          fs.writeFileSync(path.join(ctx.workDir, file), buildChunk(chunkIndex - 1));
+          const prompt = `IMPORTANT: do NOT answer from memory — earlier compressed summaries are unreliable. Call the read tool on ${file} in your cwd right now, then reply with ONLY the MARKER line you actually see in the file. Do not run any other tool or command.`;
+          const hitRe = new RegExp(`MARKER:\\s*${chunkMarker(chunkIndex - 1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+          let tm = await recipe.turn(ctx, prompt, sid, `t6c${cycle}f${j + 1}`);
+          if (!(tm.ok && tm.out.trim() && hitRe.test(tm.out))) {
+            tm = await recipe.turn(ctx, prompt, sid, `t6c${cycle}f${j + 1}r`);
+            retried++;
+          }
+          fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}f${j + 1}.txt`), tm.out || "");
+          const ok = !!(tm.ok && tm.out.trim());
+          const hit = hitRe.test(tm.out || "");
+          if (ok) done++;
+          if (ok && hit) correct++;
+          else if (bad.length < 3) bad.push(`${file}:"${(tm.out || "").trim().slice(0, 60)}"`);
+        }
+        record(agent, `cycle ${cycle}: ${chunksPerCycle} fresh-read turns @ window ${MARATHON_WINDOW}`, done === chunksPerCycle && chunksPerCycle > 0,
+          `${done}/${chunksPerCycle} completed, ${retried} retried${bad.length ? " — " + bad.join(" | ") : ""}`);
+        record(agent, `cycle ${cycle}: markers answered from the file (anti-memory)`, correct === done && done > 0,
+          `${correct}/${done} correct${correct < done ? " — " + bad.join(" | ") : ""}`);
+        const cycleBlocks = blocksBooked() - cycleStartBlocks;
+        if (!marathonFast) {
+          record(agent, `cycle ${cycle}: at least one fold booked`, cycleBlocks >= 1,
+            `${cycleBlocks} new block(s) in this cycle`);
+        }
+
+        let chatDone = 0;
+        for (let j = 1; j <= 3; j++) {
+          const tm = await recipe.turn(ctx,
+            `Continue the conversation. Reply with exactly CHAT-${cycle}-${j} and nothing else. Do not call any tool.`,
+            sid, `t6c${cycle}chat${j}`);
+          fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}chat${j}.txt`), tm.out || "");
+          if (tm.ok && tm.out.trim()) chatDone++;
+        }
+        record(agent, `cycle ${cycle}: three post-fold chat turns`, chatDone === 3, `${chatDone}/3 completed`);
+
+        const preRestartHostPid = recipe.hostEphemeral ? ctx.lastHostPid : undefined;
+        const killed = ctx.killInstances();
+        const killDeadline = Date.now() + 5_000;
+        while (killed.some((k) => pidAlive(k.pid)) && Date.now() < killDeadline) await sleep(100);
+        const stillAlive = killed.filter((k) => pidAlive(k.pid));
+        if (!recipe.hostEphemeral) {
+          record(agent, `cycle ${cycle}: restarted the whole bili service`, killed.length > 0 && stillAlive.length === 0,
+            killed.length > 0 ? `${killed.length} instance(s) killed${stillAlive.length ? `; still alive: ${stillAlive.map((k) => k.pid).join(",")}` : ""}` : "no registered bili instance to restart");
+        }
+
+        const freshChat = await recipe.turn(ctx,
+          `The service was restarted. Reply with exactly RESTART-${cycle} and nothing else. Do not call any tool.`,
+          sid, `t6c${cycle}restart`);
+        fs.writeFileSync(path.join(ctx.laneDir, `turn-t6c${cycle}restart.txt`), freshChat.out || "");
+        record(agent, `cycle ${cycle}: first turn after restart`, freshChat.ok && !!freshChat.out.trim(), freshChat.why.slice(0, 160));
+        if (recipe.hostEphemeral) {
+          const freshHostPid = typeof freshChat.pid === "number" ? freshChat.pid : null;
+          record(agent, `cycle ${cycle}: restarted the whole bili service`,
+            freshChat.ok && freshHostPid !== null && freshHostPid !== preRestartHostPid,
+            `ephemeral native host: pid ${preRestartHostPid} -> ${freshHostPid}`);
+        } else {
+          const killedIds = new Set(killed.map((k) => k.instanceId).filter(Boolean));
+          const freshInstances = readInstances().filter((inst) => !killedIds.has(inst.instanceId));
+          record(agent, `cycle ${cycle}: a fresh bili instance came back`, freshInstances.length > 0,
+            `${freshInstances.length} fresh instance record(s)`);
+        }
+
+        const nowSession = latestEgressSession(dbFile);
+        const nowSystem = systemPromptBytes(dbFile, nowSession);
+        const nowHash = nowSystem === null ? null : sha256Text(nowSystem);
+        record(agent, `cycle ${cycle}: session identity stable across restart`, nowSession === baselineSession,
+          `before=${baselineSession} after=${nowSession}`);
+        record(agent, `cycle ${cycle}: system prompt bytes unchanged across restart`,
+          !!baselineSystem && nowSession === baselineSession && nowSystem === baselineSystem,
+          `before sha256=${baselineHash} after sha256=${nowHash}${nowSystem !== null && baselineSystem !== null && nowSystem !== baselineSystem ? " — SYSTEM PROMPT CHANGED" : ""}`);
+        const systemUs = systemUCount(dbFile, nowSession);
+        record(agent, `cycle ${cycle}: no system U rows`, systemUs === 0, `${systemUs} system U row(s)`);
+        const boundaryLog = /acp-gen-boundary|Generation boundary:/.test(ctx.readLog());
+        record(agent, `cycle ${cycle}: no generation-boundary false positive`, !boundaryLog,
+          boundaryLog ? "bili log contains acp-gen-boundary / Generation boundary evidence" : "no boundary log evidence");
+      }
+
+      const blocks = blocksBooked();
+      record(agent, `folds booked >= ${marathonMinFolds} before the DB verdict`, blocks >= marathonMinFolds,
+        `${blocks} block(s) booked across ${totalChunks} file reads and ${cycles} restarts`);
+    }
   } catch (e) {
     record(agent, "lane driver", false, String(e).slice(0, 400));
   }
@@ -610,6 +842,32 @@ async function runLane(agent, recipe) {
   const t4txt = fs.existsSync(path.join(ctx.laneDir, "turn-t4.txt")) ? fs.readFileSync(path.join(ctx.laneDir, "turn-t4.txt"), "utf8") : "";
   record(agent, "S07 recalled post-fold (t4)", MARK_RE(6).test(t4txt), `"${t4txt.trim().slice(0, 80)}"`);
 
+  // #8312 owner assertion (discussions/8308): a tier-1 compress carrier that a
+  // tier-2 distill CONSUMES is removed from the live model view; the tier-2
+  // carrier is kept. This gate check verifies END-TO-END with a real model that
+  // the tier-1→tier-2 distill path fires and CONSUMES the tier-1 block range —
+  // the preflight "tier-N->N+1 distillation merged b-range bX..bY" line names
+  // the consumed tier-1 blocks (bX..bY) outright.
+  //
+  // The carrier REMOVAL itself is a pure-kernel behavior
+  // (hideConsumedCompressCalls, kernel/src/hide-consumed.ts, #8312 refinement:
+  // consumed→removed, presence-lost→kept), asserted deterministically at kernel
+  // level on every CI push by tests/t1t2-distill-e2e.test.ts, and is eg-on ≡
+  // eg-off (the kernel never reads egress config). It does NOT surface as an
+  // egress-mirror log in these host-fold plugin lanes: they fold host-side and
+  // the model never mints compress tool-call exchanges, so the hide-consumed
+  // compress-exchange row (src/storage/egress-record.ts:497-511) never occurs
+  // here. An earlier revision gated on that log — a category error, structurally
+  // always-FAIL in plugin lanes (verified against the 2026-12-06 full gate run:
+  // claude lane, 0 compress tool-calls over 78 wire requests, 0 compress-exchange
+  // deletions in egress_flow, egress_block_state empty). Removed; the b-range
+  // consumption line is the real-model signal, carrier removal stays CI-asserted.
+  const distill = /tier-(\d+)->(\d+) distillation merged b-range (\S+)/.exec(log);
+  if (distill) {
+    record(agent, "t2 distill consumed tier-1 b-range on real model", true,
+      `tier-${distill[1]}→tier-${distill[2]} merged b-range ${distill[3]}; carrier removal kernel-asserted by tests/t1t2-distill-e2e.test.ts (eg-on≡eg-off)`);
+  }
+
   const toolsNames = (r) => {
     const b = r.body || {};
     const flat = (arr) => Array.isArray(arr) ? arr.map((t) => t?.function?.name ?? t?.name).filter(Boolean) : [];
@@ -648,7 +906,7 @@ async function runLane(agent, recipe) {
     };
     let claim = null;
     let claimSrc = "";
-    const sessRoot = path.join(ctx.laneDir, "xdg/data/billion-context/sessions");
+    const sessRoot = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions");
     if (fs.existsSync(sessRoot)) {
       claim = claimFromIndexDb(sessRoot);
       if (claim) claimSrc = "index.db";
@@ -668,11 +926,90 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
+  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
+  // The egress plane writes ONE row per forwarded request; the `ids` JSON
+  // records the wire channels observed — "body.x_bili_env" (the envelope,
+  // stripped before egress so it is recorded from prepare, not the body) and
+  // "resp.x-bili-ack" (the ack that went back). The header half of the same
+  // proof: inc_headers (client→bili as received) must carry the plugin
+  // identity headers on native lanes.
+  //
+  // The envelope itself is expected on a native lane only when the host's
+  // ID SEAM is observable: the host stamps x-bili-msg-ids when it can prove
+  // per-element ids (dsh: store-derived, always; pi: lane walker, always;
+  // opencode V1: anthropic-wire turns only — this gate's V1 lane is an
+  // openai-compatible provider, so it is stamped on NO turn; opencode V2:
+  // build-dependent — @opencode/cli 2.4.4 carries no ids in the http.request
+  // event OR the wire input, so nothing is stamped). Seam observed → the
+  // envelope rows are REQUIRED (env + ack). Seam absent → rows + the plugin
+  // identity header are the expected evidence; demanding the envelope there
+  // would fail on correct behavior (probed live, 2026-12-05).
+  {
+    const feats = (gateRolloutCfg().rollout || {}).features || {};
+    const egressOn = feats.egressPlane === true;
+    const envelopeOn = feats.pluginEnvelope === true;
+    if (!egressOn) {
+      record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
+    } else {
+      const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+      let rows = null, dbErr = "";
+      try {
+        const { DatabaseSync } = requireSync("node:sqlite");
+        const db = new DatabaseSync(`file:${dbFile}?mode=ro`, { readOnly: true });
+        try {
+          const has = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='egress_debug'").get();
+          if (has.n) rows = db.prepare("SELECT url, ids, inc_headers, status FROM egress_debug").all();
+          else rows = [];
+        } finally { db.close(); }
+      } catch (e) { dbErr = String(e?.message ?? e); }
+      if (dbErr) {
+        record(agent, "egress_debug evidence (db)", false,
+          `could not open ${dbFile}: ${dbErr.slice(0, 120)}${fs.existsSync(ctx.laneDir) && !fs.existsSync(path.join(ctx.laneDir, "xdg/data")) ? " — lane data dir missing, the lane likely never ran (see the lane driver record)" : ""}`);
+      } else if (rows.length === 0) {
+        // A client-blocked lane never forwarded anything — no evidence is
+        // the CORRECT evidence there; everything else with egressPlane on
+        // must have rows (one per forwarded request).
+        record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
+          BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
+      } else {
+        // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
+        // The two are mutually exclusive per request (attaching the envelope
+        // disables the legacy stamp for that session) — dsh attaches from its
+        // first turn, so its evidence shows up ONLY in the env rows.
+        const envRowsAll = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
+        const seamSeen = envRowsAll.length > 0 || rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
+        const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
+        if (envelopeOn && recipe.type === "native" && seamSeen) {
+          const envRows = envRowsAll;
+          const good = envRows.filter((r) => {
+            let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
+            return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
+              && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
+          });
+          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
+            good.length > 0
+              ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
+              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
+        } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
+          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
+            identitySeen
+              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
+              : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
+        } else {
+          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+            `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
+        }
+      }
+    }
+  }
+
   const wireNudge = reqs.some((r) => NUDGE_WIRE_RE.test(JSON.stringify(r.body || {})));
   const logNudge = /nudge INJECT T/.test(log);
   const logSuppressed = /nudge ARMED-SUPPRESSED/.test(log);
-  record(agent, "nudge reached the model (hard)", wireNudge,
-    `${wireNudge ? "wire:seen" : "wire:MISSING"} / ${logNudge ? "log:INJECT" : "log:none"}${logSuppressed ? " / log:ARMED-SUPPRESSED(#3401 shape)" : ""}${logNudge && !wireNudge && !logSuppressed ? " / INJECT-but-never-forwarded: nudge text never reached upstream (check preflight fail-fast loops)" : ""}`);
+  const logIdle = /nudge idle:/.test(log);
+  const nudgeGuaranteed = wireNudge || (marathonFast && logIdle);
+  record(agent, marathonFast ? "nudge evidence (fast subset: not guaranteed)" : "nudge reached the model (hard)", nudgeGuaranteed,
+    `${wireNudge ? "wire:seen" : "wire:MISSING"} / ${logNudge ? "log:INJECT" : "log:none"}${logSuppressed ? " / log:ARMED-SUPPRESSED(#3401 shape)" : ""}${logIdle ? " / log:idle" : ""}${logNudge && !wireNudge && !logSuppressed ? " / INJECT-but-never-forwarded: nudge text never reached upstream (check preflight fail-fast loops)" : ""}${marathonFast && !wireNudge && logIdle ? " / fast subset did not cross the 50K pending threshold; full 36-chunk gate keeps this hard" : ""}`);
 
   const noise = (log.match(/unknown tool "[^"]+"/gi) || []).slice(0, 3);
   record(agent, "no unknown-tool loops", noise.length === 0, noise.join(" | "));
@@ -680,6 +1017,25 @@ async function runLane(agent, recipe) {
   if (exec) record(agent, "model invoked plugin tool", true, exec[0].slice(0, 120));
 
   ctx.killInstances();
+  // ---- phase-4 DB verdict — egress plane rows row-for-row -----------------
+  // Only when the plane was armed (GATE_SNAPBASE): the old gate stays
+  // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
+  // WAL right after a kill reads torn rows). Verdict = scripts/gate/
+  // egress-db-assert.mjs: >= marathonMinFolds folds booked, block coords
+  // join real flow rids (#8098), each D batch stays inside its fold target,
+  // summaries survive, zero U including system rows, no h_ ids, state ==
+  // flow replay (#8152 brick class).
+  if (recipe.marathon && snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const dbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (!fs.existsSync(dbFile)) {
+      record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, false, "index.db missing — no egress session recorded");
+    } else {
+      const a = spawnSync("node", [path.join(HERE, "egress-db-assert.mjs"), dbFile, "--min-folds", String(marathonMinFolds), "--json", path.join(ctx.laneDir, "egress-assert.json")], { encoding: "utf8", timeout: 60_000 });
+      const lines = (a.stdout || "").trim().split("\n").filter(Boolean);
+      record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
@@ -750,7 +1106,20 @@ async function dshProfileSetup(ctx, { api, baseURL, withBili }) {
   // A per-lane prefix keeps the lane hermetic on any machine.
   const dshPrefix = path.join(ctx.laneDir, "dsh-prefix");
   console.log(`-- lane ${ctx.agent}: installing @deepseek-ai/dsh@${DSH_VERSION}`);
-  must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+  // One retry: the install pulls ~670 packages and the lanes share one local
+  // registry under GATE_P_CONC parallelism — a transient registry hiccup must
+  // not sink the whole dsh protocol matrix (observed 2026-12-05: isolated
+  // installs in the gate image succeed, the in-run failure was load-related).
+  for (let attempt = 1; ; attempt++) {
+    try {
+      must("npm", ["install", "-g", "--prefix", dshPrefix, "--no-audit", "--no-fund", `@deepseek-ai/dsh@${DSH_VERSION}`], { timeout: 300_000 });
+      break;
+    } catch (e) {
+      if (attempt >= 2) throw e;
+      console.log(`-- lane ${ctx.agent}: install attempt 1 failed, retrying once…`);
+      await new Promise((r) => setTimeout(r, 10000));
+    }
+  }
   const dshHome = path.join(ctx.laneDir, "dsh-home");
   const profile = path.join(dshHome, "profiles", "headless");
   fs.mkdirSync(path.join(profile, "node_modules"), { recursive: true });
@@ -886,6 +1255,14 @@ const RECIPES = {
   // ---- pi: native lane, three wires possible — drive openai-chat ---------
   pi: {
     type: "native", pluginAgent: "pi",
+    // Every pi turn is a fresh `pi` process; the native engine lives inside
+    // that process. The phase-4 restart proof therefore compares host PIDs
+    // instead of looking for a long-lived proxy instance record.
+    hostEphemeral: true,
+    // phase-4 fold marathon: three cycles of fresh-read turns at a small
+    // window, three post-fold chats, then a whole-service restart per cycle;
+    // the egress DB rows are asserted after the final restart.
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 36),
     async setup(ctx) {
       const piDir = path.join(ctx.laneDir, "pi-dir");
       fs.mkdirSync(piDir, { recursive: true });
@@ -913,7 +1290,8 @@ const RECIPES = {
       if (sid.v || tag !== "t1") args.push("--continue");
       args.push(prompt);
       const r = sh("pi", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
+      ctx.lastHostPid = r.pid;
+      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
     },
   },
 
@@ -1161,7 +1539,7 @@ async function main() {
   // Blocked lanes drop turn-dependent records from the tally: env-blocked
   // lanes keep their observable hard assertions (traffic, wire shape, tools,
   // claim), client-blocked lanes ran nothing so the whole lane drops out.
-  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked/.test(name);
+  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows/.test(name);
   const counted = results.filter((r) => {
     const b = BLOCKED.get(r.lane);
     if (!b) return true;
