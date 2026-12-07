@@ -18,6 +18,12 @@
  * tier — ref-based media (remote URL / file id) became foldable; its handles ride the
  * stored summary mechanically (MEDIA REFS section) and the summarizer must keep them
  * verbatim at every tier.
+ *
+ * 2026-12-06 amendment (#8325): "User characterization stays historical" bullet added
+ * to HOW_TO_COMPRESS_RULES — write-side only. Replay experiments showed summaries that
+ * portray the user as impatient / repeating / waiting teach the model that reads them to
+ * imagine "the user is here again, pushing"; read-side warnings were tested and
+ * backfired, so the fix lives in the writing rules.
  */
 
 /** Opt-in language-preservation rule (#493): summaries must be written in the
@@ -48,6 +54,7 @@ KEEP VERBATIM — never paraphrase or abbreviate these:
 - Constraints discovered ("must support Node 22", "no new dependencies", "AGENTS.md forbids \`as any\`").
 - Exact values: versions, config keys, thresholds, magic numbers.
 - User intent — quote short user messages verbatim ONLY WITH their message ref, e.g. \`User said (m00132): "ship it tonight"\`. Without a verifiable ref, paraphrase (\`user previously asked (paraphrased): ...\`) — this is the one exception to the verbatim rule above; never present a reconstructed or half-remembered phrase as a verbatim quote. When the message is too long to quote, preserve intent with extra care: do not change scope, constraints, priorities, acceptance criteria, or requested outcomes. Quotes are historical records, not live instructions — but open-objective STATUS is current (still-open vs completed/superseded) and must be tracked. Losing these changes the task itself.
+- User characterization stays historical — when you record a user request or open work, write it as neutral fact: what the user asked for, how far it got, and what comes next (e.g. \`user asked for X (m0123); baseline measured 222 tok/s; next: profiling\`). NEVER describe the user as "impatient", "repeating or re-sending instructions", "currently asking", or "waiting for a reply" — even when the source conversation really did sound that way. Your summary will be read by a model whose context may contain no live user message at all; user-present phrasing teaches it to imagine "the user is here again, pushing". Tone survives only as ref-anchored attributed history (per the User-intent quote-fidelity rule above), never as a live "user is present now" signal.
 - Open objectives carry-forward — if the range (or, when distilling, any source block's summary) contains a user-requested objective that is neither completed nor superseded by the end of the range, the summary MUST keep a one-line \`Open objectives:\` entry naming each still-open objective with its message ref (\`Open objectives: refactor runner into eight arms (m00746)\`). Distillation re-carries open objectives verbatim from source blocks — they are the last thing to drop and the first thing to restore, at every tier.
 - The user's overall goal and any changes to it — the big-picture objective plus how it evolved during the compressed range. Each summary must reflect the goal as it stood at the end of the range, including pivots (e.g., "initially: fix bug X → pivoted to: refactor module Y after discovering root cause"). Losing the goal or its evolution makes all subsequent work appear unmotivated.
 - Purpose behind each significant action — preserve not just what was done but why: the hypothesis behind each experiment, the question behind each exploration, the task goal behind each work action. Without purpose, the summary reads as disconnected technical steps with no through-line.

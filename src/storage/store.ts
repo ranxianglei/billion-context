@@ -39,8 +39,10 @@ import {
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
+import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { trimCacheLedgerLinesInMetadataJson } from "../cache-ledger.js";
+import { elementOfCore } from "../msgid-pin.js";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -2980,6 +2982,13 @@ export class UnifiedStore {
         return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq });
     }
 
+    /** Fold write (discussions/8312): the message batch AND the block batch
+      *  in ONE transaction — either both commit or neither does. Same guard
+      *  contract as egressAppendTurn (src/storage/egress-fold.ts). */
+    egressAppendFold(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[] {
+        return egressAppendFoldTurn(this.db, sessionId, ops, nowMs, { baseSeq }, block);
+    }
+
     /** Minimal identity row for an egress-on session (KDD #25,
      *  discussions/7735). Landed from the egress seam on EVERY armed turn —
      *  idempotent upsert = self-healing, and updated_at advancing each turn
@@ -3650,6 +3659,19 @@ export class UnifiedStore {
      *  ids come back absent and retired rows stay excluded, exactly like the
      *  ref-number sibling. */
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        // #8378: egress-on sessions freeze the unified projection (#7474 P2
+        // egressProjectionFrozen), and a 7-table install (KDD #25) has no
+        // messages table at all — the legacy query below then answers [] for
+        // exactly the messages the web detail page needs to hydrate, and
+        // every folded block message renders "gone from the session". The op
+        // log IS the authority for these sessions (ruling 7439): serve from
+        // egress_flow's self-contained I/U bytes instead. Fold-covered
+        // messages keep their I rows forever ("pruned ≠ gone", #4738); a
+        // per-message D row (a real delete) still excludes, matching the
+        // retired-row discipline of the legacy query.
+        if (egressPlaneGateOn() && this.egressFlowHasRows(sessionId)) {
+            return this.messageContentByMsgIdsFromFlow(sessionId, msgIds);
+        }
         if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
@@ -3664,6 +3686,84 @@ export class UnifiedStore {
                 const base = this.getContent(r.content_hash);
                 if (base !== null) out.push({ msgId: r.msg_id, role: r.role, kind: r.kind, content: this.hydrateMedia(base) });
             }
+        }
+        return out;
+    }
+
+    /** #8378: does this session have ANY egress op-log row? The authority
+     *  test for the content lookup below — same shape as the pin channel's
+     *  ledger probe (snapPinLiveIds): false when the egress tables are
+     *  absent (legacy install) or the session simply never armed, so a
+     *  legacy session never takes the flow branch. */
+    private egressFlowHasRows(sessionId: string): boolean {
+        try {
+            const row = this.db.prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? LIMIT 1").get(sessionId) as { one?: number } | undefined;
+            return row !== undefined;
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8378: message bodies from the egress op log — the LAST I/U row's
+     *  self-contained core JSON per (msgid, part ordinal). Requested ids may
+     *  be head element ids or part-suffixed wire ids (elem#pN): both decode
+     *  through elementOfCore to the (msgid, part_num) pair the flow table
+     *  stores (head rows carry part_num NULL; the ordinal is the INT the
+     *  #pN suffix carries, 2026-12-02 owner re-ruling #8098). Last-write-wins
+     *  by op_seq mirrors the state materializer (a U edits in place); a
+     *  per-message D row excludes the key (a real delete — retired-row
+     *  discipline), while the fold's RANGE D rows carry no msgid and never
+     *  enter this lookup, so folded messages stay readable. Unknown ids come
+     *  back absent; role is read from the stored core JSON (the bytes ARE
+     *  the final message — no media hydration, no conversion). */
+    private messageContentByMsgIdsFromFlow(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        if (msgIds.length === 0) return [];
+        const ids = [...new Set(msgIds)];
+        const keyOf = (msgid: string, partNum: number | null): string => `${msgid}\u0000${partNum ?? 0}`;
+        // Requested wire ids grouped by their flow-table key (several ids
+        // could decode to one row only through aliasing — the map keeps the
+        // output keyed to the REQUESTED id, never the storage key).
+        const wanted = new Map<string, string[]>();
+        const elements = new Set<string>();
+        for (const id of ids) {
+            const { element, ordinal } = elementOfCore(id);
+            elements.add(element);
+            const key = keyOf(element, ordinal === 0 ? null : ordinal);
+            const list = wanted.get(key);
+            if (list === undefined) wanted.set(key, [id]);
+            else list.push(id);
+        }
+        const latest = new Map<string, { type: string | null; bytes: string }>();
+        const deleted = new Set<string>();
+        const elems = [...elements];
+        const CHUNK = 500;
+        for (let i = 0; i < elems.length; i += CHUNK) {
+            const chunk = elems.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const r of this.db
+                .prepare(`SELECT msgid, part_num, row_type, type, bytes FROM egress_flow WHERE session_id = ? AND msgid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { msgid: string; part_num: number | null; row_type: string; type: string | null; bytes: string | null }[]) {
+                const key = keyOf(r.msgid, r.part_num === null ? null : Number(r.part_num));
+                if (r.row_type === "D") {
+                    deleted.add(key);
+                    latest.delete(key);
+                    continue;
+                }
+                if (r.bytes === null) continue; // range-D / twin-less rows carry nothing to serve
+                latest.set(key, { type: r.type, bytes: r.bytes });
+            }
+        }
+        const out: MessageIdContentRow[] = [];
+        for (const [key, rawIds] of wanted) {
+            if (deleted.has(key)) continue;
+            const hit = latest.get(key);
+            if (hit === undefined) continue;
+            let role = "";
+            try {
+                const parsed = JSON.parse(hit.bytes) as { role?: unknown };
+                if (typeof parsed.role === "string") role = parsed.role;
+            } catch { /* unparsable bytes: the consumer's storedMessageText degrades to null the same way */ }
+            for (const raw of rawIds) out.push({ msgId: raw, role, kind: hit.type ?? "text", content: hit.bytes });
         }
         return out;
     }
