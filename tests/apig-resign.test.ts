@@ -484,6 +484,25 @@ test("#1884 intercept: no credential + BILI_RESIGN_PASSTHROUGH=1 → direct, unt
     });
 });
 
+test("#8409 intercept: passthrough opt-in + OVERSIZED signed body → rides direct, NOT locally refused (the opt-in IS the size judgment — no local doom gate, no 422)", async () => {
+    await withEnv({ BILI_RESIGN_PASSTHROUGH: "1" }, async () => {
+        const state = armedState({
+            resignCredentialFor: async () => undefined,
+            declaredWindowForDirect: () => 500,
+        });
+        const oversized: RequestInit = {
+            ...SIGNED_INIT(),
+            body: JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "x".repeat(4_200_000) }] }),
+        };
+        const { sink, result } = await withIntercept(state, async (fetch) =>
+            fetch("http://127.0.0.1:9199/v1/chat/completions", oversized));
+        assert.equal(result.status, 200, "the explicit opt-in supersedes the local size estimate — the oversized body rides direct, not a local 422");
+        assert.equal(sink.length, 1);
+        assert.equal(sink[0].url, "http://127.0.0.1:9199/v1/chat/completions", "original URL, never rewritten");
+        assert.equal(sink[0].headers[APIG_RESIGN_HEADER], undefined);
+    });
+});
+
 test("#1884 intercept: resolver throws → REFUSED (never half-send)", async () => {
     const state = armedState({ resignCredentialFor: async () => { throw new Error("credentials service down"); } });
     const { sink, result } = await withIntercept(state, async (fetch) =>

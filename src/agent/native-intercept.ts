@@ -1160,8 +1160,18 @@ async function directSendBodyMeasure(input: string | URL | Request, init: Reques
 function fallbackOversizeRefusal(
     url: string,
     doom: { coreBytes: number; mediaBytes: number; floorTokens: number; estTokens: number; provablyOver: boolean; window: number; declaredWindow: number },
-    reason?: UnavailableReason,
+    reason: UnavailableReason | undefined,
+    degraded: boolean,
 ): Response {
+    const windowNote =
+        doom.declaredWindow === doom.window
+            ? `the model context window (${doom.window.toLocaleString("en-US")})`
+            : `the model context window (${doom.declaredWindow.toLocaleString("en-US")} declared; the local bar never assumes below ${doom.window.toLocaleString("en-US")}, #4079)`;
+    const sizeFact = `its core text alone (est ~${doom.estTokens.toLocaleString("en-US")} tok; ${doom.floorTokens.toLocaleString("en-US")} tok optimistic floor${doom.provablyOver ? ", which already exceeds the window on its own" : ""}) exceeds ${windowNote}`;
+    // #8409: on by-design direct sends (degraded=false) the proxy state is
+    // irrelevant — the refusal is about the request SIZE, not the proxy. Do
+    // not reuse the proxy-state wording (state.lastUnavailableReason) there;
+    // it misattributes a size refusal to a proxy that is perfectly fine.
     // #4824: "send-failed" reads as died here too — the proxy WAS live and
     // died mid-session; the give-up reason slot keeps the branch name for the
     // fire-time consumer (#4125), while this steady-state wording cares only
@@ -1172,18 +1182,16 @@ function fallbackOversizeRefusal(
             : reason === "busy-exhausted"
               ? "the bili proxy is alive but unresponsive within the wait budget (#3654)"
               : "the bili proxy did not come up (spawn failed or is still starting past the wait budget)";
-    const windowNote =
-        doom.declaredWindow === doom.window
-            ? `the model context window (${doom.window.toLocaleString("en-US")})`
-            : `the model context window (${doom.declaredWindow.toLocaleString("en-US")} declared; the local bar never assumes below ${doom.window.toLocaleString("en-US")}, #4079)`;
-    const message =
-        `billion-context refused this request locally: ${why}, so this body would go to the provider uncompressed — but its core text alone (est ~${doom.estTokens.toLocaleString("en-US")} tok; ${doom.floorTokens.toLocaleString("en-US")} tok optimistic floor${doom.provablyOver ? ", which already exceeds the window on its own" : ""}) exceeds ${windowNote}; the provider rejects it and every retry re-sends the same oversized history, so the turn cannot succeed while the proxy stays down (#4516/#5613). ` +
-        "bili keeps retrying the proxy automatically — retry shortly; if this conversation has outgrown the window, start a fresh session.";
+    const message = degraded
+        ? `billion-context refused this request locally: ${why}, so this body would go to the provider uncompressed — but ${sizeFact}; the provider rejects it and every retry re-sends the same oversized history, so the turn cannot succeed while the proxy stays down (#4516/#5613). ` +
+          "bili keeps retrying the proxy automatically — retry shortly; if this conversation has outgrown the window, start a fresh session."
+        : `billion-context refused this request locally: this request is going direct to the provider (not managed by bili), so it would go uncompressed — and ${sizeFact}; the provider will reject it. ` +
+          "This refusal is about the request SIZE, not the bili proxy's state — the proxy being up or down does not change it. If this conversation has outgrown the window, start a fresh session or reduce the request size.";
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal-fallback" };
     if (url.endsWith("/messages")) {
         return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
     }
-    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_fallback", message, retryable: true } }), { status: 422, headers });
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_fallback", message, retryable: degraded } }), { status: 422, headers });
 }
 
 export async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
@@ -1827,6 +1835,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             defaultInput: string | URL | Request,
             init: RequestInit | undefined,
             degradeLog?: string,
+            opts?: { skipSizeArms?: boolean },
         ): Promise<Response> => {
             const prep = await prepareForDirectSend(dispatchUrl, defaultInput, init);
             if (prep.outcome === "unrestorable") {
@@ -1898,9 +1907,16 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // clone/buffer the body — up to 5 GiB — per degraded direct send
             // for nothing); unreadable body / body that fits once media is
             // excluded → fail open, exactly like the gate arms.
+            // #8409: the explicit built-in resign passthrough opt-in (#1884) IS
+            // the size judgment — the user acknowledged this link runs
+            // byte-untouched, so the local size arms below (doom gate + byte
+            // cap) are exactly the local estimate that opt-in supersedes;
+            // skipSizeArms lets that call site send oversized signed bodies
+            // direct instead of refusing them here on a local estimate.
+            const skipSizeArms = opts?.skipSizeArms === true;
             const declaredWindow = declaredWindowFromHeaders(defaultInput, init) ?? state.declaredWindowForDirect?.();
             noteResolvedContextWindow(declaredWindow); // #5996: feed the empty-slot doom check
-            const measured = declaredWindow === undefined
+            const measured = skipSizeArms || declaredWindow === undefined
                 ? undefined
                 : prep.outcome === "restored"
                   ? { bytes: Buffer.byteLength(prep.body), raw: prep.body }
@@ -1910,7 +1926,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 state.onDispatch?.(dispatchUrl, "refused");
                 if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — oversized request refused locally instead (core text est ~${doom.estTokens.toLocaleString("en-US")} tok, ${doom.floorTokens.toLocaleString("en-US")} tok optimistic floor > ${doom.window.toLocaleString("en-US")} tok window)`);
                 logHostEvent("error", "[native-client]", `bili-native: oversized request refused locally instead of direct send — core text est ~${doom.estTokens.toLocaleString("en-US")} tok (${doom.floorTokens.toLocaleString("en-US")} tok optimistic floor; ${doom.coreBytes.toLocaleString("en-US")} B / 4 × ${CALIBRATED_TEXT_TOKEN_RATIO}${doom.mediaBytes > 0 ? `, media ${doom.mediaBytes.toLocaleString("en-US")} B excluded` : ""}, #4111/#5613) exceeds the ${doom.window.toLocaleString("en-US")} tok window: ${dispatchUrl}`);
-                return fallbackOversizeRefusal(dispatchUrl, doom, state.lastUnavailableReason);
+                return fallbackOversizeRefusal(dispatchUrl, doom, state.lastUnavailableReason, degradeLog !== undefined);
             }
             // #5405/#5408: when no window source exists at all, or the gate's
             // 1M-token floor disarms doom (a ~975K-token body against a small
@@ -1919,8 +1935,9 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // Non-degraded call sites only — degraded paths just ran the
             // window-aware doom above, and a flat ceiling there would override
             // known large windows. A restored body IS what goes out, so it is
-            // what gets measured.
-            if (degradeLog === undefined && fetchMethodOf(defaultInput, init) === "POST") {
+            // what gets measured. #8409: skipSizeArms (explicit passthrough
+            // opt-in) also skips this ceiling — the opt-in is the size judgment.
+            if (!skipSizeArms && degradeLog === undefined && fetchMethodOf(defaultInput, init) === "POST") {
                 const cap = silentDirectBodyCapBytes();
                 const silentBytes = prep.outcome === "restored"
                     ? Buffer.byteLength(prep.body)
@@ -2150,7 +2167,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     }
                     clearSignedRefusal(signedScheme);
                     noteSignedDirect(url, signedScheme, "built-in passthrough opt-in (#1884) — byte-untouched, no compression");
-                    return directSendOrRefuse(url, input, init);
+                    // #8409: the opt-in is the size judgment — skip the local
+                    // doom gate + byte cap so an oversized signed body rides
+                    // direct instead of being refused here on a local estimate.
+                    return directSendOrRefuse(url, input, init, undefined, { skipSizeArms: true });
                 }
                 resignExtra = {
                     [APIG_RESIGN_HEADER]: APIG_RESIGN_SCHEME,
