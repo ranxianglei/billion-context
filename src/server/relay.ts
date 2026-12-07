@@ -2430,7 +2430,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     try {
         // #1295: commandcode streams terminate with their own finish event —
         // no fake-completion shape exists to buffer-and-retry (#371 off).
-        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && maxFakeCompletionRetries() > 0) {
+        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && !prepared.interactionsLane && maxFakeCompletionRetries() > 0) {
             // #1900: retry from wireBody — the exact bytes this request's main
             // attempt shipped (post wireTransform and any same-request re-send),
             // never the raw client body: upstream may have rejected those raw
@@ -2490,7 +2490,17 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             opencodeLogId: upstream.headers.get("x-opencode-log-id") ?? undefined,
             cfRay: upstream.headers.get("cf-ray") ?? undefined,
         };
-        if (prepared && prepared.zed) {
+        if (prepared && prepared.interactionsLane && prepared.stream && (upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
+            // Interactions lane (sse-egress #8401): pipe the upstream SSE stream
+            // through verbatim. The chat strip pipes below expect the OpenAI /
+            // Anthropic / Google SSE shape and would mangle Interactions
+            // step/content events. The REQUEST side (kernel compression +
+            // op-log record under arming rule (b)) is already done in
+            // prepare-interactions; response capture (recording the upstream's
+            // steps back into the op log) and the reforge/fold compaction are
+            // follow-ups pending a logged-in measurement run.
+            await pipeThrough(responseBody, res);
+        } else if (prepared && prepared.zed) {
             // zed cloud wire: NDJSON response — raw byte passthrough, no
             // parsing, no usage accounting (request side is the only side bili
             // rewrites on this lane; an in-stream loop is structurally
