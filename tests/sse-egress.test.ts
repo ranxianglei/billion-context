@@ -23,7 +23,8 @@ import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-r
 import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
 import { parseStreamFrame, streamInteractionTurn, runInteractionTurn } from "../src/server/sse-egress/outbound.ts";
-import { InteractionStatus } from "../src/server/sse-egress/wire.ts";
+import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
+import { InteractionStatus, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
@@ -284,4 +285,108 @@ test("mock: serves an OpenAI-compatible completions shape", async () => {
     } finally {
         await mock.stop();
     }
+});
+
+// ── conversion bridges: interactionsToCore / coreToInteractions ──────────────
+
+test("convert: interactionsToCore maps each step type to the right core role/contentType", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { type: "user_input", content: "hello" },
+            { type: "model_output", content: "hi there" },
+            { type: "thought", content: "let me think" },
+            { type: "tool_call", id: "call-1", content: { name: "read_file", text: "reading" } },
+            { type: "tool_result", call_id: "call-1", response: "file contents" },
+        ],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 5, "all five mapped steps survive");
+    assert.deepEqual(
+        msgs.map((m) => [m.role, m.contentType]),
+        [
+            ["user", "text"],
+            ["assistant", "text"],
+            ["assistant", "reasoning"],
+            ["assistant", "tool-call"],
+            ["tool", "tool-result"],
+        ],
+        "each step type maps to the expected role/contentType",
+    );
+    // tool_result backfills the toolName from its paired tool_call.
+    const result = msgs[4]!;
+    assert.equal(result.toolName, "read_file", "tool_result inherits the tool name");
+    assert.equal(result.toolCallId, "call-1");
+});
+
+test("convert: interactionsToCore skips compaction / harness_message / unknown steps", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { type: "user_input", content: "hello" },
+            { type: "compaction", content: "summarized" },
+            { type: "harness_message", content: "system note" },
+            { type: "mystery", content: "unknown" },
+        ],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 1, "only the user_input step maps");
+    assert.equal(msgs[0]!.role, "user");
+});
+
+test("convert: interactionsToCore extracts system_instruction into systemText", () => {
+    const req: CreateInteractionRequest = {
+        system_instruction: "be helpful",
+        initial_steps: [{ type: "user_input", content: "hello" }],
+    };
+    const { systemText } = interactionsToCore(req);
+    assert.equal(systemText, "be helpful");
+});
+
+test("convert: interactionsToCore derives content-based ids (bili mints nothing)", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { type: "user_input", content: "hello" },
+            { type: "model_output", content: "hi" },
+        ],
+    };
+    const { msgs } = interactionsToCore(req);
+    // Ids are content-derived: same content → same id across conversions.
+    const again = interactionsToCore(req);
+    assert.deepEqual(msgs.map((m) => m.id), again.msgs.map((m) => m.id), "ids are deterministic");
+    assert.ok(msgs.every((m) => m.id.startsWith("h_")), "ids use the canonical h_ scheme");
+});
+
+test("convert: coreToInteractions rebuilds steps and passes client ids through", () => {
+    const core = [
+        M("m1", "hello", "user"),
+        M("m2", "hi", "assistant"),
+    ];
+    const req = coreToInteractions(core, { interactionId: "client-1", previousInteractionId: "prev-1" });
+    assert.deepEqual(
+        req.initial_steps,
+        [
+            { type: "user_input", content: "hello" },
+            { type: "model_output", content: "hi" },
+        ],
+        "core messages rebuild into Interactions steps",
+    );
+    // bili mints no identity: the client-proposed ids pass through byte-exact.
+    assert.equal(req.interaction_id, "client-1");
+    assert.equal(req.previous_interaction_id, "prev-1");
+});
+
+test("convert: a core→Interactions→core round-trip preserves text-step ids", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { type: "user_input", content: "hello" },
+            { type: "model_output", content: "hi" },
+        ],
+    };
+    const first = interactionsToCore(req);
+    const rebuilt = coreToInteractions(first.msgs);
+    const second = interactionsToCore(rebuilt);
+    assert.deepEqual(
+        second.msgs.map((m) => [m.id, m.role, m.contentType, m.text]),
+        first.msgs.map((m) => [m.id, m.role, m.contentType, m.text]),
+        "the round-trip is identity for text steps",
+    );
 });

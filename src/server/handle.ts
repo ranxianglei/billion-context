@@ -90,6 +90,8 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
+import { prepareInteractions } from "./prepare-interactions.js";
+import { isInteractionsRequest, type CreateInteractionRequest } from "./sse-egress/wire.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -3596,7 +3598,14 @@ async function handleRequest(
                             }
                         }
                     }
-                    const preparedOut = protocol === "anthropic"
+                    // [sse-egress #8401] Interactions lane: route Interactions
+                    // creation requests through the SSE-egress adapters when the
+                    // egress-plane gate is on. isInteractionsRequest matches only
+                    // steps/inputs payloads (or a bidi create/continue wrapper),
+                    // never the four legacy wires, so those stay byte-identical.
+                    const preparedOut = egressPlaneGateOn() && isInteractionsRequest(work)
+                        ? await prepareInteractions(work as CreateInteractionRequest, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin)
+                        : protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"
                           ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
