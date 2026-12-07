@@ -21,6 +21,7 @@ import { contextAnalysisView, type ContextAnalysisView } from "../context-analys
 import { log } from "../logger.js";
 import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { isExternalSummaryBlock } from "../external-summary-marker.js";
+import { dshCompactionCounts } from "../server/dsh-compaction-guard.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import * as path from "node:path";
@@ -95,11 +96,11 @@ interface WebSessionSummary {
     /** #4571: which engine served this session — "inline" (pi in-process) or
      *  "server" (standalone proxy process). Absent on pre-stamp sessions. */
     engineLane?: "inline" | "server";
-    /** #7744: dsh compaction call counters — how many compaction calls this
-     *  session has sent (auto = declaration-only, manual = text-match).
-     *  Absent when no compaction call has been observed. */
+    /** DSH compaction calls by host-reported origin. Older calls have unknown
+     *  origin. Absent when no compaction call has been observed. */
     dshCompactionCallsAuto?: number;
     dshCompactionCallsManual?: number;
+    dshCompactionCallsUnknown?: number;
     /** #7744: high-water mark of inbound message count on this session —
      *  tracks the host-side history growth even when no compaction call
      *  arrives. Absent when no request has been observed. */
@@ -970,6 +971,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
     const firstBlockHint = firstBlockTopicLead(s.state.blocks) ?? "";
     // #1426: which client this session came from (plugin stamp wins, then sniff/UA hint).
     const metaRec = s.metadata as Record<string, unknown>;
+    const compaction = dshCompactionCounts(metaRec);
     // Host-stamped parent for a subagent/derived session. New sessions
     // stamp derivedFromSessionId; keep derivedFrom as the legacy fallback.
     const parentSessionId = str(metaRec["derivedFromSessionId"]) ?? str(metaRec["derivedFrom"]);
@@ -1064,10 +1066,11 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
             : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
-        // #7744: dsh compaction observability — expose the three signals so
-        // the caller can poll /__bili/sessions without grepping logs.
-        ...(typeof metaRec["dshCompactionCallsAuto"] === "number" ? { dshCompactionCallsAuto: metaRec["dshCompactionCallsAuto"] as number } : {}),
-        ...(typeof metaRec["dshCompactionCallsManual"] === "number" ? { dshCompactionCallsManual: metaRec["dshCompactionCallsManual"] as number } : {}),
+        ...(compaction.auto + compaction.manual + compaction.unknown > 0 ? {
+            dshCompactionCallsAuto: compaction.auto,
+            dshCompactionCallsManual: compaction.manual,
+            dshCompactionCallsUnknown: compaction.unknown,
+        } : {}),
         ...(typeof metaRec["dshMaxInboundMsgs"] === "number" ? { dshMaxInboundMsgs: metaRec["dshMaxInboundMsgs"] as number } : {}),
     };
 }
