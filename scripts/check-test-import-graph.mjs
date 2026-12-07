@@ -59,6 +59,13 @@ const WHITELIST = new Map([
     ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
     ["src/exit-matrix.ts", "test-only registry: wire exit-code truth table (tests/wire-exit-matrix.test.ts); header says 'registry only: no runtime behavior is routed through it'"],
     ["src/agent/pi-host-stub.ts", "build-time-only: esbuild alias target for @earendil-works/pi-coding-agent (tsup.config.ts), unreachable by static imports; pinned by tests/pi-host-stub.test.ts (#3936)"],
+    // #8401 sse-egress foundation (docs/sse-egressplane.md §8): NEW production-path
+    // modules whose wiring lands on the same branch; until it does they are
+    // unreachable from the entries and tests/sse-egress.test.ts pins them
+    // directly. Remove these entries when the wiring makes them reachable.
+    ["src/server/sse-egress/inbound.ts", "sse-egress foundation (PR #8401): awaiting same-branch production wiring (docs/sse-egressplane.md §8); pinned by tests/sse-egress.test.ts"],
+    ["src/server/sse-egress/outbound.ts", "sse-egress foundation (PR #8401): awaiting same-branch production wiring (docs/sse-egressplane.md §8); pinned by tests/sse-egress.test.ts"],
+    ["src/server/sse-egress/wire.ts", "sse-egress foundation (PR #8401): awaiting same-branch production wiring (docs/sse-egressplane.md §8); pinned by tests/sse-egress.test.ts"],
 ]);
 
 function trackedFiles(dir) {
