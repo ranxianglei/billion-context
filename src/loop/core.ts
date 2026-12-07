@@ -85,8 +85,13 @@ export function failedCallSignature(name: string, argsJson: string): string {
 
 export function buildVisibilityMarker(toolName: string, result: string): string {
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+    // #8394: REFUSED/refused receipts (circuit-breaker armed, requireNudge,
+    // superseded refs, …) are non-success verdicts just like FAILED — without
+    // them the icon reads 📦 while the model was handed a refusal.
     const failed = lines.some((l) =>
         l.includes("FAILED")
+        || l.includes("REFUSED")
+        || l.includes("refused")
         || l.includes("not found")
         || l.includes("is required")
     );
@@ -194,7 +199,7 @@ function isReasoningRequiredError(e: unknown): boolean {
     return e instanceof UpstreamHttpError && /must be passed back/i.test(e.body);
 }
 
-function proxyToolResultFailed(pr: { name: string; outcome?: ToolOutcomeKind; result: string }): boolean {
+export function proxyToolResultFailed(pr: { name: string; outcome?: ToolOutcomeKind; blocksCreated?: number; result: string }): boolean {
     // #5383: the structured outcome is authoritative when the dispatcher carries
     // it — a compress is "failed" only when refused (applied/partial both folded
     // something); every other tool fails on "failure". Only when no outcome is
@@ -203,7 +208,12 @@ function proxyToolResultFailed(pr: { name: string; outcome?: ToolOutcomeKind; re
     // may legitimately quote an earlier FAILED result, so the whole body is not
     // authoritative for whether this call itself failed.
     if (pr.outcome !== undefined) {
-        return pr.name === "compress" ? pr.outcome === "refused" : pr.outcome === "failure";
+        if (pr.name !== "compress") return pr.outcome === "failure";
+        // #8394: a no-op fold (outcome "applied" but blocksCreated 0) folded
+        // nothing — it must count as non-success too, or a compress-only round
+        // of no-ops never trips the failed-only brake and spins to
+        // MAX_LOOP_ROUNDS with finishReason "length".
+        return pr.outcome === "refused" || pr.blocksCreated === 0;
     }
     return (pr.result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
 }
@@ -1410,7 +1420,7 @@ export async function* runCompressLoop(
 
             let realCalls = 0;
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; outcome?: ToolOutcomeKind; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; outcome?: ToolOutcomeKind; blocksCreated?: number; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
             // #5220: the marker lines ACTUALLY streamed to the client this round
             // (deduped, same order as the stream). On a failed-only round this IS
             // the recovery receipt the retry body must carry — reconstructing it
@@ -1441,7 +1451,7 @@ export async function* runCompressLoop(
                         parsedArgs = {};
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
-                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, outcome: result.outcome, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    proxyResults.push({ name: call.name, callId: call.callId, result: result.text, outcome: result.outcome, blocksCreated: result.blocksCreated, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
