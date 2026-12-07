@@ -42,8 +42,9 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 
@@ -133,15 +134,51 @@ export class EgressInvariantFaultError extends Error {
  * (assertEgressOpsInvariants) check the ones that enter as I. */
 function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[]): void {
     if (prev.length === 0) return;
+    // #8351: match rows by STRUCTURAL identity (msgid + toolCallId, or msgid +
+    // element shape + contentType), NOT the positional (msgid, partNum). A
+    // positional key shifts every following part's ordinal when a volatile
+    // part (reasoning) is dropped, so a compress-call row matched the TEXT
+    // row's key and had its bytes overwritten with the text's — the call then
+    // mismatched in the diff and was retired as a D. Structural matching keeps
+    // each row aligned to its own ledger row across a re-shift (the diff's
+    // spine keys with the same egressStructKeys).
+    const prevKeys = egressStructKeys(prev);
     const ledgerById = new Map<string, EgressViewRow>();
-    for (const r of prev) ledgerById.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r);
-    for (const row of next) {
+    const ledgerByWirePosition = new Map<string, EgressViewRow[]>();
+    for (let i = 0; i < prev.length; i++) {
+        const row = prev[i];
+        if (!ledgerById.has(prevKeys[i])) ledgerById.set(prevKeys[i], row);
+        if (row.msgid !== EGRESS_SYSTEM_MSGID) {
+            const positionKey = `${row.msgid}\u0000${row.partNum ?? 0}`;
+            const existing = ledgerByWirePosition.get(positionKey);
+            if (existing) existing.push(row);
+            else ledgerByWirePosition.set(positionKey, [row]);
+        }
+    }
+    const nextKeys = egressStructKeys(next);
+    for (let i = 0; i < next.length; i++) {
+        const row = next[i];
         // The system row is the ONE designed exception: its byte change is
         // the cache-anchor refresh (a +U carrying the new system text —
         // owner-confirmed 2026-12-02). Freeze only client-message rows.
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const led = ledgerById.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
-        if (led === undefined || led.bytes === row.bytes) continue;
+        const led = ledgerById.get(nextKeys[i]);
+        if (led === undefined) {
+            // Structural identity may legitimately change (a volatile part is
+            // removed and the following `#pN` ordinals shift). But when an
+            // UNMATCHED incoming row lands on the same element+ordinal as an
+            // accepted row with a different structural key, the host reused an
+            // identity rather than reshaping the element (#8098 collision).
+            const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
+            if (candidates && candidates.length > 0) {
+                const candidate = candidates[0]!;
+                throw new EgressIdentityFaultError(
+                    `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${candidate.role}/${candidate.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
+                );
+            }
+            continue;
+        }
+        if (led.bytes === row.bytes) continue;
         if (led.role !== row.role || led.type !== row.type) {
             throw new EgressIdentityFaultError(
                 `wire id "${renderCoreId(row.msgid, row.partNum ?? 0)}" was reused for a different message (ledger row: ${led.role}/${led.type}, incoming: ${row.role}/${row.type}) — refusing to overwrite the live row (400 → reanchor)`,
@@ -671,6 +708,12 @@ export interface EgressOpLogStore {
      *  the production UnifiedStore implements both. */
     egressBlockView?(sessionId: string): Map<string, EgressBlockSnapshot>;
     egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[];
+    /** discussions/8312 (the table-as-input-domain flip): the FOLD write —
+      *  the message batch and the block batch in ONE transaction (either
+      *  both commit or neither does). Optional: a shim without it keeps the
+      *  two-transaction legacy path (flow append, then best-effort block
+      *  ledger); the production UnifiedStore implements it. */
+    egressAppendFold?(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[];
     /** KDD #25 (discussions/7735): the minimal identity row for an
      *  egress-on session — landed from the egress seam on every armed turn
      *  (idempotent upsert; self-heals a deleted row on the next turn).
@@ -796,27 +839,111 @@ export function recordEgressTurn(args: {
     // (U never non-system / D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
     if (args.armed) assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger);
-    let stamped: EgressViewRow[];
-    if (ops.length === 0) {
-        stamped = prev;
-    } else {
-        // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
-        // append — writeOps persists op.ts into the I row's payload. A msgid is
-        // inserted exactly once (kernel ids are one-shot), so the I row IS the
-        // message's birth: ts is fixed at first observation and spine rows inherit
-        // it through the replay. This is what lets tsStamps be derived from a
-        // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
-        // persisted as a kstate map.
-        for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-        // Renumber (2026-11-25): the system row carries the client's raw
-        // system (A) alongside the assembled outbound (A+B, its `bytes`) —
-        // the incremental lane's sticky input stops living in the
-        // inc:system ext column for egress-on sessions.
-        if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.msgid === EGRESS_SYSTEM_MSGID) op.sysIn = systemText;
-        stamped = store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+    // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
+    // append — writeOps persists op.ts into the I row's payload. A msgid is
+    // inserted exactly once (kernel ids are one-shot), so the I row IS the
+    // message's birth: ts is fixed at first observation and spine rows inherit
+    // it through the replay. This is what lets tsStamps be derived from a
+    // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
+    // persisted as a kstate map.
+    for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
+    // Renumber (2026-11-25): the system row carries the client's raw
+    // system (A) alongside the assembled outbound (A+B, its `bytes`) —
+    // the incremental lane's sticky input stops living in the
+    // inc:system ext column for egress-on sessions.
+    if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.msgid === EGRESS_SYSTEM_MSGID) op.sysIn = systemText;
+    // discussions/8312 (the table-as-input-domain flip): with a block ledger
+    // present AND a store that supports the fold write, the message batch and
+    // the block batch land in ONE transaction — a fold is all-or-nothing (no
+    // half-fold where the flow D'd the covered rows but the block ledger lags
+    // a turn behind). A store without fold support (test shims) keeps the
+    // legacy two-phase path byte-for-byte.
+    const ledger = args.blockLedger;
+    const appendFold = store.egressAppendFold;
+    if (
+        ledger === undefined ||
+        typeof appendFold !== "function" ||
+        typeof store.egressBlockView !== "function" ||
+        typeof store.egressBlockAppendOps !== "function"
+    ) {
+        let stamped: EgressViewRow[];
+        if (ops.length === 0) {
+            stamped = prev;
+        } else {
+            stamped = store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+        }
+        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, stamped, prev, nowMs);
+        return stamped;
     }
-    if (args.blockLedger) ledgerEgressBlocks(store, sessionId, args.blockLedger, stamped, prev, nowMs);
-    return stamped;
+    // The block batch is computed BEFORE the write (its coordinates resolve
+    // against the stamped view the fold is about to produce — the same pure
+    // replay egressAppendTurnBody runs internally, so plan and write cannot
+    // diverge).
+    const stampedPreview = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
+    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, stampedPreview, prev);
+    if (ops.length === 0 && foldPlan === null) return prev;
+    if (foldPlan === undefined) {
+        // Block plane unreadable: the message batch still lands (a corrupt
+        // block table must not brick the message plane); the ledger re-diffs
+        // from the stored replica next turn — the warn already fired in the
+        // plan computation.
+        if (ops.length === 0) return prev;
+        return store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+    }
+    try {
+        return appendFold.call(store, sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
+    } catch (err) {
+        if (foldPlan !== null && err instanceof EgressBlockCorruptError) {
+            // The block batch itself is corrupt (duplicate I / U·D on a
+            // missing target): the whole fold transaction rolled back —
+            // retry the message batch alone (the guard still passes: nothing
+            // moved). The block plane self-heals next turn's diff, exactly
+            // as the legacy best-effort path did.
+            loggerLog(
+                "warn",
+                `[storage] egress session=${sessionId}: fold degraded to message-plane-only (block batch rejected; self-heals next turn): ${String(err)}`,
+            );
+            if (ops.length === 0) return prev;
+            return store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+        }
+        throw err;
+    }
+}
+
+/** The block-plane half of a fold write (discussions/8312), computed BEFORE
+ *  the write: the diff between the stored block replica and the snapshots
+ *  the stamped view implies. `undefined` = the block plane is unreadable
+ *  (warned; the caller still lands the message batch — a corrupt block
+ *  table must not brick the message plane; the ledger re-diffs from the
+ *  stored replica next turn). `null` = nothing to write. Otherwise the
+ *  ready-to-append batch plus its kstate residual sidecar. */
+function computeFoldBlockPlan(
+    store: EgressOpLogStore,
+    sessionId: string,
+    ledger: EgressBlockLedgerInput,
+    view: EgressViewRow[],
+    prevView: EgressViewRow[],
+): EgressFoldBlockWrite | null | undefined {
+    if (typeof store.egressBlockView !== "function") return undefined;
+    try {
+        // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
+        // an existing block CARRIES its stored startSeq/endSeq forward; only
+        // a fresh block (I) resolves against the flow views. Re-resolving
+        // every turn collapses the coords to 0/0 once the covered rids are
+        // D-retired (they are one-shot), emitting a spurious U per turn and
+        // clobbering the birth coords in the materialized state.
+        const prev = store.egressBlockView(sessionId);
+        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
+        const ops = diffBlockSet(prev, current);
+        if (ops.length === 0) return null;
+        return { ops, kstateJson: serializeKstateResidual(ledger.state) };
+    } catch (err) {
+        loggerLog(
+            "warn",
+            `[storage] egress session=${sessionId}: block ledger unreadable this turn (message plane still recorded; self-heals next turn): ${String(err)}`,
+        );
+        return undefined;
+    }
 }
 
 /** #7664 (PR-A): the egress-on twin of the unified-leg block recorder

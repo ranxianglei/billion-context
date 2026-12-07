@@ -38,6 +38,7 @@ import {
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
+import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import {
     diffBlockSet,
@@ -2913,6 +2914,13 @@ export class UnifiedStore {
      *  view — one transaction; src/storage/egress-state.ts egressAppendTurn). */
     egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[] {
         return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq });
+    }
+
+    /** Fold write (discussions/8312): the message batch AND the block batch
+      *  in ONE transaction — either both commit or neither does. Same guard
+      *  contract as egressAppendTurn (src/storage/egress-fold.ts). */
+    egressAppendFold(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[] {
+        return egressAppendFoldTurn(this.db, sessionId, ops, nowMs, { baseSeq }, block);
     }
 
     /** Minimal identity row for an egress-on session (KDD #25,
