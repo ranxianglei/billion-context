@@ -1,0 +1,203 @@
+/**
+ * #8378: web content hydration for egress-plane sessions — the 7-table
+ * (KDD #25 / #7474) owner layout in which NO messages table exists at all:
+ *
+ *  1. messageContentByMsgIds reads the bytes from the egress_flow I/U rows
+ *     (last-write-wins per (msgid, part ordinal)); the fold's RANGE D rows
+ *     carry no msgid and never hide an I row (pruned ≠ gone, #4738), while a
+ *     per-message D row excludes the key (a real delete). Part-suffixed wire
+ *     ids (elem#pN, #8098) decode to the (msgid, part_num) the flow stores.
+ *  2. The restart's viewFor rebuilds session.blockContents from the
+ *     egress_block_state payload's one/full JSON — the web block-content tab
+ *     and messageLeaves' snapshot fallback work without a resident window.
+ *  3. End to end: buildSessionDetail / buildBlockContent / buildMessageContent
+ *     on a RESTARTED session hydrate the block's direct messages even though
+ *     the resident window cannot carry them (the owner's "该消息已不在会话里"
+ *     wall of missing leaves).
+ */
+
+process.env.BILI_PERSIST_ZSTD = "0";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+// The owner's real layout (#7474): unified full + the 7-table egress DDL —
+// NO BILI_TEST_FORCE_FULL_DDL, so no messages table exists to fall back to.
+process.env.BILI_STORAGE_UNIFIED = "full";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const hermetic = mkdtempSync(join(tmpdir(), "bili-eg-web-hydration-hermetic-"));
+process.env.BILI_CONFIG_FILE = join(hermetic, "no-config.json");
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createInitialState, assignRefs, emptyRefMap, type CoreMessage } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
+import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
+import type { EgressBlockOp, EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { buildBlockContent, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
+
+type Db = SqliteDatabase;
+
+// Core-shape messages (what recordEgressTurn serializes: bytes = the FINAL
+// core JSON {id, role, contentType, text}) — the wire/BiliMessage shape has no
+// top-level text and would store empty bodies.
+const bm = (id: string): BiliMessage => ({ id, role: "user", contentType: "text", text: id } as unknown as BiliMessage);
+
+function makeSession(sessionId: string, messages: BiliMessage[]): object {
+    const state = createInitialState();
+    state.messageRefs = assignRefs(messages as unknown as CoreMessage[], { existing: emptyRefMap(), nextIndex: 0 }).map;
+    return {
+        id: sessionId,
+        meta: { protocol: "anthropic" },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        metadata: {} as Record<string, unknown>,
+        state,
+        createdAt: Date.now(),
+        lastSeen: Date.now(),
+        blockContents: new Map(),
+        inFlight: 0,
+        persisted: false,
+        pendingRetrievals: [],
+    };
+}
+
+/** The session record shape SessionStore.writeNow ingests. */
+function persistable(session: object, messages: BiliMessage[]): never {
+    return {
+        ...session,
+        lastMessages: messages as never,
+        lastMessagesFolded: false,
+        pluginSnapshot: undefined,
+        contentStore: undefined,
+    } as never;
+}
+
+const FULL_TEXT = "[user]\nm00004 — archived turn body\n\n[user]\nm00005 — archived turn body";
+
+const SNAPSHOT: EgressBlockSnapshot = {
+    tier: 1,
+    startMsgid: "u4",
+    startSeq: 4,
+    endMsgid: "u5",
+    endSeq: 5,
+    supersedesBlockId: null,
+    active: true,
+    reaped: false,
+    one: null,
+    full: JSON.stringify({ text: FULL_TEXT, count: 2 }),
+    summaryText: "archived turn (part 1)",
+    runId: "run-1",
+    directMessageIds: ["u4", "u5"],
+    effectiveMessageIds: ["u4", "u5"],
+    directBlockIds: [],
+    compressedTokens: 1000,
+    createdAt: 1_700_000_000_000,
+    survivedCount: 0,
+    generation: 1,
+};
+
+test("#8378: egress sessions hydrate web message + block content from the op log and the block ledger", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-hydration-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    let db: Db | null = null;
+    const vd = (): Db => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "sess-eg-web-hydration";
+        const ids = ["u1", "u2", "u3", "u4", "u5"];
+        const msgs = ids.map(bm);
+        const session = makeSession(sid, msgs);
+        // A NORMAL (pre-arm) save: the sessions row that makes the session loadable.
+        // The record carries NO resident window (lastMessages: []) — the owner's
+        // exact shape after a restart: the refs and the blocks load, but the
+        // message bytes must come from the op log, never be guessed.
+        await store.writeNow(persistable(session, []));
+
+        // The plane records the turn — system sentinel rid 0, u1..u5 rids 1..5.
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists on the unified sidecar");
+        const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        assert.equal(rows.length, 6, "system row + 5 messages");
+
+        // The block ledger: one folded block over u4/u5 with its content snapshot.
+        const ops: EgressBlockOp[] = [{ type: "I", blockId: "b1", snapshot: SNAPSHOT }];
+        u!.egressBlockAppendOps(sid, ops, null, 1_000_001);
+
+        // ---- 1. messageContentByMsgIds serves the flow bytes ----------------
+        const got = store.unifiedMessageContentByIds(sid, ["u4", "u5"]);
+        assert.ok(got !== null, "the unified store answers content lookups");
+        assert.equal(got!.length, 2, "both direct messages resolve");
+        const byId = new Map(got!.map((r) => [r.msgId, r]));
+        assert.equal(byId.get("u4")!.role, "user");
+        assert.equal((JSON.parse(byId.get("u4")!.content) as { id?: string }).id, "u4", "the bytes ARE the stored message");
+        assert.deepEqual(store.unifiedMessageContentByIds(sid, ["nope"]), [], "unknown ids come back absent");
+
+        // Part-suffixed wire ids decode (#8098): x#p2 → (msgid x, part_num 2);
+        // the bare element id has NO head row and stays absent.
+        const xBytes = JSON.stringify({ id: "alpha", role: "assistant", contentType: "text", text: "part two", wireIndex: 900, ts: 1 });
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'I', 900, 'alpha', 2, 'text', '{}', ?, 1700000000000)").run(sid, 900, xBytes);
+        const partRows = store.unifiedMessageContentByIds(sid, ["alpha#p2"]);
+        assert.equal(partRows!.length, 1, "the part row resolves through its wire id");
+        assert.equal((JSON.parse(partRows![0]!.content) as { text?: string }).text, "part two");
+        assert.deepEqual(store.unifiedMessageContentByIds(sid, ["alpha"]), [], "no head row — the bare id stays absent");
+
+        // A per-message D row is a REAL delete — it excludes the key...
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'D', 3, 'u3', NULL, NULL, '{}', NULL, 1700000000001)").run(sid, 901);
+        assert.deepEqual(store.unifiedMessageContentByIds(sid, ["u3"]), [], "a real delete excludes the message");
+        // ...while the fold's RANGE D rows carry no msgid and never hide an I row.
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'D', NULL, NULL, NULL, NULL, '{\"start\":1,\"end\":3}', NULL, 1700000000002)").run(sid, 902);
+        assert.equal(store.unifiedMessageContentByIds(sid, ["u4"])!.length, 1, "fold range-D never hides a folded message");
+
+        // ---- 2. RESTART: the cold load rebuilds blockContents --------------
+        await store.closeQuietly();
+        _resetStoreForTest();
+        store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+        _setStoreForTest(store);
+        assert.ok(await store.waitForReplicas(5000), "unified store ready after restart");
+
+        const loaded = await store.loadAsync(sid);
+        assert.ok(loaded !== null, "the session loads from the egress tables alone");
+        const lstate = (loaded as unknown as { state?: { messageRefs?: { byRaw?: Record<string, string> }; blocks?: { blockId: string }[] } }).state;
+        assert.equal(lstate?.messageRefs?.byRaw?.["u4"], "m00004", "the rid citation space is rebuilt");
+        assert.equal(lstate?.blocks?.length, 1);
+        assert.equal(lstate?.blocks?.[0]?.blockId, "b1");
+        const contents = (loaded as unknown as { blockContents?: Map<string, { one: unknown; full: { text?: string } }> }).blockContents;
+        const bc = contents?.get("b1");
+        assert.ok(bc, "blockContents is rebuilt from egress_block_state (#8378)");
+        assert.equal(bc!.full.text, FULL_TEXT, "the frozen full snapshot survives the restart");
+        assert.equal(bc!.one, null, "one stays null when the ledger row carries none");
+
+        // ---- 3. the web reads hydrate — no "missing" leaves ----------------
+        const detail = await buildSessionDetail(sid);
+        assert.ok(detail !== null, "the web detail renders for the egress session");
+        const bd = detail!.blockDetails[0];
+        assert.equal(bd.blockId, "b1");
+        assert.deepEqual(bd.directMessageRefs, ["m00004", "m00005"], "direct refs resolve through the rebuilt ledger");
+        assert.equal(bd.directMessages.length, 2);
+        for (const leaf of bd.directMessages) {
+            assert.notEqual(leaf.missing, true, `leaf ${leaf.ref} must hydrate, not go missing (#8378)`);
+            assert.ok(leaf.preview && leaf.preview.length > 0, `leaf ${leaf.ref} carries a preview`);
+            assert.ok(!leaf.preview.startsWith("{"), `leaf ${leaf.ref} previews the message TEXT, not raw JSON`);
+            assert.ok(leaf.preview.includes(leaf.ref === "m00004" ? "u4" : "u5"), `leaf ${leaf.ref} previews its own message`);
+            assert.equal(leaf.role, "user");
+        }
+
+        const content = await buildBlockContent(sid, "b1", "full");
+        assert.ok(content.ok, "the block-content tab resolves from the rebuilt blockContents");
+        if (content.ok) assert.ok(content.text.includes("archived turn body"), "the tab serves the frozen text");
+
+        const msg = await buildMessageContent(sid, "m00004");
+        assert.ok(msg.ok, "the per-message endpoint hydrates from the flow bytes");
+        if (msg.ok) assert.ok(msg.text.includes("u4"), "the message text is served");
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});
