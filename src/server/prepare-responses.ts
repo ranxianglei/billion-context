@@ -15,7 +15,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
-import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
+import { dropWhitespaceResponsesMessageIndices, normalizeResponsesMessageItems, sanitizeResponsesInputIds, shrinkParallelMsgIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
@@ -163,9 +163,25 @@ export async function prepareResponses(
     }
     sanitizeResponsesInputIds(parsed.input);
 
-    const droppedEmpty = dropWhitespaceResponsesMessages(parsed.input);
-    if (droppedEmpty > 0) {
-        log("info", `[${sessionId}] dropped ${droppedEmpty} whitespace-only message item(s) before projection (flattened-turn artifact)`);
+    const preDropLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
+    const droppedEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
+    if (droppedEmptyIdx.length > 0) {
+        if (Array.isArray(parsed.input)) {
+            for (let i = droppedEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(droppedEmptyIdx[i], 1);
+        }
+        log("info", `[${sessionId}] dropped ${droppedEmptyIdx.length} whitespace-only message item(s) before projection (flattened-turn artifact)`);
+        // The msgid envelope is POSITIONAL — a dropped item must drop its id
+        // too, or the id array desyncs from the wire items and runStage0's
+        // FULL-form check (declaredIds.length === msgs.length) misreads the
+        // request as a TAIL delta: every id after the hole mis-pins and the
+        // fold anchor row loses its identity downstream (the summary carrier
+        // then retires — gate 2026-12-07, wire lane t4: 0 of 12 markers in
+        // the outbound body). Only shrink when the array was parallel to
+        // begin with; a genuine TAIL/full array is left to the stage-0
+        // validator, which knows both forms.
+        if (Array.isArray(incomingMsgIds) && incomingMsgIds.length === preDropLen) {
+            incomingMsgIds = shrinkParallelMsgIds(incomingMsgIds, droppedEmptyIdx);
+        }
     }
 
     const markerCounts = stripRawStage(parsed, "responses");
