@@ -699,3 +699,69 @@ test("outbound capture: reconstructModelMessage reads the proto StepDeltaData te
     assert.equal(msg!.text, "hello world");
     assert.equal(msg!.role, "assistant");
 });
+
+// ── current-turn input: Connect `inputs` / REST `input` (the server-state default) ──
+//
+// A server-state (default) request chains via `previous_interaction_id` and
+// sends ONLY this turn's new input — Connect `inputs` (events.proto field 6,
+// repeated Step) or REST `input` (a bare string / a list of steps). The history
+// stays server-side, so `initial_steps` is empty on these. Without reading
+// `inputs`/`input`, interactionsToCore would return zero messages and the
+// kernel would never see the new user turn — the most common shape after the
+// first exchange.
+
+test("convert: interactionsToCore reads the current turn from Connect `inputs`", () => {
+    const req: CreateInteractionRequest = {
+        previous_interaction_id: "int-1",
+        inputs: [{ type: "user_input", content: "what about the tests?" }],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 1, "the new input step survives");
+    assert.equal(msgs[0]!.role, "user");
+    assert.equal(msgs[0]!.text, "what about the tests?");
+});
+
+test("convert: interactionsToCore reads the bare REST `input` string", () => {
+    // The docs' simple create: { model, input: "..." } — `input` is a bare string.
+    const req = { model: "gemini-x", input: "hello there" } as unknown as CreateInteractionRequest;
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0]!.role, "user");
+    assert.equal(msgs[0]!.text, "hello there");
+});
+
+test("convert: interactionsToCore reads a REST `input` that is a list of steps", () => {
+    // `InteractionsInput.ofSteps` serializes `input` as an array of Step objects.
+    const req = {
+        model: "gemini-x",
+        input: [{ type: "user_input", content: "hello" }, { type: "model_output", content: "hi" }],
+    } as unknown as CreateInteractionRequest;
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 2);
+    assert.deepEqual(
+        msgs.map((m) => [m.role, m.text]),
+        [["user", "hello"], ["assistant", "hi"]],
+    );
+});
+
+test("convert: interactionsToCore puts client-side history BEFORE the current `inputs`", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [{ type: "user_input", content: "first" }],
+        inputs: [{ type: "user_input", content: "second" }],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.deepEqual(
+        msgs.map((m) => m.text),
+        ["first", "second"],
+        "history ++ current order is preserved",
+    );
+});
+
+test("detect: isInteractionsRequest matches the Connect `config` oneof members", () => {
+    // A Connect create keyed by the model config (no step list, no previous id):
+    // the `model_interaction` / `agent_interaction` member alone identifies it.
+    assert.equal(isInteractionsRequest({ model_interaction: { model: "gemini-x" } }), true);
+    assert.equal(isInteractionsRequest({ agent_interaction: { agent: "deep-research" } }), true);
+    // The common shape: a model config + this turn's inputs.
+    assert.equal(isInteractionsRequest({ model_interaction: { model: "gemini-x" }, inputs: [{ type: "user_input" }] }), true);
+});

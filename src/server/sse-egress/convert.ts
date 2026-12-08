@@ -168,12 +168,43 @@ function stepsOf(request: CreateInteractionRequest): InteractionStep[] {
     return [];
 }
 
+/** The current turn's input steps, on top of the client-side history that
+ *  `stepsOf` reads. A genai.Step list reaches the server three ways:
+ *   - Connect `inputs` (events.proto field 6, repeated Step) — the NEW input
+ *     steps for this turn;
+ *   - REST `input` — a bare string (the simple create the docs show), a list of
+ *     steps (`InteractionsInput.ofSteps`), or a content object;
+ *   - (the history lives in `initial_steps` / `step_list`, handled by `stepsOf`).
+ *  A server-state (default) request chains via `previous_interaction_id` and
+ *  sends only `inputs`, so without this the kernel would never see the new user
+ *  message — the single most common shape after the first turn. */
+function currentStepsOf(request: CreateInteractionRequest): InteractionStep[] {
+    const out: InteractionStep[] = [];
+    if (Array.isArray(request.inputs)) out.push(...(request.inputs as InteractionStep[]));
+    const input = request["input"];
+    if (typeof input === "string") {
+        out.push({ type: "user_input", text: input });
+    } else if (Array.isArray(input)) {
+        out.push(...(input as InteractionStep[]));
+    } else if (input !== null && typeof input === "object") {
+        const rec = input as Record<string, unknown>;
+        const inner = rec["steps"];
+        if (Array.isArray(inner)) out.push(...(inner as InteractionStep[]));
+        else {
+            const text = contentText(input);
+            if (text.length > 0) out.push({ type: "user_input", text });
+        }
+    }
+    return out;
+}
+
 /** Convert an Interactions creation request into the kernel's core view. */
 export function interactionsToCore(request: CreateInteractionRequest): InteractionsCore {
     const msgs: BiliMessage[] = [];
     const clusters = new ClusterCounter();
     const systemText = contentText(request.system_instruction);
-    const steps = stepsOf(request);
+    // Client-side history first, then this turn's new input (history ++ current).
+    const steps = [...stepsOf(request), ...currentStepsOf(request)];
     // Backfill toolName onto tool_result steps from their paired tool_call —
     // kernel guards are name-based. Not part of the identity seed.
     const toolNames = new Map<string, string>();

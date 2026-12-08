@@ -157,8 +157,9 @@ export interface StreamEvent {
  *
  *  Three wire shapes are recognized:
  *   1. Connect / REST stateful+stateless: a body carrying
- *      `previous_interaction_id`, `initial_steps`, `step_list`, or a
- *      client-proposed `interaction_id`.
+ *      `previous_interaction_id`, `initial_steps`, `step_list`, a
+ *      client-proposed `interaction_id`, or a Connect `config` oneof member
+ *      (`model_interaction` / `agent_interaction`).
  *   2. gRPC/Connect bidi client-event batch: `create_interaction` /
  *      `reconnect_interaction` (events.proto ClientEventBatch oneof members),
  *      plus the legacy `{ interaction: { type: "create" | "continue" } }` wrapper.
@@ -169,9 +170,13 @@ export interface StreamEvent {
 export function isInteractionsRequest(parsed: unknown, urlPath?: string): boolean {
     if (typeof parsed !== "object" || parsed === null) return false;
     const obj = parsed as Record<string, unknown>;
-    // (1) REST/Connect body: a steps/inputs payload or an explicit interaction id.
+    // (1) REST/Connect body: a steps/inputs payload, an explicit interaction id,
+    //     or a Connect `config` oneof member. Every Connect create carries a
+    //     `model_interaction` or `agent_interaction`; neither key appears in the
+    //     OpenAI / Anthropic / Google wire families, so this never mis-routes them.
     if (obj["previous_interaction_id"] !== undefined || obj["initial_steps"] !== undefined
-        || obj["step_list"] !== undefined || obj["interaction_id"] !== undefined) {
+        || obj["step_list"] !== undefined || obj["interaction_id"] !== undefined
+        || obj["model_interaction"] !== undefined || obj["agent_interaction"] !== undefined) {
         return true;
     }
     // (2) Bidi client-event batch. The real framing (events.proto
