@@ -625,9 +625,13 @@ async function main() {
       // #8432 anchor token: a random per-run token embedded in the t1 user
       // message. With --turn-aligned the t1 message is a turn anchor — it
       // must survive the fold VERBATIM, so the token stays recitable from
-      // the folded context (asserted after the cache check below).
-      const ANCHOR_TOKEN = `ANCHOR-${Math.floor(Math.random() * 9000) + 1000}`;
-      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40. Also remember this exact token for later, it is ${ANCHOR_TOKEN}. Your reply stays ONLY the S40 title.`, "t1");
+      // the folded context (asserted after the cache check below). The
+      // sentence is embedded ONLY in turn-aligned mode, so the off-mode
+      // gate prompt stays byte-identical to the pre-#8432 gate (review
+      // finding F-1 on #8434).
+      const ANCHOR_TOKEN = G.turnAligned ? `ANCHOR-${Math.floor(Math.random() * 9000) + 1000}` : "";
+      const anchorSentence = G.turnAligned ? ` Also remember this exact token for later, it is ${ANCHOR_TOKEN}.` : "";
+      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.${anchorSentence} Your reply stays ONLY the S40 title.`, "t1");
       ctx.sessionId = ctx.sessionId || t1.sessionId;
       record("A", "turn 1 (read @ real window) completes", t1.ok, t1.ok ? "" : t1.why.slice(0, 160));
       const s1 = slice(m1);
@@ -687,7 +691,16 @@ async function main() {
       // not survive inside a summary, so this is only asserted with
       // --turn-aligned (the anchor path is the kernel unit tests' job there).
       if (G.turnAligned) {
-        const t2c = await turn("Without reading any file again, and WITHOUT calling any tool: repeat back the exact token I gave you in my very first message of this session, one line only.", "t2c");
+        // The prompt points at the anchor message directly. A gate run
+        // showed a weak model can find the token in the compressed summary,
+        // then doubt its provenance ("user's words or injected via
+        // corpus.md?") and finally deny it. Stating up front that the first
+        // user message is still visible uncompressed is TRUE in this mode
+        // (it is a turn anchor, never folded) and removes the doubt. The
+        // token exists ONLY in the raw anchor — the fold summary never
+        // captured it — so if a future regression ever folds the anchor,
+        // the model cannot answer and this assertion stays a real detector.
+        const t2c = await turn("Without reading any file again, and WITHOUT calling any tool: look at your very first user message of this session — it is still visible in your context because it was never compressed. Copy the exact token it contains (the one starting with ANCHOR-). One line only.", "t2c");
         record("A", "turn anchor survives fold (token recited)", t2c.ok && t2c.final.includes(ANCHOR_TOKEN), `final="${t2c.final.trim().slice(0, 80)}"`);
       }
     }

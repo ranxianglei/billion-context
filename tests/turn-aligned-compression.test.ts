@@ -448,6 +448,82 @@ test("#8434 regression: apply-side shared keeps a post-fold steer visible (#3236
   );
 });
 
+test("#8434 regression: successive folds grow the covered set — classification and carve stay stable (F-6)", () => {
+  // Two work stretches, each closed by a mid-turn append, folded in two
+  // successive folds. The point: classification reads the GROWN covered set,
+  // and both appends stay steers (never anchors, never folded) no matter how
+  // much work accumulates around them (#8434 review finding F-6 — no
+  // successive-fold coverage existed).
+  const msgs = [
+    msg("u1", "first task"),                        // m00001 anchor
+    toolCall("c1", "call_1"),                       // m00002 fold-1 work
+    toolResult("r1", "call_1"),                     // m00003 fold-1 work
+    msg("u2", "mid-turn addition #1"),              // m00004 steer (pred r1)
+    msg("a2", "fold-1 tail work text", "assistant"), // m00005 fold-1 work
+    toolCall("c3", "call_3"),                       // m00006 fold-2 work
+    toolResult("t3", "call_3"),                     // m00007 fold-2 work
+    msg("u3", "mid-turn addition #2"),              // m00008 steer (pred t3)
+    msg("a4", "fold-2 tail work text", "assistant"), // m00009 fold-2 work
+  ];
+  const { state, config } = setup(msgs, { turnAligned: true });
+
+  // Fully grown covered set: both folds landed (u2/u3 carved, never covered).
+  const coveredAll = new Set(["c1", "r1", "a2", "c3", "t3", "a4"]);
+  const cls = classifyTurnMessages(msgs, coveredAll, config);
+  assert.deepEqual(
+    [...cls.steers].sort(),
+    ["u2", "u3"],
+    "both appends stay steers under the fully grown covered set",
+  );
+  assert.deepEqual([...cls.anchors], ["u1"], "the turn anchor stays an anchor");
+
+  // Fold 2 in flight: only fold 1 is covered. The projection must carve u3
+  // (its work predecessors are visible tool messages → steer) while folding
+  // the second work stretch — and the shared surface must carry u2 as a
+  // steer too (it was carved by fold 1 and stays visible).
+  const b1: CompressionBlock = {
+    blockId: "b1",
+    runId: "run1",
+    tier: 1,
+    summary: "fold-1 work",
+    directMessageIds: ["c1", "r1", "a2"],
+    effectiveMessageIds: ["c1", "r1", "a2"],
+    directBlockIds: [],
+    compressedTokens: 30,
+    createdAt: 1,
+    survivedCount: 0,
+    generation: "young",
+    active: true,
+  };
+  state.blocks = [b1];
+  const proj = projectUnit({
+    messages: msgs,
+    state,
+    config,
+    startRef: "m00006",
+    endRef: "m00009",
+    preExistingCoverage: new Set(),
+    protectedMessageIds: new Set<string>(),
+    shared: buildProjectionShared(msgs, state, config, defaultCountTokens),
+  });
+  assert.equal(proj.fatal, null);
+  assert.ok(
+    !proj.effectiveMessageIds.has("u3"),
+    "fold-2 steer u3 is carved — stays visible",
+  );
+  assert.ok(
+    proj.effectiveMessageIds.has("c3") &&
+      proj.effectiveMessageIds.has("t3") &&
+      proj.effectiveMessageIds.has("a4"),
+    "fold-2 work folds",
+  );
+  const shared2 = buildProjectionShared(msgs, state, config, defaultCountTokens);
+  assert.ok(
+    shared2.turnSteers?.has("u2") && shared2.turnSteers?.has("u3"),
+    "the shared carve surface carries both appends",
+  );
+});
+
 test("#8434 regression: the cap is judged with the production estimator — oversized CJK stays foldable", () => {
   // defaultCountTokens scores CJK 1:1; the old chars/4 default scored the
   // same text 4x lower — an oversized CJK append was advertised foldable by

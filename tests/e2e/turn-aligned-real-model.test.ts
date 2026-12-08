@@ -135,8 +135,18 @@ test("real-model e2e: turn-aligned fold keeps the user anchor verbatim (marker r
         // the gate's bili.json sets it to 0): a 6k-token work message would
         // otherwise sit INSIDE the default 5000-token recent window and be
         // soft-protected, emptying the fold range (zone fatal) for a reason
-        // unrelated to turn alignment. defaultConfig's shape otherwise.
-        kernelConfig: { ...defaultConfig(CTX), turnAligned: true, preserveRecentTokens: 0 },
+        // unrelated to turn alignment. preserveRecentMessages is pinned
+        // explicitly (review finding B-6): the fold shape depends on it —
+        // with the default 3, protected = {anchor, last three} leaves
+        // exactly the work message foldable; a default flip (say 5) would
+        // protect the whole scenario and turn the fold into a zone fatal.
+        // Pinning makes an intentional shape change fail loudly here.
+        kernelConfig: {
+          ...defaultConfig(CTX),
+          turnAligned: true,
+          preserveRecentTokens: 0,
+          preserveRecentMessages: 3,
+        },
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" }, sessionHeader: "x-acp-session",
         log: false, debug: false, passthrough: false, autoUpdate: false,
