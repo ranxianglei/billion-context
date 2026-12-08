@@ -377,7 +377,7 @@ function egressIsCompressExchangeRow(
  *      command). One firing = the record path itself regressed →
  *      EgressInvariantFaultError (500). The system row is EXEMPT (its byte
  *      change is the designed cache-anchor refresh — owner-confirmed).
- *  D — a ledger row may vanish from the view ONLY under one of the seven
+ *  D — a ledger row may vanish from the view ONLY under one of the eight
  *      designed shapes: (1) a fold covers its ELEMENT (any of the element's
  *      wire ids — the part-level #pN OR the bare msgid — sits in the
  *      in-memory kernel block set, active OR superseded this turn; the
@@ -405,7 +405,16 @@ function egressIsCompressExchangeRow(
  *      the carrier set (a new fold supersedes/consolidates), the retired
  *      carrier D's out of the view while its content stays in the ledger
  *      (flow is append-only, the block snapshot keeps it). The kernel's
- *      own invariant judge exempts carriers ("exempt carrier=N"). Content-
+ *      own invariant judge exempts carriers ("exempt carrier=N");
+ *      (7) a RESIDUE of a compress exchange the kernel hid in an EARLIER
+ *      batch (#8439: hideConsumedCompressCalls retired the call + receipt,
+ *      but the element's non-tool head survived as head-only residue; when
+ *      #651 or a client volatile-trim retires that head too, the exchange is
+ *      NOT in this run, the element has no surviving siblings, and no fold
+ *      block ever covered the caller — so (1)/(5) cannot fire. The element's
+ *      OWN flow history proves it was a compress exchange (the store's
+ *      egressCompressCallRecorded probe); a store without the probe keeps the
+ *      pre-#8439 set and the residue faults loud, never silent). Content-
  *      derived h_
  *      rows are exempt too: they were recorded by a DEGRADED record-only
  *      turn (pin failure — the one sanctioned non-authority write) and
@@ -674,7 +683,7 @@ function assertEgressOpsInvariants(
                 );
             }
             throw new EgressInvariantFaultError(
-                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)`,
+                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier${compressResidue === undefined ? ", and the residue exemption is unavailable (this store provides no egressCompressCallRecorded probe — a residue row faults here by design)" : ""} (the client deleted history it was told to keep)`,
             );
         }
     }

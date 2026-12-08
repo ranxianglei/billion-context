@@ -31,6 +31,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { setLogCapture } from "../src/logger.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-8439-"));
@@ -246,4 +247,48 @@ test("#8439-unit: egressCompressCallRecorded is element-scoped and dialect-aware
     assert.equal(probe("bash01"), false, "a plain bash call is not a compress exchange");
     assert.equal(probe("u1"), false, "a user message has no call row");
     assert.equal(probe("cx000001"), false, "an element from another session is invisible");
+});
+
+/**
+ * #8439 DEDUP: the residue warn is once-per-element — a SECOND retirement of
+ * the same element's residue (the client re-sends the head, then trims it
+ * again; the #8402 re-insert shape) must NOT re-log the warn. The exemption
+ * itself still fires both times (the probe is the gate, not the log); only the
+ * log is deduplicated. A distinct element in the same session still warns.
+ */
+test("#8439-dedup: the residue warn is once-per-element across two retirements", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-dedup";
+    // T1: the split compress element + a trailing user message (never a suffix).
+    turn(st, sid, [
+        M("u1", "u"),
+        M("cx000003", "thinking…"),
+        compressCall("cx000003", 1, "call_c3"),
+        compressReceipt("rcpt00003", "call_c3"),
+        M("post01", "next request"),
+    ]);
+    // T2: the fold materialized; call + receipt retire (compress-exchange
+    // exemption), the head survives head-only.
+    turn(st, sid, [
+        M("u1", "u"),
+        M("cx000003", "thinking…"),
+        M("post01", "next request"),
+        M("post02", "another request"),
+    ]);
+    // Capture from here: T3 = first residue retirement (the warn fires once),
+    // T4 = the client re-sends the head (#8402 re-insert shape), T5 = the head
+    // retires AGAIN (the warn must not re-log).
+    const logs: string[] = [];
+    setLogCapture((lvl, m) => { logs.push(m); });
+    try {
+        turn(st, sid, [M("u1", "u"), M("post01", "next request"), M("post02", "another request")]);
+        turn(st, sid, [M("u1", "u"), M("cx000003", "thinking…"), M("post01", "next request"), M("post02", "another request")]);
+        turn(st, sid, [M("u1", "u"), M("post01", "next request"), M("post02", "another request")]);
+    } finally {
+        setLogCapture(null);
+    }
+    const residueWarns = logs.filter((m) => /residue of a compress exchange the kernel hid earlier/.test(m));
+    assert.equal(residueWarns.length, 1, "the residue warn fires exactly once across two retirements of the same element");
+    // Both retirements were exempt (no turn threw): the exemption fired twice,
+    // the log fired once.
 });
