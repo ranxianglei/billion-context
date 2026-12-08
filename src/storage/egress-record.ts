@@ -631,6 +631,28 @@ function assertEgressOpsInvariants(
                     `[diag] D-gate fault session=${sessionId} row=${r.rid ?? "?"}:${r.msgid}${r.partNum ? `#p${r.partNum}` : ""} | next-view=[${next.map((n) => `${n.rid ?? "?"}:${n.msgid}${n.partNum ? "#p" + n.partNum : ""}`).join(", ")}] | run=[${rows.map((x) => `${x.rid}:${x.msgid}`).join(", ")}]`,
                 );
             }
+            // PI8439-TRACE (TEMP — remove before any PR): coverage state at the fault,
+            // to localize the empty-lastPassIds → part-loss → fold-coverage-gap mechanism.
+            {
+                const blocks = blockLedger?.state.blocks ?? [];
+                const partId = renderCoreId(r.msgid, r.partNum ?? 0);
+                const coveringBlocks = blocks.filter(
+                    (b) => b.effectiveMessageIds.includes(r.msgid) || b.effectiveMessageIds.includes(partId),
+                );
+                const prevRows = prev.filter((p) => p.msgid === r.msgid);
+                // Decisive context: the actual covered-id space (wire ids?) + per-block
+                // coverage lengths. A healthy ledger (blocks>0, many wire ids) that simply
+                // lacks r.msgid => REAL gap; an empty/tiny ledger => stale/false-positive.
+                const coveredSample = [...covered].slice(0, 40).join(" ");
+                const blocksDetail = blocks
+                    .map((b) => `${b.blockId}(tier${b.tier},act${b.active === true ? 1 : 0},n${b.effectiveMessageIds.length})`)
+                    .join(" ");
+                const anySubstring = [...covered].some((c) => c.includes(r.msgid));
+                loggerLog(
+                    "warn",
+                    `[PI8439-TRACE] FAULT row=${r.rid}:${r.msgid}#p${r.partNum ?? "-"} | coveredSize=${covered.size} hasBare=${covered.has(r.msgid)} hasPart=${covered.has(partId)} anySubstring=${anySubstring} | blocks=${blocks.length} coveringEmid=${coveringBlocks.length} | blocksDetail=[${blocksDetail}] | coveredSample=[${coveredSample}] | prevRows=[${prevRows.map((p) => `rid${p.rid}:p${p.partNum ?? "-"}`).join(",")}] | nextCnt=${nextMsgidCount.get(r.msgid) ?? 0}`,
+                );
+            }
             throw new EgressInvariantFaultError(
                 `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)`,
             );
