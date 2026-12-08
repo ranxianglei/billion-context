@@ -141,6 +141,31 @@ export class EgressConcurrentWriteError extends Error {
  * name it without importing egress-record (which imports this module). */
 export const EGRESS_SYSTEM_MSGID = "egress-system";
 
+/** #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
+ * (deriveMessageId, kernel/src/wire/message-id.ts) — "h_" + 16 hex, plus the
+ * ClusterCounter's optional _<N> suffix. 2026-12-09 owner ruling: with the
+ * egress plane ON these ids are NEVER recordable — a self-minted h_ reaching
+ * the egress_flow write fails the WHOLE request (see writeFlowOps). Defined
+ * HERE (the low layer, the write chokepoint) so the flow writer can enforce
+ * it without importing egress-record (which imports this module). */
+export const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
+
+/** #8098 (owner ruling 2026-12-02): 400-class fault — the request's identity
+ * contract is broken (a content-derived id minted into a host-id session, or
+ * a wire id reused for a DIFFERENT message, or — 2026-12-09 ruling — ANY
+ * self-generated h_ id reaching the egress_flow write). The lane catch maps
+ * it to a hard 400 + x-bili-env-fault:egress_identity; the client's recovery
+ * is to forget its ack and reanchor (one create next turn) — recoverable, and
+ * NOTHING is recorded (the whole op batch is rejected before the write).
+ * Defined HERE (the low layer) because the flow write chokepoint throws it;
+ * re-exported by egress-record.ts for the existing importers. */
+export class EgressIdentityFaultError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressIdentityFaultError";
+    }
+}
+
 /** One row of the current view. The rid IS the message number (2026-11-28
  * owner ruling — see module header): the model-visible tag is "m" + rid,
  * derived at render time and never stored. `bytes` is the message's FINAL
@@ -657,6 +682,18 @@ function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowT
 function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
+        // 2026-12-09 owner ruling: the egress_flow table records HOST/client
+        // ids ONLY. A self-generated content-hash id (kernel deriveMessageId
+        // mint, "h_" + 16 hex) reaching THIS write means the request lost its
+        // identity (the #8098 disconnect remint class) — fail the WHOLE
+        // request here, before anything is written. The lane catches map
+        // EgressIdentityFaultError to a hard 400 + x-bili-env-fault
+        // (nothing is recorded; the client reanchors next turn).
+        if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
+            throw new EgressIdentityFaultError(
+                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — the egress plane records host/client ids only; the request failed, nothing was recorded`,
+            );
+        }
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
             const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
