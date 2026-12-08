@@ -734,14 +734,28 @@ function tryEgressPin(
     //    h_-poisoned) ids; the #7851 occurrence-aware diff then rebuilds the
     //    ledger under the host ids. L > view surplus trailing ids are simply
     //    unused — the diff prunes them.
+    // The list slots the client's own ids matched to a ledger element.
+    const matchedJ = new Set(matched.map((m) => m.j));
     const idFor = (k: number): string | undefined => {
         const el = viewEls[k]!;
         if (el.summary) return undefined; // fold summary keeps its content-derived id
-        if (anchored && k < ledgerEls.length) {
+        const j = k + d;
+        // #8402: take the ledger's canonical id ONLY where the client's own list
+        // anchors this element to the ledger — a slot before the anchor (j<0, the
+        // prefix the server already knows) or a matched slot (the client re-sent
+        // that exact id). A slot carrying a NEW (unmatched) id is a fresh
+        // increment and must keep the client's id: the old `k < ledgerEls.length`
+        // bound assumed the view and the ledger share one element sequence, but
+        // after a restart the ledger can sit AHEAD of the client's anchor, so a
+        // tail view element with k < ledgerEls.length was stamped with a
+        // PAST-anchor ledger id belonging to a different message (a tool row's id
+        // onto an assistant text) — the identity gate then 400'd every retry and
+        // bricked the session.
+        if (anchored && (j < 0 || matchedJ.has(j)) && k < ledgerEls.length) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
         // REANCHOR_NOW (no overlap) or a fresh increment past the ledger.
-        const t = tailIds[k + d];
+        const t = tailIds[j];
         return t !== undefined && valid(t) ? elementOfCore(t).element : undefined;
     };
 
