@@ -258,8 +258,15 @@ export function reconstructModelMessage(events: StreamEvent[]): BiliMessage | nu
         if (typeof d === "string") {
             text += d;
         } else if (typeof d === "object" && d !== null) {
+            // Flat shape: { text: string }. Proto shape (StepDeltaData.text = 1
+            // [TextDelta{text=1}]): { text: { text: string } }.
             const t = (d as { text?: unknown }).text;
-            if (typeof t === "string") text += t;
+            if (typeof t === "string") {
+                text += t;
+            } else if (typeof t === "object" && t !== null) {
+                const inner = (t as { text?: unknown }).text;
+                if (typeof inner === "string") text += inner;
+            }
         }
     }
     if (text === "") return null;

@@ -24,7 +24,7 @@ import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egre
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
 import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest, captureInteractionsResponse, reconstructModelMessage } from "../src/server/sse-egress/outbound.ts";
 import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
-import { InteractionStatus, isInteractionsRequest, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
+import { InteractionStatus, isInteractionsRequest, isInteractionsPath, normalizeEventName, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
@@ -572,4 +572,130 @@ test("detect: isInteractionsRequest never matches a legacy wire body (misroute g
     assert.equal(isInteractionsRequest({}), false);
     // A bidi wrapper whose type is neither create nor continue.
     assert.equal(isInteractionsRequest({ interaction: { type: "ping" } }), false);
+});
+
+// ── proto-JSON wire shapes (protocol audit 2026-12-08) ───────────────────────
+//
+// The REAL wire carries genai.Step as a pure proto `oneof type`, so proto-JSON
+// serializes the chosen member member-as-key — `{ tool_call: { function_call:
+// { name, arguments } } }` — with no scalar `type` field. Earlier bili builds
+// (and the tests above) used a flat `{ type: "tool_call", content, response }`
+// tag. These cases pin that the lane reads the real proto shape too (and that
+// the flat shape keeps working), plus the proto `InitialSteps{steps:[…]}`
+// wrapper, `system_input`, the bidi `create_interaction` framing, the path-
+// gated bare REST create, and the canonical step.* event-name normalization.
+
+test("convert: proto-JSON oneof steps — tool_call.function_call / tool_result.function_result", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { user_input: { content_string: "read the file" } },
+            { tool_call: { id: "call-1", function_call: { name: "read_file", arguments: { path: "/tmp/x" } } } },
+            { tool_result: { call_id: "call-1", function_result: { name: "read_file", result: "file contents", is_error: false } } },
+        ],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 3, "all three proto steps survive");
+    assert.deepEqual(
+        msgs.map((m) => [m.role, m.contentType]),
+        [["user", "text"], ["assistant", "tool-call"], ["tool", "tool-result"]],
+    );
+    const call = msgs[1]!;
+    assert.equal(call.toolName, "read_file", "tool name comes from function_call.name");
+    assert.equal(call.toolCallId, "call-1");
+    assert.match(call.text ?? "", /\/tmp\/x/, "arguments render from function_call.arguments");
+    const result = msgs[2]!;
+    assert.equal(result.toolName, "read_file");
+    assert.equal(result.toolCallId, "call-1");
+    assert.match(result.text ?? "", /file contents/, "result renders from function_result.result");
+});
+
+test("convert: proto-JSON model_output / user_input content shapes", () => {
+    const req: CreateInteractionRequest = {
+        initial_steps: [
+            { user_input: { content_list: { contents: [{ text: { text: "hello " } }, { text: { text: "world" } }] } } },
+            { model_output: { content: [{ text: { text: "hi" } }] } },
+        ],
+    };
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 2);
+    assert.equal(msgs[0]!.role, "user");
+    assert.equal(msgs[0]!.text, "hello \nworld", "content_list parts join with newlines");
+    assert.equal(msgs[1]!.role, "assistant");
+    assert.equal(msgs[1]!.text, "hi");
+});
+
+test("convert: interactionsToCore unwraps the proto InitialSteps{steps:[…]} wrapper", () => {
+    const req = {
+        initial_steps: {
+            steps: [
+                { type: "user_input", content: "hello" },
+                { type: "model_output", content: "hi" },
+            ],
+        },
+    } as unknown as CreateInteractionRequest;
+    const { msgs } = interactionsToCore(req);
+    assert.equal(msgs.length, 2, "the nested steps are read");
+    assert.deepEqual(
+        msgs.map((m) => [m.role, m.contentType]),
+        [["user", "text"], ["assistant", "text"]],
+    );
+});
+
+test("convert: a system_input step maps to a system message (proto + flat)", () => {
+    const proto = interactionsToCore({
+        initial_steps: [{ system_input: { content: "be terse" } }],
+    });
+    assert.equal(proto.msgs.length, 1);
+    assert.equal(proto.msgs[0]!.role, "system", "system_input maps to role:system (kernel MessageRole)");
+    assert.equal(proto.msgs[0]!.contentType, "text");
+    assert.equal(proto.msgs[0]!.text, "be terse");
+    const flat = interactionsToCore({
+        initial_steps: [{ type: "system_input", content: "be terse" }],
+    });
+    assert.equal(flat.msgs[0]!.role, "system");
+});
+
+test("detect: isInteractionsRequest matches bidi create/reconnect + path-confirmed bare REST create", () => {
+    // gRPC/Connect bidi ClientEventBatch framing (events.proto oneof members).
+    assert.equal(isInteractionsRequest({ create_interaction: { model: "m" } }), true);
+    assert.equal(isInteractionsRequest({ reconnect_interaction: { interaction_id: "i1" } }), true);
+    // Bare REST create { model, input } — ONLY on a confirmed Interactions path.
+    assert.equal(isInteractionsRequest({ model: "gemini-x", input: "hi" }, "/v1beta/interactions"), true);
+    assert.equal(isInteractionsRequest({ model: "gemini-x", input: [{ role: "user" }] }, "/v1beta/interactions:streamCreate"), true);
+    // Same body WITHOUT the Interactions path stays unclaimed (Responses safety).
+    assert.equal(isInteractionsRequest({ model: "gpt-4o", input: "hi" }), false);
+    assert.equal(isInteractionsRequest({ model: "gpt-4o", input: "hi" }, "/v1/responses"), false);
+    // A path that merely contains the substring does not confirm the lane.
+    assert.equal(isInteractionsRequest({ model: "m", input: "hi" }, "/api/myinteractions"), false);
+});
+
+test("detect: isInteractionsPath recognizes the Interactions REST surface", () => {
+    assert.equal(isInteractionsPath("/v1beta/interactions"), true);
+    assert.equal(isInteractionsPath("/interactions"), true);
+    assert.equal(isInteractionsPath("/v1beta/interactions:streamCreate"), true);
+    assert.equal(isInteractionsPath("/v1/interactions/abc123"), true);
+    assert.equal(isInteractionsPath("/v1/responses"), false);
+    assert.equal(isInteractionsPath("/api/myinteractions"), false);
+    assert.equal(isInteractionsPath("/interactionsXYZ"), false);
+});
+
+test("wire: normalizeEventName folds legacy content.* onto the canonical step.* names", () => {
+    assert.equal(normalizeEventName("interaction.start"), "interaction.created");
+    assert.equal(normalizeEventName("interaction.complete"), "interaction.completed");
+    assert.equal(normalizeEventName("content.start"), "step.start");
+    assert.equal(normalizeEventName("content.delta"), "step.delta");
+    assert.equal(normalizeEventName("content.stop"), "step.stop");
+    // Canonical names pass through unchanged.
+    assert.equal(normalizeEventName("step.delta"), "step.delta");
+    assert.equal(normalizeEventName("interaction.created"), "interaction.created");
+});
+
+test("outbound capture: reconstructModelMessage reads the proto StepDeltaData text shape", () => {
+    const msg = reconstructModelMessage([
+        { event: "step.delta", index: 0, delta: { text: { text: "hello " } } },
+        { event: "step.delta", index: 0, delta: { text: { text: "world" } } },
+    ]);
+    assert.ok(msg, "the proto TextDelta folds into a message");
+    assert.equal(msg!.text, "hello world");
+    assert.equal(msg!.role, "assistant");
 });

@@ -47,12 +47,23 @@ export interface InteractionReference {
 }
 
 /** genai.Step — the per-step union. bili only needs to recognize the shapes it
- *  must carry losslessly through the op log; unknown steps ride as `raw`. */
+ *  must carry losslessly through the op log; unknown steps ride as `raw`.
+ *
+ *  TWO wire shapes exist and convert.ts resolves both (stepKind):
+ *   - flat (legacy bili builds + our mock): `{ type: "tool_call", id, content }`.
+ *   - proto-JSON (the REAL wire): genai.Step is a pure `oneof type` with no
+ *     scalar `type` field, so proto-JSON serializes the chosen member
+ *     member-as-key — `{ tool_call: { id, function_call: { name, arguments } } }`.
+ *     `type` is therefore OPTIONAL here and the index signature lets bili read
+ *     the oneof member payload (`step["function_call"]`, `step["user_input"]`, …)
+ *     without a cast at every access. */
 export interface InteractionStep {
     /** Discriminant mirroring the genai.Step `type` oneof (field numbers from
-     *  steps.proto): user_input=1, model_output=2, tool_call=4, tool_result=5,
-     *  thought=3, compaction=11, harness_message=29. */
-    type: string;
+     *  steps.proto): user_input=1, model_output=2, thought=3, tool_call=4,
+     *  tool_result=5, compaction=11, system_input=28, harness_message=29.
+     *  Present only on the FLAT shape; the proto-JSON shape carries the kind as
+     *  the member key instead (see the interface note above). */
+    type?: string;
     /** tool_call: the server/client-minted call id (8-char random). */
     id?: string;
     /** tool_call / tool_result / thought / compaction: the cryptographic
@@ -61,13 +72,19 @@ export interface InteractionStep {
     signature?: string;
     /** tool_result: references the tool_call this answers. */
     call_id?: string;
-    /** tool_result: the result payload / error. */
+    /** tool_result: the result payload / error (FLAT shape; the proto shape nests
+     *  it under `function_result.result`). */
     response?: unknown;
     error?: unknown;
-    /** The step's content (user_input text / model_output / thought summary). */
+    /** The step's content (user_input text / model_output / thought summary).
+     *  FLAT shape only; the proto shape nests content under the oneof member. */
     content?: unknown;
     /** Raw step passthrough for shapes bili does not model. */
     raw?: unknown;
+    /** proto-JSON oneof members (tool_call / user_input / model_output /
+     *  function_call / function_result / system_input / …) — read by convert.ts
+     *  stepKind/resolveStep. Typed `unknown` so any member key is readable. */
+    [key: string]: unknown;
 }
 
 /** Client → bili (or → upstream) interaction-creation request. `interaction_id`
@@ -133,35 +150,73 @@ export interface StreamEvent {
     raw?: unknown;
 }
 
-/** True when `parsed` looks like an Interactions creation request (REST body or
- *  the `interaction` key of a bidi client-event batch). Detection only — the
- *  caller decides what to do with it. */
-export function isInteractionsRequest(parsed: unknown): boolean {
+/** True when `parsed` (a request body) — optionally with its request `urlPath` —
+ *  looks like an Interactions creation request. Detection only; the caller
+ *  (handle.ts) routes to prepareInteractions when this AND the egress gate are
+ *  true.
+ *
+ *  Three wire shapes are recognized:
+ *   1. Connect / REST stateful+stateless: a body carrying
+ *      `previous_interaction_id`, `initial_steps`, `step_list`, or a
+ *      client-proposed `interaction_id`.
+ *   2. gRPC/Connect bidi client-event batch: `create_interaction` /
+ *      `reconnect_interaction` (events.proto ClientEventBatch oneof members),
+ *      plus the legacy `{ interaction: { type: "create" | "continue" } }` wrapper.
+ *   3. Bare REST create `{ model, input }` — ONLY when `urlPath` confirms the
+ *      Interactions surface (`.../interactions`). `input` alone is ambiguous
+ *      with the OpenAI Responses protocol, so a bare `{ model, input }` body is
+ *      NOT claimed without path confirmation (keeps the Responses lane safe). */
+export function isInteractionsRequest(parsed: unknown, urlPath?: string): boolean {
     if (typeof parsed !== "object" || parsed === null) return false;
     const obj = parsed as Record<string, unknown>;
-    // REST body: a steps/inputs payload or an explicit interaction create.
+    // (1) REST/Connect body: a steps/inputs payload or an explicit interaction id.
     if (obj["previous_interaction_id"] !== undefined || obj["initial_steps"] !== undefined
         || obj["step_list"] !== undefined || obj["interaction_id"] !== undefined) {
         return true;
     }
-    // Bidi client-event batch wrapper.
+    // (2) Bidi client-event batch. The real framing (events.proto
+    //     ClientEventBatch) uses the create_interaction / reconnect_interaction
+    //     oneof members.
+    if (obj["create_interaction"] !== undefined || obj["reconnect_interaction"] !== undefined) {
+        return true;
+    }
+    // Legacy bidi wrapper: { interaction: { type: "create" | "continue" } }.
     const inner = obj["interaction"];
     if (typeof inner === "object" && inner !== null) {
         const t = (inner as Record<string, unknown>)["type"];
-        return t === "create" || t === "continue";
+        if (t === "create" || t === "continue") return true;
+    }
+    // (3) Bare REST create { model, input } — only with a confirmed Interactions
+    //     path (input alone collides with the OpenAI Responses protocol).
+    if (urlPath !== undefined && isInteractionsPath(urlPath)
+        && obj["model"] !== undefined && obj["input"] !== undefined) {
+        return true;
     }
     return false;
 }
 
+/** The Interactions REST surface: `.../interactions`, `.../interactions:streamCreate`,
+ *  `/v1beta/interactions`, etc. Requires "interactions" to be a full path segment
+ *  (followed by `/`, `:`, or end-of-string), so a longer segment like
+ *  `/myinteractions` does not match. */
+export function isInteractionsPath(urlPath: string): boolean {
+    return /\/interactions(?=[/:]|$)/.test(urlPath);
+}
+
 /** Normalize a legacy SSE event name to the new one (sse_events.proto renamed
- *  interaction.start→created and content.*→step.*). */
+ *  interaction.start→created and content.*→step.* in the May-2026 schema change;
+ *  the legacy names were removed 2026-06-08). Normalizing to the canonical
+ *  step.* names means downstream consumers see one shape regardless of which
+ *  schema the upstream speaks. reconstructModelMessage still accepts CONTENT_*
+ *  directly (for raw/unnormalized events in tests), so this is a normalization,
+ *  not a hard requirement. */
 export function normalizeEventName(name: string): string {
     switch (name) {
         case "interaction.start": return StreamEventName.INTERACTION_CREATED;
         case "interaction.complete": return StreamEventName.INTERACTION_COMPLETED;
-        case "content.start": return StreamEventName.CONTENT_START;
-        case "content.delta": return StreamEventName.CONTENT_DELTA;
-        case "content.stop": return StreamEventName.CONTENT_STOP;
+        case "content.start": return StreamEventName.STEP_START;
+        case "content.delta": return StreamEventName.STEP_DELTA;
+        case "content.stop": return StreamEventName.STEP_STOP;
         default: return name;
     }
 }

@@ -167,7 +167,11 @@ export class InteractionsMock {
         };
         send("interaction.created", { interaction_id: interactionId, status: 2 });
         send("step.start", { index: modelStepIndex, step: { type: "model_output" } });
-        send("step.delta", { index: modelStepIndex, delta: { text: "mock assistant reply" } });
+        // Proto StepDeltaData shape: { text: { text } } (TextDelta{text=1}), the
+        // real wire form. reconstructModelMessage also accepts the flat
+        // { text: string } form (unit-tested separately), so this exercises the
+        // proto path end-to-end through capture.
+        send("step.delta", { index: modelStepIndex, delta: { text: { text: "mock assistant reply" } } });
         send("step.stop", { index: modelStepIndex, usage: { input_tokens: 10, output_tokens: 5 } });
         send("interaction.completed", { interaction_id: interactionId, status: 3 });
         res.end();

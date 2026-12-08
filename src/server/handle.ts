@@ -3601,9 +3601,11 @@ async function handleRequest(
                     // [sse-egress #8401] Interactions lane: route Interactions
                     // creation requests through the SSE-egress adapters when the
                     // egress-plane gate is on. isInteractionsRequest matches only
-                    // steps/inputs payloads (or a bidi create/continue wrapper),
-                    // never the four legacy wires, so those stay byte-identical.
-                    const preparedOut = egressPlaneGateOn() && isInteractionsRequest(work)
+                    // steps/inputs payloads, bidi create/reconnect wrappers, or a
+                    // bare {model,input} on a confirmed /interactions path — never
+                    // the four legacy wires, so those stay byte-identical. The path
+                    // disambiguates the bare REST create from OpenAI Responses.
+                    const preparedOut = egressPlaneGateOn() && isInteractionsRequest(work, urlPath)
                         ? await prepareInteractions(work as CreateInteractionRequest, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin)
                         : protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
