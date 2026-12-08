@@ -3574,3 +3574,91 @@ test("#5838: installDshIntercepts arms both egress legs (fetch + codex-responses
         restore();
     }
 });
+
+test("adapter updates refresh same-key limits before the first send and fence late resolves", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-refresh-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            let window = 1_000_000;
+            let calls = 0;
+            let release: (() => void) | undefined;
+            ctx.setModelServices({
+                resolveModelInfo: async () => {
+                    calls++;
+                    const contextWindow = window;
+                    if (contextWindow === 750_000) await new Promise<void>(done => { release = done; });
+                    else await new Promise(done => setTimeout(done, 10));
+                    return { context: { contextWindow }, defaultMaxTokens: contextWindow / 10 };
+                },
+            }, { currentSelection: () => ({ provider: "custom", model: "same" }) });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "registration");
+            ctx.setInitiator({ session: { id: "session-refresh" } });
+            const url = "http://example.test/v1/chat/completions";
+            const headers = () => _stateHeadersForTest()!(url);
+            const send = async () => {
+                await _stateBeforeSendForTest()!(url, {});
+                assert.equal(headers()?.["x-bili-plugin-context-window"], String(window));
+                assert.equal(headers()?.["x-bili-plugin-max-output"], String(window / 10));
+            };
+            await waitFor(() => headers()?.["x-bili-plugin-context-window"] === "1000000", "warm cache");
+            window = 500_000;
+            ctx.emit("llm/adapters-updated");
+            await Promise.all([send(), send()]);
+            assert.equal(calls, 2);
+            window = 750_000;
+            ctx.emit("llm/adapters-updated");
+            headers();
+            await waitFor(() => release !== undefined, "pending old lookup");
+            window = 1_000_000;
+            ctx.emit("llm/adapters-updated");
+            await send();
+            release!();
+            await new Promise(done => setImmediate(done));
+            await send();
+            assert.equal(calls, 4);
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("a stalled model-info resolver bounds the send wait and still warms the cache late", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-stall-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            let release: (() => void) | undefined;
+            ctx.setModelServices({
+                resolveModelInfo: () => new Promise<{ context: { contextWindow: number }; defaultMaxTokens: number }>(done => {
+                    release = () => done({ context: { contextWindow: 800_000 }, defaultMaxTokens: 80_000 });
+                }),
+            }, { currentSelection: () => ({ provider: "custom", model: "stalled" }) });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "registration");
+            ctx.setInitiator({ session: { id: "session-stalled" } });
+            const url = "http://example.test/v1/chat/completions";
+            const t0 = Date.now();
+            await _stateBeforeSendForTest()!(url, {});
+            const elapsed = Date.now() - t0;
+            assert.ok(elapsed >= 1000, `send waited out the resolve budget before degrading (elapsed ${elapsed}ms)`);
+            assert.ok(elapsed < 4000, `send did not block past the resolve budget (elapsed ${elapsed}ms)`);
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], undefined, "no window claim while the resolver stalls");
+            release!();
+            await new Promise(done => setImmediate(done));
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-context-window"], "800000", "late result warmed the current generation");
+            assert.equal(_stateHeadersForTest()!(url)?.["x-bili-plugin-max-output"], "80000", "late result warmed the output limit too");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
