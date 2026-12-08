@@ -175,8 +175,9 @@ export function isInteractionsRequest(parsed: unknown, urlPath?: string): boolea
     //     `model_interaction` or `agent_interaction`; neither key appears in the
     //     OpenAI / Anthropic / Google wire families, so this never mis-routes them.
     if (obj["previous_interaction_id"] !== undefined || obj["initial_steps"] !== undefined
-        || obj["step_list"] !== undefined || obj["interaction_id"] !== undefined
-        || obj["model_interaction"] !== undefined || obj["agent_interaction"] !== undefined) {
+        || obj["inputs"] !== undefined || obj["step_list"] !== undefined
+        || obj["interaction_id"] !== undefined || obj["model_interaction"] !== undefined
+        || obj["agent_interaction"] !== undefined) {
         return true;
     }
     // (2) Bidi client-event batch. The real framing (events.proto
