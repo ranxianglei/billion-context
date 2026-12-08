@@ -48,12 +48,6 @@ import type { UnitProjection } from "./unit-projection.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Default token estimate (chars/4) used when the caller doesn't inject a
- *  countTokens — preserves the historical behavior for backwards compat. */
-function estimateTextTokens(text: string): number {
-  return Math.ceil(text.length / 4);
-}
-
 // Precompute the covered-id set once per call (#498): the old per-message
 // `state.blocks.some(...)` scan made both recommend paths O(visible × blocks ×
 // coverage). Exact-ID lookup is preserved — base-ID normalization is #234.
@@ -89,7 +83,10 @@ export function computeProtectedRefs(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
-  countTokens: (text: string) => number = estimateTextTokens,
+  // #8434 F-4: unified on the production estimator — every entry point that
+  // classifies or budgets tokens now shares defaultCountTokens as its
+  // default, so a forgotten parameter can never reopen the Finding-A drift.
+  countTokens: (text: string) => number = defaultCountTokens,
 ): Set<string> {
   const preserveN = config.preserveRecentMessages;
   const preserveTokens = config.preserveRecentTokens;
@@ -281,7 +278,10 @@ export function buildCompressibleRanges(
   state: CompressionState,
   config: Config,
   protectedZoneRefs?: Set<string>,
-  countTokens: (text: string) => number = estimateTextTokens,
+  // #8434 F-4: unified on the production estimator — every entry point that
+  // classifies or budgets tokens now shares defaultCountTokens as its
+  // default, so a forgotten parameter can never reopen the Finding-A drift.
+  countTokens: (text: string) => number = defaultCountTokens,
   /** #2663: the array class the fold gate judges at apply time (the full
    *  resent log — compress.ts passes input.messages). Turn grouping and
    *  call/result pairing are array-dependent, so integrity withdrawal must be
