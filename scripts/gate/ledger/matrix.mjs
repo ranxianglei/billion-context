@@ -9,12 +9,12 @@
 // must reproduce (4×4 semantics, user-confirmed 2026-12-01, discussion 8043:
 // steady-state cells run on the wire diagonal only — bili is a line-holding
 // proxy, non-diagonal pairs are covered by S6 mid-session switches):
-//   main hosts: 728 raw / 546 N-A / 182 valid
-//               (= 13 diagonal door pairs × 11 steady-state cells = 143
-//                 + 39 S6 off-diagonal CB cells)
-//   ext hosts:  ext1 4×4 + ext2 6×2 + ext3 11×2 = 50 valid
-//               (single IC door ⇒ only ew=IC survives NA3)
-//   total: 872 raw / 654 N-A / 218 valid (axes v3 — dsh GA ingress door removed: cordis has no GA adapter).
+//   main hosts: 840 raw / 672 N-A / 168 valid
+//   ext hosts:  ext1 18 + ext2 12 + ext3 22 = 52 valid
+//               (single IC door ⇒ only ew=IC survives NA3; the interactions
+//                 lane adds ext1's 2 diagonal IX cells — #8401)
+//   total: 1100 raw / 880 N-A / 220 valid (axes v4 — Interactions IX egress
+//                 wire + interactions lane added, #8401; S6×IX is NA5).
 //
 // Usage:
 //   node matrix.mjs expand [--json]      # list cells (ID lines, or JSON)
@@ -54,7 +54,11 @@ function isNA(cell, naRules) {
     const diagonal = cell.doorShape === cell.ew;
     const wireMatch = w.wire === undefined
       || (w.wire === "off-diagonal" ? !diagonal : diagonal);
-    if (sMatch && cMatch && wireMatch) return r.id;
+    // optional egress-wire key (w.ew): lets an NA rule target one specific
+    // egress wire (e.g. IX, a request-shape-selected lane that is not a
+    // mid-session switch target). Absent w.ew matches every wire.
+    const ewMatch = w.ew === undefined || w.ew === cell.ew;
+    if (sMatch && cMatch && wireMatch && ewMatch) return r.id;
   }
   return null;
 }

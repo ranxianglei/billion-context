@@ -59,6 +59,12 @@ const WHITELIST = new Map([
     ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
     ["src/exit-matrix.ts", "test-only registry: wire exit-code truth table (tests/wire-exit-matrix.test.ts); header says 'registry only: no runtime behavior is routed through it'"],
     ["src/agent/pi-host-stub.ts", "build-time-only: esbuild alias target for @earendil-works/pi-coding-agent (tsup.config.ts), unreachable by static imports; pinned by tests/pi-host-stub.test.ts (#3936)"],
+    // #8401 sse-egress (docs/sse-egressplane.md §8): the inbound-half wiring
+    // (prepare-interactions + handle.ts routing) makes inbound.ts and wire.ts
+    // reachable from the production entries, so their whitelist entries are
+    // gone. Only outbound.ts remains unreachable — the outbound SSE-streaming
+    // leg (relay integration) has not landed yet. Remove this entry when it does.
+    ["src/server/sse-egress/outbound.ts", "sse-egress outbound leg (PR #8401): awaiting relay streaming integration (docs/sse-egressplane.md §8); pinned by tests/sse-egress.test.ts"],
 ]);
 
 function trackedFiles(dir) {

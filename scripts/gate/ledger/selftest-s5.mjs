@@ -36,12 +36,12 @@ const ok = (cond, name, extra) => {
 console.log("matrix data:");
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 672 && c.main.na === 504, "main v3: 672 raw / 504 N-A (dsh GA ingress door removed)", JSON.stringify(c.main));
-ok(c.ext1.total === 64, "ext1: 64", JSON.stringify(c.ext1));
-ok(c.ext2.total === 48, "ext2: 48 (C-A only)", JSON.stringify(c.ext2));
-ok(c.ext3.total === 88, "ext3: 88 (C-A only)", JSON.stringify(c.ext3));
+ok(c.main.total === 840 && c.main.na === 672, "main v4: 840 raw / 672 N-A (Interactions IX egress lane; #8401)", JSON.stringify(c.main));
+ok(c.ext1.total === 90, "ext1: 90", JSON.stringify(c.ext1));
+ok(c.ext2.total === 60, "ext2: 60 (C-A only)", JSON.stringify(c.ext2));
+ok(c.ext3.total === 110, "ext3: 110 (C-A only)", JSON.stringify(c.ext3));
 const valid = expandCells(m).filter((x) => !x.na).length;
-ok(valid === 218, "total valid cells = 218 (4x4 line-holding; v3 drops the dsh GA ingress door)", `got ${valid}`);
+ok(valid === 220, "total valid cells = 220 (4x4 line-holding; v4 adds the Interactions IX lane; #8401)", `got ${valid}`);
 const s5layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S5-CA"), m);
 ok(s5layers.includes("A4") && s5layers.includes("A5") && s5layers.includes("A6") && s5layers.includes("A8") &&
    !s5layers.includes("A2") && !s5layers.includes("A7") && !s5layers.includes("A9"),

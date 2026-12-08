@@ -22,7 +22,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { interactionsToCore } from "../src/server/sse-egress/convert.ts";
+import type { CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { egressBlockAppend, egressBlockView, diffBlockSet, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -135,6 +138,114 @@ assert.deepEqual(egressStateView(db, S).map((r) => r.msgid), ["sys", "sum", "e"]
 
 checkMessagePlane("final");
 checkBlockPlane("final");
+
+// ── the Interactions egress lane (SSE-egressPlane, docs/sse-egressplane.md §9) ──
+// The same four structural invariants, exercised through the lane's REAL
+// recording path: an Interactions request → interactionsToCore → recordEgressTurn
+// (the seam prepare-interactions.ts lands on). Bootstrap (all-I), an
+// incremental turn (append-only dedup of the content-derived-id prefix), and a
+// fold (D the covered rows + I one summary). Interactions ONLY — no
+// cloudcode/CCPA here (owner ruling). The op-log storage layer is reused
+// as-is (spec §11); this only proves the lane writes through it correctly.
+
+const S2 = "sess-interactions-lane";
+let prevFlowCount2 = 0;
+let flowMaxBytes2 = 0;
+let stateMaxBytes2 = 0;
+
+// recordEgressTurn stores each message row's state bytes as JSON.stringify(msg)
+// (buildEgressViewRows) and the system row's bytes as systemText; the flow
+// payload carries {after,tokens,type,role,ts,sysIn?} (never the body — that is
+// the separate bytes column). Track the historical max single-message sizes so
+// invariant 3 can catch an aggregate-shaped row; the system row's flow payload
+// carries sysIn=systemText, hence the length+margin bound on the flow side.
+function noteInteractionsSizes(conversation: readonly { text?: unknown }[], systemText: string): void {
+    for (const m of conversation) {
+        const j = JSON.stringify(m).length;
+        flowMaxBytes2 = Math.max(flowMaxBytes2, j);
+        stateMaxBytes2 = Math.max(stateMaxBytes2, j);
+    }
+    stateMaxBytes2 = Math.max(stateMaxBytes2, systemText.length);
+    flowMaxBytes2 = Math.max(flowMaxBytes2, systemText.length + 150);
+}
+
+function checkInteractionsPlane(tag: string): void {
+    // 1. append-only
+    const flowCount = (db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S2) as { n: number }).n;
+    assert.ok(flowCount >= prevFlowCount2, `${tag}: the flow shrank (${prevFlowCount2} → ${flowCount}) — 7773 invariant 1`);
+    prevFlowCount2 = flowCount;
+    // 4. row alphabet
+    const types = (db.prepare("SELECT DISTINCT row_type AS t FROM egress_flow WHERE session_id = ? ORDER BY t").all(S2) as { t: string }[]).map((r) => r.t);
+    assert.ok(types.every((t) => t === "I" || t === "D" || t === "U"), `${tag}: retired row type in the flow: ${types.join(",")}`);
+    // 2. state == live view
+    const view = egressStateView(db, S2);
+    const stateCount = (db.prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?").get(S2) as { n: number }).n;
+    assert.equal(stateCount, view.length, `${tag}: state row count ${stateCount} != live view length ${view.length}`);
+    // 3. the largest value is the largest SINGLE message — never an aggregate
+    const bigState = (db.prepare("SELECT MAX(LENGTH(bytes)) AS m FROM egress_state WHERE session_id = ?").get(S2) as { m: number | null }).m ?? 0;
+    assert.ok(bigState <= stateMaxBytes2, `${tag}: a state value of ${bigState} bytes exceeds the largest single message ever written (${stateMaxBytes2})`);
+    const bigFlow = (db.prepare("SELECT MAX(LENGTH(payload)) AS m FROM egress_flow WHERE session_id = ?").get(S2) as { m: number | null }).m ?? 0;
+    assert.ok(bigFlow <= flowMaxBytes2, `${tag}: a flow value of ${bigFlow} bytes exceeds the largest single message ever written (${flowMaxBytes2})`);
+}
+
+const ixStore: EgressOpLogStore = {
+    egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
+    egressStateView: (sid) => egressStateRead(db, sid),
+    egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
+    egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
+    egressStateTruncateAfter: (sid, seq) => {
+        const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
+        egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
+        return Number(b.changes);
+    },
+    egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
+};
+
+const SYS = "sys";
+const ixReq1: CreateInteractionRequest = {
+    system_instruction: SYS,
+    initial_steps: [
+        { type: "user_input", content: "first question" },
+        { type: "model_output", content: "first answer" },
+        { type: "user_input", content: "second question" },
+        { type: "model_output", content: "second answer" },
+    ],
+};
+const core1 = interactionsToCore(ixReq1);
+noteInteractionsSizes(core1.msgs, SYS);
+const view1 = recordEgressTurn({ store: ixStore, sessionId: S2, prev: undefined, conversation: core1.msgs, systemText: SYS, nowMs: 1 });
+checkInteractionsPlane("interactions bootstrap");
+assert.deepEqual(view1.map((r) => r.msgid), [EGRESS_SYSTEM_MSGID, ...core1.msgs.map((m) => m.id)]);
+
+// incremental: the client re-sends the shared prefix plus a new tail. The
+// content-derived ids are stable across conversions, so the diff APPENDS the
+// two new rows (append-only dedup) instead of replacing the known prefix.
+const ixReq2: CreateInteractionRequest = {
+    system_instruction: SYS,
+    initial_steps: [
+        ...ixReq1.initial_steps!,
+        { type: "user_input", content: "third question" },
+        { type: "model_output", content: "third answer" },
+    ],
+};
+const core2 = interactionsToCore(ixReq2);
+noteInteractionsSizes(core2.msgs, SYS);
+const view2 = recordEgressTurn({ store: ixStore, sessionId: S2, prev: view1, conversation: core2.msgs, systemText: SYS, nowMs: 2 });
+checkInteractionsPlane("interactions incremental");
+assert.deepEqual(view2.map((r) => r.msgid), [EGRESS_SYSTEM_MSGID, ...core2.msgs.map((m) => m.id)]);
+assert.equal(view2.length, view1.length + 2, "the incremental turn appended exactly the new tail (prefix deduped)");
+
+// fold: the middle two messages collapse into one summary — their state rows
+// are physically deleted, the flow keeps the D and the I (the egress plane's
+// compression write, same shape as the message-plane fold above).
+const foldSummary = { id: "fold-summary-1", role: "assistant" as const, contentType: "text" as const, text: "summary of the middle exchange" };
+const folded = [core2.msgs[0]!, core2.msgs[1]!, foldSummary, core2.msgs[4]!, core2.msgs[5]!];
+noteInteractionsSizes(folded, SYS);
+const view3 = recordEgressTurn({ store: ixStore, sessionId: S2, prev: view2, conversation: folded, systemText: SYS, nowMs: 3 });
+checkInteractionsPlane("interactions fold");
+assert.deepEqual(view3.map((r) => r.msgid), [EGRESS_SYSTEM_MSGID, core2.msgs[0]!.id, core2.msgs[1]!.id, "fold-summary-1", core2.msgs[4]!.id, core2.msgs[5]!.id]);
+
+checkInteractionsPlane("interactions final");
 
 test("7773 §6: the four structural invariants hold after every write, on both planes", () => {
     assert.ok(true);

@@ -2292,6 +2292,18 @@ export type Prepared = {
      *  for a fresh create) before the forward. Fail-open: an unsuccessful
      *  execution leaves `body` (the original continue) untouched. */
     threadsReforge?: import("./server/threads-lane.js").ThreadsReforgePlan;
+    /** [sse-egress #8401] Interactions lane: the request is an Interactions
+     *  creation (steps/inputs payload), prepared through the SSE-egress
+     *  adapters (inbound reconstruct+arm → kernel). The outbound leg drives
+     *  the upstream Interactions SSE stream instead of the plain relay. Set
+     *  only when the egress-plane gate is on; the four legacy lanes never set
+     *  it, so they stay byte-identical. */
+    interactionsLane?: boolean;
+    /** [sse-egress #8401] the interaction's system text, carried so the outbound
+     *  response-capture leg can append the assistant reply to the op log with the
+     *  SAME system row the inbound leg recorded under (recordEgressTurnSafely
+     *  requires it). Set only on the Interactions lane. */
+    interactionsSystemText?: string;
 };
 
 

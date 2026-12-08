@@ -170,9 +170,9 @@ const run = (scenario, cellId, recCalls, bililog) => {
 console.log("match sets:");
 const cells = expandCells();
 const s4set = cells.filter((c) => s4.match(c));
-const s6set = cells.filter((c) => s6.match(c));
+const s6set = cells.filter((c) => s6.match(c) && !c.na);
 ok(s4set.length === 6, "S4 match = 6 diagonal non-PRX dsh cells (v3 dropped the dsh GA door)", JSON.stringify(s4set.map((c) => c.id)));
-ok(s6set.length === 9, "S6 match = 9 off-diagonal CB non-PRX dsh cells (v3 dropped the dsh GA door)", JSON.stringify(s6set.map((c) => c.id)));
+ok(s6set.length === 9, "S6 match = 9 valid off-diagonal CB non-PRX dsh cells (S6xIX cells are NA5, #8401)", JSON.stringify(s6set.map((c) => c.id)));
 ok(s4set.every((c) => !c.na && c.ew === c.doorShape && c.door !== "PRX"), "S4 cells all diagonal, non-PRX, valid");
 const s4piset = cells.filter((c) => s4pi.match(c));
 const PI_S4_IDS = ["IC", "IR", "AM"].flatMap((w) => [`pi-${w}-${w}-S4-CA`, `pi-${w}-${w}-S4-CB`]);
