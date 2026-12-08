@@ -26,6 +26,7 @@ billion-context/
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
 │   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
+│   │   ├── prepare-claude-egress.ts #   Claude Message-Threads egress lane prepare: convert → inbound reconstruct+arm → Prepared (claudeEgressLane discriminator; threads bodies only) (#8401 follow-up)
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
 │   │   ├── prepare-interactions.ts #   Interactions lane prepare path: convert → inbound reconstruct+arm → Prepared (interactionsLane discriminator; Interactions only) (#8401)
 │   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
@@ -48,10 +49,13 @@ billion-context/
 │   │   ├── threads-lane.ts       #   Anthropic Threads lane: mirror, budget, reforge (#2926)
 │   │   ├── thinking-posture.ts   #   Signature-less thinking posture: 400-wording detector + wire strip + session memory (#5998)
 │   │   ├── update-actions.ts     #   Web Updates tab actions over the self-updater (#3719)
-│   │   ├── sse-egress/             #   SSE-egressPlane: Interactions-only incremental egress lane (owner ruling 2026-12-07, docs/sse-egressplane.md)
+│   │   ├── sse-egress/             #   SSE-egressPlane: Interactions + claude Message-Threads incremental egress lane (owner ruling 2026-12-07, docs/sse-egressplane.md)
+│   │   │   ├── capture.ts        #   protocol-agnostic response-capture skeleton: tee → drain → fold → recordEgressTurn → fail-open
+│   │   │   ├── claude.ts         #   Anthropic SSE parser + capture (parseClaudeStream / reconstructClaudeMessage / captureClaudeResponse)
 │   │   │   ├── convert.ts        #   Interactions ↔ kernel core conversions (interactionsToCore / coreToInteractions)
-│   │   │   ├── inbound.ts        #   reconstruct live view + resolve egress authority for the Interactions lane
+│   │   │   ├── inbound.ts        #   reconstruct live view + resolve egress authority (protocol-agnostic; Interactions + claude lanes)
 │   │   │   ├── outbound.ts       #   outbound SSE client: drive + parse upstream CreateInteractionStream, reforge primitive, capture the reply into the op-log
+│   │   │   ├── prepare-turn.ts   #   shared prepare orchestration for both lanes: inbound reconstruct+arm → kernel compression → op-log record → Prepared (runSseEgressPrepare)
 │   │   │   └── wire.ts           #   Interactions wire types (request/event/status) + event-name normalization
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)

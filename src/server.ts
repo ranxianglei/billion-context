@@ -2304,6 +2304,17 @@ export type Prepared = {
      *  SAME system row the inbound leg recorded under (recordEgressTurnSafely
      *  requires it). Set only on the Interactions lane. */
     interactionsSystemText?: string;
+    /** [sse-egress claude lane] the request is an Anthropic Message-Threads
+     *  payload, prepared through the SSE-egress adapters (inbound reconstruct+arm
+     *  → kernel) and recorded into the op log. The response leg tees the upstream
+     *  Anthropic SSE stream verbatim to the client and captures the reply (sse-
+     *  egress/claude.ts). Set only when the egress-plane gate is on; eg off falls
+     *  through to the legacy anthropic threads-mirror lane, which never sets it. */
+    claudeEgressLane?: boolean;
+    /** [sse-egress claude lane] the turn's system text, carried so the response-
+     *  capture leg can append the assistant reply to the op log with the SAME
+     *  system row the inbound leg recorded under. Set only on the claude lane. */
+    claudeSystemText?: string;
 };
 
 

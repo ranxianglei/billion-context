@@ -50,7 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
+import { executeThreadsReforge, isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -91,6 +91,7 @@ import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { prepareInteractions } from "./prepare-interactions.js";
+import { prepareClaudeEgress } from "./prepare-claude-egress.js";
 import { isInteractionsRequest, type CreateInteractionRequest } from "./sse-egress/wire.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -3605,8 +3606,18 @@ async function handleRequest(
                     // bare {model,input} on a confirmed /interactions path — never
                     // the four legacy wires, so those stay byte-identical. The path
                     // disambiguates the bare REST create from OpenAI Responses.
+                    //
+                    // [sse-egress claude lane] Message-Threads lane: route an
+                    // Anthropic Message-Threads payload (thread:{type}) through the
+                    // SSE-egress adapters (op-log plane) when the egress-plane gate
+                    // is on. eg off → falls through to prepareAnthropic, whose
+                    // session_ext threads mirror (#2926) stays untouched;
+                    // isThreadsBody never matches a plain Anthropic request, so
+                    // those keep the legacy path.
                     const preparedOut = egressPlaneGateOn() && isInteractionsRequest(work, urlPath)
-                        ? await prepareInteractions(work as CreateInteractionRequest, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin)
+                        ? await prepareInteractions(work as CreateInteractionRequest, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode)
+                        : protocol === "anthropic" && egressPlaneGateOn() && isThreadsBody(work)
+                        ? await prepareClaudeEgress(work as AnthropicRequestBody, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode)
                         : protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"

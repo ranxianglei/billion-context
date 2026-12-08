@@ -10,11 +10,14 @@
 // steady-state cells run on the wire diagonal only — bili is a line-holding
 // proxy, non-diagonal pairs are covered by S6 mid-session switches):
 //   main hosts: 840 raw / 672 N-A / 168 valid
-//   ext hosts:  ext1 18 + ext2 12 + ext3 22 = 52 valid
+//   ext hosts:  ext1 20 + ext2 12 + ext3 22 = 54 valid
 //               (single IC door ⇒ only ew=IC survives NA3; the interactions
-//                 lane adds ext1's 2 diagonal IX cells — #8401)
-//   total: 1100 raw / 880 N-A / 220 valid (axes v4 — Interactions IX egress
-//                 wire + interactions lane added, #8401; S6×IX is NA5).
+//                 lane adds ext1's 2 diagonal IX cells — #8401; the
+//                 claude-threads lane adds ext1's 2 diagonal AM cells —
+//                 #8401 follow-up)
+//   total: 1110 raw / 888 N-A / 222 valid (axes v5 — claude Message-Threads
+//                 egress lane added, #8401 follow-up; v4 added the
+//                 Interactions IX wire + lane, S6×IX is NA5).
 //
 // Usage:
 //   node matrix.mjs expand [--json]      # list cells (ID lines, or JSON)

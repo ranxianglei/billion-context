@@ -18,7 +18,7 @@ import {
     type BiliMessage,
 } from "acp-kernel/wire";
 import { createSseFramer, sseEventData } from "../../sse-util.js";
-import { recordEgressTurnSafely } from "../egress-lane-io.js";
+import { captureEgressResponse } from "./capture.js";
 import type { EgressOpLogStore } from "../../storage/egress-record.js";
 import {
     InteractionStatus,
@@ -124,13 +124,14 @@ export async function* parseInteractionStream(
     const decoder = new TextDecoder();
     const framer = createSseFramer();
     try {
-        let text = "";
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            text += decoder.decode(value, { stream: true });
-            for (const frame of framer.push(text)) {
-                text = "";
+            // Feed ONLY the newly decoded chunk. The framer is stateful and holds
+            // the unfinished event across calls (sse-util.ts createSseFramer);
+            // re-feeding an accumulated buffer duplicates the held partial line
+            // and corrupts any frame split across reads (silent event loss).
+            for (const frame of framer.push(decoder.decode(value, { stream: true }))) {
                 const ev = parseStreamFrame(frame);
                 if (!ev) continue;
                 events.push(ev);
@@ -151,10 +152,11 @@ export async function* parseInteractionStream(
                 yield ev;
             }
         }
-        // Drain any residual frame the framer held.
-        const residual = decoder.decode();
-        if (residual) text += residual;
-        for (const frame of framer.finish()) {
+        // Flush the decoder's tail into the framer, then drain everything the
+        // framer still holds (a partial event at EOF).
+        const tail = decoder.decode();
+        const frames = tail ? framer.push(tail) : [];
+        for (const frame of [...frames, ...framer.finish()]) {
             const ev = parseStreamFrame(frame);
             if (ev) {
                 events.push(ev);
@@ -285,14 +287,12 @@ export function reconstructModelMessage(events: StreamEvent[]): BiliMessage | nu
  *  this reply even when the client advances by `previous_interaction_id` (a
  *  delta) rather than re-sending history.
  *
- *  Fail-open: every parse/record error is logged and swallowed — the client
- *  response is already on the wire and must never be affected. Records ONLY when
- *  the lane already recorded this turn's request (the op-log flow is non-empty),
- *  so a session the lane does not track is never given a fresh log. The reply id
- *  is content-derived (reconstructModelMessage); bili mints no identity.
- *
- *  `st` + `sessionId` + the kernel-output `conversation` + `systemText` come from
- *  the Prepared the inbound leg built (prepare-interactions.ts). */
+ *  The record / fail-open skeleton is shared with the Claude lane via
+ *  captureEgressResponse (capture.ts); only the Interactions-specific stream
+ *  drain + prose fold (reconstructModelMessage) is injected here. Fail-open:
+ *  every parse/record error is logged and swallowed — the client response is
+ *  already on the wire and must never be affected. The reply id is
+ *  content-derived; bili mints no identity. */
 export async function captureInteractionsResponse(opts: {
     /** The egress op-log store (from getStore().egressOpLogStore()). */
     st: EgressOpLogStore;
@@ -305,35 +305,19 @@ export async function captureInteractionsResponse(opts: {
     body: ReadableStream<Uint8Array> | null;
     log: LaneLog;
 }): Promise<void> {
-    try {
-        // Only append to a flow the lane already records (prepare recorded this
-        // turn's request). An empty flow means the lane is not armed for this
-        // session — starting one here would desync from the client's own core.
-        const current = opts.st.egressStateView(opts.sessionId);
-        if (!current || current.length === 0) return;
-        const events: StreamEvent[] = [];
-        const gen = parseInteractionStream(opts.body, {});
-        let step = await gen.next();
-        while (!step.done) {
-            events.push(step.value);
-            step = await gen.next();
-        }
-        const modelMsg = reconstructModelMessage(events);
-        if (!modelMsg) return;
-        // prev=undefined → recordEgressTurn hydrates the current flow and diffs;
-        // the request rows are unchanged, so this lands exactly one append (the
-        // reply). recordEgressTurnSafely's identity/invariant faults throw, and
-        // the catch below keeps them off the wire.
-        recordEgressTurnSafely(opts.st, opts.sessionId, {
-            prev: undefined,
-            baseSeq: 0,
-            conversation: [...opts.conversation, modelMsg],
-            systemText: opts.systemText,
-            log: opts.log,
-        });
-    } catch (err) {
-        opts.log("warn", `[sse-egress] response capture failed (client response unaffected): ${err instanceof Error ? err.message : String(err)}`);
-    }
+    await captureEgressResponse({
+        ...opts,
+        reconstruct: async (body) => {
+            const events: StreamEvent[] = [];
+            const gen = parseInteractionStream(body, {});
+            let step = await gen.next();
+            while (!step.done) {
+                events.push(step.value);
+                step = await gen.next();
+            }
+            return reconstructModelMessage(events);
+        },
+    });
 }
 
 /** Human-readable status name for logs (falls back to the numeric value). */

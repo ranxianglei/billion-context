@@ -79,6 +79,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { captureInteractionsResponse } from "./sse-egress/outbound.js";
+import { captureClaudeResponse } from "./sse-egress/claude.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
@@ -2431,7 +2432,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     try {
         // #1295: commandcode streams terminate with their own finish event —
         // no fake-completion shape exists to buffer-and-retry (#371 off).
-        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && !prepared.interactionsLane && maxFakeCompletionRetries() > 0) {
+        if (prepared !== null && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough && !prepared.interactionsLane && !prepared.claudeEgressLane && maxFakeCompletionRetries() > 0) {
             // #1900: retry from wireBody — the exact bytes this request's main
             // attempt shipped (post wireTransform and any same-request re-send),
             // never the raw client body: upstream may have rejected those raw
@@ -2491,30 +2492,43 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             opencodeLogId: upstream.headers.get("x-opencode-log-id") ?? undefined,
             cfRay: upstream.headers.get("cf-ray") ?? undefined,
         };
-        if (prepared && prepared.interactionsLane && prepared.stream && (upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
-            // Interactions lane (sse-egress #8401): the CLIENT leg pipes the
-            // upstream SSE stream through VERBATIM (the chat strip pipes below
-            // expect the OpenAI / Anthropic / Google SSE shape and would mangle
-            // Interactions step/content events). The CAPTURE leg parses the same
-            // bytes server-side and appends the assistant's reply to the op log,
-            // so the log holds the full conversation and the NEXT turn's
-            // reconstructLiveView sees this reply even when the client advances by
-            // previous_interaction_id (delta) instead of re-sending history. The
-            // REQUEST side (kernel compression + op-log record under arming rule
-            // (b)) is already done in prepare-interactions. Response capture is
+        if (prepared && (prepared.interactionsLane || prepared.claudeEgressLane) && prepared.stream && (upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
+            // sse-egress SSE lane (Interactions #8401 / claude Message-Threads):
+            // these are STATEFUL incremental lanes — the upstream holds a chain
+            // (previous_interaction_id / previous_message_id) that the client
+            // advances by delta reference instead of re-sending history. The client
+            // leg therefore pipes the upstream SSE stream through VERBATIM, and we
+            // bypass the chat-strip pipes / fake-completion retry below: those are
+            // built for stateless request/response wires, and reshaping or retrying
+            // a stateful turn risks side effects on the upstream chain (same reason
+            // as the fake-completion exclusion above). The CAPTURE leg parses the
+            // SAME bytes server-side and appends the assistant's reply to the op
+            // log, so the log holds the full conversation and the NEXT turn's
+            // reconstructLiveView sees this reply. The REQUEST side (kernel
+            // compression + op-log record under arming rule (b)) is already done in
+            // prepare-interactions / prepare-claude-egress. Response capture is
             // fail-open (a parse/record fault never touches the wire); the
             // reforge/fold compaction stays a rollout-gated follow-up.
             const st = getStore()?.egressOpLogStore();
             if (st) {
                 const [clientBranch, captureBranch] = responseBody.tee();
-                const captureDone = captureInteractionsResponse({
-                    st,
-                    sessionId: prepared.session.id,
-                    conversation: prepared.processedMessages,
-                    systemText: prepared.interactionsSystemText ?? "",
-                    body: captureBranch,
-                    log,
-                });
+                const captureDone = prepared.claudeEgressLane
+                    ? captureClaudeResponse({
+                        st,
+                        sessionId: prepared.session.id,
+                        conversation: prepared.processedMessages,
+                        systemText: prepared.claudeSystemText ?? "",
+                        body: captureBranch,
+                        log,
+                    })
+                    : captureInteractionsResponse({
+                        st,
+                        sessionId: prepared.session.id,
+                        conversation: prepared.processedMessages,
+                        systemText: prepared.interactionsSystemText ?? "",
+                        body: captureBranch,
+                        log,
+                    });
                 await pipeThrough(clientBranch, res);
                 await captureDone;
             } else {
