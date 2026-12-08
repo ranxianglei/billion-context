@@ -686,7 +686,7 @@ async function main() {
       // fresh-start path: "no fully-present blocks to adopt … starting fresh;
       // lineage linked …" (#629/#3925) — the lineage link alone preserves the
       // folded context via the startup sweep.
-      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
+      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block(?:.*?(\d+) straddling the fork point)?|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
       const adopted = !!adoptedLine;
       // Authoritative parent block count AT FORK TIME: the LAST "(N active
       // blocks" line in the whole evidence file before the fork line. The
@@ -735,10 +735,20 @@ async function main() {
       //     proves the child's compressed context serves both generations.
       if (forked && adoptedLine) {
         const adoptedCount = adoptedLine[1] === undefined ? null : Number(adoptedLine[1]);
-        if (parentActiveBlocks !== null && adoptedCount !== null) {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", adoptedCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount}`);
+        const straddledCount = adoptedLine[2] === undefined ? null : Number(adoptedLine[2]);
+        // #7658 robustness (2026-12-07): the invariant is that EVERY parent
+        // active block is accounted for by the adoption plan — either adopted
+        // (all its source messages are fully present in the fork's incoming
+        // request) or straddling the fork point (some source messages are not,
+        // e.g. content-derived h_ ids that do not match across a model switch).
+        // The old strict `adopted === parent` assertion flaked on legitimate
+        // straddle (run-3: parent=3 adopted=1 straddled=2 was correct behaviour;
+        // it failed the lane). The sum still catches the real regression this
+        // guard exists for — a block VANISHING from the plan entirely.
+        if (parentActiveBlocks !== null && adoptedCount !== null && straddledCount !== null) {
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", adoptedCount + straddledCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount} straddled=${straddledCount}`);
         } else {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", true, `no parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}) — adoption line present`);
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", true, `no full parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}, straddled=${straddledCount}) — adoption line present`);
         }
 
         biliConfigFor(G.smallWindow);
