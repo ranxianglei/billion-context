@@ -381,6 +381,71 @@ export function resolveEgressAuthority(args: {
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
 
+// ─── Bounded identity convergence (owner decision 2026-12-09) ───────────
+// The #8098 twin check rejects a msgid-less resend whose content matches a
+// host-id ledger row (400 → the client is expected to reanchor). A client
+// that CANNOT reanchor — pi's poisoned journal makes every resume ride
+// without msgids (the walker bails on the leftover branch entries) — turns
+// that into a permanent 400 loop: each retry re-mints the same content-derived
+// id, each retry records nothing, the session bricks (restart-lane P0/P1/P2:
+// three identical rejections, then the client gives up). The owner's ruling:
+// after N consecutive IDENTICAL rejections the server performs the rebase
+// itself — record the batch under the content-derived ids (they become the
+// baseline; the old host rows stay, and the ambiguous-content-key exemption
+// keeps later identical resends quiet) and stamp the full-mode signal so any
+// pin state resets. The freeze faults (a wire id reused for a DIFFERENT
+// message) carry no twinReMint payload and NEVER converge — this is one fault
+// class, not a general amnesty.
+
+const IDENTITY_REBASE_THRESHOLD = 3;
+const identityRejections = new Map<string, { sig: string; count: number }>();
+const identityRebaseReceipts = new Set<string>();
+const IDENTITY_RECEIPT_CAP = 4096;
+
+/** The record step with the bounded convergence wrapped around it. Returns
+ *  the stamped view plus whether THIS turn converged (the response chokepoint
+ *  stamps x-bili-msgid-mode: full off the receipt). A sub-threshold twin
+ *  fault rethrows unchanged (the 400 path); any other error propagates
+ *  untouched. */
+export function recordEgressTurnConvergent(
+    args: Parameters<typeof recordEgressTurn>[0],
+    log: LaneLog,
+): { view: EgressViewRow[]; rebased: boolean } {
+    try {
+        const view = recordEgressTurn(args);
+        identityRejections.delete(args.sessionId);
+        return { view, rebased: false };
+    } catch (err) {
+        const twin = err instanceof EgressIdentityFaultError ? err.twinReMint : undefined;
+        if (twin === undefined) throw err;
+        const sig = `${twin.msgid}\u0000${twin.twin}`;
+        const rec = identityRejections.get(args.sessionId);
+        const count = rec !== undefined && rec.sig === sig ? rec.count + 1 : 1;
+        identityRejections.set(args.sessionId, { sig, count });
+        if (count < IDENTITY_REBASE_THRESHOLD) throw err;
+        // Converged: the Nth identical rejection records under the h_ ids.
+        // reanchor: the host-id rows the resent view no longer carries retire
+        // as a D-run (the structural key is msgid-scoped, so an h_ row never
+        // byte-matches its host twin — the diff emits I + D, never a U); the
+        // D gate's reanchor branch is the sanctioned retirement path.
+        const view = recordEgressTurn({ ...args, identityRebase: true, reanchor: true });
+        identityRejections.delete(args.sessionId);
+        if (identityRebaseReceipts.size >= IDENTITY_RECEIPT_CAP) identityRebaseReceipts.clear();
+        identityRebaseReceipts.add(args.sessionId);
+        log("warn", `[${args.sessionId}] egress identity twin rejected ${count}× consecutively (identical content, ${twin.msgid} over row ${twin.twin}) — rebasing the session under content-derived ids + full-mode signal (owner decision 2026-12-09; the client cannot reanchor)`);
+        return { view, rebased: true };
+    }
+}
+
+/** The response-side half: true once per converged session — the chokepoint
+ *  (relay.ts, the ONE place every lane's 2xx headers commit) stamps
+ *  x-bili-msgid-mode: full (the pin state reset; a cooperating client rides
+ *  the full form next turn). The cap-clear bounds the set even when a
+ *  converged session never answers another request. */
+export function consumeEgressIdentityRebase(sessionId: string): boolean {
+    return identityRebaseReceipts.delete(sessionId);
+}
+
 /** Record THIS turn per the outcome (see the ORDER MATTERS note above):
  * swapped → the swapped core (flow bytes + new client rows),
  * bootstrapping → the client core exactly once, legacy / unreadable
@@ -413,7 +478,7 @@ export function recordAuthorityTurn(
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
-        recordEgressTurn({
+        recordEgressTurnConvergent({
             store: st,
             sessionId,
             prev: outcome.base.length > 0 ? outcome.base : undefined,
@@ -424,7 +489,7 @@ export function recordAuthorityTurn(
             blockLedger,
             armed,
             reanchor,
-        });
+        }, log);
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
@@ -482,7 +547,7 @@ export function recordEgressTurnSafely(
     },
 ): EgressViewRow[] | null {
     try {
-        return recordEgressTurn({
+        return recordEgressTurnConvergent({
             store: st,
             sessionId,
             prev: args.prev,
@@ -493,7 +558,7 @@ export function recordEgressTurnSafely(
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
-        });
+        }, args.log).view;
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault

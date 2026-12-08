@@ -3,6 +3,8 @@ import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
+import { consumeEgressIdentityRebase } from "./egress-lane-io.js";
+import { MSGID_MODE_HEADER } from "../msgid-pin.js";
 // #1440 P2 cut 4: upstream relay zone (forward) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
 import http from "node:http";
@@ -2161,6 +2163,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         if (prepared !== null) respHeaders["x-bili-session"] = prepared.session.id;
         // #5418: the prepare lane's own success-response headers (watermark seq stamp).
         if (prepared !== null && prepared.responseExtraHeaders !== undefined) Object.assign(respHeaders, prepared.responseExtraHeaders);
+        // Owner decision 2026-12-09: an identity-rebase convergence this turn
+        // stamps the full-mode signal — the pin state reset; a cooperating
+        // client rides the full form next turn. ONE chokepoint, all lanes.
+        if (prepared !== null && consumeEgressIdentityRebase(prepared.session.id)) {
+            respHeaders[MSGID_MODE_HEADER] = "full";
+        }
         res.writeHead(upstream.status, respHeaders);
     }
     // #4204: a resolved response preserves the existing account-hold recovery

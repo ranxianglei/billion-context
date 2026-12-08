@@ -78,9 +78,15 @@ const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  * forget its ack and reanchor (one create next turn) — recoverable, and
  * NOTHING is recorded (the whole op batch is rejected before the write). */
 export class EgressIdentityFaultError extends Error {
-    constructor(message: string) {
+    /** Owner decision 2026-12-09 (restart-lane deadlock): set ONLY on the
+     *  twin-check throw (a content-derived id re-minted over a host-id row) —
+     *  the convergence wrapper keys on it. A freeze fault (wire id reused for
+     *  a DIFFERENT message) carries no payload and NEVER converges. */
+    readonly twinReMint?: { readonly msgid: string; readonly twin: string };
+    constructor(message: string, twinReMint?: { readonly msgid: string; readonly twin: string }) {
         super(message);
         this.name = "EgressIdentityFaultError";
+        this.twinReMint = twinReMint;
     }
 }
 
@@ -448,6 +454,11 @@ function assertEgressOpsInvariants(
     ops: EgressOp[],
     reanchor: boolean,
     blockLedger: EgressBlockLedgerInput | undefined,
+    /** Owner decision 2026-12-09 (restart-lane deadlock): the twin check is
+     *  SKIPPED and the batch records as presented — the h_ ids ARE the new
+     *  baseline. Write permission for the bounded convergence; the caller
+     *  (recordEgressTurnConvergent) owns the counting. */
+    identityRebase?: boolean,
 ): void {
     for (const op of ops) {
         if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
@@ -457,7 +468,9 @@ function assertEgressOpsInvariants(
         }
     }
     const hostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && !EGRESS_H_ROOT_RE.test(r.msgid));
-    if (hostIds) {
+    // Owner decision 2026-12-09: identityRebase skips ONLY the twin check (the
+    // h_ re-mint over a host-id row) — the U/D gates and the freeze still run.
+    if (hostIds && !identityRebase) {
         // #8098 (T1 review finding 7): a content key shared by TWO prev rows
         // (two "ok" user messages → h_x, h_x_1) is AMBIGUOUS — last-wins
         // would 400 a third identical message's remint against the wrong
@@ -481,6 +494,7 @@ function assertEgressOpsInvariants(
             if (twin !== undefined && twin !== op.msgid) {
                 throw new EgressIdentityFaultError(
                     `content-derived id ${op.msgid} re-minted over ledger row ${twin} (identical content, new hash id) — the request lost its envelope ids and the session is about to re-base under hash ids (400 → reanchor; bytes were not recorded)`,
+                    { msgid: op.msgid, twin },
                 );
             }
         }
@@ -872,6 +886,11 @@ export function recordEgressTurn(args: {
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
     reanchor?: boolean;
+    /** Owner decision 2026-12-09: write permission for the bounded identity
+     *  convergence — set ONLY by recordEgressTurnConvergent after N
+     *  consecutive identical twin rejections; the twin check skips and the
+     *  h_ ids become the session's new baseline. Direct callers never set it. */
+    identityRebase?: boolean;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -894,7 +913,7 @@ export function recordEgressTurn(args: {
     // #8098: armed turns hard-assert the op batch BEFORE anything is written
     // (U never non-system / D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
-    if (args.armed) assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger);
+    if (args.armed) assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.identityRebase === true);
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
