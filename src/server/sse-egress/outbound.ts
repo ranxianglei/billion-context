@@ -18,7 +18,7 @@ import {
     type BiliMessage,
 } from "acp-kernel/wire";
 import { createSseFramer, sseEventData } from "../../sse-util.js";
-import { recordEgressTurnSafely } from "../egress-lane-io.js";
+import { captureEgressResponse } from "./capture.js";
 import type { EgressOpLogStore } from "../../storage/egress-record.js";
 import {
     InteractionStatus,
@@ -285,14 +285,12 @@ export function reconstructModelMessage(events: StreamEvent[]): BiliMessage | nu
  *  this reply even when the client advances by `previous_interaction_id` (a
  *  delta) rather than re-sending history.
  *
- *  Fail-open: every parse/record error is logged and swallowed — the client
- *  response is already on the wire and must never be affected. Records ONLY when
- *  the lane already recorded this turn's request (the op-log flow is non-empty),
- *  so a session the lane does not track is never given a fresh log. The reply id
- *  is content-derived (reconstructModelMessage); bili mints no identity.
- *
- *  `st` + `sessionId` + the kernel-output `conversation` + `systemText` come from
- *  the Prepared the inbound leg built (prepare-interactions.ts). */
+ *  The record / fail-open skeleton is shared with the Claude lane via
+ *  captureEgressResponse (capture.ts); only the Interactions-specific stream
+ *  drain + prose fold (reconstructModelMessage) is injected here. Fail-open:
+ *  every parse/record error is logged and swallowed — the client response is
+ *  already on the wire and must never be affected. The reply id is
+ *  content-derived; bili mints no identity. */
 export async function captureInteractionsResponse(opts: {
     /** The egress op-log store (from getStore().egressOpLogStore()). */
     st: EgressOpLogStore;
@@ -305,35 +303,19 @@ export async function captureInteractionsResponse(opts: {
     body: ReadableStream<Uint8Array> | null;
     log: LaneLog;
 }): Promise<void> {
-    try {
-        // Only append to a flow the lane already records (prepare recorded this
-        // turn's request). An empty flow means the lane is not armed for this
-        // session — starting one here would desync from the client's own core.
-        const current = opts.st.egressStateView(opts.sessionId);
-        if (!current || current.length === 0) return;
-        const events: StreamEvent[] = [];
-        const gen = parseInteractionStream(opts.body, {});
-        let step = await gen.next();
-        while (!step.done) {
-            events.push(step.value);
-            step = await gen.next();
-        }
-        const modelMsg = reconstructModelMessage(events);
-        if (!modelMsg) return;
-        // prev=undefined → recordEgressTurn hydrates the current flow and diffs;
-        // the request rows are unchanged, so this lands exactly one append (the
-        // reply). recordEgressTurnSafely's identity/invariant faults throw, and
-        // the catch below keeps them off the wire.
-        recordEgressTurnSafely(opts.st, opts.sessionId, {
-            prev: undefined,
-            baseSeq: 0,
-            conversation: [...opts.conversation, modelMsg],
-            systemText: opts.systemText,
-            log: opts.log,
-        });
-    } catch (err) {
-        opts.log("warn", `[sse-egress] response capture failed (client response unaffected): ${err instanceof Error ? err.message : String(err)}`);
-    }
+    await captureEgressResponse({
+        ...opts,
+        reconstruct: async (body) => {
+            const events: StreamEvent[] = [];
+            const gen = parseInteractionStream(body, {});
+            let step = await gen.next();
+            while (!step.done) {
+                events.push(step.value);
+                step = await gen.next();
+            }
+            return reconstructModelMessage(events);
+        },
+    });
 }
 
 /** Human-readable status name for logs (falls back to the numeric value). */
