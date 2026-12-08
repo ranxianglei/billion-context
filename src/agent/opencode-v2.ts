@@ -54,6 +54,7 @@
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
@@ -453,11 +454,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
             const body = payload as Record<string, unknown>;
             // The entries: the SDK zip (wire detection + conversation key +
-            // length/role hard checks) over the SAME core-aligned host id
-            // list the x-bili-msg-ids stamp above uses — one proof source,
-            // no second walker. undefined ids = whole-turn degrade (the
-            // legacy header lane carries the pin).
-            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, opencodeV2MsgIdList(e.messages)));
+            // length/role hard checks) over the harvested host id list. The
+            // context hook stored the ids (the http.request event carries none
+            // on real 2.x builds), alignedMsgIdsForWireAuto proves them 1:1
+            // onto THIS wire (anthropic or openai lowering, token-proof).
+            // Builds that DO surface ids on the event fall back to the legacy
+            // #5825 list (count/role-checked by the zip). undefined ids =
+            // whole-turn degrade (the legacy header lane carries the pin).
+            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body) ?? opencodeV2MsgIdList(e.messages)));
             if (env === undefined) {
                 if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
                 return;
@@ -737,6 +741,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             if (message.role !== "user" || !BILI_REPORT_ID_RE.test(message.id ?? "")) messages[kept++] = message;
                         });
                         messages.length = kept;
+                        if (name === "context") {
+                            // (owner ruling 2026-12-09): the http.request seam
+                            // carries NO ids on real builds (event.messages is
+                            // undefined), so the host ids are harvested HERE —
+                            // the context hook fires right before request
+                            // assembly with the full {id,role,content}[] list.
+                            // The envelope seam then proves them onto the wire
+                            // (alignedMsgIdsForWireAuto); without this harvest
+                            // every eg turn degrades to a content-hash id and
+                            // the universal egress gate fails the whole request.
+                            harvestOpencodeMsgIds(typeof event.sessionID === "string" ? event.sessionID : undefined, messages);
+                        }
                     });
                     if (reg) registrations.push(reg);
                 }

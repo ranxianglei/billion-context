@@ -177,8 +177,10 @@ function v3rows(rows: EgressViewRow[]): Array<string> {
     return rows.map((r) => `${r.msgid}|${r.type}|${r.role}|${r.bytes ?? ""}`);
 }
 
-test("B3 × egress plane OFF (default): the fast path is untouched, no op-log rows", async () => {
-    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+test("B3 × egress plane OFF (explicitly disabled — default flipped ON by #8452): the fast path is untouched, no op-log rows", async () => {
+    // #8452 flipped egressPlane DEFAULT-ON, so "unset" no longer means off —
+    // pin it off explicitly to keep testing the inert fast path.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = freshDir();
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;

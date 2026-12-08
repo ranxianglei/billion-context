@@ -19,7 +19,7 @@ process.env.NODE_TEST_CONTEXT = "1";
 
 const { maybeIncrementalOpencode, opencodeIncrementalOnResponse, __resetOpencodeIncrementalForTests, createV1ServerHooks } = await import("../src/agent/opencode-native.ts");
 const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
-const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry } = await import("../src/agent/opencode-msgids.ts");
+const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
 import type { V2HttpRequestEvent, V2State } from "../src/agent/opencode-v2.ts";
 
 const MODEL_URL = "https://api.anthropic.com/v1/messages";
@@ -435,4 +435,65 @@ test("opencode msgids: deriveOpencodeEntry unit-level normalization", () => {
 
     assert.equal(deriveOpencodeEntry({ info: { role: "system" }, parts: [] }).shape, null, "non-conversation roles poison the entry only");
     assert.equal(deriveOpencodeEntry({ id: "not-a-host-id", role: "user", content: [] }).id, "", "foreign-shaped ids stay unusable");
+});
+
+// ── openai-wire alignment (envelope seam — opencode-v2.ts maybeAttachEnvelope).
+// The gate's opencode2 lane rides an openai-compatible provider, so the
+// envelope path must prove harvested host ids onto an OPENAI-WIRE messages
+// array: leading system/developer run skipped (hoisted out of the id space),
+// assistant tool_calls anchored by id+name, tool messages paired with the
+// harvest's `tool`→`user` normalization and matched on the call-id anchor.
+
+test("opencode msgids: openai wire proves harvested ids (system skipped, tool session)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_1";
+    fireContext(sid, [
+        ctxMessage("msg_ou1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_oa1", "assistant", [
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+        ctxMessage("msg_ot1", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
+        ]),
+    ]);
+    const wire = [
+        { role: "system", content: "be terse" },
+        { role: "user", content: [{ type: "text", text: "read README" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reading." }], tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call_1", content: "file contents" },
+    ];
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, wire), ["msg_ou1", "msg_oa1", "msg_ot1"],
+        "leading system skipped; assistant tool_calls anchored by id+name; tool message pairs with the tool→user harvest entry via the call-id anchor");
+});
+
+test("opencode msgids: openai wire drift / count / duplicate degrade to undefined", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_2";
+    fireContext(sid, [ctxMessage("msg_ou1", "user", [{ type: "text", text: "hello" }])]);
+    // wire text differs from the harvest → no proof
+    assert.equal(alignedMsgIdsForOpenAiWire(sid, [{ role: "user", content: [{ type: "text", text: "hello EDITED" }] }]), undefined);
+    // count mismatch → no proof
+    assert.equal(alignedMsgIdsForOpenAiWire(sid, [
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "extra" },
+    ]), undefined);
+    // duplicate ids → no proof even when every position aligns
+    fireContext(sid, [
+        ctxMessage("msg_dup", "user", [{ type: "text", text: "a" }]),
+        ctxMessage("msg_dup", "assistant", [{ type: "text", text: "b" }]),
+    ]);
+    assert.equal(alignedMsgIdsForOpenAiWire(sid, [
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+    ]), undefined, "duplicate ids never ride");
+});
+
+test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai payload + non-messages)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_auto_1";
+    fireContext(sid, [ctxMessage("msg_au1", "user", [{ type: "text", text: "hi" }])]);
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, { messages: [{ role: "user", content: "hi" }] }), ["msg_au1"],
+        "an openai-shaped payload proves its harvested ids through the auto entry point");
+    assert.equal(alignedMsgIdsForWireAuto(sid, { contents: [] }), undefined, "a non-messages payload (google/responses) rides without ids");
 });

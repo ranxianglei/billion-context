@@ -201,6 +201,146 @@ function wireContentToks(content: unknown): string[] | null {
     return toks;
 }
 
+/** Token sequence of one OPENAI-WIRE message, or null on any unmatchable
+ *  field. Mirrors the host token alphabet (t/c/r/o) so the SAME harvest can
+ *  be proven against an OpenAI-compatible provider wire — the gate's
+ *  opencode lanes run openai-compatible endpoints, and #8xxx (owner
+ *  2026-12-09) made every un-stamped turn a hard 400, so a missing openai
+ *  prover bricks the lane.
+ *
+ *  Wire shape differences vs the anthropic wire this must absorb:
+ *   - tool results are standalone `role:"tool"` messages keyed by
+ *     `tool_call_id` (anthropic nests `tool_result` blocks inside user msgs);
+ *   - assistant tool calls live in a sibling `tool_calls` array, not in
+ *     `content` (content carries only text/media blocks);
+ *   - a leading `system`/`developer` run sits INSIDE `messages` (anthropic
+ *     hoists it to a top-level `system` field) — the kernel hoists it out of
+ *     the id space, so the aligner skips it (see alignedMsgIdsForOpenAiWire). */
+function openAiContentToks(content: unknown): string[] | null {
+    if (content === undefined || content === null) return [];
+    if (typeof content === "string") return [`t${T}${content}`];
+    if (!Array.isArray(content)) return null;
+    const toks: string[] = [];
+    for (const block of content) {
+        const b = obj(block);
+        if (b === undefined) return null;
+        const type = str(b.type);
+        if (type === "text") {
+            const text = str(b.text);
+            if (text === undefined) return null;
+            toks.push(`t${T}${text}`);
+        } else if (type === "image_url" || type === "input_image" || type === "file") {
+            toks.push("o:m");
+        } else {
+            // refusal / unknown block: no proven host counterpart.
+            return null;
+        }
+    }
+    return toks;
+}
+
+function openAiWireToks(msg: Record<string, unknown>): string[] | null {
+    const role = str(msg.role);
+    if (role === "tool") {
+        const id = str(msg.tool_call_id);
+        if (id === undefined) return null;
+        // The OpenAI wire carries NO error flag on a tool message, so this
+        // token omits it; openAiTokMatches compares the call-id anchor.
+        return [`r${T}${id}`];
+    }
+    if (role === "assistant") {
+        const toks = openAiContentToks(msg.content);
+        if (toks === null) return null;
+        const toolCalls = msg.tool_calls;
+        if (toolCalls !== undefined && toolCalls !== null) {
+            if (!Array.isArray(toolCalls)) return null;
+            for (const tc of toolCalls) {
+                const tco = obj(tc);
+                const id = tco === undefined ? undefined : str(tco.id);
+                const fn = tco === undefined ? undefined : obj(tco.function);
+                const name = fn === undefined ? undefined : str(fn.name);
+                if (id === undefined || name === undefined) return null;
+                toks.push(`c${T}${id}${T}${name}`);
+            }
+        }
+        return toks;
+    }
+    if (role === "user") return openAiContentToks(msg.content);
+    return null;
+}
+
+/** Compare one openai-wire token against the harvested host token. Tool
+ *  results match on the provider-unique call-id anchor ONLY (the wire lacks
+ *  the error flag the harvest carries); every other token is byte-equal. */
+function openAiTokMatches(wireTok: string, harvestTok: string): boolean {
+    if (wireTok === harvestTok) return true;
+    const RPFX = `r${T}`;
+    if (wireTok.startsWith(RPFX) && harvestTok.startsWith(RPFX)) {
+        const wireId = wireTok.slice(RPFX.length);
+        const harvestRest = harvestTok.slice(RPFX.length);
+        return harvestRest === wireId || harvestRest.startsWith(wireId + T);
+    }
+    return false;
+}
+
+/** Client ids for one OPENAI-WIRE `messages` array (leading system/developer
+ *  run skipped — it is hoisted out of the id space), or undefined when
+ *  alignment cannot be proven. Same all-or-nothing contract as
+ *  alignedMsgIdsForWire. */
+export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[] | undefined {
+    const stored = harvests.get(sid);
+    if (stored === undefined || !Array.isArray(wire)) return undefined;
+    let start = 0;
+    while (start < wire.length) {
+        const m = obj(wire[start]);
+        const role = m === undefined ? undefined : str(m.role);
+        if (role === "system" || role === "developer") start++;
+        else break;
+    }
+    const conv = wire.slice(start);
+    if (stored.entries.length !== conv.length) return undefined;
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < conv.length; i++) {
+        const entry = stored.entries[i];
+        if (entry.id === "" || entry.shape === null) return undefined;
+        const msg = obj(conv[i]);
+        if (msg === undefined) return undefined;
+        const role = str(msg.role);
+        // The harvest normalizes host `tool` to wire `user`; an openai-wire
+        // `tool` message therefore pairs with a `user`-shaped harvest entry.
+        const expectedRole = role === "tool" ? "user" : role;
+        if (expectedRole !== entry.shape.role) return undefined;
+        const toks = openAiWireToks(msg);
+        if (toks === null || toks.length !== entry.shape.toks.length) return undefined;
+        for (let j = 0; j < toks.length; j++) {
+            if (!openAiTokMatches(toks[j], entry.shape.toks[j])) return undefined;
+        }
+        if (seen.has(entry.id)) return undefined;
+        seen.add(entry.id);
+        ids.push(entry.id);
+    }
+    return ids;
+}
+
+/** Format-agnostic entry point for the envelope seam: extract the
+ *  conversation from a request body and prove harvested ids onto it. Tries
+ *  the anthropic lowering first, then openai — both are token-proven, so a
+ *  false positive would require an exact fingerprint collision (the ledger
+ *  joins those as one message anyway). Google (`contents`) / responses
+ *  (`input`) conversations are not yet lowered — those turns ride without
+ *  ids and the universal egress gate fails them loudly rather than silently.
+ *
+ *  Returns undefined (whole turn degrades) when no harvest exists, the
+ *  conversation shape is unhandled, or no lowering proves 1:1. */
+export function alignedMsgIdsForWireAuto(sid: string, payload: unknown): string[] | undefined {
+    const p = obj(payload);
+    if (p === undefined) return undefined;
+    const messages = p.messages;
+    if (!Array.isArray(messages)) return undefined;
+    return alignedMsgIdsForWire(sid, messages) ?? alignedMsgIdsForOpenAiWire(sid, messages);
+}
+
 /** Client ids for the FULL wire message list of one planned turn, or
  *  undefined when alignment cannot be proven (no harvest for the session,
  *  count mismatch, unalignable/divergent entries, duplicate ids). The
