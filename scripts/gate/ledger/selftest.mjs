@@ -33,15 +33,15 @@ console.log("matrix data:");
 const m = loadMatrix();
 const c = counts(expandCells(m));
 ok(c.main.total === 840 && c.main.na === 672, "main v4: 840 raw / 672 N-A (Interactions IX egress wire + interactions lane; #8401)", JSON.stringify(c.main));
-ok(c.ext1.total === 90, "ext1: 90", JSON.stringify(c.ext1));
+ok(c.ext1.total === 100, "ext1: 100 (v5 adds the claude-threads lane's 10 raw cells; #8401 follow-up)", JSON.stringify(c.ext1));
 ok(c.ext2.total === 60, "ext2: 60 (C-A only)", JSON.stringify(c.ext2));
 ok(c.ext3.total === 110, "ext3: 110 (C-A only)", JSON.stringify(c.ext3));
 const valid = expandCells(m).filter((x) => !x.na).length;
-ok(valid === 220, "total valid cells = 220 (line-holding semantics: 168 main + 52 ext; v4 added the Interactions IX lane; #8401)", `got ${valid}`);
+ok(valid === 222, "total valid cells = 222 (line-holding semantics: 168 main + 54 ext; v5 added the claude-threads lane; #8401 follow-up)", `got ${valid}`);
 const s0layers = layersForCell(expandCells(m).find((x) => x.id === "dsh-IC-IC-S0-CA"), m);
 ok(s0layers.includes("A2") && s0layers.includes("B1") && s0layers.includes("D2") && !s0layers.includes("D1"),
   "S0 cell carries A/B/D/G/H bits, D1 excluded (per-host)", s0layers.join(","));
-ok(expandCells(m).every((x) => /^(dsh|pi|codex|opencode2?|claude|[a-z]+)-[A-Z0-9]+-[A-Z]{2}-S\d-C[A-Z]$/.test(x.id)),
+ok(expandCells(m).every((x) => /^(dsh|pi|codex|opencode2?|claude|[a-z][a-z0-9-]*)-[A-Z0-9]+-[A-Z]{2}-S\d-C[A-Z]$/.test(x.id)),
   "cell IDs match the host-door-ew-scenario-config grammar");
 
 // ---------------------------------------------------------- synthetic run ---
@@ -586,7 +586,7 @@ const sum = renderSummary(g);
 ok(sum.includes("dsh-IC-IC-S0-CA") && sum.includes("overall: **pass**"), "summary.md renders cell + overall");
 const cov = { "dsh-IC-IC-S0-CA": { layers: { A: { A2: "pass" } } } };
 const covMd = renderCoverage(m, cov);
-ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("220"), "coverage.md renders table + legend + 220 valid total");
+ok(covMd.includes("dsh-IC-IC-S0-CA") && covMd.includes("✅") && covMd.includes("222"), "coverage.md renders table + legend + 222 valid total");
 
 // ---- case 15: H9 block coord immutability (#8242) + state<->flow reconciliation (#8312) ----
 // Synthetic egress_block_flow: coords are a BIRTH fact — every U/D row must
