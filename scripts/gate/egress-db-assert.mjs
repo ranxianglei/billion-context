@@ -315,6 +315,21 @@ record(
     liveMsgidCountsByOp.set(r.op_seq, liveMsgidCounts());
   }
   const compressReceiptPrefixes = ["[Compressed", "[Compression FAILED", "[Compression refused", "[Compression no-op"];
+  // Product D-gate (src/storage/egress-record.ts, exemption (f), #8439): the
+  // kernel hides a consumed compress exchange (call + receipt) in an earlier
+  // batch; a SPLIT element's non-tool head survives that hide as head-only
+  // residue and is retired later (proxy drops closed compress-turn reasoning;
+  // hosts trim volatile reasoning). The product probes the element's flow
+  // history for a compress tool-call row; the mirror builds the same set once.
+  const residueElements = new Set();
+  for (const r of flowRows) {
+    if (r.row_type !== "I" || r.msgid === null) continue;
+    const core = safeJson(r.bytes);
+    if (core.contentType !== "tool-call") continue;
+    const name = core.toolName;
+    if (name !== "compress" && !/^mcp__[a-z0-9]+__compress$/i.test(String(name))) continue;
+    residueElements.add(r.msgid);
+  }
   const compressExchangeOf = (rows) => {
     const callMsgids = new Set();
     const callToolIds = new Set();
@@ -343,6 +358,7 @@ record(
   let carrierReplacements = 0;
   let partTrims = 0;
   let compressExchanges = 0;
+  let residueRetirements = 0;
   const badIds = [];
   for (const r of dRows) {
     const groupSeq = groupSeqs.find((seq) => seq >= r.op_seq);
@@ -390,6 +406,10 @@ record(
         partTrims++;
         continue;
       }
+      if (residueElements.has(row.msgid)) {
+        residueRetirements++;
+        continue;
+      }
       outside.push(row);
     }
     if (outside.length > 0) {
@@ -412,7 +432,7 @@ record(
     "each D batch stays within its fold target or is a designed retirement",
     bad === 0 && dRows.length > 0,
     bad === 0
-      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} flanked=${flanked} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims}`
+      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} flanked=${flanked} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims} residue=${residueRetirements}`
       : badIds.join(" ; "),
   );
 }
