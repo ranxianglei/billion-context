@@ -1211,6 +1211,64 @@ test("emergency with effective pending routes to the max-pending tier (post-fix 
   );
 });
 
+test("#8418: EMERGENCY nudges when hard-gapped sub-floor islands together clear the floor", () => {
+  const core = createCore();
+  const config = buildConfig({
+    nudge: {
+      ...buildConfig().nudge,
+      emergencyThresholdPct: 0.95,
+      maxContextLimitPct: 0.75,
+    },
+    compress: {
+      minCompressRange: 20000,
+      maxSummaryLength: 0,
+      minSummaryLength: 0,
+    },
+    preserveRecentMessages: 0,
+  });
+  // #8418 orchestrator shape: many short compressible islands, each below the
+  // floor, separated by compress receipts (synthetic summary messages = hard
+  // gaps). mergeRangesToThreshold cannot bridge hard gaps and drops every
+  // sub-floor island, so mergedUnits is empty — but the raw compressible total
+  // clears the floor, and the apply-side gate is per-CALL, so a multi-range
+  // batch is legal. Pre-fix this suppressed at EMERGENCY (T1 effective 0); the
+  // recommend-node fallback + per-call pendingByTier accounting must now
+  // advertise it.
+  const SUMMARY = "[Compressed conversation section]";
+  const messages: CoreMessage[] = [];
+  let id = 0;
+  for (let island = 0; island < 3; island++) {
+    for (let i = 0; i < 20; i++) {
+      messages.push(
+        textMessage(id % 2 === 0 ? "user" : "assistant", `m${id}`, "x".repeat(800)),
+      );
+      id++;
+    }
+    messages.push(
+      textMessage("user", `receipt${island}`, `${SUMMARY} — folded ${island}`),
+    );
+  }
+  const turn = core.processTurn({
+    messages,
+    state: createInitialState(),
+    config,
+    tokenCount: 96000,
+  });
+  assert.ok(
+    (turn.nudge.breakdown!.pendingT1 ?? 0) > 0,
+    `pendingT1 must be > 0, got ${turn.nudge.breakdown!.pendingT1}`,
+  );
+  assert.equal(
+    turn.nudge.shouldInject,
+    true,
+    "#8418: EMERGENCY must nudge when the raw compressible total clears the floor",
+  );
+  assert.ok(
+    turn.nudge.reason.includes("EMERGENCY"),
+    `reason: ${turn.nudge.reason}`,
+  );
+});
+
 test("re-baseline after a tokenCount scale drop also resets per-tier cadence stamps", () => {
   const core = createCore();
   const config = buildConfig();
