@@ -350,3 +350,139 @@ server that converts to a generic protocol like OpenAI"):
 - **The envelope id protocol** — reused as the pin channel (§6), unchanged.
 - **The SSE relay** — reused for the response leg.
 - **cloudcode/CCPA** — out of scope (Interactions only).
+
+## 12. Claude Message-Threads lane — as built (2026-12-08, #8401 follow-up)
+
+> §5.1 designed the Anthropic Message-Threads protocol, §8 planned its inbound
+> adapter, §9 planned a threads mock translated to a generic protocol. This
+> section records what actually shipped. The lane is **implemented and
+> real-model validated**; the kernel is untouched (it consumes
+> `acp-kernel/wire`'s `anthropicToCore` / `extractSystem` read-only).
+
+### 12.1 What it is
+
+The lane puts **Anthropic Message-Threads-beta traffic** — requests carrying
+`thread: { type: "create" }` (turn 1) or `thread: { type: "continue",
+previous_message_id }` (turn 2+) — onto the egress op-log plane, so a stateful
+Anthropic client gets bili compression + replay exactly like the Interactions
+lane (§5.2) does. It is selected **only** when `egressPlaneGateOn()` is on; with
+the gate off the request falls through to the untouched `prepareAnthropic`
+threads mirror (#2926, §6 net). No new config knob is introduced — the lane
+rides the existing `egressPlane` gate (§8).
+
+### 12.2 Request path — dispatch + detection
+
+`src/server/handle.ts` dispatches, ahead of the generic `protocol ===
+"anthropic"` branch:
+
+```ts
+: protocol === "anthropic" && egressPlaneGateOn() && isThreadsBody(work)
+    ? await prepareClaudeEgress(work as AnthropicRequestBody, …)
+```
+
+- **Detection** reuses `isThreadsBody` (`src/server/threads-lane.ts`) — the same
+  predicate the legacy mirror uses; it and `isInteractionsRequest` are mutually
+  exclusive (a body carries either `thread:{type}` or Interactions
+  `steps`/`inputs`, never both), so the two lanes cannot both claim a request.
+- The **threads-beta decline** (§12.6) still short-circuits a threads request
+  that carries bili's own MCP tools / plugin register, before dispatch,
+  independent of the eg gate.
+- `src/server/prepare-claude-egress.ts` mirrors `prepare-interactions.ts`
+  line-for-line in shape: convert → reconstruct → arm → `core.processTurn` →
+  strip summaries → `recordEgressTurnSafely`.
+
+### 12.3 Request conversion + inbound reconstruct (reused, not re-implemented)
+
+- **Conversion** uses the kernel converters directly: `anthropicToCore(parsed)`
+  → `core` messages, `extractSystem(parsed.system)` → the system text. Nothing
+  protocol-specific is re-written in `src/`.
+- **Inbound** reuses the protocol-agnostic `resolveSseEgressTurn` /
+  `reconstructLiveView` (`src/server/sse-egress/inbound.ts`): the live view is
+  the op-log base replayed forward plus the client's fresh tail, then the egress
+  authority is armed with `reliableIncrementalIdentity: true` (the client's own
+  `previous_message_id` chain is the reliable identity — bili mints nothing,
+  §10.2). `swappedCore` (a fold the op log already holds) is adopted as the full
+  view.
+
+### 12.4 Prepared discriminators + response capture (new)
+
+`Prepared` gains two optional discriminators (`src/server.ts`):
+`claudeEgressLane?: boolean` and `claudeSystemText?: string`, parallel to the
+Interactions pair. `protocol` is the honest `"anthropic"` (the body and the
+upstream are both Anthropic), `stream = parsed.stream === true`, and
+`compressInjected: false` so the request is forwarded verbatim and the response
+leg is captured rather than rewritten.
+
+The response leg is captured in `src/server/relay.ts` by tee-ing the upstream
+SSE stream: the client branch is piped through byte-exact while the capture
+branch is drained by `captureClaudeResponse` (`src/server/sse-egress/claude.ts`):
+
+- `parseClaudeStream` walks the Anthropic SSE event stream (`message_start` →
+  `content_block_start` → `content_block_delta` → `content_block_stop` →
+  `message_delta` → `message_stop`);
+- `reconstructClaudeMessage` folds the `text_delta` fragments into a single
+  assistant `BiliMessage` (id via `deriveCanonicalMessageId`, §12.5 fidelity);
+- the message is appended to the op log with `recordEgressTurnSafely`, fully
+  **fail-open** (a capture error logs a warning and never touches the client
+  response).
+
+`captureClaudeResponse` and `captureInteractionsResponse` share one skeleton —
+`captureEgressResponse` (`src/server/sse-egress/capture.ts`: tee → drain →
+fold → record → fail-open) — so the two lanes differ only in their protocol
+parser. `reconstructClaudeMessage` is text-only for now (§12.7).
+
+### 12.5 Identity fidelity
+
+Per §10.2 ("bili mints nothing"): the client's `message.id` chain is observed
+and recorded, never invented; the captured assistant message's id is derived
+deterministically from its own text (`deriveCanonicalMessageId`), so replaying
+the op log reproduces the same ids the client saw. Wire bytes are never
+rewritten on the way out — the request is forwarded verbatim (`stream` +
+`compressInjected: false`), matching the Interactions lane's verbatim
+behaviour.
+
+### 12.6 Threads-beta decline interaction
+
+The legacy decline (a threads request that also declares bili's MCP tools /
+plugin register is answered `400 thread_unsupported_request`) fires **before**
+dispatch and is independent of the eg gate. So a pure Message-Threads client
+(reaches this lane) and a Claude-Code-with-bili-tools client (declined) can never
+collide; the lane only ever sees the former.
+
+### 12.7 Gate + tests + real-model evidence
+
+- **Gate bridge** — `scripts/claude-sse-bridge.ts` is the threads mock §9
+  called for: an Anthropic Messages SSE frontend (`/v1/messages`,
+  `thread:create`/`continue`) translated to an OpenAI `/v1/chat/completions`
+  backend, reusing `anthropicToCore` / `coreToOpenai` / `extractSystem`. It keeps
+  a per-`message.id` chain so `continue` turns append to the prior history.
+- **Gate matrix** — a `claude-threads` host (axes v5, tier ext1, ingress wire
+  `AM`, config `CB` only) lands in `gate-reports/matrix/axes.json`; the two
+  non-NA cells are `claude-threads-AM-AM-S0-CB` and `claude-threads-AM-AM-S4-CB`
+  (off-diagonal cells are excluded by NA3, §`na-rules`). `selftest` count locks
+  and the cell-id grammar were extended in the same commit.
+- **Unit tests** — `tests/sse-egress-claude.test.ts` (+ `tests/helpers/claude-mock.ts`,
+  a local Anthropic SSE upstream) covers detection in **both directions**
+  (threads vs legacy-anthropic / Interactions / OpenAI / junk), the frame
+  parser, message reconstruction, end-to-end capture (record a request turn,
+  drain the mock, assert one assistant row lands in the op log), split-reply
+  folding, fail-open, and request conversion. The Interactions suites
+  (`tests/sse-egress*.test.ts`) still pass unchanged after the shared-capture
+  refactor.
+- **Real-model run** — five stateful turns through `bili → bridge → sglang`
+  completed (`stop_reason: end_turn`, context-coherent); the op log recorded the
+  request turns plus the five captured assistant replies, fired preflight
+  compression (`acp_summary` carriers) and re-folded on later turns, and the
+  wire bytes were verbatim (`inbound == outbound` per turn).
+
+### 12.8 Limits / follow-ups (same posture as Interactions)
+
+- **Text-only capture** — `reconstructClaudeMessage` folds `text_delta` only;
+  `input_json_delta` (tool calls) and `thinking_delta` are not yet folded into
+  the recorded reply.
+- **Reforge / fold-on-response** — compression against a *stateful* upstream
+  (§3.1) is not wired for this lane yet; today the lane records and replays from
+  the op log, and reforge-on-fold remains the rollout-gated follow-up it is for
+  Interactions.
+- **Non-stream requests** — a `stream: false` threads request is recorded on the
+  request side only (no response capture leg).
