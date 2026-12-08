@@ -35,7 +35,6 @@ function makeCtx(messages: CoreMessage[] = [], protocol?: WireProtocol): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: () => {},
         protocol,

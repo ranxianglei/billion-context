@@ -76,7 +76,7 @@ function context(name: string, enabled = true): LoopCtx {
                 cacheSamples: 1, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0,
                 rangeRestores: 0 },
             metadata: {}, createdAt: now, lastSeen: now, state: createInitialState(),
-            blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+            blockContents: new Map(), inFlight: 0, persisted: false,
         },
         protocol: "openai", visibilityMarkers: false, log: () => {},
     };

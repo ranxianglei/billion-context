@@ -1,6 +1,6 @@
 // #7803: config-file relocation of the sessions directory — `sessions.dir`
 // in the bili config file (BILI_CONFIG_FILE / the XDG config default) moves
-// index.db + session JSON + CCR stores off a capacity-constrained drive
+// index.db + session JSON stores off a capacity-constrained drive
 // (e.g. a Windows C: that cannot hold a growing index.db) without touching
 // the shell environment. Pins the resolution contract:
 //   BILI_SESSIONS_DIR env (override tier, #2030 precedence)

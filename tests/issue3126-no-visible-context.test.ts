@@ -43,7 +43,6 @@ function makeCtx(opts?: { messages?: CoreMessage[]; refs?: boolean }): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: (m: string) => { logs.push(m); },
         logs,

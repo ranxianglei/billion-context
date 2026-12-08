@@ -137,7 +137,7 @@ test("#7857 F3: a non-pinned session persists its core row on a 7-table egress D
                 allIds = (db.prepare("SELECT session_id FROM sessions").all() as { session_id: string }[]).map((r) => r.session_id);
                 const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
                 // The production 7-table (+) shape: no legacy group.
-                for (const t of ["messages", "content", "blocks", "orphan_blocks", "conversations", "refs", "dead_refs", "ccr_entries", "message_media"]) {
+                for (const t of ["messages", "content", "blocks", "orphan_blocks", "conversations", "refs", "dead_refs", "message_media"]) {
                     assert.ok(!tables.includes(t), `fresh egress DB must not create the legacy table ${t} (got ${tables.join(", ")})`);
                 }
                 const r = db.prepare("SELECT json_extract(stats_json, '$.requests') AS requests, metadata_json AS metadata, title FROM sessions WHERE session_id LIKE 'f3-conv%'").get() as { requests: number; metadata: string; title: string | null } | undefined;

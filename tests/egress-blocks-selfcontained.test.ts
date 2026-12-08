@@ -87,7 +87,7 @@ function ingestInput(sessionId: string, covered: string[]): IngestSessionInput {
             metadataJson: "{}",
             kstateJson: "{}",
             tailJson: "{}",
-            ccrJson: null,
+
         },
         messages: [],
         blocks: [blockRow(covered)],

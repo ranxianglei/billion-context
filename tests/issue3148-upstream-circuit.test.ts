@@ -215,7 +215,6 @@ function makeSession(overrides?: Partial<Session["stats"]> & { metadata?: Record
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 

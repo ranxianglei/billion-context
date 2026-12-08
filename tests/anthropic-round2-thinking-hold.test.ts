@@ -75,7 +75,6 @@ function makeCtx(id: string, messages: CoreMessage[] = []): LoopCtx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         } as Session,
         log: () => {},
         protocol: "anthropic",

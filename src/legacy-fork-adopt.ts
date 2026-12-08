@@ -190,7 +190,6 @@ function applyAdoptedLegacyLane(
     target.restored = false;
     target.transient = undefined;
     target.lastCompress = undefined;
-    target.pendingRetrievals = [];
 }
 
 /** Core cold-load check for orphaned pre-#7525 legacy fork lanes (#8206).

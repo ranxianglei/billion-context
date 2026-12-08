@@ -145,7 +145,6 @@ function makePreflightFixture() {
         metadata: { lastModel: "gpt-x" },
         state: createInitialState(),
         stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
-        pendingRetrievals: [],
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),
@@ -223,7 +222,6 @@ test("#5952: text-only provenance survives a reload round-trip", async () => {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         };
         s.stats.calibratedEstimate = 0.5;
         s.stats.calibratedEstimateOrigin = ORIGIN;

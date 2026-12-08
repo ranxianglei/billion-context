@@ -32,7 +32,7 @@ async function runCoveredRange(protectLatest = false, pairBoundary = false, unkn
     const session: Session = {
         id: "covered-preflight", meta: {}, metadata: {}, state: compressed.state,
         stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: unknownBaseline ? 0 : 287565, compressCreditTokens: 0, contextTokens: 287565, rangeRestores: 0 },
-        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     const summaries: string[] = [];
     const upstream = http.createServer((req, res) => {

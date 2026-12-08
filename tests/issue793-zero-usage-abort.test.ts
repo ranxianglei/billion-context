@@ -215,7 +215,6 @@ function makeCtx(id: string, logSink?: string[]): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: (m: string) => {
             logSink?.push(m);

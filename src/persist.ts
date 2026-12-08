@@ -2852,7 +2852,6 @@ export class SessionStore {
             lockChain: undefined,
             persisted: false,
             inFlight: 0,
-            pendingRetrievals: [],
         };
         await this.persistForkSession(sessionId, child);
         // #7577 (dual clocks, owner ruling 2026-11-24): report the FLOW high
@@ -3244,14 +3243,11 @@ export class SessionStore {
      *  THIS object). The client/agent re-sends full history on the next
      *  request in BOTH compression modes, so any in-turn progress made on the
      *  losing lineage is re-derived from the resend; worst case costs one
-     *  extra compression round-trip. Deliberately NOT copied: contentStore
-     *  (separate-file lifecycle — degrades to retrieve misses, never crashes),
-     *  runtime-only fields (inFlight, pendingRetrievals handled below,
-     *  restored, lockChain), and metadata (kept local; re-stamped per request
-     *  where it matters). */
+     *  extra compression round-trip. Deliberately NOT copied: runtime-only
+     *  fields (inFlight, restored, lockChain), and metadata (kept local;
+     *  re-stamped per request where it matters). */
     private convergeToDisk(session: Session, disk: PersistedSession): void {
         const fresh = buildSession(disk);
-        const droppedRetrievals = session.pendingRetrievals.length;
         session.state = fresh.state;
         session.blockContents = fresh.blockContents;
         session.stats = fresh.stats;
@@ -3267,13 +3263,6 @@ export class SessionStore {
         if (!session.meta.protocol && fresh.meta.protocol) session.meta.protocol = fresh.meta.protocol;
         if (!session.meta.upstreamOrigin && fresh.meta.upstreamOrigin) session.meta.upstreamOrigin = fresh.meta.upstreamOrigin;
         if (!session.meta.label && fresh.meta.label) session.meta.label = fresh.meta.label;
-        // Queued injections reference refs of the replaced lineage — drop them
-        // the way a full rebase does (#1343 rationale) instead of misattributing
-        // the expected loss as a proxy-restart drop later.
-        session.pendingRetrievals.length = 0;
-        if (droppedRetrievals > 0) {
-            this.log("warn", `[persist] ${session.id}: dropped ${droppedRetrievals} queued retrieval(s) during state convergence to the newer disk record (#2401)`);
-        }
         markDirty(session);
     }
 
@@ -4391,7 +4380,6 @@ function buildSession(parsed: PersistedSession): Session {
         decompositionLog: Array.isArray(parsed.decompositionLog) ? parsed.decompositionLog : undefined,
         inFlight: 0,
         persisted: true,
-        pendingRetrievals: [],
     };
 }
 

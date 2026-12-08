@@ -34,7 +34,6 @@ function makeOverflowFixture() {
     const session: Session = {
         id: "issue1372-preflight", meta: {}, metadata: {}, state: compressed.state,
         stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 287565, compressCreditTokens: 0, contextTokens: 287565 ,     rangeRestores: 0 },
-        pendingRetrievals: [],
         createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     return { core, config, messages, session };

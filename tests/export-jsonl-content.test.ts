@@ -17,7 +17,7 @@ function session(): Session {
         stats: { requests: 1, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 0,
             cacheSamples: 0, lastInputTokens: 10, contextTokens: 10, compressCreditTokens: 0,
             rangeRestores: 0 },
-        metadata: {}, createdAt: 1, lastSeen: 2, state: createInitialState(), pendingRetrievals: [],
+        metadata: {}, createdAt: 1, lastSeen: 2, state: createInitialState(),
         blockContents: new Map(), inFlight: 0, persisted: false, lastMessagesFolded: false,
         lastMessages: [
             { id: "historical", role: "user", contentType: "text", text: "old content" },

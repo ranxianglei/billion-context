@@ -90,7 +90,6 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
     const ctx = {
         core: createCore(),

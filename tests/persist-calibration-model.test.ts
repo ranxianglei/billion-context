@@ -23,7 +23,7 @@ function session(id: string, model?: string): Session {
       calibratedEstimateProvenance:CALIBRATION_PROVENANCE_TEXT_ONLY,
       calibrationRing:{origin:'http://synthetic.invalid',...(model === undefined ? {} : {model}),values:[0.8,0.8]}},
     metadata:{},createdAt:1700000000000,lastSeen:1700000001000,state:createInitialState(),
-    blockContents:new Map(),inFlight:0,persisted:false,pendingRetrievals:[]};
+    blockContents:new Map(),inFlight:0,persisted:false};
 }
 
 for (const mode of ['legacy','full']) {

@@ -77,7 +77,7 @@ function makeSession(state: Awaited<ReturnType<typeof buildDeadSpanFixture>>["st
     return {
         id: "dead-range-preflight", meta: {}, metadata: {}, state,
         stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
-        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     } as unknown as Session;
 }
 

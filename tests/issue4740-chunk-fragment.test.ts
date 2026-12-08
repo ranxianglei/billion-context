@@ -52,7 +52,6 @@ function pairFixture(): { core: ReturnType<typeof createCore>; config: ReturnTyp
     const session: Session = {
         id: "issue4740-chunk-fragment", meta: {}, metadata: {}, state: turn.state,
         stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 30_000, compressCreditTokens: 0, contextTokens: 30_000, rangeRestores: 0 },
-        pendingRetrievals: [],
         createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     return { core, config, messages, session };

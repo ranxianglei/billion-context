@@ -80,7 +80,6 @@ function makeCtx(sessionId: string): Ctx {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
     const ctx = {
         core: createCore(),

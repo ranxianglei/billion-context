@@ -27,7 +27,7 @@ function context(protocol: LoopCtx["protocol"] = "openai"): LoopCtx {
                 cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
                 rangeRestores: 0 },
             metadata: {}, createdAt: Date.now(), lastSeen: Date.now(), state: createInitialState(),
-            blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+            blockContents: new Map(), inFlight: 0, persisted: false,
         },
         log: () => {},
     };

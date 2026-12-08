@@ -56,7 +56,6 @@ function makeSession(): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
         stats: {
             requests: 0,
             tokensSaved: 0,

@@ -34,7 +34,6 @@ function makeSession(id: string, requests = 0): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 

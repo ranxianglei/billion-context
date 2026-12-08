@@ -33,7 +33,6 @@ function makeSession(id: string, title: string, hostTitle?: string): Session {
         createdAt: Date.now() - 1000,
         lastSeen: Date.now(),
         state: createInitialState(),
-        pendingRetrievals: [],
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,

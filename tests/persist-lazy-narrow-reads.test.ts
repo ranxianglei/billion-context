@@ -41,7 +41,7 @@ function makeSession(id: string, source: string): Session {
  rangeRestores: 0,
         },
         metadata: { source }, state: createInitialState(),
-        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false,
         blockContents: new Map([["orphan", { one: null, full: { text: `${source} orphan original`, count: 2 } }]]),
     };
 }

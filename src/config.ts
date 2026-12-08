@@ -2292,15 +2292,17 @@ type FileConfig = {
          *  wins. The proxy hot path stays on sqlite until the step-3 async
          *  swap; the boot notice names that boundary. */
         mysql?: { dsn?: string };
-        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope AND
-         *  the per-session CCR content-store sidecar while storage.unified is
-         *  "full" — the SQLite index (session row) becomes the
-         *  only persistent copy (reads were already unified-first; boot
-         *  enumerates the index union). Ignored with a one-time warning under
-         *  shadow/legacy, where the JSON file remains the sole source of
-         *  truth. Env BILI_STORAGE_JSON_WRITER wins; default "on". Rollback =
-         *  unset (JSON writing resumes; index-only sessions keep loading via
-         *  the boot union, and replicas/restore re-materialize envelopes). */
+        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope
+         *  while storage.unified is "full" — the SQLite index (session row)
+         *  becomes the only persistent copy (reads were already
+         *  unified-first; boot enumerates the index union). (The per-session
+         *  CCR content-store sidecar this also used to stop was retired
+         *  2026-12-08 — nothing writes it anymore.) Ignored with a one-time
+         *  warning under shadow/legacy, where the JSON file remains the sole
+         *  source of truth. Env BILI_STORAGE_JSON_WRITER wins; default "on".
+         *  Rollback = unset (JSON writing resumes; index-only sessions keep
+         *  loading via the boot union, and replicas/restore re-materialize
+         *  envelopes). */
         jsonWriter?: string;
         /** WAL reclamation cap for index.db-wal (#3250), in bytes. 0 (default,
          *  #7674) = unlimited: the engine does NOT truncate the WAL file after

@@ -108,7 +108,6 @@ function makeCtx(messages: CoreMessage[], o?: CtxOverrides): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         } as unknown as Session,
     };
 }

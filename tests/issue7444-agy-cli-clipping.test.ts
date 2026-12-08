@@ -40,7 +40,6 @@ function sessionWith(anchor: number): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
         transient: {},
     } as never as Session;
 }

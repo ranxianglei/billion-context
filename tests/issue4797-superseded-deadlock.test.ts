@@ -58,7 +58,6 @@ function restampedSession(): { session: RewriteCtx["session"]; messages: CoreMes
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     } as never as RewriteCtx["session"];
     return { session, messages };
 }

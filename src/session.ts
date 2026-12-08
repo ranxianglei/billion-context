@@ -241,18 +241,6 @@ export function lastCompressSuffix(info: LastCompressInfo | undefined): string {
     return ` [after compress: shrink ${Math.round(info.shrinkRatio * 100)}% foldPoint=${info.foldPoint} blocks=${info.blocks} ~${info.tokensCompressed}tok]`;
 }
 
-/** [#1343] Queued full-text retrieval. `injection` is the ephemeral carrier
- *  (never persisted); ref/tokens/chars/queuedAt back the durable
- *  undelivered-ledger + TTL + drop logging. Lifecycle: queued → attached →
- *  delivered | dropped (see store.ts). */
-export type PendingRetrieval = {
-    ref: string;
-    tokens: number;
-    chars: number;
-    queuedAt: number;
-    injection: CoreMessage;
-};
-
 export type Session = {
     /** 派生缓存随会话释放，供驻留字节计量遍历；不进入持久化投影或 wire。 */
     transient?: {
@@ -678,9 +666,6 @@ export type Session = {
      *  compress.postComPressTail is on; with the recommendation off the note
      *  never fires and the latch is inert. */
     uncoveredReceiptNoted?: boolean;
-    /** In-memory only (NOT persisted): request-only injections riding the
-     *  nudge channel (#1207 range restore). Ephemeral — never persisted. */
-    pendingRetrievals: PendingRetrieval[];
     /** #1995 in-memory only (NOT persisted — buildRecord omits it): ref → images
      *  index built per request from the INBOUND body (default media folding
      *  archives pixels off the wire, #2640), so decompress({ imageRef }) can
@@ -1522,7 +1507,6 @@ export function createSession(id: string, meta?: Session["meta"]): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 
@@ -1740,9 +1724,6 @@ export function cacheBlockContent(session: Session, blockId: string, content: Bl
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
-    // #1343: rebase wipes the queued injections (context rebuilt), so clear
-    // the carrier too.
-    session.pendingRetrievals.length = 0;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.
     delete session.stats.lastInputTokensSource;

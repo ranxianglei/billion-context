@@ -29,7 +29,6 @@ function makeSession(): Session {
         id: "issue564-test",
         meta: {},
         stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0,         rangeRestores: 0 },
-        pendingRetrievals: [],
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

@@ -73,7 +73,7 @@ function context(id: string, logs: string[]): LoopCtx {
             },
             state: createInitialState(),
             createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(),
-            inFlight: 0, persisted: false, pendingRetrievals: [],
+            inFlight: 0, persisted: false,
         },
         log: (message) => logs.push(message),
     };

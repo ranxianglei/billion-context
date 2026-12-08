@@ -19,7 +19,6 @@ function makeSession(id: string, title: string, label: string | undefined): Sess
         createdAt: Date.now() - 1000,
         lastSeen: Date.now(),
         state: createInitialState(),
-        pendingRetrievals: [],
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,

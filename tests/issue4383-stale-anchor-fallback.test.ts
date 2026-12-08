@@ -156,7 +156,6 @@ function makeCtx(stats: Session["stats"], frozenRef: boolean): { seen: number[];
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
     session.state.messageRefs = refs.map;
     if (frozenRef) session.state.nudge.lastPerMessageNudgeTokens = POISON;

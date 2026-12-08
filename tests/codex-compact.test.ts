@@ -118,7 +118,6 @@ function mockSession(lastInputTokens: number, blocks: CompressionBlock[], opts: 
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 

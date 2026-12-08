@@ -22,7 +22,7 @@ function session(id: string, protocol?: Session["meta"]["protocol"], origin?: st
             cacheSamples: 1, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0,
             rangeRestores: 0 },
         metadata: {}, createdAt: 1_700_000_000_000, lastSeen: 1_700_000_001_000,
-        state: createInitialState(), pendingRetrievals: [], blockContents: new Map(),
+        state: createInitialState(), blockContents: new Map(),
         inFlight: 0, persisted: false,
         lastMessages: [{ id: "shared-message", role: "user", contentType: "text", text: "shared content" }],
     };

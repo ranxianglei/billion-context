@@ -29,7 +29,6 @@ function makeSession(id: string, metadata: Record<string, unknown> = {}): Sessio
         id,
         meta: {},
         stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
-        pendingRetrievals: [],
         metadata,
         state: createInitialState(),
         createdAt: Date.now(),

@@ -37,7 +37,6 @@ function makeSession(id: string, label?: string, lastSeen = Date.now()): Session
         createdAt: 1_000,
         lastSeen,
         state: createInitialState(),
-        pendingRetrievals: [],
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,

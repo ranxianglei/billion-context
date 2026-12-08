@@ -6,7 +6,7 @@ import {
 import { lastCompressSuffix, withSessionLock, type Session } from "./session.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES, MUTATING_PROXY_TOOLS } from "./compress-tool.js";
 import { log as loggerLog } from "./logger.js";
-import { drainPendingRetrievals, imageRescaleToolArmed } from "./store.js";
+import { imageRescaleToolArmed } from "./store.js";
 import { imageRescaleMaxDim } from "./knobs.js";
 import { applyImageRescaleItems } from "./image-rescale.js";
 import { executeProxyToolAsync, buildVisibilityMarker } from "./loop/core.js";
@@ -202,12 +202,6 @@ export async function compressLoopResponsesJson(
                 const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
             if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
-        }
-        // #1097: retrieval injections ride the re-request after their ack —
-        // as user items (bili's own artifacts take the #377-sanctioned user
-        // voice from birth; input_text is the user-side part convention).
-        for (const injection of drainPendingRetrievals(ctx.session)) {
-            inputItems.push({ type: "message", role: "user", content: [{ type: "input_text", text: injection.text }] });
         }
         // #4166: no blanket re-voicing on this path. Everything bili pushes
         // above is born user; the resent client items keep their own voices —

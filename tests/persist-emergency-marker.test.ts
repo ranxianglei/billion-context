@@ -21,7 +21,7 @@ for(const mode of ['legacy','full']){
      rangeRestores:0,
      ...(armed?{emergencyShrinkAt:1700000000000,emergencyShrinkEstimate:10000}:{})},metadata:{},
     createdAt:1700000000000,lastSeen:1700000001000,state:createInitialState(),blockContents:new Map(),
-    inFlight:0,persisted:false,pendingRetrievals:[]};
+    inFlight:0,persisted:false};
    let store=new SessionStore({dir,enabled:true,debounceMs:1});
    try{
     await store.writeNow(session);store.closeQuietly();store=new SessionStore({dir,enabled:true,debounceMs:1});

@@ -37,7 +37,6 @@ function statsSession(over: Partial<Session["stats"]>): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     } as Session;
 }
 

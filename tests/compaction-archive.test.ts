@@ -15,7 +15,6 @@ function makeSession(): Session {
         stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, rangeRestores: 0 },
         metadata: {},
         state: createInitialState(),
-        pendingRetrievals: [],
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),

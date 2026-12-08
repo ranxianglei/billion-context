@@ -35,7 +35,6 @@ function makeCtx(id: string, logSink?: string[], wireThroughLogger = false): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: (m: string) => {
             logSink?.push(m);

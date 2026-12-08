@@ -9,7 +9,6 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.j
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { drainPendingRetrievals } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
@@ -53,14 +52,7 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
         return applyRanges(parseCompressInput(args), ctx);
     }
     if (toolName === "decompress") {
-        const ack = resolveDecompress(args, ctx);
-        // #1207 range-restore: a ranged decompress queues the restored text as a
-        // pending injection; this non-stream rewrite has no separate re-request,
-        // so drained injections ride inline right after the ack. Whole-block
-        // decompress queues nothing — behavior unchanged.
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
+        return resolveDecompress(args, ctx);
     }
     if (toolName === "search_context") {
         return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);

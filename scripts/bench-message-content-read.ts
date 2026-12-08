@@ -16,14 +16,14 @@ try {
     const input: IngestSessionInput = {
         session: {
             sessionId: "benchmark", createdAt: 1, updatedAt: 2, nextBlockId: 1, nextRunId: 1,
-            metaJson: "{}", statsJson: "{}", metadataJson: "{}", kstateJson: "{}", ccrJson: null,
+            metaJson: "{}", statsJson: "{}", metadataJson: "{}", kstateJson: "{}",
             tailJson: JSON.stringify({ tailSeqs: Array.from({ length: count }, (_, seq) => seq) }),
         },
         messages: Array.from({ length: count }, (_, seq) => ({
             seq, msgId: `message-${seq}`, ref: `m${seq + 1}`, refNum: seq + 1, role: "user", kind: "text", ts: 1000 + seq,
             content: JSON.stringify({ id: `message-${seq}`, role: "user", contentType: "text", text: `${seq}: ${"stored original 日本語 😀 ".repeat(20)}` }),
         })),
-        blocks: [], deadRefs: [], refs: [], ccrEntries: [],
+        blocks: [], deadRefs: [], refs: [],
     };
     store.ingestSession(input);
     const covered = Array.from({ length: Math.ceil(count / 100) }, (_, i) => [i * 100, Math.min(i * 100 + 49, count - 1)] as [number, number]);

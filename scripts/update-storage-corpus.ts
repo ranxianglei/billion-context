@@ -89,12 +89,11 @@ function fold(e: Engine, startRef: string, endRef: string, summary: string): num
 // ── Session construction (shape mirrors buildSession output exactly) ────────
 
 type SessionLike = Omit<Session,
-    "stats" | "state" | "blockContents" | "pendingRetrievals" | "inFlight"
+    "stats" | "state" | "blockContents" | "inFlight"
 > & {
     stats: Partial<Session["stats"]> & Pick<Session["stats"], "requests" | "tokensSaved" | "inputTokens" | "cachedTokens" | "outputTokens" | "cacheSamples" | "lastInputTokens" | "contextTokens">;
     state: CompressionState;
     blockContents: Session["blockContents"];
-    pendingRetrievals: Session["pendingRetrievals"];
     inFlight: number;
 };
 
@@ -117,7 +116,6 @@ function baseSession(id: string, protocol: Session["meta"]["protocol"], e: Engin
         lastMessagesFolded: false,
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
         ...patch,
     };
     return s as unknown as Session;

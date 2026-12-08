@@ -39,7 +39,6 @@ function makeCtx(): { ctx: Parameters<typeof handleAcpStatus>[1]; } {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     } as unknown as Session;
     const res = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 0 });
     session.state.messageRefs = res.map;

@@ -642,11 +642,6 @@ function finishPlan(
         metadataJson: JSON.stringify(session.metadata),
         kstateJson: JSON.stringify(kstateColumn),
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
-        // #7755: CCR removed — the ccr_json column is no longer written. The
-        // ingest upsert never overwrites an existing value (see store.ts), so
-        // pre-#7755 envelopes stay intact in the DB (owner ruling: existing
-        // data is neither migrated, read, nor destroyed).
-        ccrJson: null,
     };
 
     return { session: sessionRow, messages, blocks, deadRefs, refs, stateFields, pluginSnapshotSeqs, tailSeqs };

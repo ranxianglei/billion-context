@@ -43,7 +43,6 @@ function makeSession(): Session {
         lastSeen: Date.now(),
         blockContents: new Map(),
         inFlight: 0,
-        pendingRetrievals: [],
         persisted: false,
     };
 }

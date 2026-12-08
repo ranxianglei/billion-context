@@ -56,8 +56,7 @@ function buildFixture(o: FixtureOpts) {
     const activeBlocks = state.blocks.filter((b) => b.active);
     const session: Session = {
         id: "issue2952-preflight", meta: {}, metadata: {}, state,
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: o.limit * 4, compressCreditTokens: 0, contextTokens: o.limit * 4, rangeRestores: 0 },
-        pendingRetrievals: [], createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
+        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: o.limit * 4, compressCreditTokens: 0, contextTokens: o.limit * 4, rangeRestores: 0 }, createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     return { core, config, messages, session, activeBlocks };
 }

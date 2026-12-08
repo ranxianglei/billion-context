@@ -40,7 +40,6 @@ function makeCtx(id: string): LoopCtx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         } as Session,
         log: () => {},
         protocol: "anthropic",

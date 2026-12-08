@@ -2621,7 +2621,6 @@ export async function handlePluginTool(
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
-            const pendingBefore = new Set(session.pendingRetrievals.map((p) => p.ref));
             const toolResult = await executeProxyToolAsync(tool, args, {
                 core: deps.core,
                 // #833: run proxy tools under the session's last resolved Config
@@ -2639,12 +2638,11 @@ export async function handlePluginTool(
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
-            const restoredInjections = session.pendingRetrievals.filter((p) => !pendingBefore.has(p.ref));
-            // The string tool protocol has distinct success headers for whole/derived and range restores.
-            const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
+            // The string tool protocol has a distinct success header for whole-block restores.
+            const restored = tool === "decompress" && /^\[Block [^\n]+ content /.test(toolResult.text);
             if (before && (creditDelta !== 0 || session.lastCompress !== compressBefore || restored)) {
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
-                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
+                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
             }
             return toolResult;

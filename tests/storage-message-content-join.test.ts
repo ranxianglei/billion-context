@@ -13,7 +13,7 @@ function input(count = 8, sessionId = "target"): IngestSessionInput {
         session: {
             sessionId, createdAt: 1, updatedAt: 2, nextBlockId: 1, nextRunId: 1,
             metaJson: "{}", statsJson: "{}", metadataJson: "{}", kstateJson: "{}",
-            tailJson: JSON.stringify({ tailSeqs: Array.from({ length: count }, (_, i) => i) }), ccrJson: null,
+            tailJson: JSON.stringify({ tailSeqs: Array.from({ length: count }, (_, i) => i) }),
         },
         messages: Array.from({ length: count }, (_, seq) => ({
             seq, msgId: `m${seq}`, ref: `m${String(seq + 1).padStart(5, "0")}`, refNum: seq + 1,

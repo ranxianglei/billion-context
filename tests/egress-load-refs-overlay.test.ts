@@ -54,7 +54,6 @@ function makeSession(sessionId: string, messages: BiliMessage[]): object {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
     return session;
 }

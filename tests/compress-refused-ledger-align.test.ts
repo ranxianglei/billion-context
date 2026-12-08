@@ -67,7 +67,6 @@ async function freshSession(tag: string) {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
         lastMessages: messages,
     } as unknown as Marked;
     store.scheduleSave(session);

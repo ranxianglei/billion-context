@@ -8,7 +8,7 @@
  *  2. convergence: a forced full-path save (watermark cleared) reproduces the
  *     exact same table state the diff path left behind — the "incoming set is
  *     authoritative" contract holds on both paths.
- * (The ccr_entries leg was removed with CCR, #7755.)
+ * (The ccr_entries leg was retired with the CCR deprecation, 2026-12-08.)
  */
 
 import { test } from "node:test";

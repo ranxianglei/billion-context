@@ -18,7 +18,7 @@ function input(id = "target", rich = false): IngestSessionInput {
         session: {
             sessionId: id, protocol: "openai", createdAt: 1, updatedAt: 2, nextBlockId: 2, nextRunId: 2,
             metaJson: JSON.stringify({ note: "meta 海🌊" }), statsJson: "{}", metadataJson: "{}", kstateJson: "{}",
-            tailJson: "{}", ccrJson: null, orphansJson: null,
+            tailJson: "{}", orphansJson: null,
         },
         messages: rich ? [0, 1].map((seq) => ({
             seq, msgId: `m${seq}`, ref: `m0000${seq + 1}`, refNum: seq + 1, role: "user", kind: "message",
@@ -60,7 +60,7 @@ function casBytes(db: ReturnType<typeof fixture>["db"]): number {
 function inlineBytes(db: ReturnType<typeof fixture>["db"]): number {
     let total = 0;
     for (const [table, columns] of [
-        ["sessions", ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "ccr_json", "orphans_json"]],
+        ["sessions", ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "orphans_json"]],
         ["blocks", ["payload_json"]], ["session_ext", ["value_json"]],
     ] as const) {
         for (const row of db.prepare(`SELECT * FROM ${table}`).all() as Record<string, unknown>[]) {
@@ -71,7 +71,7 @@ function inlineBytes(db: ReturnType<typeof fixture>["db"]): number {
 }
 
 function rows(db: ReturnType<typeof fixture>["db"]): number {
-    return ["sessions", "messages", "message_media", "blocks", "dead_refs", "refs", "ccr_entries", "session_ext", "checkpoints", "conversations", "content"]
+    return ["sessions", "messages", "message_media", "blocks", "dead_refs", "refs", "session_ext", "checkpoints", "conversations", "content"]
         .reduce((total, table) => total + (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n, 0);
 }
 
@@ -141,7 +141,7 @@ test("inline JSON uses UTF-8 byte lengths and includes retained orphan JSON", (t
     const { store, db } = fixture(t);
     const plan = input("target", true);
     plan.session.metadataJson = JSON.stringify({ text: "中文🌊", nul: "\u0000" });
-    plan.session.ccrJson = JSON.stringify({ byRef: {}, byHash: {}, note: "é" });
+
     plan.session.orphansJson = JSON.stringify({ orphan: { full: { text: "orphan 日本語", count: 1 }, one: null } });
     store.ingestSession(plan);
     store.setSessionExt("target", "note", { text: "extension 海🌊" });

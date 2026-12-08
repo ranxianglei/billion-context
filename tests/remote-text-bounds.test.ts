@@ -162,7 +162,6 @@ function makeCtx(): { core: ReturnType<typeof createCore>; config: Config; messa
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         } as Session,
         log: () => {},
     };

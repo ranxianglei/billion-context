@@ -15,7 +15,7 @@ function input(sessionId = "target"): IngestSessionInput {
         session: {
             sessionId, createdAt: 1, updatedAt: 2, nextBlockId: 5, nextRunId: 1,
             metaJson: "{}", statsJson: "{}", metadataJson: "{}", kstateJson: "{}", tailJson: "{}",
-            ccrJson: null, orphansJson: orphan,
+            orphansJson: orphan,
         },
         messages: Array.from({ length: 5 }, (_, seq) => ({
             seq, msgId: `m${seq}`, ref: null, refNum: null, role: "user", kind: "message",

@@ -40,7 +40,6 @@ function makeCtx(id: string): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: () => {},
     };

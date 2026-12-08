@@ -417,7 +417,6 @@ function anchorSession(anchor: number): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     } as never as Session;
 }
 

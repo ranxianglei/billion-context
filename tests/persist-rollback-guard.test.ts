@@ -27,7 +27,6 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 
@@ -173,14 +172,4 @@ await withTempStore("debounced scheduleSave converges in-memory state when disk 
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(s.state.nextBlockId, 4, "memory converged after the debounced write fired");
     assert.equal(s.stats.requests, 7);
-});
-
-await withTempStore("convergence drops queued retrievals referencing the replaced lineage (#2401/#1343)", async (store) => {
-    const s = makeSession("sess-retr");
-    s.stats.requests = 5;
-    s.pendingRetrievals.push({ ref: "m00010", tokens: 2100, chars: 63000, queuedAt: Date.now(), injection: { id: "acp_retrieved_m00010", role: "user", contentType: "text", text: "queued frame" } });
-    await store.writeNow(s);
-    s.stats.requests = 4;
-    await store.writeNow(s);
-    assert.equal(s.pendingRetrievals.length, 0, "queued injections dropped with the replaced lineage");
 });

@@ -54,7 +54,6 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -228,8 +227,7 @@ test("#4227 wiring: internal-lane receipts judge on the round's own offer, not t
     assert.equal(c0.state.blocks.filter((b) => b.active).length, 1, "fixture seeds one mid-history block");
     const session: Session = {
         id: "issue4227-wiring", meta: {}, metadata: {}, state: c0.state,
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 1200, compressCreditTokens: 0, contextTokens: 1200, rangeRestores: 0 },
-        pendingRetrievals: [], createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
+        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 1200, compressCreditTokens: 0, contextTokens: 1200, rangeRestores: 0 }, createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     };
     session.stats.lastInputTokensSource = "usage"; // usage-grade: statusInputBaseline returns it verbatim
     // #7318: the recommendation tail is opt-in (default OFF) — this suite asserts the

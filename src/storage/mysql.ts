@@ -66,7 +66,7 @@ export type Mysql2Module = typeof import("mysql2/promise");
 
 /** v11 (#5539): FK-child indexes on every content(hash)-referencing column
  *  (messages.content_hash, blocks.one_hash, blocks.summary_hash,
- *  ccr_entries.content_hash, message_media.media_hash, checkpoints.state_hash)
+ *  message_media.media_hash, checkpoints.state_hash)
  *  — sqlite's foreign_keys=ON full-scan pathology on parent DELETE; MySQL
  *  declares no FOREIGN KEY constraints yet, so this is parity + future-
  *  proofing there. Existing stamped-v10 libraries re-enter the probe-first
@@ -91,7 +91,7 @@ const MIGRATION_LOCK_POLL_S = 30;
 /** PR #4725 N3 (mirror of store.ts): covered-seq span point queries chunk the
  *  msg_id IN (…) list at the same 500 batch size for cross-backend parity. */
 const SEQ_SPAN_QUERY_BATCH = 500;
-/** Max bound parameters per generated statement (refs/ccr batching, #5744) —
+/** Max bound parameters per generated statement (refs batching, #5744) —
  *  mirror of the sqlite twin's constant; well under MySQL's max_allowed_packet
  *  and driver placeholder limits. */
 const REF_STMT_MAX_PARAMS = 700;
@@ -137,7 +137,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     metadata_json     LONGTEXT NOT NULL DEFAULT ('{}'),
     kstate_json       LONGTEXT NOT NULL DEFAULT ('{}'),
     tail_json         LONGTEXT NOT NULL DEFAULT ('{}'),
-    ccr_json          LONGTEXT NULL,
     last_ingested_seq BIGINT NULL,
     orphans_json      LONGTEXT NULL,
     r3_latched_at     BIGINT NULL
@@ -230,20 +229,6 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     state_hash     VARCHAR(64) NOT NULL,
     KEY idx_checkpoints_session (session_id, created_at),
     KEY idx_checkpoints_state_hash (state_hash)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
-
-CREATE TABLE IF NOT EXISTS ccr_entries (
-    session_id  VARCHAR(255) NOT NULL,
-    ord         BIGINT NOT NULL,
-    ccr_key     VARCHAR(255) NOT NULL,
-    content_hash VARCHAR(64) NOT NULL,
-    -- #6785 step 6: the original text behind entry.hash (byHash half) —
-    -- NULL only on pre-step-6 rows (their full ccr_json envelope is the
-    -- read authority). See src/storage/slim.ts.
-    orig_hash   VARCHAR(64) NULL,
-    PRIMARY KEY (session_id, ord),
-    KEY idx_ccr_entries_content_hash (content_hash),
-    KEY idx_ccr_entries_orig_hash (orig_hash)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS orphan_blocks (
@@ -379,9 +364,10 @@ export class MysqlBackend implements StorageBackend {
                 // installs pick the key up from the CREATE TABLE DDL.
                 // #5539 (v11): FK-child indexes — see the MYSQL_SCHEMA_VERSION
                 // doc for the mechanism; same probe-first discipline, one
-                // STATISTICS sweep across all six tables.
+                // STATISTICS sweep across the five live tables (ccr_entries
+                // retired 2026-12-08 — the DROP migration below owns it now).
                 const [idxRows] = (await conn.query(
-                    "SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('content', 'messages', 'blocks', 'ccr_entries', 'message_media', 'checkpoints')",
+                    "SELECT TABLE_NAME AS tbl, INDEX_NAME AS idx FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('content', 'messages', 'blocks', 'message_media', 'checkpoints')",
                 )) as unknown as Row[][];
                 const haveIdx = new Set(
                     (idxRows as unknown as { tbl?: unknown; idx?: unknown }[])
@@ -399,20 +385,6 @@ export class MysqlBackend implements StorageBackend {
                 if (!haveIdx.has("blocks.idx_blocks_summary_hash")) {
                     await conn.query("ALTER TABLE blocks ADD INDEX idx_blocks_summary_hash (summary_hash)");
                 }
-                if (!haveIdx.has("ccr_entries.idx_ccr_entries_content_hash")) {
-                    await conn.query("ALTER TABLE ccr_entries ADD INDEX idx_ccr_entries_content_hash (content_hash)");
-                }
-                // #6785 step 6: ccr_entries.orig_hash — probe-first like the v8/v10
-                // columns; every pre-existing table must pick it up, fresh
-                // installs get it from the DDL. The key rides the same ALTER.
-                const [ccrCols] = (await conn.query(
-                    "SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ccr_entries'",
-                )) as unknown as Row[][];
-                const haveCcr = new Set((ccrCols as unknown as { col?: unknown }[]).map((r) => String(r.col ?? "")));
-                if (!haveCcr.has("orig_hash")) {
-                    await conn.query("ALTER TABLE ccr_entries ADD COLUMN orig_hash VARCHAR(64) NULL");
-                    await conn.query("ALTER TABLE ccr_entries ADD INDEX idx_ccr_entries_orig_hash (orig_hash)");
-                }
                 if (!haveIdx.has("message_media.idx_message_media_media_hash")) {
                     await conn.query("ALTER TABLE message_media ADD INDEX idx_message_media_media_hash (media_hash)");
                 }
@@ -429,9 +401,10 @@ export class MysqlBackend implements StorageBackend {
             // 2026-11-23 (#7439-2, PR #7553): blocks self-contained columns —
             // probe-FIRST, outside the version gate (a shared db stamped at
             // the current version early-returns above and must still pick up
-            // new columns; same convention as the sqlite ccr probe). CREATE
-            // TABLE IF NOT EXISTS leaves existing tables untouched, so the
-            // DDL addition alone would never reach them. No version bump.
+            // new columns; same probe-first convention as the CCR retirement
+            // DROP below). CREATE TABLE IF NOT EXISTS leaves existing tables
+            // untouched, so the DDL addition alone would never reach them.
+            // No version bump.
             {
                 const [cols] = (await conn.query(
                     "SELECT COLUMN_NAME FROM information_schema.COLUMNS " +
@@ -446,6 +419,43 @@ export class MysqlBackend implements StorageBackend {
                 }
                 if (!have.has("end_msgid")) {
                     await conn.query("ALTER TABLE blocks ADD COLUMN end_msgid VARCHAR(255) NULL");
+                }
+            }
+            // CCR retirement (owner ruling 2026-12-08): mysql counterpart of
+            // the sqlite probe-first DROP in src/storage/schema.ts. The
+            // ccr_entries table and the sessions.ccr_json column are RETIRED
+            // storage — this supersedes #7755's keep-existing-data stance for
+            // this table/column. Probe-first + idempotent: after the first
+            // open the probe finds no table and the step is a no-op.
+            // CAS discipline: every ccr reference is released BEFORE the drop
+            // (releaseContent semantics — decrement per reference, delete on
+            // zero), so the blobs ccr owned become collectable instead of
+            // leaking at refcount > 0 with no owner forever. MySQL DDL
+            // commits implicitly, so the DROP inside the tx commits the
+            // decrements with it: a crash before the DROP rolls the decrements
+            // back (tx), a crash after it leaves the table gone (re-run
+            // probes to a no-op) — never a double decrement.
+            {
+                const [ccrTblRows] = (await conn.query(
+                    "SELECT TABLE_NAME AS tbl FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ccr_entries'",
+                )) as unknown as Row[][];
+                if (ccrTblRows.length > 0) {
+                    await this.tx(async (c) => {
+                        const [ccrRefRows] = (await c.query(
+                            "SELECT content_hash AS h FROM ccr_entries UNION ALL SELECT orig_hash FROM ccr_entries WHERE orig_hash IS NOT NULL",
+                        )) as unknown as Row[][];
+                        for (const r of ccrRefRows) await this.releaseContent(c, str(r.h));
+                        await c.query("DROP TABLE ccr_entries");
+                    });
+                }
+                // sessions.ccr_json — probe-first DROP COLUMN (MySQL has no
+                // version constraint on DROP COLUMN; the sqlite twin gates on
+                // ≥ 3.35). Idempotent via the same column probe.
+                const [ccrColRows] = (await conn.query(
+                    "SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sessions' AND COLUMN_NAME = 'ccr_json'",
+                )) as unknown as Row[][];
+                if (ccrColRows.length > 0) {
+                    await conn.query("ALTER TABLE sessions DROP COLUMN ccr_json");
                 }
             }
             // 身份表收拢 (discussions/7591): the R3 breaker latch moves onto
@@ -799,8 +809,8 @@ export class MysqlBackend implements StorageBackend {
             await c.query(
                 `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
                    status, created_at, updated_at, next_block_id, next_run_id,
-                   meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE
                    fork_point_seq = IF(parent_session_id IS NULL, VALUES(fork_point_seq), fork_point_seq),
                    parent_session_id = COALESCE(parent_session_id, VALUES(parent_session_id)),
@@ -819,11 +829,6 @@ export class MysqlBackend implements StorageBackend {
                    metadata_json = VALUES(metadata_json),
                     kstate_json = VALUES(kstate_json),
                     tail_json = VALUES(tail_json),
-                    -- #7755: CCR removed — the ingest no longer writes ccr_json (it is
-                    -- always NULL now). Never overwrite an existing value on update:
-                    -- pre-#7755 envelopes stay intact (owner ruling: existing data is
-                    -- neither migrated, read, nor destroyed). New sessions insert NULL.
-                    ccr_json = sessions.ccr_json,
                     last_ingested_seq = VALUES(last_ingested_seq)`,
                 [
                     s.sessionId,
@@ -845,7 +850,6 @@ export class MysqlBackend implements StorageBackend {
                     s.metadataJson,
                     s.kstateJson,
                     s.tailJson,
-                    s.ccrJson ?? null,
                     watermark,
                 ],
             );
@@ -1119,10 +1123,9 @@ export class MysqlBackend implements StorageBackend {
                     );
                 }
             }
-            // #7755: CCR removed — the ingest no longer touches ccr_entries.
-            // Pre-#7755 rows stay in the DB untouched (owner ruling: existing
-            // data is neither migrated, read, nor destroyed); new sessions
-            // simply have no ccr rows. (mirror of store.ts)
+            // CCR retirement (owner ruling 2026-12-08): the ingest no longer
+            // touches ccr storage at all — the table/column are dropped by the
+            // schema retirement migration. (mirror of store.ts)
             return true;
         };
         return connection ? ingest(connection) : this.tx(ingest);
@@ -1491,11 +1494,6 @@ export class MysqlBackend implements StorageBackend {
                 refs.push(str(b.summary_hash));
                 if (b.one_hash !== null && b.one_hash !== undefined) refs.push(str(b.one_hash));
             }
-            const ccrRows = (await c.query("SELECT content_hash, orig_hash FROM ccr_entries WHERE session_id = ?", [sessionId])) as unknown as Row[][];
-            for (const e of ccrRows[0]) {
-                refs.push(str(e.content_hash));
-                if (e.orig_hash !== null && e.orig_hash !== undefined) refs.push(str(e.orig_hash));
-            }
             const cpRows = (await c.query("SELECT cp_id, state_hash FROM checkpoints WHERE session_id = ? AND pinned = 0", [sessionId])) as unknown as Row[][];
             for (const cp of cpRows[0]) {
                 await c.query("DELETE FROM checkpoints WHERE cp_id = ?", [cp.cp_id]);
@@ -1506,7 +1504,6 @@ export class MysqlBackend implements StorageBackend {
             await c.query("DELETE FROM blocks WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM dead_refs WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM refs WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM ccr_entries WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
             // #6785 step 8: the row-backed kstate rows cascade with the
             // session (sqlite twin, store.ts deleteSession) — without this
@@ -1720,7 +1717,7 @@ export class MysqlBackend implements StorageBackend {
         const [rows] = (await conn.query(
             `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin, status,
                     created_at, updated_at, next_block_id, next_run_id,
-                    meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json
+                    meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json
              FROM sessions WHERE session_id = ?`,
             [sessionId],
         )) as unknown as Row[][];
@@ -1747,7 +1744,6 @@ export class MysqlBackend implements StorageBackend {
             metadataJson: str(r.metadata_json ?? "{}"),
             kstateJson: str(r.kstate_json ?? "{}"),
             tailJson: str(r.tail_json ?? "{}"),
-            ccrJson: nullableStr(r.ccr_json),
             lastIngestedSeq: nullableNum(r.last_ingested_seq),
             orphansJson: nullableStr(r.orphans_json),
         };
@@ -1925,7 +1921,6 @@ export class MysqlBackend implements StorageBackend {
         const blocks = await q("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord");
         const refsRows = await q("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord");
         const deadRefs = await q("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord");
-        const ccr = await q("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord");
         const ext = await q("SELECT ext_key AS `key`, value_json, updated_at FROM session_ext WHERE session_id = ?");
         const checkpoints = await q("SELECT cp_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM checkpoints WHERE session_id = ?");
         // #6785 step 7: the reaped-block journal rides the archive too.
@@ -1941,10 +1936,6 @@ export class MysqlBackend implements StorageBackend {
             wanted.add(str(b.summary_hash));
             if (b.one_hash !== null && b.one_hash !== undefined) wanted.add(str(b.one_hash));
         }
-        for (const e of ccr) {
-            wanted.add(str(e.content_hash));
-            if (e.orig_hash !== null && e.orig_hash !== undefined) wanted.add(str(e.orig_hash));
-        }
         for (const cp of checkpoints) if (num(cp.pinned) === 0) wanted.add(str(cp.state_hash));
         const content: Record<string, string> = {};
         for (const hash of wanted) {
@@ -1955,7 +1946,7 @@ export class MysqlBackend implements StorageBackend {
         // sqlite twin: appended as the last step inside the sweep
         // transaction, so a failed sweep leaves no line for a session that
         // is still active.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks, stateFields }) + "\n";
+        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, sessionExt: ext, checkpoints, orphanBlocks, stateFields }) + "\n";
         let contentRowsDeleted = 0;
         await this.tx(async (c) => {
             const rel: string[] = [];
@@ -1964,10 +1955,6 @@ export class MysqlBackend implements StorageBackend {
             for (const b of blocks) {
                 rel.push(str(b.summary_hash));
                 if (b.one_hash !== null && b.one_hash !== undefined) rel.push(str(b.one_hash));
-            }
-            for (const e of ccr) {
-                rel.push(str(e.content_hash));
-                if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(str(e.orig_hash));
             }
             for (const cp of checkpoints) {
                 if (num(cp.pinned) === 0) {
@@ -1980,7 +1967,6 @@ export class MysqlBackend implements StorageBackend {
             await c.query("DELETE FROM blocks WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM dead_refs WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM refs WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM ccr_entries WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
             // #6785 step 8: the row-backed kstate rows sweep with the archive
             // (sqlite twin, store.ts archiveSession).
@@ -2007,7 +1993,6 @@ export class MysqlBackend implements StorageBackend {
             blocks: Record<string, unknown>[];
             refs: Record<string, unknown>[];
             deadRefs: Record<string, unknown>[];
-            ccrEntries: Record<string, unknown>[];
             sessionExt: Record<string, unknown>[];
             checkpoints: Record<string, unknown>[];
             orphanBlocks?: Record<string, unknown>[];
@@ -2062,11 +2047,6 @@ export class MysqlBackend implements StorageBackend {
                 addRef(b.summary_hash);
                 addRef(b.one_hash);
             }
-            for (const e of dump.ccrEntries) {
-                addRef(e.content_hash);
-                const eh = (e as { orig_hash?: unknown }).orig_hash;
-                if (typeof eh === "string") addRef(eh);
-            }
             for (const cp of dump.checkpoints) {
                 const [twins] = await c.query("SELECT 1 FROM checkpoints WHERE cp_id = ?", [cp.cp_id]);
                 if ((twins as Row[]).length === 0) addRef(cp.state_hash);
@@ -2105,12 +2085,6 @@ export class MysqlBackend implements StorageBackend {
             for (const d of dump.deadRefs) {
                 await c.query("INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?)", [sessionId, d.ord, d.ref, d.ref_num, d.recorded_at]);
             }
-            for (const e of dump.ccrEntries) {
-                // #6785 step 6: pre-fix dumps lack orig_hash — NULL keeps the
-                // full ccr_json envelope as the read authority (sqlite twin).
-                const eh = (e as { orig_hash?: unknown }).orig_hash;
-                await c.query("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)", [sessionId, e.ord, e.ccr_key, e.content_hash, typeof eh === "string" ? eh : null]);
-            }
             for (const x of dump.sessionExt) {
                 await c.query(
                     "INSERT INTO session_ext (session_id, ext_key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
@@ -2142,12 +2116,12 @@ export class MysqlBackend implements StorageBackend {
             }
             await c.query(
                 `UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
-                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`,
+                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`,
                 [
                     sess.parentSessionId ?? null, sess.forkPointSeq ?? null, sess.protocol ?? null, sess.label ?? null,
                     sess.title ?? null, sess.hostTitle ?? null, sess.namespace ?? "proxy", sess.origin ?? null,
                     sess.createdAt, sess.updatedAt, sess.nextBlockId, sess.nextRunId,
-                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson, sess.ccrJson ?? null,
+                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson,
                     sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 ],
             );
@@ -2583,7 +2557,7 @@ export class MysqlBackend implements StorageBackend {
 
     async counts(): Promise<Record<string, number>> {
         const out: Record<string, number> = {};
-        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "ccr_entries", "content", "checkpoints"]) {
+        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "content", "checkpoints"]) {
             const [rows] = (await this.pool.query(`SELECT COUNT(*) AS n FROM ${t}`)) as unknown as Row[][];
             out[t] = num(rows[0].n);
         }

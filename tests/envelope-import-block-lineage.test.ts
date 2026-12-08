@@ -83,7 +83,7 @@ function sessionRow(id: string, updatedAt: number, requests: number): SessionRow
     return {
         sessionId: id, createdAt: T0, updatedAt, nextBlockId: 100, nextRunId: 1,
         metaJson: "{}", statsJson: JSON.stringify({ requests }), metadataJson: "{}",
-        kstateJson: "{}", tailJson: JSON.stringify({ tailSeqs: null, tailFolded: false }), ccrJson: "{}",
+        kstateJson: "{}", tailJson: JSON.stringify({ tailSeqs: null, tailFolded: false }),
     };
 }
 
