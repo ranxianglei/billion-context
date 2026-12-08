@@ -34,6 +34,7 @@ import {
   lastUserAnchor,
 } from "./protected.js";
 import { countMessageTokens } from "./tokenize.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
@@ -151,6 +152,20 @@ export function computeProtectedRefs(
     const anchor = lastUserAnchor(messages, covered, config);
     if (anchor) {
       const ref = state.messageRefs.byRaw[anchor.id];
+      if (ref && ref !== "BLOCKED") result.add(ref);
+    }
+  }
+
+  // Rule 4 (#8432): turn-aligned mode — every turn-anchor user message joins
+  // the soft zone, so recommended ranges never span a turn boundary and the
+  // #3953 truncation keeps anchors out of manual ranges too. Gated by
+  // turnAligned ALONE (not by preserveN): the mode is an independent opt-in.
+  // Mid-turn appends (steers) are NOT zone members — they are span-safe
+  // carve members (buildCompressibleRanges / filterProtectedToolMessages).
+  if (config.turnAligned === true) {
+    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
+    for (const id of anchors) {
+      const ref = state.messageRefs.byRaw[id];
       if (ref && ref !== "BLOCKED") result.add(ref);
     }
   }
@@ -299,6 +314,16 @@ export function buildCompressibleRanges(
 
   const covered = coveredMessageIds(state);
 
+  // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
+  // ranges like protected exchanges — span-safe, stay visible, never a fold
+  // boundary. Turn ANCHORS are not handled here: they are zone members via
+  // computeProtectedRefs Rule 4 and hit the protectedZoneRefs hard-gap
+  // branch below.
+  const turnSteers =
+    config.turnAligned === true
+      ? classifyTurnMessages(messages, covered, config, countTokens).steers
+      : undefined;
+
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
   const protectedCallIds = collectProtectedToolCallIds(messages, config);
@@ -420,6 +445,23 @@ export function buildCompressibleRanges(
       skipSinceCompressible = true;
       skipSinceProtected = true;
       hardGapSinceCompressible = true;
+      continue;
+    }
+
+    // #8432: mid-turn append (steer) — span-safe carve class: listed under
+    // protected (the nudge names it explicitly), the range may span it, and
+    // the apply-side carve keeps it visible. hardGapSinceCompressible stays
+    // untouched — same class as the protected-exchange branch above.
+    if (turnSteers?.has(msg.id)) {
+      protectedMsgs.push({
+        ref,
+        gapBefore: skipSinceProtected,
+        tokens: countMessageTokens(msg, countTokens),
+        tools: ["user (mid-turn append)"],
+        index: msgIndex,
+      });
+      skipSinceProtected = false;
+      skipSinceCompressible = true;
       continue;
     }
 

@@ -26,6 +26,7 @@ import {
 } from "./turn-integrity.js";
 import type { IntegrityPre } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
@@ -921,6 +922,10 @@ export interface ProjectionShared {
   toolPairExtremes: Map<string, [number, number]>;
   /** Last visible user anchor (drives the #3953 truncation warning note). */
   anchorMessage: CoreMessage | undefined;
+  /** #8432 turn-aligned: raw ids of mid-turn user appends ("steers") —
+   *  carved from fold ranges like protected exchanges. Undefined when
+   *  turnAligned is off (zero cost on the default path). Immutable. */
+  turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
   /** Index spans [start..end] of every active block's effectiveMessageIds
@@ -957,6 +962,7 @@ export function buildProjectionShared(
     }
   }
   const byId = buildIndexByMessageId(messages);
+  const covered = coveredMessageIds(state);
   return {
     byId,
     liveCarrierIds,
@@ -966,9 +972,15 @@ export function buildProjectionShared(
     baseProtectedCallIds,
     pairByCallId: buildPairMap(messages),
     toolPairExtremes: buildToolPairExtremes(messages),
-    anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
+    anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
     blockSpans: buildBlockIndexSpans(state, byId),
+    // #8432: one classification per screening pass (the ?? inline fallback
+    // in filterProtectedToolMessages keeps single-shot paths identical).
+    turnSteers:
+      config.turnAligned === true
+        ? classifyTurnMessages(messages, covered, config).steers
+        : undefined,
   };
 }
 
@@ -1304,6 +1316,23 @@ function filterProtectedToolMessages(
       protectedCallIds.has(msg.toolCallId)
     ) {
       removedIds.add(id);
+    }
+  }
+
+  // #8432 turn-aligned: mid-turn appends ("steers") carve exactly like
+  // protected exchanges — span-safe, stay visible, never folded. Turn
+  // ANCHORS are NOT carved here: they are soft-zone members and the range-
+  // level #3953 truncation (protectedMessageIds) keeps them out of ranges
+  // before this gate runs. The inline fallback passes an empty covered set:
+  // a message classified anchor-vs-steer differently under the two covered
+  // views stays visible under BOTH (zone truncation vs carve), so no fold
+  // can hide it either way.
+  if (config.turnAligned === true) {
+    const steers =
+      shared?.turnSteers ??
+      classifyTurnMessages(messages, new Set<string>(), config).steers;
+    for (const id of directMessageIds) {
+      if (steers.has(id)) removedIds.add(id);
     }
   }
 

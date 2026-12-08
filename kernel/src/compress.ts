@@ -2755,6 +2755,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       maxPending,
     },
     contextBreakdown: ctxBreakdown,
+    // #8432: renderer stamp — the turn-boundary rule note rides the nudge
+    // text only when the mode is on (absent = byte-identical text).
+    turnAligned: config.turnAligned === true,
   };
 }
 
