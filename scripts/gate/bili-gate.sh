@@ -14,6 +14,7 @@
 #   A compression | B model switch | U registry | I install | X auto-update
 #   P host/plugin lanes (real CLIs) | R restart (kill matrix)
 #   W wire switch (mid-session) | C compressed cache (daemon steady state)
+#   E Interactions end-to-end (egress-authority, not verbatim)
 #
 # See config.example.json for the full key list.
 set -euo pipefail

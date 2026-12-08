@@ -24,16 +24,16 @@
 // NOTE (current lane state, PR #8401): the wire-side reforge/fold is a
 // rollout-gated follow-up, so bili forwards the client's original body and
 // the model sees the full history via the bridge's chain. bili's OWN
-// compression is still recorded to the op-log (asserted). The recall probe
-// therefore exercises the bridge chain; it is reported as evidence, not a
-// hard gate.
+// compression + op-log record/serve are still asserted (the egress-authority
+// bootstrap and served-from-op-log lines). The t2 recall probe exercises the
+// bridge chain end-to-end; it IS a hard gate (a red run blocks the release).
 //
 // Why a shim is needed: the protocol-detection gap (review finding #7 —
 // /v1beta/interactions matches no protocol suffix) means a bare Interactions
 // request is relayed verbatim. Until detection learns the wire, the client
 // uses the `/bili/openai/<upstream>` prefix (declares the protocol + the
 // upstream) plus an inert `messages: []` field to pass bili's #1284
-// vendor-field gate. This is the same workaround SYNTHETIC-NOTES §3 records.
+// vendor-field gate.
 //
 // Not in the "P" host-CLI set — this lane drives a synthetic client, not a
 // real host CLI, so it runs by default with no config beyond the model.
@@ -43,7 +43,7 @@
 //   GATE_IT_CAND_DIR=/path/to/bili-official \
 //   node scripts/gate/interactions-lanes.mjs
 //
-// Tunables (env): GATE_IT_CORPUS_TOKENS (~8000), GATE_IT_WINDOW (3000, below
+// Tunables (env): GATE_IT_CORPUS_TOKENS (20000), GATE_IT_WINDOW (16000, below
 // the corpus so kernel-side compression fires), GATE_IT_TURN_TIMEOUT_MS,
 // GATE_IT_TSX (tsx binary; default <repo>/node_modules/.bin/tsx),
 // GATE_IT_BRIDGE (bridge script; default <repo>/scripts/interactions-bridge.ts).
@@ -77,10 +77,21 @@ const CORPUS_TOKENS = Number(process.env.GATE_IT_CORPUS_TOKENS || 20000);
 const WINDOW = Number(process.env.GATE_IT_WINDOW || 16000);
 const TSX = process.env.GATE_IT_TSX || join(REPO, "node_modules", ".bin", "tsx");
 const BRIDGE_SCRIPT = process.env.GATE_IT_BRIDGE || join(REPO, "scripts", "interactions-bridge.ts");
+// Candidate = the built repo tree (needs dist/ + node_modules/.bin/tsx for the
+// bridge). Lane E therefore exercises the repo tree, NOT the packed TGZ; TGZ
+// packaging is covered by the P/R/W/C lanes, which install from the tarball.
 const CAND_DIR = process.env.GATE_IT_CAND_DIR || "";
 
 const SKIP = new Set((process.env.GATE_SKIP || process.env.GATE_SKIP_LANES || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean));
 const laneWanted = !SKIP.has("e") && !SKIP.has("interactions");
+
+// The whole point of the lane is that kernel-side compression FIRES, which
+// requires the corpus to exceed the window; a mis-set pair would make the
+// compression check fail with no explanation, so fail loudly instead (#7).
+if (laneWanted && CORPUS_TOKENS <= WINDOW && !process.argv.includes("--selftest")) {
+  console.error(`[interactions] GATE_IT_CORPUS_TOKENS (${CORPUS_TOKENS}) must exceed GATE_IT_WINDOW (${WINDOW}) or kernel-side compression can never fire — fix the config`);
+  process.exit(2);
+}
 
 const LANE_DIR = join(WORKDIR, "interactions-lanes");
 const XDG = join(LANE_DIR, "xdg");
@@ -210,6 +221,7 @@ async function main() {
       BRIDGE_PORT: String(bridgePort),
       BRIDGE_UPSTREAM: recUrl,
       BRIDGE_MODEL: MODEL,
+      BRIDGE_API_KEY: process.env.MODEL1_API_KEY || "",
       BRIDGE_SYSTEM: "You are a precise assistant. Answer using only the provided context.",
     }),
   });
@@ -260,7 +272,7 @@ async function main() {
       XDG_DATA_HOME: join(XDG, "data"),
       BILI_CONFIG_FILE: cfgPath,
       BILI_ROLLOUT_EGRESS_PLANE: "1",
-      GATE_IT_SUMMARY_KEY: process.env.GATE_IT_SUMMARY_KEY || "gate-it-summary",
+      GATE_IT_SUMMARY_KEY: process.env.GATE_IT_SUMMARY_KEY || process.env.MODEL1_API_KEY || "gate-it-summary",
     }),
   });
   bili.unref();
@@ -270,7 +282,7 @@ async function main() {
   process.on("SIGINT", () => { cleanup(); process.exit(130); });
   process.on("SIGTERM", () => { cleanup(); process.exit(143); });
 
-  if (!(await waitForUrl(`${biliBase}/healthz`, 40000))) throw new Error("bili proxy did not become healthy");
+  if (!(await waitForUrl(`${biliBase}/__bili/health`, 40000))) throw new Error("bili proxy did not become healthy");
   if (!(await waitForUrl(`${bridgeUrl}/v1/models`, 20000))) throw new Error("bridge did not become healthy");
   console.log(`[interactions] bili=${biliBase} bridge=${bridgeUrl} recorder=${recUrl} up`);
 
@@ -300,8 +312,9 @@ async function main() {
     record("t1 markers echoed (>=8/12)", t1Hits.length >= 8, `${t1Hits.length}/12: ${t1Hits.join(",")}`);
 
     // ---- the lane fired (review finding #7) ------------------------------
-    // "unrecognized path /healthz" is the health probe (harmless); what must
-    // NOT happen is the interactions request itself being relayed verbatim.
+    // The health probe (/__bili/health) is a recognized route, so it logs no
+    // "unrecognized path" line; what must NOT happen is the interactions
+    // request itself being relayed verbatim.
     let log = readLog();
     const laneFired = /egress-authority/i.test(log);
     const forwardedToInteractions = /forward POST[^\n]*interactions/.test(log);
@@ -328,11 +341,25 @@ async function main() {
     const t2Text = t2.reply || "";
     const t2Hits = markerHits(t2Text, markers);
     record("t2 stateful continue completes", t2.status === InteractionStatus.COMPLETED && t2Text.length > 0, `status=${t2.status} replyLen=${t2Text.length}`);
-    record("markers recalled on continue (evidence)", t2Hits.length >= 8, `${t2Hits.length}/12: ${t2Hits.join(",")}`);
+    record("markers recalled on continue (hard gate)", t2Hits.length >= 8, `${t2Hits.length}/12: ${t2Hits.join(",")}`);
 
-    // ---- no kernel bypass -------------------------------------------------
-    const bypass = /kernel transform failed/.test(log);
-    record("no kernel transform failure", !bypass, bypass ? "kernel transform failed present" : "clean");
+    // ---- re-read the log AFTER t2 so the serve/rejection checks below see
+    // the continuation-era lines (the t1 read above cannot; review #3). -----
+    log = readLog();
+
+    // ---- the op-log actually SERVES the continuation (closes the loop) ----
+    // egress-lane-io.ts:369 logs "N existing row(s) served from the op-log"
+    // once turn 1 has recorded rows and turn 2 continues the session (#4).
+    const served = /served from the op-log/i.test(log);
+    record("op-log serves the continuation (served-from line)", served, served ? "served-from-op-log line present" : "no serve line yet");
+
+    // ---- no egress-authority rejection (the reachable bypass canary) ------
+    // prepare-interactions.ts is a pure converter with no "kernel transform
+    // failed" degradation path, so that string can never appear on this lane
+    // (review #3); the reachable failure of the egress-authority seam is a
+    // rejection ("refusing to run on client bytes" / EgressAuthorityRejectError).
+    const rejected = /refusing to run on client bytes|EgressAuthorityReject/i.test(log);
+    record("no egress-authority rejection (op-log healthy)", !rejected, rejected ? "rejection present" : "clean");
   } finally {
     cleanup();
   }
@@ -340,7 +367,12 @@ async function main() {
   const failed = results.filter((r) => !r.pass);
   console.log(`[interactions] summary: ${results.length - failed.length}/${results.length} checks passed`);
   for (const r of failed) console.log(`[interactions] FAILED: ${r.name}: ${r.evidence.slice(0, 300)}`);
-  if (process.env.GATE_IT_WORKDIR) console.log(`[interactions] workdir kept: ${LANE_DIR}`);
+  // Keep the workdir when the operator/gate gave us one (GATE_IT_WORKDIR /
+  // WORKDIR, as the entrypoint does) OR on any failure — a red run of a
+  // mandatory release lane must leave bili.log / upstream.jsonl / the generated
+  // config behind for debugging, not delete them (review finding #1).
+  const keepWorkdir = Boolean(process.env.GATE_IT_WORKDIR || process.env.WORKDIR) || failed.length > 0;
+  if (keepWorkdir) console.log(`[interactions] workdir kept: ${LANE_DIR}`);
   else rmSync(LANE_DIR, { recursive: true, force: true });
   return failed.length ? 1 : 0;
 }

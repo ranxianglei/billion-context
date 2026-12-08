@@ -1,12 +1,11 @@
 // Model-backed Interactions SSE ↔ OpenAI bridge.
 //
-// PURPOSE (owner ask 2026-12-08): simulate an **Interactions SSE environment**
-// backed by a REAL local OpenAI-compatible model (e.g. sglang), so agy /
-// bili's Interactions lane can be driven end-to-end against a local model and
-// real compression tasks run. This is the "SSE 转 OpenAI 协议转化 … 接入本地
-// 模型做测试模拟 SSE 环境" the owner asked for — the model-backed successor to
-// the synthetic `tests/helpers/interactions-mock.ts` (same Interactions SSE
-// wire, but the model_output step comes from a live model call, not canned text).
+// PURPOSE: simulate an **Interactions SSE environment** backed by a REAL local
+// OpenAI-compatible model (e.g. sglang), so the bili Interactions lane can be
+// driven end-to-end against a local model and real compression tasks run. It is
+// the model-backed successor to the synthetic `tests/helpers/interactions-mock.ts`
+// (same Interactions SSE wire, but the model_output step comes from a live model
+// call, not canned text).
 //
 //   frontend (client side):  Google Interactions SSE — REST `…/interactions`
 //                            and `…/interactions:streamCreate`
@@ -45,6 +44,8 @@ const MODEL = process.env["BRIDGE_MODEL"] ?? "qwen4-35b-a3b";
 const UPSTREAM = (process.env["BRIDGE_UPSTREAM"] ?? "http://127.0.0.1:8399").replace(/\/+$/, "");
 const PORT = Number(process.env["BRIDGE_PORT"] ?? "18800");
 const SYSTEM_PROMPT = process.env["BRIDGE_SYSTEM"] ?? "";
+// Optional upstream API key (forwarded as Bearer when set; empty = no auth).
+const API_KEY = process.env["BRIDGE_API_KEY"] ?? "";
 
 /** A tracked interaction chain (in-memory; a sim shim, not durable). */
 interface ChainState {
@@ -134,9 +135,11 @@ async function* callModel(
     messages: OpenAIMessage[],
     signal: AbortSignal | undefined,
 ): AsyncGenerator<string, void, void> {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (API_KEY.length > 0) headers["authorization"] = `Bearer ${API_KEY}`;
     const resp = await fetch(`${UPSTREAM}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({ model: MODEL, messages, stream: true }),
         signal,
     });
@@ -178,16 +181,25 @@ async function* callModel(
 async function handleCreate(parsed: Record<string, unknown>, res: http.ServerResponse): Promise<void> {
     const req = parsed as unknown as CreateInteractionRequest;
     const previousId = typeof req.previous_interaction_id === "string" ? req.previous_interaction_id : undefined;
-    const forkRaw = typeof req["forked_interaction"] === "object" && req["forked_interaction"] !== null
-        ? (req["forked_interaction"] as Record<string, unknown>)
-        : undefined;
-    const forkId = forkRaw && typeof forkRaw["interaction_id"] === "string"
-        ? (forkRaw["interaction_id"] as string)
-        : undefined;
+    // InteractionReference declares `interaction_id: string` (wire.ts:45), so read
+    // it off the declared type instead of casting to Record<string, unknown> —
+    // that cast is a TS2352 under --strict (the interface has no index signature).
+    const fork = req.forked_interaction;
+    const forkId = fork && typeof fork.interaction_id === "string" ? fork.interaction_id : undefined;
     const clientProposedId = typeof req.interaction_id === "string" ? req.interaction_id : undefined;
 
     // Seed the new chain: a reforge seeds from the fork source; a continue seeds
     // from the prior; otherwise start fresh. Neither mutates the source.
+    //
+    // KNOWN SIM-SHIM DIVERGENCES (forked_interaction is not exercised by the gate
+    // lane, and the combine-with-initial_steps semantics are a flagged runtime
+    // uncertainty — wire.ts:98-102 §5.2 / docs/sse-egressplane.md §3.1):
+    //   - `forked_interaction.step_filter.max_step_index` is NOT applied (the mock
+    //     slices the seed to it; this bridge seeds the full source chain).
+    //   - on a reforge carrying a folded `initial_steps`, those steps are APPENDED
+    //     after the full raw seed, so the model sees raw prefix + folded summary
+    //     rather than the folded prefix REPLACING the raw prefix. Modeling the
+    //     replace needs the §5.2 semantics resolved first; left deliberately.
     const seedSource = forkId ?? previousId;
     const seed = seedSource ? chains.get(seedSource)?.steps ?? [] : [];
 
@@ -214,20 +226,36 @@ async function handleCreate(parsed: Record<string, unknown>, res: http.ServerRes
     send("step.start", { index: 0, step: { type: "model_output" } });
 
     let full = "";
+    // Cancel the upstream model call if the client disconnects mid-stream. The
+    // `signal` param callModel already accepts was otherwise always undefined, so
+    // a dead client left the generator yielding into a closed response (burning
+    // tokens). writableEnded is false until res.end(), so this fires only on an
+    // actual disconnect, not normal completion.
+    const ac = new AbortController();
+    res.on("close", () => { if (!res.writableEnded) ac.abort(); });
     try {
-        for await (const text of callModel(messages, undefined)) {
+        for await (const text of callModel(messages, ac.signal)) {
             full += text;
             // Proto StepDeltaData shape: { text: { text } } (the real wire form;
             // reconstructModelMessage also accepts the flat { text } form).
             send("step.delta", { index: 0, delta: { text: { text } } });
         }
     } catch (err) {
-        send("error", { message: err instanceof Error ? err.message : String(err) });
-        res.end();
+        // Only write the error frame if the response is still open: a client
+        // disconnect (AbortController above) destroys it, and writing to a closed
+        // response would just error. Upstream failures with a live client still
+        // get the frame.
+        if (res.writable && !res.writableEnded) {
+            send("error", { message: err instanceof Error ? err.message : String(err) });
+            res.end();
+        }
         return;
     }
 
-    send("step.stop", { index: 0, usage: { output_tokens: full.length } });
+    // Rough ~4 chars/token estimate — a sim shim, not exact tokenization. (The
+    // gate lane does not assert usage; this just avoids reporting the raw char
+    // count as tokens, which would overcount ~4x for English.)
+    send("step.stop", { index: 0, usage: { output_tokens: Math.ceil(full.length / 4) } });
 
     // Persist the chain: seeded (prior/fork) steps ++ every step this turn sent
     // (history ++ new input) ++ the model output. Storing all of them is what

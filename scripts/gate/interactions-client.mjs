@@ -3,10 +3,9 @@
 // PURPOSE
 //   A clean-room client for the `genai.InteractionService` wire (REST
 //   CreateInteraction + SSE CreateInteractionStream response) with ZERO deps.
-//   Built for the bili "Interactions lane" E2E work (synthetic-client task,
-//   2026-12-08): drive a real Interactions-speaking endpoint (a local probe,
-//   the bili Interactions lane, or a model-backed bridge) without Google
-//   login. Intended to become the "agy stand-in" client in the bili gate.
+//   Drives a real Interactions-speaking endpoint (a local probe, the bili
+//   Interactions lane, or a model-backed bridge) without Google login; it is
+//   the synthetic stand-in client used by the bili gate's Interactions lane.
 //
 // WIRE CONTRACT (matches bili-official src/server/sse-egress/{wire,convert,
 // outbound}.ts and tests/helpers/interactions-mock.ts):
