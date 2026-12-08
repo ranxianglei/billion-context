@@ -3240,8 +3240,8 @@ export class UnifiedStore {
     /** Fork/rollback reconstruction of the block set at the block's OWN
      *  op_seq x (dual clocks — this is egress_block_flow's sequence, not the
      *  flow watermark), plus the kstate sidecar from the last row at/before
-     *  x. */
-    egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+     *  x, plus the id high-water over every row walked (#8402). */
+    egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null; maxBlockNum: number; maxRunNum: number } {
         return egressBlockReplay(this.db, sessionId, x);
     }
 

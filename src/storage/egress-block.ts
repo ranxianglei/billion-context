@@ -296,12 +296,15 @@ export function buildEgressBlockSnapshots(
  *  - messageRefs derived from the LIVE message-flow rows (row.msgid IS the
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
  *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
- *    derivation as store.egressTsStamps).
+ *    derivation as store.egressTsStamps);
+ *  - the block/run-id counters at the plane's high-water (#8402 — the replay
+ *    tracks every id the plane ever held, reaped included; only when the op
+ *    log proves them, an empty plane keeps the stored counters).
  *  lastPassIds is deliberately NOT rebuilt — it is a self-heal field
  *  (excluded from the sidecar by design; one 0.95-semantics pass on restart
  *  rewrites it). */
 export function rebuildEgressKstateOverlay(
-    blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
+    blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null; maxBlockNum: number; maxRunNum: number },
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
@@ -347,6 +350,20 @@ export function rebuildEgressKstateOverlay(
             };
         });
     }
+    // #8402: the block/run-id counters. On the unified legs they are
+    // table-owned columns — but egress-on sessions freeze those legs (KDD
+    // #23), so a restart used to reset both to the kernel default (1) and
+    // the next fold RE-MINTED ids the rebuilt blocks already occupied: the
+    // block plane logged the collision as a U row instead of an I row, the
+    // displaced block was never D-retired, and the egress view lost the
+    // fold's retirement entirely (the gate's "no D batch" coverage group).
+    // Derive the high-water from EVERY id the plane ever held — the replay
+    // tracks I+U+D rows, so reaped ids count too. The overlay only speaks
+    // for what the op log proves: an empty plane (or ids outside the bN/rN
+    // form) keeps the stored counters — the same discipline as blocks /
+    // messageRefs above.
+    if (blockReplay.maxBlockNum > 0) out["nextBlockId"] = blockReplay.maxBlockNum + 1;
+    if (blockReplay.maxRunNum > 0) out["nextRunId"] = blockReplay.maxRunNum + 1;
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
@@ -745,13 +762,16 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
  *  from). I/U rows set the block's snapshot; a D row removes it (its payload
  *  is the terminal snapshot, kept in the flow for the record). Returns the
  *  LIVE block set AND the kstate sidecar from the last row (I/U/D) with
- *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default).
+ *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default),
+ *  plus the id HIGH-WATER over every row walked (#8402): maxBlockNum /
+ *  maxRunNum count I+U+D rows alike, so a D-reaped id still counts — the
+ *  load rebuild must never re-mint an id the plane has ever held.
  *  Throws like egressBlockView. */
 export function egressBlockReplay(
     db: SqliteDatabase,
     sessionId: string,
     x: number,
-): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null; maxBlockNum: number; maxRunNum: number } {
     const rows = db
         .prepare(
             "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
@@ -760,6 +780,17 @@ export function egressBlockReplay(
     const blocks = new Map<string, EgressBlockSnapshot>();
     let kstate: string | null = null;
     let prevSeq = 0;
+    let maxBlockNum = 0;
+    let maxRunNum = 0;
+    // #8402: runId rides the parsed I/U snapshot (buildEgressBlockSnapshots
+    // carries it at the top level); a D row's runId always appeared on
+    // its earlier I/U row — I precedes D by construction — so skipping the
+    // unparsed D payload loses nothing.
+    const noteRunId = (snap: EgressBlockSnapshot): void => {
+        if (typeof snap.runId !== "string") return;
+        const rm = /^r([0-9]+)$/.exec(snap.runId);
+        if (rm !== null) maxRunNum = Math.max(maxRunNum, Number(rm[1]));
+    };
     for (const row of rows) {
         // Dual clocks: the block table numbers itself — its own op_seq must
         // be dense (1,2,3,…). A gap means a missing row (corruption); unlike
@@ -773,14 +804,28 @@ export function egressBlockReplay(
         }
         prevSeq = row.op_seq;
         if (row.kstate_json !== null) kstate = row.kstate_json;
+        // #8402: the id high-water counts EVERY row walked — a D-reaped id
+        // still counts (the state replica deletes its row, but the flow keeps
+        // the row forever, and a re-minted id would collide with that
+        // historical identity). block_id is a column on I/U/D alike; ids
+        // outside the bN form cannot collide with allocateBlockId's output,
+        // so they are conservatively not tracked.
+        if (typeof row.block_id === "string") {
+            const bm = /^b([0-9]+)$/.exec(row.block_id);
+            if (bm !== null) maxBlockNum = Math.max(maxBlockNum, Number(bm[1]));
+        }
         if (row.row_type === "I") {
             if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
             if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            const snap = parseSnapshot(sessionId, row.op_seq, row.payload);
+            blocks.set(row.block_id, snap);
+            noteRunId(snap);
         } else if (row.row_type === "U") {
             if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
             if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            const snap = parseSnapshot(sessionId, row.op_seq, row.payload);
+            blocks.set(row.block_id, snap);
+            noteRunId(snap);
         } else if (row.row_type === "D") {
             if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
             if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
@@ -789,7 +834,7 @@ export function egressBlockReplay(
             throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
         }
     }
-    return { blocks, kstate };
+    return { blocks, kstate, maxBlockNum, maxRunNum };
 }
 
 /** Point fork (#7577 D5, dual-clock ruling): wm is a FLOW watermark
