@@ -104,6 +104,35 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
         proj = [branch[compIdx], ...branch.slice(keptIdx, compIdx), ...branch.slice(compIdx + 1)];
     }
     const out: Candidate[] = [];
+    // #8452-restart (pi mid-turn kill): mirror pi's transformMessages second
+    // pass "insert synthetic empty tool results for orphaned tool calls"
+    // (pi-ai dist/api/transform-messages.js:125-184). A turn killed while a
+    // tool call is in flight leaves the journal with an assistant toolCall and
+    // NO toolResult; the converter synthesizes a "No result provided"
+    // toolResult so the wire carries it, but a candidate pool built from the
+    // journal alone has no such entry → the walk bails the WHOLE turn to
+    // no-ids → h_ re-base → a hard 400 under #8452 (the session is bricked,
+    // the restart lane's P0/P1/P2). The pool must carry the synthesized result
+    // too, stamped with a stable derived id — positional alignment, no content
+    // comparison (the #8098 contract is preserved).
+    let pendingToolCalls: { id: unknown; ordinal: number }[] = [];
+    let pendingOwner: string | null = null;
+    let fulfilledToolCallIds = new Set<string>();
+    const flushSyntheticToolResults = (): void => {
+        for (const tc of pendingToolCalls) {
+            if (typeof tc.id !== "string" || tc.id.length === 0 || fulfilledToolCallIds.has(tc.id)) continue;
+            // Derived msgid = owning entry id + "-sr" + the call's ordinal.
+            // Entry ids are hex (never the "x" SIBMARK / "acp_summary_"
+            // reserved prefixes, no whitespace) and the suffix is short, so the
+            // id passes validateIdEntries. Deterministic across resumes; unique
+            // per (assistant entry, call ordinal).
+            if (pendingOwner === null) continue; // no owner id → cannot stamp → let the walk bail
+            out.push({ id: `${pendingOwner}-sr${tc.ordinal}`, cls: "toolres" });
+        }
+        pendingToolCalls = [];
+        pendingOwner = null;
+        fulfilledToolCallIds = new Set();
+    };
     for (const e of proj) {
         if (!isObj(e)) continue; // no wire element
         const id = entryId(e);
@@ -112,12 +141,17 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
             const msg = e.message;
             if (!isObj(msg)) continue;
             if (msg.role === "user" || msg.role === "custom") {
+                flushSyntheticToolResults(); // pi flushes orphaned calls at every user boundary
                 const c = msg.content;
                 if (c == null) continue; // converter drops empty user messages
                 if (typeof c === "string" && c.length === 0) continue;
                 if (Array.isArray(c) && c.length === 0) continue;
                 out.push({ id, cls: "user" });
             } else if (msg.role === "assistant") {
+                flushSyntheticToolResults(); // pi :152 — flush the previous assistant's orphans first
+                // pi :159-160 — errored/aborted assistants are incomplete turns
+                // the converter skips entirely: no wire element → no candidate.
+                if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
                 const c = msg.content;
                 if (c == null) continue; // no content, no tool calls → dropped
                 if (typeof c === "string" && c.length === 0) continue;
@@ -180,11 +214,17 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                         out.push({ id, cls: "asst", calls: 0, hasSig: hasSigBlock });
                         continue;
                     }
+                    let callOrdinal = 0;
                     for (const b of c) {
                         if (!isObj(b)) continue;
-                        if (b.type === "toolCall") calls += 1;
+                        if (b.type === "toolCall") {
+                            calls += 1;
+                            pendingToolCalls.push({ id: b.id, ordinal: callOrdinal });
+                            callOrdinal += 1;
+                        }
                         if (b.type === "thinking" && typeof b.thinkingSignature === "string" && b.thinkingSignature.length > 0) hasSig = true;
                     }
+                    pendingOwner = id;
                 }
                 out.push({ id, cls: "asst", calls, hasSig });
             } else if (msg.role === "toolResult") {
@@ -195,19 +235,23 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                 const tc = typeof msg.toolCallId === "string" && msg.toolCallId.length > 0
                     ? msg.toolCallId
                     : null;
+                if (tc !== null) fulfilledToolCallIds.add(tc); // pi :171 — the call is answered
                 if (tc === null) out.push({ id: null, cls: "toolres" });
                 else out.push({ id, cls: "toolres" });
             }
             // any other role: no wire element
         } else if (type === "custom_message") {
+            flushSyntheticToolResults();
             out.push({ id, cls: "user" });
         } else if (type === "branch_summary") {
-            if (typeof e.summary === "string" && e.summary.length > 0) out.push({ id, cls: "user" });
+            if (typeof e.summary === "string" && e.summary.length > 0) { flushSyntheticToolResults(); out.push({ id, cls: "user" }); }
         } else if (type === "compaction") {
+            flushSyntheticToolResults();
             out.push({ id, cls: "user" });
         }
         // all other entry types: no wire message — skip silently
     }
+    flushSyntheticToolResults(); // pi :184 — the branch ends with orphaned calls
     return out;
 }
 
