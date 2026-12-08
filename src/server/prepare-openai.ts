@@ -935,6 +935,16 @@ export async function prepareOpenai(
                     // client forgets its ack and reanchors next turn; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
+                        // [PI8402-TEMP] decisive capture — REMOVE BEFORE PR. Dumps the
+                        // kernel INPUT (renderMsgs) and OUTPUT (egressMessages) as
+                        // id:role pairs so the faulting id's role flip (tool→assistant)
+                        // is attributable to the kernel pass or to the envelope pin.
+                        const pair = (arr: ReadonlyArray<{ id?: string; role?: string }>) =>
+                            arr.map((m) => `${m.id}:${m.role}`).join(" ");
+                        log("warn", `[PI8402-FAULT] ${err.message}`);
+                        log("warn", `[PI8402-FAULT] IN renderMsgs(${renderMsgs.length}) ${pair(renderMsgs)}`);
+                        log("warn", `[PI8402-FAULT] KERNEL turn.messages(${turn.messages.length}) ${pair(turn.messages)}`);
+                        log("warn", `[PI8402-FAULT] OUT egressMessages(${egressMessages.length}) ${pair(egressMessages)}`);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
