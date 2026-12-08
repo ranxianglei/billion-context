@@ -124,6 +124,7 @@ export async function prepareInteractions(
         prompts,
         surface,
         interactionsLane: true,
+        interactionsSystemText: systemText,
     } as Prepared;
 
     return prepared;

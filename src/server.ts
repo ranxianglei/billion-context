@@ -2299,6 +2299,11 @@ export type Prepared = {
      *  only when the egress-plane gate is on; the four legacy lanes never set
      *  it, so they stay byte-identical. */
     interactionsLane?: boolean;
+    /** [sse-egress #8401] the interaction's system text, carried so the outbound
+     *  response-capture leg can append the assistant reply to the op log with the
+     *  SAME system row the inbound leg recorded under (recordEgressTurnSafely
+     *  requires it). Set only on the Interactions lane. */
+    interactionsSystemText?: string;
 };
 
 

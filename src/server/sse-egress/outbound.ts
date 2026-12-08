@@ -12,10 +12,18 @@
 // Interactions ONLY (owner ruling 2026-12-07): the cloudcode/CCPA path is out
 // of scope. If a client cannot speak Interactions, it does not take this lane.
 
+import {
+    ClusterCounter,
+    deriveCanonicalMessageId,
+    type BiliMessage,
+} from "acp-kernel/wire";
 import { createSseFramer, sseEventData } from "../../sse-util.js";
+import { recordEgressTurnSafely } from "../egress-lane-io.js";
+import type { EgressOpLogStore } from "../../storage/egress-record.js";
 import {
     InteractionStatus,
     STATUS_NAMES,
+    StreamEventName,
     normalizeEventName,
     type CreateInteractionRequest,
     type InteractionReference,
@@ -93,38 +101,28 @@ export function parseStreamFrame(frame: string): StreamEvent | null {
     };
 }
 
-/** Drive one upstream interaction turn, yielding every SSE event in order.
- *  The generator ends when the stream closes or a terminal status arrives. */
-export async function* streamInteractionTurn(
-    req: CreateInteractionRequest,
-    opts: InteractionsClientOpts,
+/** Parse an upstream Interactions SSE stream, yielding every event in order and
+ *  aggregating the turn result (interaction id, continuation token, terminal
+ *  status). This is the server-side parse shared by the drive path
+ *  (`streamInteractionTurn`) and the response-capture path
+ *  (`captureInteractionsResponse`): the client leg still reads the bytes
+ *  verbatim, while bili parses the SAME stream to drive the turn and to record
+ *  the reply. bili MINTS NO IDENTITY — upstream ids and the continuation_token
+ *  are carried byte-exact. */
+export async function* parseInteractionStream(
+    body: ReadableStream<Uint8Array> | null,
+    seed: { interactionId?: string },
 ): AsyncGenerator<StreamEvent, InteractionTurnResult> {
-    const doFetch = opts.fetchImpl ?? fetch;
-    const body = JSON.stringify(req);
-    const headers: Record<string, string> = {
-        "content-type": "application/json",
-        accept: "text/event-stream",
-    };
-    if (opts.authorization) headers["authorization"] = opts.authorization;
-    const upstream = await doFetch(opts.streamPath, {
-        method: "POST",
-        headers,
-        body,
-        signal: opts.signal,
-    });
-    if (!upstream.ok && !upstream.body) {
-        throw new Error(`[sse-egress] upstream stream create failed: HTTP ${upstream.status}`);
-    }
-    const reader = upstream.body?.getReader();
-    if (!reader) throw new Error("[sse-egress] upstream returned no body");
-    const decoder = new TextDecoder();
-    const framer = createSseFramer();
     const events: StreamEvent[] = [];
-    let result: InteractionTurnResult = {
-        interactionId: req.interaction_id,
+    const result: InteractionTurnResult = {
+        interactionId: seed.interactionId,
         requiresContinuation: false,
         events,
     };
+    if (!body) return result;
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const framer = createSseFramer();
     try {
         let text = "";
         for (;;) {
@@ -172,6 +170,32 @@ export async function* streamInteractionTurn(
     return result;
 }
 
+/** Drive one upstream interaction turn, yielding every SSE event in order.
+ *  The generator ends when the stream closes or a terminal status arrives. */
+export async function* streamInteractionTurn(
+    req: CreateInteractionRequest,
+    opts: InteractionsClientOpts,
+): AsyncGenerator<StreamEvent, InteractionTurnResult> {
+    const doFetch = opts.fetchImpl ?? fetch;
+    const body = JSON.stringify(req);
+    const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "text/event-stream",
+    };
+    if (opts.authorization) headers["authorization"] = opts.authorization;
+    const upstream = await doFetch(opts.streamPath, {
+        method: "POST",
+        headers,
+        body,
+        signal: opts.signal,
+    });
+    if (!upstream.ok && !upstream.body) {
+        throw new Error(`[sse-egress] upstream stream create failed: HTTP ${upstream.status}`);
+    }
+    if (!upstream.body) throw new Error("[sse-egress] upstream returned no body");
+    return yield* parseInteractionStream(upstream.body, { interactionId: req.interaction_id });
+}
+
 /** Convenience: run a turn to completion and return the aggregate result plus
  *  every event (no incremental consumption). Used by tests + the reforge path. */
 export async function runInteractionTurn(
@@ -213,6 +237,96 @@ export function buildReforgeRequest(opts: {
         tools: opts.tools,
         generation_config: opts.generationConfig,
     };
+}
+
+/** Reconstruct the assistant's text reply from a parsed Interactions stream.
+ *  Model prose rides the delta events (`step.delta` / `content.delta`; the mock
+ *  and aiplatform send `{text}`); this concatenates them into ONE assistant
+ *  message with a content-derived id (the same scheme convert.ts uses, so the id
+ *  dedups against any re-send of the same reply). Returns null when the turn
+ *  produced no text — e.g. a pure tool-call response — and the caller then
+ *  records nothing (fail-open).
+ *
+ *  LIMITATION: only text deltas are reconstructed. tool_call / tool_result
+ *  responses are a follow-up; the op log would carry the prose, not the calls.
+ */
+export function reconstructModelMessage(events: StreamEvent[]): BiliMessage | null {
+    let text = "";
+    for (const ev of events) {
+        if (ev.event !== StreamEventName.STEP_DELTA && ev.event !== StreamEventName.CONTENT_DELTA) continue;
+        const d = ev.delta;
+        if (typeof d === "string") {
+            text += d;
+        } else if (typeof d === "object" && d !== null) {
+            const t = (d as { text?: unknown }).text;
+            if (typeof t === "string") text += t;
+        }
+    }
+    if (text === "") return null;
+    return {
+        id: new ClusterCounter().next(deriveCanonicalMessageId("assistant", "text", text)),
+        role: "assistant",
+        contentType: "text",
+        text,
+    };
+}
+
+/** Tee-side response capture: parse the upstream SSE stream the client leg is
+ *  reading verbatim, and append the assistant's reply to the session's op log so
+ *  the log holds the FULL conversation (request + response). This is what makes
+ *  the Interactions lane end-to-end: the NEXT turn's reconstructLiveView sees
+ *  this reply even when the client advances by `previous_interaction_id` (a
+ *  delta) rather than re-sending history.
+ *
+ *  Fail-open: every parse/record error is logged and swallowed — the client
+ *  response is already on the wire and must never be affected. Records ONLY when
+ *  the lane already recorded this turn's request (the op-log flow is non-empty),
+ *  so a session the lane does not track is never given a fresh log. The reply id
+ *  is content-derived (reconstructModelMessage); bili mints no identity.
+ *
+ *  `st` + `sessionId` + the kernel-output `conversation` + `systemText` come from
+ *  the Prepared the inbound leg built (prepare-interactions.ts). */
+export async function captureInteractionsResponse(opts: {
+    /** The egress op-log store (from getStore().egressOpLogStore()). */
+    st: EgressOpLogStore;
+    sessionId: string;
+    /** The kernel's OUTPUT this turn — exactly what prepare recorded. */
+    conversation: readonly BiliMessage[];
+    /** The interaction's system text (same value prepare recorded under). */
+    systemText: string;
+    /** The tee'd capture branch of the upstream SSE stream. */
+    body: ReadableStream<Uint8Array> | null;
+    log: LaneLog;
+}): Promise<void> {
+    try {
+        // Only append to a flow the lane already records (prepare recorded this
+        // turn's request). An empty flow means the lane is not armed for this
+        // session — starting one here would desync from the client's own core.
+        const current = opts.st.egressStateView(opts.sessionId);
+        if (!current || current.length === 0) return;
+        const events: StreamEvent[] = [];
+        const gen = parseInteractionStream(opts.body, {});
+        let step = await gen.next();
+        while (!step.done) {
+            events.push(step.value);
+            step = await gen.next();
+        }
+        const modelMsg = reconstructModelMessage(events);
+        if (!modelMsg) return;
+        // prev=undefined → recordEgressTurn hydrates the current flow and diffs;
+        // the request rows are unchanged, so this lands exactly one append (the
+        // reply). recordEgressTurnSafely's identity/invariant faults throw, and
+        // the catch below keeps them off the wire.
+        recordEgressTurnSafely(opts.st, opts.sessionId, {
+            prev: undefined,
+            baseSeq: 0,
+            conversation: [...opts.conversation, modelMsg],
+            systemText: opts.systemText,
+            log: opts.log,
+        });
+    } catch (err) {
+        opts.log("warn", `[sse-egress] response capture failed (client response unaffected): ${err instanceof Error ? err.message : String(err)}`);
+    }
 }
 
 /** Human-readable status name for logs (falls back to the numeric value). */

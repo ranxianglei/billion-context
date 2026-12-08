@@ -22,7 +22,7 @@ import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressSta
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
-import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest } from "../src/server/sse-egress/outbound.ts";
+import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest, captureInteractionsResponse, reconstructModelMessage } from "../src/server/sse-egress/outbound.ts";
 import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
 import { InteractionStatus, isInteractionsRequest, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
@@ -332,6 +332,81 @@ test("mock: a fork seeds a NEW interaction from its source and never mutates the
     } finally {
         await mock.stop();
     }
+});
+
+// ── outbound response capture (the relay tee's capture leg, docs/sse-egressplane.md §3.1/§6) ──
+
+test("outbound capture: reconstructModelMessage folds step/content deltas into one assistant message", () => {
+    const msg = reconstructModelMessage([
+        { event: "interaction.created", interaction_id: "i1", status: 2 },
+        { event: "step.start", index: 0 },
+        { event: "step.delta", index: 0, delta: { text: "hello " } },
+        { event: "step.delta", index: 0, delta: { text: "world" } },
+        { event: "step.stop", index: 0 },
+        { event: "interaction.completed", interaction_id: "i1", status: 3 },
+    ]);
+    assert.ok(msg, "the deltas fold into a message");
+    assert.equal(msg!.role, "assistant");
+    assert.equal(msg!.contentType, "text");
+    assert.equal(msg!.text, "hello world");
+    assert.match(msg!.id, /^h_/, "the id is content-derived (bili mints nothing)");
+    // No textual delta → null (nothing to record).
+    assert.equal(reconstructModelMessage([{ event: "interaction.completed", status: 3 }]), null);
+    // A string delta also folds.
+    assert.equal(
+        reconstructModelMessage([{ event: "content.delta", delta: "abc" }])?.text,
+        "abc",
+    );
+});
+
+test("outbound capture: the reply is appended to the op log so the next turn's reconstructLiveView sees it", async () => {
+    const { store } = open();
+    const sessionId = "sess-capture-e2e";
+    const mock = new InteractionsMock();
+    const base = await mock.start();
+    try {
+        // The request side (prepare-interactions) recorded the user turn + sys.
+        const reqMsgs: BiliMessage[] = [M("u1", "hello", "user")];
+        const viewBefore = recordEgressTurn({
+            store, sessionId, prev: undefined, baseSeq: 0,
+            conversation: reqMsgs, systemText: "sys", nowMs: 1000,
+        });
+        assert.equal(viewBefore.length, 2, "sys + the user turn");
+
+        // The relay tee's capture leg drains the upstream SSE stream into the log.
+        const upstream = await fetch(`${base}/v1beta1/interactions:streamCreate`, {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "text/event-stream" },
+            body: JSON.stringify({ interaction_id: "cap-1", store: true }),
+        });
+        await captureInteractionsResponse({
+            st: store, sessionId,
+            conversation: reqMsgs, systemText: "sys",
+            body: upstream.body, log: noopLog,
+        });
+
+        const viewAfter = store.egressStateView(sessionId);
+        assert.equal(viewAfter.length, viewBefore.length + 1, "exactly one row appended (the assistant reply)");
+        const reply = viewAfter[viewAfter.length - 1]!;
+        assert.match(reply.msgid, /^h_/, "the reply id is content-derived");
+        const rec = JSON.parse(reply.bytes) as { role: string; contentType: string; text: string };
+        assert.equal(rec.role, "assistant");
+        assert.equal(rec.contentType, "text");
+        assert.equal(rec.text, "mock assistant reply", "the captured reply text matches the upstream delta");
+    } finally {
+        await mock.stop();
+    }
+});
+
+test("outbound capture: fail-open — an unrecorded session records nothing and never throws", async () => {
+    const { store } = open();
+    // The lane never recorded this session (no request side) → capture is a no-op.
+    await captureInteractionsResponse({
+        st: store, sessionId: "sess-capture-unrecorded",
+        conversation: [M("u1", "hello", "user")], systemText: "sys",
+        body: null, log: noopLog,
+    });
+    assert.equal(store.egressStateView("sess-capture-unrecorded").length, 0, "nothing was recorded");
 });
 
 test("mock: serves an OpenAI-compatible completions shape", async () => {

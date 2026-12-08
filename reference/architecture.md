@@ -51,7 +51,7 @@ billion-context/
 │   │   ├── sse-egress/             #   SSE-egressPlane: Interactions-only incremental egress lane (owner ruling 2026-12-07, docs/sse-egressplane.md)
 │   │   │   ├── convert.ts        #   Interactions ↔ kernel core conversions (interactionsToCore / coreToInteractions)
 │   │   │   ├── inbound.ts        #   reconstruct live view + resolve egress authority for the Interactions lane
-│   │   │   ├── outbound.ts       #   outbound SSE client: drive upstream CreateInteractionStream + parseStreamFrame
+│   │   │   ├── outbound.ts       #   outbound SSE client: drive + parse upstream CreateInteractionStream, reforge primitive, capture the reply into the op-log
 │   │   │   └── wire.ts           #   Interactions wire types (request/event/status) + event-name normalization
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)
