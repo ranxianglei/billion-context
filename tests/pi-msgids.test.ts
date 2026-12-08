@@ -81,6 +81,12 @@ async function withHarness(branch: unknown[], fn: (h: Harness) => Promise<void>)
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // #8452 turned egressPlane on by default. These are PIN-LANE tests (msgIds
+    // withholding / flatten contract) — orthogonal to the egress plane. Isolate
+    // them from the egress default-on so a withheld-msgIds turn still rides
+    // content-derived ids (200) here; the #8452 h_ → 400 strict gate is covered
+    // by the dedicated egress suites (egress-assertions-8098, eg-sweep-egress-identity).
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
