@@ -588,6 +588,36 @@ async function main() {
     return { ok: !errText, why: errText, final, sessionId };
   }
 
+  // Owner directive (2026-12-08): a cache miss that bili ITSELF attributes to
+  // the upstream (TTL ageing / provider-side eviction) is environment, not
+  // product — the gate must not count it against bili. The cache report's
+  // seam section (formatSeam) carries those attributions: "UPSTREAM TTL
+  // EXPIRY" (long idle gap) and "PROVIDER-SIDE MISS" (eviction / relay
+  // rotation, previous list byte-preserved). The report is session-CUMULATIVE:
+  // a stale upstream string must not green a newer non-upstream miss, so ANY
+  // other attribution section — bili rebuild suspect, bili's own orphan
+  // cleanup (#3769), client rewind / client rewrite, abort churn, projection
+  // switch — BLOCKS the downgrade. Only a pure upstream attribution exempts. Returns the
+  // attributed cause, or null — the caller keeps its verdict.
+  const cacheMissCause = async (logText) => {
+    // The measured miss's own session: the [sess=] tag on the LAST cache-hit
+    // line (usage lines are sess-tagged at the head); fall back to the slice's
+    // first token when no hit line carries one.
+    const hitSess = [...logText.matchAll(/\[sess=(pfa-[0-9a-f]+)\][^\n]*cache hit \d+%/g)].pop()?.[1];
+    const sessionId = hitSess ?? /\[sess=(pfa-[0-9a-f]+)\]/.exec(logText)?.[1];
+    if (sessionId === undefined) return null;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/__bili/cache-report?session=${encodeURIComponent(sessionId)}`, { signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const report = data.reports?.[0]?.report || "";
+      if (/CACHE SEAM \(suspected|HISTORY REWOUND|CLIENT MID-HISTORY REWRITE|ORPHAN CLEANUP SEAM|ABORT-CORRELATED|PROJECTION SWITCHES/.test(report)) return null;
+      if (/UPSTREAM TTL EXPIRY/.test(report)) return "upstream TTL expiry (long idle gap)";
+      if (/PROVIDER-SIDE MISS/.test(report)) return "provider-side miss (eviction / relay rotation)";
+    } catch { /* proxy unreachable / timed out — no attribution available */ }
+    return null;
+  };
+
   // ---- 3. proxy up ----------------------------------------------------------
   log(`starting profile proxy on 127.0.0.1:${port} …`);
   if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy did not come up"));
@@ -659,7 +689,21 @@ async function main() {
       }
       record("A", "S07 marker recalled from FOLDED context", has(s07Final, CODEWORDS[6]), `final="${s07Final.trim().slice(0, 80)}"`);
       const hitsA = [...s2.matchAll(/cache hit (\d+)%/g)].map((m) => Number(m[1]));
-      record("A", "cache recovered after fold", hitsA.length > 0 && Math.max(...hitsA) >= 50, hitsA.length ? `hits=${hitsA.join(",")}%` : "no cache report at all");
+      if (hitsA.length > 0 && Math.max(...hitsA) >= 50) {
+        record("A", "cache recovered after fold", true, `hits=${hitsA.join(",")}%`);
+      } else {
+        // A miss bili attributes to the upstream is environment, not product
+        // (owner directive: upstream TTL expiry not counted). Only a measurable
+        // miss (hits present) is attributable — "no cache report at all" stays
+        // a failure (a non-reporting upstream is a separate degradation).
+        const cause = hitsA.length > 0 ? await cacheMissCause(s2) : null;
+        if (cause) {
+          record("A", "cache recovered after fold", true, `hits=${hitsA.join(",")}% — miss attributed to ${cause} (upstream, not bili)`);
+          warn(`[A] cache miss attributed to ${cause} — downgraded to pass (owner directive)`);
+        } else {
+          record("A", "cache recovered after fold", false, hitsA.length ? `hits=${hitsA.join(",")}%` : "no cache report at all");
+        }
+      }
     }
 
     // ================= Lane B: model switch =================================
@@ -722,7 +766,20 @@ async function main() {
       const t4 = await turn("Reply with exactly: OK", "t4");
       const s4 = slice(m4);
       const hitsB = [...s4.matchAll(/cache hit (\d+)%/g)].map((m) => Number(m[1]));
-      record("B", "new-upstream cache warms up", t4.ok && hitsB.length > 0 && Math.max(...hitsB) >= 75, hitsB.length ? `hits=${hitsB.join(",")}%` : "no usage report");
+      if (t4.ok && hitsB.length > 0 && Math.max(...hitsB) >= 75) {
+        record("B", "new-upstream cache warms up", true, `hits=${hitsB.join(",")}%`);
+      } else {
+        // Same upstream-attribution downgrade as Lane A (owner directive).
+        // A FAILED turn (t4.ok=false) or zero usage lines is never downgraded —
+        // that would mask a real turn error; only a measurable low-hit miss is.
+        const cause = t4.ok && hitsB.length > 0 ? await cacheMissCause(s4) : null;
+        if (cause) {
+          record("B", "new-upstream cache warms up", true, `hits=${hitsB.join(",")}% — miss attributed to ${cause} (upstream, not bili)`);
+          warn(`[B] cache warm-up miss attributed to ${cause} — downgraded to pass (owner directive)`);
+        } else {
+          record("B", "new-upstream cache warms up", false, hitsB.length ? `hits=${hitsB.join(",")}%` : "no usage report");
+        }
+      }
 
       // ---- #7658: fork-then-compress (fork 后是否能压缩) -----------------
       // The old gate stopped at "the fork runs". Two more legs:
