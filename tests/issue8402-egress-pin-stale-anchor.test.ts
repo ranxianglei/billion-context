@@ -21,9 +21,13 @@
  * canonical id ONLY where the client's own list anchors the element to the
  * ledger — a list slot before the anchor (j=k+d < 0, the prefix the server
  * already knows) or a matched slot (the client re-sent that exact id). A slot
- * carrying a NEW (unmatched) id is a fresh increment and keeps the client's id.
- * The bound is a strict subset of the old one, so it can only REMOVE stamps,
- * never add a misassignment the old code did not already have.
+ * carrying a NEW (unmatched) id is a fresh increment and keeps the client's id
+ * — EXCEPT when the view element ITSELF carries the ledger element's identity
+ * (viewElem === ledgerEls[k]): ids are never reused within a session, so that
+ * element IS the ledger's message even when the stale list skipped its slot.
+ * Without that third clause the stale-skips direction (P5) fell through to the
+ * list slot and re-stamped the ledger continuation with the NEXT list id —
+ * the same misattribution class the fix exists to prevent (the c6-D shape).
  *
  * Scenarios:
  *   P1 the issue's shape — a stale anchor with the ledger AHEAD of it (a tool
@@ -32,6 +36,9 @@
  *   P2 control — a normal frontier anchor (ledger NOT ahead) pins byte-identically.
  *   P3 control — the full-list form (d=0, every ledger id re-sent) is unchanged.
  *   P4 control — no overlap (REANCHOR_NOW) is unchanged.
+ *   P5 the stale-skips-ledger direction — the ledger grew an element the stale
+ *      list never saw; the view element carrying that element's own id keeps
+ *      the ledger id (pre-third-clause it took the next list slot's id).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -195,4 +202,34 @@ test("#8402 P4: control — no overlap (REANCHOR_NOW) is unchanged: every view e
         ["f1", "f2"],
         "REANCHOR_NOW replaces the ledger's ids with the client's declared ids (unchanged by the fix)",
     );
+});
+
+// ---------------------------------------------------------------------------
+// P5 — the stale-skips-ledger direction (the c6-D shape): the ledger grew an
+// element the client's stale list never saw; the view element carrying that
+// element's own id must keep the ledger id, NOT the next list slot's id.
+// ---------------------------------------------------------------------------
+
+test("#8402 P5: the stale-skips-ledger direction — a ledger continuation keeps the ledger id even when the stale list skips its slot", (t: test.TestContext) => {
+    const { store } = harness(t);
+    const db = (store as unknown as { db: DbLike }).db;
+    const sid = "p5-sid";
+    // Ledger grew to [e0, e1, z1]; the client's list was built before z1
+    // existed, so it skips z1's slot: ["e1" (anchor), "u2" (fresh)].
+    seedEgress(db, sid, [["e0", null, "user"], ["e1", null, "user"], ["z1", null, "user"]]);
+    // The server-reconstructed view carries the ledger ids (z1 included) plus
+    // the client's fresh element u2. Anchor e1 → d = 0 − 1 = −1; z1's slot
+    // j=1 is unmatched — without the third clause it would fall through to
+    // tailIds[1] = "u2" and stamp z1 with u2's id (the c6-D regression).
+    const msgs = [v("e0", "user"), v("e1", "user"), v("z1", "user"), v("u2", "assistant")];
+    const r = tryIncrementalPin(sid, "openai", msgs, ["e1", "u2"], quietLog);
+    assert.notEqual(r, null);
+    const ids = r!.map((m) => m.id);
+    assert.deepEqual(
+        ids,
+        ["e0", "e1", "z1", "u2"],
+        "the ledger continuation z1 keeps its canonical id; the fresh u2 keeps its declared id",
+    );
+    const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);
+    assert.equal(dupes.length, 0, `no id may be stamped twice (pre-third-clause z1 and u2 both got "u2")`);
 });
