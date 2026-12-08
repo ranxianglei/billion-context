@@ -552,6 +552,9 @@ test("detect: isInteractionsRequest matches every Interactions request shape", (
     // Bidi client-event wrappers (create / continue).
     assert.equal(isInteractionsRequest({ interaction: { type: "create" } }), true);
     assert.equal(isInteractionsRequest({ interaction: { type: "continue" } }), true);
+    // The Connect current-turn input field on its own identifies the wire —
+    // no OpenAI / Anthropic / Google family uses the plural `inputs`.
+    assert.equal(isInteractionsRequest({ inputs: [{ type: "user_input", content: "hi" }] }), true);
 });
 
 test("detect: isInteractionsRequest never matches a legacy wire body (misroute guard)", () => {
