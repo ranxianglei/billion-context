@@ -105,7 +105,7 @@ const coldKernel = (st: EgressOpLogStore): KernelSim => {
     const max = Number(row.mx) || 0;
     const replay = max > 0
         ? egressBlockReplay(db, SID, max)
-        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
+        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null, maxBlockNum: 0, maxRunNum: 0 };
     const overlay = rebuildEgressKstateOverlay(replay, st.egressStateView(SID)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
