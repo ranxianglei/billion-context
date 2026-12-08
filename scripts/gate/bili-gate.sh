@@ -21,7 +21,9 @@
 #   GATE_CONCURRENT / GATE_P_CONC / GATE_R_CONC — lane concurrency.
 #   GATE_TURN_ALIGNED=1 — run Lane P with compress.turnAligned on and assert
 #   the turn-aligned nudge note + fold-anchor visibility on the recorded
-#   wire (scripts/gate/plugin-lanes.mjs). Opt-in per run.
+#   wire (scripts/gate/plugin-lanes.mjs), AND turn the mode on for the
+#   container's fast A/B/U lanes (forwarded as --turn-aligned to
+#   scripts/release-gate-local.mjs via entrypoint.sh). Opt-in per run.
 set -euo pipefail
 cd "$(dirname "$0")"
 
