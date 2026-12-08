@@ -33,7 +33,7 @@ import {
   isNeverPreserveRecent,
   lastUserAnchor,
 } from "./protected.js";
-import { countMessageTokens } from "./tokenize.js";
+import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { evaluateRefold } from "./refold.js";
@@ -787,6 +787,10 @@ export function screenRecommendedUnits(
   /** #7791: inherited from createCore's Ports. Omitted = the screen's legacy
    *  `console.warn` leg, so direct callers keep working unchanged. */
   warn: WarnSink = consoleWarnSink,
+  /** #8434: the production token estimator, threaded into the shared
+   *  projection so the turn-aligned protection cap is judged with the same
+   *  estimator apply will use. Omitted = tokenize.ts default. */
+  countTokens: (text: string) => number = defaultCountTokens,
 ): CompressibleRange[] {
   if (units.length === 0) return units;
   const coverage = collectCoverage(state);
@@ -795,7 +799,7 @@ export function screenRecommendedUnits(
   // to be rebuilt INSIDE projectUnit for every screened unit — O(units x n).
   // Build them once here and share across all units in this pass; the
   // judgment itself is unchanged.
-  const shared = buildProjectionShared(source, state, config);
+  const shared = buildProjectionShared(source, state, config, countTokens);
   return units.filter((unit) => {
     let projection: UnitProjection | undefined;
     try {

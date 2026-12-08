@@ -44,7 +44,7 @@
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { virtualToolPathOf } from "./protected.js";
-import { countMessageTokens, estimateTokensFast } from "./tokenize.js";
+import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 
 /** Protection cap (#8432): user messages larger than this (estimated tokens)
  *  are neither anchors nor steers — they stay foldable like ordinary work. */
@@ -82,11 +82,15 @@ function isInvisibleToTurns(
 /**
  * Classify user-channel messages into turn anchors and mid-turn appends.
  *
- * `covered` is the covered-id set (coveredMessageIds(state)); callers on a
- * single-shot apply path may pass an empty set — the classification only
- * LOOSENS predecessor visibility there, and every classification of a
- * message as anchor or steer keeps it visible one way or another, so the
- * message is never folded under either variant.
+ * `covered` is the covered-id set (coveredMessageIds(state)). Callers MUST
+ * pass the real set wherever the classification gates a fold (#8434
+ * Finding B): a folded assistant predecessor changes the nearest VISIBLE
+ * predecessor, so an empty set can classify the first message after a fold
+ * differently than the screening side did. The default estimator is the
+ * production one (CJK-aware, tokenize.ts): the protection cap must be
+ * judged with the same estimator on the advertise and execute sides
+ * (#8434 Finding A) — chars/4 underestimates CJK mass and would advertise
+ * an oversized message as foldable while the cap check rejects it.
  *
  * Returns empty sets when turnAligned is not enabled (zero behavior change).
  */
@@ -94,7 +98,7 @@ export function classifyTurnMessages(
   messages: CoreMessage[],
   covered: ReadonlySet<string>,
   config: Pick<Config, "turnAligned" | "messagePathOf">,
-  countTokens: (text: string) => number = estimateTokensFast,
+  countTokens: (text: string) => number = defaultCountTokens,
 ): TurnClassification {
   if (config.turnAligned !== true) return EMPTY_CLASSIFICATION;
 

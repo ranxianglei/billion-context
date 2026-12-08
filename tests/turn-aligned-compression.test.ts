@@ -21,9 +21,18 @@ import {
   TURN_ANCHOR_MAX_TOKENS,
 } from "../kernel/src/turn-anchors.js";
 import { renderNudgeText } from "../kernel/src/nudge-text.js";
+import {
+  projectUnit,
+  buildProjectionShared,
+} from "../kernel/src/unit-projection.js";
+import { defaultCountTokens } from "../kernel/src/tokenize.js";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { SUMMARY_HEADER } from "../kernel/src/prune.js";
-import type { CoreMessage, NudgeDecision } from "../kernel/src/types.js";
+import type {
+  CompressionBlock,
+  CoreMessage,
+  NudgeDecision,
+} from "../kernel/src/types.js";
 
 function msg(
   id: string,
@@ -343,4 +352,128 @@ test("#8432 host: applyCompressSettings maps turnAligned to the top-level kernel
 
   const unset = applyCompressSettings(base, 200000, {});
   assert.equal(unset.turnAligned, undefined, "unset stays undefined (legacy path)");
+});
+
+// ---------------------------------------------------------------------------
+// #8434 regressions: advertise/execute classification parity
+// ---------------------------------------------------------------------------
+
+test("#8434 regression: steer classification needs the REAL covered set — empty covered drifts across a fold", () => {
+  // Shape: u1 → c1(tool-call) → r1(tool-result) → a2(text) → [fold c1..a2] → u2.
+  // After the fold, u2's nearest VISIBLE predecessor is u1 (c1/r1/a2 covered)
+  // → steer. An empty covered set still sees a2 (assistant) → anchor. The two
+  // views disagreeing is exactly the drift that let the apply side fold a
+  // steer the screen side had advertised as protected (#8434 Finding B).
+  const msgs = [
+    msg("u1", "first task"),
+    toolCall("c1", "call_1"),
+    toolResult("r1", "call_1"),
+    msg("a2", "interim result", "assistant"),
+    msg("u2", "user addition mid-turn"),
+  ];
+  const { config } = setup(msgs, { turnAligned: true });
+  const real = classifyTurnMessages(msgs, new Set(["c1", "r1", "a2"]), config);
+  assert.ok(
+    real.steers.has("u2"),
+    "real covered: the visible predecessor is u1 → steer",
+  );
+  const empty = classifyTurnMessages(msgs, new Set(), config);
+  assert.ok(
+    empty.anchors.has("u2"),
+    "empty covered: a2 looks visible → anchor (the drift shape)",
+  );
+});
+
+test("#8434 regression: apply-side shared keeps a post-fold steer visible (#3236 parity)", () => {
+  const msgs = [
+    msg("u1", "first task"),              // m00001 anchor
+    toolCall("c1", "call_1"),             // m00002 covered
+    toolResult("r1", "call_1"),           // m00003 covered
+    msg("a2", "interim result", "assistant"), // m00004 covered
+    msg("u2", "mid-turn addition"),       // m00005 steer once c1..a2 are covered
+    msg("a3", "more work", "assistant"),  // m00006 foldable
+    msg("u3", "next task"),               // m00007 anchor (also newest user)
+  ];
+  const { state, config } = setup(msgs, { turnAligned: true });
+  const coveredBlock: CompressionBlock = {
+    blockId: "b1",
+    runId: "run1",
+    tier: 1,
+    summary: "folded work",
+    directMessageIds: ["c1", "r1", "a2"],
+    effectiveMessageIds: ["c1", "r1", "a2"],
+    directBlockIds: [],
+    compressedTokens: 30,
+    createdAt: 1,
+    survivedCount: 0,
+    generation: "young",
+    active: true,
+  };
+  state.blocks = [coveredBlock];
+  const baseInput = {
+    messages: msgs,
+    state,
+    config,
+    startRef: "m00002",
+    endRef: "m00006",
+    preExistingCoverage: new Set(["c1", "r1", "a2"]),
+    protectedMessageIds: new Set<string>(),
+  };
+  // The FIXED apply path: shared built from the real covered set + the
+  // production estimator (exactly what applySingleRange now passes).
+  const withShared = projectUnit({
+    ...baseInput,
+    shared: buildProjectionShared(msgs, state, config, defaultCountTokens),
+  });
+  assert.equal(withShared.fatal, null);
+  assert.ok(
+    !withShared.effectiveMessageIds.has("u2"),
+    "steer u2 is carved — stays visible",
+  );
+  assert.ok(
+    withShared.filteredIds.includes("a3") &&
+      !withShared.filteredIds.includes("u2"),
+    "filteredIds (the kept set) holds a3, not the carved u2",
+  );
+  assert.ok(
+    withShared.effectiveMessageIds.has("a3"),
+    "ordinary work a3 still folds",
+  );
+  // The PRE-FIX fallback (no shared → empty covered → u2 classifies as an
+  // anchor, never carved) folded the steer — the drift this pins shut.
+  const withoutShared = projectUnit({ ...baseInput });
+  assert.ok(
+    withoutShared.effectiveMessageIds.has("u2"),
+    "legacy fallback would fold u2 (the bug shape, kept as a regression witness)",
+  );
+});
+
+test("#8434 regression: the cap is judged with the production estimator — oversized CJK stays foldable", () => {
+  // defaultCountTokens scores CJK 1:1; the old chars/4 default scored the
+  // same text 4x lower — an oversized CJK append was advertised foldable by
+  // the production-side cap yet carved on apply, never reclaimable (#8434
+  // Finding A, #8432 point 8).
+  const cjk = "日".repeat(TURN_ANCHOR_MAX_TOKENS + 100); // 8100 production tokens
+  const msgs = [
+    msg("u1", "task"),
+    toolCall("c1", "call_1"),
+    toolResult("r1", "call_1"),
+    msg("u2", cjk), // tool-result predecessor → a steer if within cap
+  ];
+  const { config } = setup(msgs, { turnAligned: true });
+  const real = classifyTurnMessages(msgs, new Set(), config); // default = production
+  assert.ok(
+    !real.anchors.has("u2") && !real.steers.has("u2"),
+    "over-cap CJK is neither anchor nor steer — stays foldable",
+  );
+  const legacy = classifyTurnMessages(
+    msgs,
+    new Set(),
+    config,
+    (text) => Math.ceil(text.length / 4),
+  );
+  assert.ok(
+    legacy.steers.has("u2"),
+    "chars/4 misjudges it as a steer (the old drift shape)",
+  );
 });
