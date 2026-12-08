@@ -48,7 +48,7 @@ function setup(messages: CoreMessage[], overrides = {}) {
   const config = defaultConfig(200000, {
     preserveRecentMessages: 0,
     preserveRecentTokens: 0,
-    compress: { minCompressRange: 200 },
+    compress: { minCompressRange: 200, maxSummaryLength: 20000, minSummaryLength: 50 },
     ...overrides,
   });
   return { state, config };
