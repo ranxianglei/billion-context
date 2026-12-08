@@ -222,12 +222,15 @@ test("claude framer M1: byte-by-byte drip keeps every event intact", async () =>
     assert.equal(msg!.text, "hello world", "the folded text is complete — no event lost, none corrupted");
 });
 
-test("claude framer M1: a frame split across two reads is not corrupted", async () => {
-    // Land the split INSIDE the first content_block_delta event (the classic
-    // double-feed corruption case): read 1 holds a partial frame, read 2 the rest.
+test("claude framer M1: a two-read split inside the FIRST event is not corrupted", async () => {
+    // Split INSIDE the first event, so read 1 holds a partial frame and yields no
+    // complete frame — the exact double-feed case the old accumulator got wrong:
+    // the accumulated buffer was re-fed on the next read, duplicating the held
+    // partial line and losing/corrupting the first event (probe-confirmed).
     const bytes = new TextEncoder().encode(SSE_FIXTURE);
-    const splitAt = SSE_FIXTURE.indexOf('"text_delta","text":"hello ') + 8;
+    const splitAt = SSE_FIXTURE.indexOf("\n\n") - 4;
     const events = await drainChunks([bytes.slice(0, splitAt), bytes.slice(splitAt)]);
+    assert.ok(events.some((e) => e.type === "message_start"), "the first event survives a split inside it");
     assert.deepEqual(deltaTexts(events), ["hello ", "world"]);
     const msg = reconstructClaudeMessage(events);
     assert.ok(msg);

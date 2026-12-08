@@ -22,7 +22,7 @@ import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressSta
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { egressAuthorityArmed, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import { reconstructLiveView, resolveSseEgressTurn } from "../src/server/sse-egress/inbound.ts";
-import { parseStreamFrame, streamInteractionTurn, runInteractionTurn, buildReforgeRequest, captureInteractionsResponse, reconstructModelMessage } from "../src/server/sse-egress/outbound.ts";
+import { parseStreamFrame, parseInteractionStream, streamInteractionTurn, runInteractionTurn, buildReforgeRequest, captureInteractionsResponse, reconstructModelMessage } from "../src/server/sse-egress/outbound.ts";
 import { interactionsToCore, coreToInteractions } from "../src/server/sse-egress/convert.ts";
 import { InteractionStatus, isInteractionsRequest, isInteractionsPath, normalizeEventName, type CreateInteractionRequest } from "../src/server/sse-egress/wire.ts";
 import { InteractionsMock } from "./helpers/interactions-mock.ts";
@@ -357,6 +357,39 @@ test("outbound capture: reconstructModelMessage folds step/content deltas into o
         reconstructModelMessage([{ event: "content.delta", delta: "abc" }])?.text,
         "abc",
     );
+});
+
+// ── M1 regression (outbound): the stateful framer must survive adversarial
+// chunking here too. parseInteractionStream got the same fix as parseClaudeStream
+// (feed ONLY the newly decoded chunk; flush the decoder tail + finish() at EOF);
+// the byte-drip case below is the one that lost EVERY event under the old
+// accumulator (probe-confirmed), so it pins the fix against future regressions.
+
+const IX_SSE_FIXTURE = [
+    `event: interaction.created\ndata: {"interaction_id":"int_1"}\n\n`,
+    `event: step.delta\ndata: {"index":0,"delta":{"text":"hello "}}\n\n`,
+    `event: step.delta\ndata: {"index":0,"delta":{"text":"world"}}\n\n`,
+    `event: interaction.completed\ndata: {"interaction_id":"int_1","status":3}\n\n`,
+].join("");
+
+function chunkedStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+        start(c) { for (const ch of chunks) c.enqueue(ch); c.close(); },
+    });
+}
+
+test("outbound framer M1: parseInteractionStream survives a byte-by-byte drip", async () => {
+    const bytes = new TextEncoder().encode(IX_SSE_FIXTURE);
+    const drip = Array.from(bytes, (b) => new Uint8Array([b]));
+    const gen = parseInteractionStream(chunkedStream(drip), {});
+    let step = await gen.next();
+    while (!step.done) step = await gen.next();
+    const result = step.value;
+    assert.equal(result.status, InteractionStatus.COMPLETED, "the terminal event survives the drip");
+    assert.equal(result.interactionId, "int_1");
+    const msg = reconstructModelMessage(result.events);
+    assert.ok(msg, "the step deltas survive the drip");
+    assert.equal(msg!.text, "hello world");
 });
 
 test("outbound capture: the reply is appended to the op log so the next turn's reconstructLiveView sees it", async () => {

@@ -3615,9 +3615,9 @@ async function handleRequest(
                     // isThreadsBody never matches a plain Anthropic request, so
                     // those keep the legacy path.
                     const preparedOut = egressPlaneGateOn() && isInteractionsRequest(work, urlPath)
-                        ? await prepareInteractions(work as CreateInteractionRequest, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin)
+                        ? await prepareInteractions(work as CreateInteractionRequest, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode)
                         : protocol === "anthropic" && egressPlaneGateOn() && isThreadsBody(work)
-                        ? await prepareClaudeEgress(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin)
+                        ? await prepareClaudeEgress(work as AnthropicRequestBody, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode)
                         : protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
                         : protocol === "openai"

@@ -21,18 +21,14 @@
 // captured into the op log (tool_use / thinking blocks are a follow-up), and the
 // reforge / fold-on-response compaction stays a rollout-gated follow-up.
 
-import http from "node:http";
 import type { CompressionCore, Config, PackSurface, Prompts } from "acp-kernel";
 import { anthropicToCore, extractSystem, type AnthropicRequestBody } from "acp-kernel/wire";
-import type { ProxyOptions } from "../config.js";
 import type { Prepared } from "../server.js";
 import type { Session } from "../session.js";
 import { runSseEgressPrepare } from "./sse-egress/prepare-turn.js";
 
 export async function prepareClaudeEgress(
     parsed: AnthropicRequestBody,
-    req: http.IncomingMessage,
-    opts: ProxyOptions,
     core: CompressionCore,
     config: Config,
     prompts: Prompts,
@@ -40,7 +36,6 @@ export async function prepareClaudeEgress(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
-    upstreamOrigin: string,
 ): Promise<Prepared> {
     // The lane-specific part: convert with the KERNEL's existing anthropicToCore
     // (read-only reuse — no new wire converter). Everything else (seam, compression,

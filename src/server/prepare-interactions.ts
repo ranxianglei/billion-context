@@ -13,9 +13,7 @@
 // compression, record, Prepared) is shared with the claude lane — this file is
 // only the lane-specific conversion + discriminator.
 
-import http from "node:http";
 import type { CompressionCore, Config, PackSurface, Prompts } from "acp-kernel";
-import type { ProxyOptions } from "../config.js";
 import type { Prepared } from "../server.js";
 import type { Session } from "../session.js";
 import { interactionsToCore } from "./sse-egress/convert.js";
@@ -24,8 +22,6 @@ import type { CreateInteractionRequest } from "./sse-egress/wire.js";
 
 export async function prepareInteractions(
     parsed: CreateInteractionRequest,
-    req: http.IncomingMessage,
-    opts: ProxyOptions,
     core: CompressionCore,
     config: Config,
     prompts: Prompts,
@@ -33,7 +29,6 @@ export async function prepareInteractions(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
-    upstreamOrigin: string,
 ): Promise<Prepared> {
     // The lane-specific part: convert with interactionsToCore. Everything else
     // (seam, compression, record, Prepared) is the shared orchestration.
