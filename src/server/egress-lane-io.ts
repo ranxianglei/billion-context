@@ -351,14 +351,32 @@ export function resolveEgressAuthority(args: {
     // sides on toolCallId / element shape + contentType and serve the op-log
     // bytes by that; an unmatched client row keeps its bytes. The diff below uses
     // the same identity definition in egress-state.ts.
+    // Rows in one group share a key (a split element's head + #pN siblings are
+    // the same structural identity) — pair them by ARRIVAL ORDER within the
+    // group, not first-wins: first-wins collapsed every sibling onto the
+    // group's first base row, so the record view carried the same wire id at
+    // ordinal 0 twice (part structure lost) and the next append turn died on
+    // the egress identity check — a bricked session (gate 2026-12-07,
+    // dsh-anthropic: every append 400'd on a two-text-part element).
     const baseKeys = biliStructKeys(base);
     const coreKeys = biliStructKeys(core);
-    const baseByKey = new Map<string, BiliMessage>();
+    const baseByKey = new Map<string, BiliMessage[]>();
     for (let i = 0; i < base.length; i++) {
         const k = baseKeys[i];
-        if (!baseByKey.has(k)) baseByKey.set(k, base[i]);
+        const group = baseByKey.get(k);
+        if (group) group.push(base[i]);
+        else baseByKey.set(k, [base[i]]);
     }
-    const swapped = core.map((c, i) => baseByKey.get(coreKeys[i]) ?? c);
+    const baseCursor = new Map<string, number>();
+    const swapped = core.map((c, i) => {
+        const k = coreKeys[i];
+        const group = baseByKey.get(k);
+        if (!group) return c;
+        const occ = baseCursor.get(k) ?? 0;
+        if (occ >= group.length) return c;
+        baseCursor.set(k, occ + 1);
+        return group[occ]!;
+    });
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
