@@ -186,6 +186,7 @@ async function handleMessages(parsed: Record<string, unknown>, res: http.ServerR
                 model: MODEL,
                 stop_reason: "end_turn",
                 stop_sequence: null,
+                // char counts, shim only — bili measures upstream usage itself
                 usage: { input_tokens: 0, output_tokens: full.length },
             }),
         );
@@ -243,6 +244,7 @@ async function handleMessages(parsed: Record<string, unknown>, res: http.ServerR
     send("message_delta", {
         type: "message_delta",
         delta: { stop_reason: "end_turn", stop_sequence: null },
+        // char counts, shim only — bili measures upstream usage itself
         usage: { output_tokens: full.length },
     });
     send("message_stop", { type: "message_stop" });

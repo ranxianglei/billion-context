@@ -53,26 +53,23 @@ export function runSseEgressPrepare(args: SseEgressPrepareArgs): Prepared {
     let fullView: BiliMessage[] = msgs;
     let sseArmed = false;
     let sseOutcome: EgressAuthorityOutcome | null = null;
-    if (egressPlaneGateOn()) {
-        const st = getStore().egressOpLogStore();
-        if (st) {
-            const result = resolveSseEgressTurn({ session, st, sessionId, core: msgs, log });
-            if (result) {
-                fullView = result.fullView;
-                sseArmed = result.armed;
-                sseOutcome = result.outcome;
-                // The kernel processes the log-served view when the seam swapped
-                // (existing rows served from the op log, new rows kept from the
-                // client) — matching the prepare-anthropic/google posture.
-                if (result.armed && result.outcome.swappedCore !== null) {
-                    fullView = result.outcome.swappedCore;
-                }
+    const st = getStore().egressOpLogStore();
+    if (egressPlaneGateOn() && st) {
+        const result = resolveSseEgressTurn({ session, st, sessionId, core: msgs, log });
+        if (result) {
+            fullView = result.fullView;
+            sseArmed = result.armed;
+            sseOutcome = result.outcome;
+            // The kernel processes the log-served view when the seam swapped
+            // (existing rows served from the op log, new rows kept from the
+            // client) — matching the prepare-anthropic/google posture.
+            if (result.armed && result.outcome.swappedCore !== null) {
+                fullView = result.outcome.swappedCore;
             }
         }
     }
 
     // Kernel compression — the same processTurn pass every prepare lane runs.
-    const st = getStore().egressOpLogStore();
     const renderMsgs = stampEgressRids(st, sessionId, fullView, undefined);
     const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs);
     const loopConfig = ccrLoopConfig(session, { ...config });

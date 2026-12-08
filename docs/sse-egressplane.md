@@ -479,8 +479,8 @@ collide; the lane only ever sees the former.
   parser, message reconstruction, end-to-end capture (record a request turn,
   drain the mock, assert one assistant row lands in the op log), split-reply
   folding, fail-open, and request conversion. The Interactions suites
-  (`tests/sse-egress*.test.ts`) still pass unchanged after the shared-capture
-  refactor.
+  (`tests/sse-egress*.test.ts`) still pass after the shared-capture refactor
+  (plus one added framer regression test).
 - **Real-model run** — five stateful turns through `bili → bridge → sglang`
   completed (`stop_reason: end_turn`, context-coherent); the op log recorded the
   request turns plus the five captured assistant replies, fired preflight
@@ -499,3 +499,15 @@ collide; the lane only ever sees the former.
   Interactions.
 - **Non-stream requests** — a `stream: false` threads request is recorded on the
   request side only (no response capture leg).
+- **Delta-only forwards trip the invariant judge (known noise)** — on every
+  `continue` turn the judge logs `I1 violation: mid-history-rewrite/drop @0`
+  warnings: a delta-only body legitimately lacks the frozen prefix, so the
+  check must fail even though the forwarded body is byte-identical
+  (`inbound == outbound`, §12.7). Same noise class the Interactions lane emits;
+  `src/invariant-judge.ts` is untouched by this lane. Not a history-corruption
+  signal.
+- **First-turn preflight latency is not wire-visible** — turn 1 spent ~269 s in
+  preflight (32337→10858 tokens) while the client was held with early SSE
+  headers + keep-alive (#568 posture); the compressed result lands only in the
+  op log and the wire carried the full create unchanged. Inherited #8401
+  posture — not a performance regression of this lane.
