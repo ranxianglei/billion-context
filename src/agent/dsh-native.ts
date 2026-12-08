@@ -537,6 +537,17 @@ function modelInfoRetryCooldownMs(): number {
 // catalog read is in-process and fast; the bound only catches a wedged host
 // adapter so a resolve can never stall request dispatch indefinitely.
 const MODEL_INFO_WARM_TIMEOUT_MS = 3_000;
+// #5841: the #1812 cooldown-retry stops the failure-shaped cache from latching
+// for the PROCESS lifetime, but the cooldown (30s default) outlives a single
+// request turn — so a resumed session whose FIRST request is the only request
+// still sent its whole history un-folded and overflowed the host's real window.
+// The warm below therefore retries the resolve inside its own (smaller) budget
+// instead of waiting out the cooldown. Bounded so a model the host genuinely
+// cannot resolve degrades to today's windowless behavior after ~this budget,
+// not after the full warm timeout.
+const MODEL_WINDOW_WARM_RETRY_BUDGET_MS = 2_500;
+const MODEL_WINDOW_WARM_BACKOFF_MS = 100;
+const MODEL_WINDOW_WARM_BACKOFF_MAX_MS = 400;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
     refreshingKeys: Set<string>;
@@ -627,7 +638,7 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> {
+function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }, opts?: { force?: boolean }): Promise<void> {
     const svc = modelInfo.services;
     if (svc === undefined) return Promise.resolve();
     const sel = target ?? globalModelTarget(svc);
@@ -640,8 +651,11 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     // ({provider, model}, no contextWindow) retries after the cooldown.
     const cached = modelInfo.byKey.get(key);
     if (cached !== undefined && cached.contextWindow !== undefined) return Promise.resolve();
+    // #5841: `force` lets the awaited pre-send warm re-resolve past a failure
+    // cooldown — the boot-race window is ~1s, far shorter than the cooldown, so
+    // waiting it out would leave a single-request (resumed) turn windowless.
     const retryAt = modelInfo.retryAtByKey.get(key);
-    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return Promise.resolve();
+    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt && opts?.force !== true) return Promise.resolve();
     // #5841: an in-flight resolve is AWAITED, not skipped, so the first request of
     // a process blocks on the window instead of racing past it. The inflight map is
     // both the "already running" marker and the awaitable handle (replaces the old
@@ -704,6 +718,34 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         });
     modelInfo.inflight.set(key, flight);
     return flight;
+}
+
+// #5841: retry the window resolve until the cache holds a window or the retry
+// budget expires. A boot-time catalog race (#1812) fails the FIRST resolve of a
+// fresh process; the #1812 cooldown would only re-resolve after the cooldown
+// elapses, which outlives a single request turn — so a resumed session whose
+// first (only) request is the one that must not send un-folded history went out
+// windowless and overflowed the host's real window. Retrying inside the warm
+// closes that gap. The caller wraps this in withTimeout so a WEDGED host resolve
+// (one that never settles) still degrades instead of stalling dispatch; this
+// loop's own budget only bounds the fast-fail-retry path.
+async function warmModelWindow(origin: string | undefined, target: { provider: string; model: string }): Promise<void> {
+    const key = modelInfoKey(target.provider, target.model);
+    const deadline = Date.now() + MODEL_WINDOW_WARM_RETRY_BUDGET_MS;
+    let backoff = MODEL_WINDOW_WARM_BACKOFF_MS;
+    for (;;) {
+        await refreshModelInfo(origin, target, { force: true });
+        if (modelInfo.byKey.get(key)?.contextWindow !== undefined) return;
+        // No resolver to retry against (host has no llm service / no
+        // resolveModelInfo): retrying cannot help, so stop instead of burning
+        // the whole budget on a guaranteed failure.
+        const svc = modelInfo.services;
+        if (svc?.llm?.resolveModelInfo === undefined) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return;
+        await new Promise<void>((resolve) => { setTimeout(resolve, Math.min(backoff, remaining)); });
+        backoff = Math.min(backoff * 2, MODEL_WINDOW_WARM_BACKOFF_MAX_MS);
+    }
 }
 
 function errMessage(err: unknown): string {
@@ -2849,7 +2891,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // warm cache and stamps x-bili-plugin-context-window on this very request.
         const winTarget = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
         if (winTarget !== undefined) {
-            await withTimeout(refreshModelInfo(register.base, winTarget), MODEL_INFO_WARM_TIMEOUT_MS);
+            await withTimeout(warmModelWindow(register.base, winTarget), MODEL_INFO_WARM_TIMEOUT_MS);
         }
         emitHostParseDiagnostic(init);
     };

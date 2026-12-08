@@ -1654,6 +1654,68 @@ test("beforeSend (#5841): a failing window resolve degrades gracefully — no ha
     }
 });
 
+// #5841 (boot-race direction, gate discipline #3617 — positive): the host's
+// resolveModelInfo can fail on the FIRST call of a fresh process while its
+// model catalog is still loading (#1812 named exactly this race). The #1812
+// cooldown-retry only re-resolves AFTER the cooldown elapses (30s in prod),
+// which outlives a single request turn — so a resumed session whose first
+// (only) request is the one that must NOT send un-folded history went out
+// windowless, bili sized against its configured window, and the host's pi-ai
+// layer rejected the overflow. The awaited pre-send warm must RETRY the resolve
+// inside its own budget so the very first request still stamps the window.
+test("beforeSend (#5841): a transient first-resolve failure (catalog boot race) is retried — the FIRST request still stamps the window", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-boot-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // The session model's resolve throws ONCE (catalog still loading at
+            // process boot) then succeeds — the transient shape a resumed
+            // session hits. The global default resolves cleanly so the boot-time
+            // inject never touches this counter.
+            let swiftAttempts = 0;
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) => {
+                        if (model === "swift-local") {
+                            swiftAttempts += 1;
+                            if (swiftAttempts === 1) throw new Error("host llm catalog still loading");
+                            return { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 };
+                        }
+                        return { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 };
+                    },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841-boot)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841-boot", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // The awaited pre-send warm must retry past the failed first resolve...
+            await beforeSend(url, init);
+            // ...so ONE synchronous headersFor read finds the window warm on the
+            // very first request (no waitFor — that would mask the bug).
+            const headers = headersFor(url);
+            assert.ok(swiftAttempts >= 2, `the warm must retry past the failed first resolve (attempts=${swiftAttempts})`);
+            assert.equal(headers?.["x-bili-plugin-context-window"], "16384", "the first request stamps the host window after a transient resolve failure (#5841)");
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-max-output"], "4096");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 // #2381: the stamped model/window must follow the SESSION's actual routing,
 // not the host's GLOBAL default selection. Pre-fix, a session on a non-default
 // model stamped the default model's name + window; the proxy's exact-match
