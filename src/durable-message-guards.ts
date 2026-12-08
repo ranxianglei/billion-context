@@ -475,11 +475,58 @@ function dshDurableToolPath(msg: CoreMessage): string | undefined {
     );
 }
 
+/** Claude Code instruction-file re-read carrier identity (#8427): at each
+ *  engine (re)start Claude Code compares the instruction files (CLAUDE.md,
+ *  MEMORY.md, project AGENTS.md) against the copies it already sent and, when
+ *  they differ, appends a user-role carrier stating the new copy REPLACES the
+ *  earlier one. Shape (source: #8427 transcript evidence):
+ *    \x3csystem-reminder\x3e
+ *    [Instruction files were re-read when this session started; …]
+ *    Contents of \x3cpath\x3e (\x3cdescription\x3e):
+ *    …
+ *    \x3c/system-reminder\x3e
+ *  A bare variant without the re-read header also exists:
+ *    \x3csystem-reminder\x3e\nContents of \x3cpath\x3e: …
+ *  Identity is the file path; a newer carrier for the same path fully
+ *  supersedes the older one. Folding a carrier while the session's first
+ *  message (the ORIGINAL copy) stays rendered verbatim leaves the model
+ *  obeying the stalest instructions for the rest of the session (#8427: all
+ *  15 re-read carriers folded, worst 37–64 min after ingest).
+ *
+ *  A single carrier can carry SEVERAL files; the classifier projects to ONE
+ *  identity per message, so the identity is the sorted path SET joined with
+ *  "|": carriers carrying the same file set supersede each other
+ *  latest-per-identity, while a carrier carrying a different subset keeps its
+ *  own identity (a CLAUDE.md-only update never demotes the carrier that still
+ *  holds the newest MEMORY.md). `durable/*` still matches the suffixed path:
+ *  matchToolPath compares only the first segment for a `<prefix>/*` pattern.
+ *  #2766 role gate + #7153 frame gate as above — a human paste quoting the
+ *  frame must not take the identity. */
+export function claudeInstructionCarrierPath(msg: CoreMessage): string | undefined {
+    if (msg.role === "assistant" || msg.contentType !== "text" || typeof msg.text !== "string") return undefined;
+    if (!opensSystemReminderFrame(msg.text)) return undefined;
+    const paths: string[] = [];
+    const re = /(?:^|\n)Contents of ([^\n]+?)(?: \(|:)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(msg.text)) !== null) {
+        const path = m[1]!.trim();
+        if (path.length > 0) paths.push(path);
+    }
+    if (paths.length === 0) return undefined;
+    paths.sort();
+    return `durable/claude-instructions/${paths.join("|")}`;
+}
+
 /** Lane → classifier registry. Only lanes with traffic evidence of the
  *  durable-user-message carrier belong here (KDD #9). Keyed by the value of
  *  the x-bili-plugin header / session.metadata.pluginAgent binding. */
 export const durableMessageToolPaths: Record<string, DurableMessageClassifier> = {
     dsh: dshDurableToolPath,
+    // Claude Code binds pluginAgent="mcp" through the MCP shim's identity
+    // register (src/mcp.ts, agent:"mcp" + identity:true keyed by
+    // CLAUDE_CODE_SESSION_ID); the SessionStart bootstrap registers "claude"
+    // ONLY for fork lineages (#2408), so the main-session binding is "mcp".
+    mcp: claudeInstructionCarrierPath,
 };
 
 /** True when a pattern list already classifies the durable identity space —
@@ -531,6 +578,10 @@ export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
         dshImageOffloadPlaceholderPath(msg),
+    // Claude instruction re-read carriers (#8427): superseded instances fold
+    // under latest-per-identity; their absence from later resends is expected
+    // host behavior and must not count as drift.
+    mcp: claudeInstructionCarrierPath,
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
