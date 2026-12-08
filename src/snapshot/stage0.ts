@@ -754,5 +754,19 @@ function tryEgressPin(
             out[ci]! = id !== undefined ? { ...msgs[ci]!, id: renderCoreId(id, ord) } : msgs[ci]!;
         }
     }
+    // [PI8402-TRACE] temporary diagnostic — REMOVE BEFORE PR. Dumps the pin's
+    // view/ledger element sequences + id assignment so the fault turn can be
+    // correlated against the egress_flow ledger (role/id mismatch localization).
+    // Unconditional: cleanEnv() strips BILI_* from the lane proxies, so an env
+    // gate would never fire inside the proxy.
+    try {
+        const viewDump = viewEls
+            .map((el, k) => `${k}[${el.cores.map((ci) => msgs[ci]?.role?.[0] ?? "?").join("")}${el.summary ? "S" : ""}]`)
+            .join(" ");
+        log("warn", `[PI8402-TRACE] sid=${sessionId.slice(0, 8)} v=${viewEls.length} l=${ledgerEls.length} d=${d} anchored=${anchored} t=${tailIds.length} L=${liveIds.length} groups=${groups ? groups.groups.size : "null"}`);
+        log("warn", `[PI8402-TRACE] view: ${viewDump}`);
+        log("warn", `[PI8402-TRACE] ledger: ${ledgerEls.join(" ")}`);
+        log("warn", `[PI8402-TRACE] out: ${out.map((m) => `${m.id}:${m.role}`).join(" ")}`);
+    } catch { /* diagnostic must never break the pin */ }
     return out;
 }
