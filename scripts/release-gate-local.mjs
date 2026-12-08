@@ -596,8 +596,8 @@ async function main() {
   // rotation, previous list byte-preserved). The report is session-CUMULATIVE:
   // a stale upstream string must not green a newer non-upstream miss, so ANY
   // other attribution section — bili rebuild suspect, bili's own orphan
-  // cleanup (#3769), client rewind / client rewrite, abort churn — BLOCKS the
-  // downgrade. Only a pure upstream attribution exempts. Returns the
+  // cleanup (#3769), client rewind / client rewrite, abort churn, projection
+  // switch — BLOCKS the downgrade. Only a pure upstream attribution exempts. Returns the
   // attributed cause, or null — the caller keeps its verdict.
   const cacheMissCause = async (logText) => {
     // The measured miss's own session: the [sess=] tag on the LAST cache-hit
@@ -611,7 +611,7 @@ async function main() {
       if (!res.ok) return null;
       const data = await res.json();
       const report = data.reports?.[0]?.report || "";
-      if (/CACHE SEAM \(suspected|HISTORY REWOUND|CLIENT MID-HISTORY REWRITE|ORPHAN CLEANUP SEAM|ABORT-CORRELATED/.test(report)) return null;
+      if (/CACHE SEAM \(suspected|HISTORY REWOUND|CLIENT MID-HISTORY REWRITE|ORPHAN CLEANUP SEAM|ABORT-CORRELATED|PROJECTION SWITCHES/.test(report)) return null;
       if (/UPSTREAM TTL EXPIRY/.test(report)) return "upstream TTL expiry (long idle gap)";
       if (/PROVIDER-SIDE MISS/.test(report)) return "provider-side miss (eviction / relay rotation)";
     } catch { /* proxy unreachable / timed out — no attribution available */ }
