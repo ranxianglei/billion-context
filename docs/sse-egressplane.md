@@ -387,9 +387,12 @@ rides the existing `egressPlane` gate (§8).
 - The **threads-beta decline** (§12.6) still short-circuits a threads request
   that carries bili's own MCP tools / plugin register, before dispatch,
   independent of the eg gate.
-- `src/server/prepare-claude-egress.ts` mirrors `prepare-interactions.ts`
-  line-for-line in shape: convert → reconstruct → arm → `core.processTurn` →
-  strip summaries → `recordEgressTurnSafely`.
+- `src/server/prepare-claude-egress.ts` and `prepare-interactions.ts` are thin
+  lane wrappers over ONE shared orchestration (`runSseEgressPrepare`,
+  `src/server/sse-egress/prepare-turn.ts`): convert → reconstruct → arm →
+  `core.processTurn` → strip summaries → `recordEgressTurnSafely`. The lanes
+  differ only in their wire converter, `stream` flag, `protocol`, and lane
+  discriminator — the orchestration is not duplicated.
 
 ### 12.3 Request conversion + inbound reconstruct (reused, not re-implemented)
 
@@ -398,11 +401,11 @@ rides the existing `egressPlane` gate (§8).
   protocol-specific is re-written in `src/`.
 - **Inbound** reuses the protocol-agnostic `resolveSseEgressTurn` /
   `reconstructLiveView` (`src/server/sse-egress/inbound.ts`): the live view is
-  the op-log base replayed forward plus the client's fresh tail, then the egress
-  authority is armed with `reliableIncrementalIdentity: true` (the client's own
-  `previous_message_id` chain is the reliable identity — bili mints nothing,
-  §10.2). `swappedCore` (a fold the op log already holds) is adopted as the full
-  view.
+  the op-log base replayed forward plus the client's fresh tail. The egress
+  authority is armed with `reliableIncrementalIdentity: true` — the reliable
+  base is the **session-scoped op log**, not the client's `previous_message_id`
+  chain (the lane does not consume it; see §12.5). `swappedCore` (a fold the op
+  log already holds) is adopted as the full view.
 
 ### 12.4 Prepared discriminators + response capture (new)
 
@@ -410,8 +413,8 @@ rides the existing `egressPlane` gate (§8).
 `claudeEgressLane?: boolean` and `claudeSystemText?: string`, parallel to the
 Interactions pair. `protocol` is the honest `"anthropic"` (the body and the
 upstream are both Anthropic), `stream = parsed.stream === true`, and
-`compressInjected: false` so the request is forwarded verbatim and the response
-leg is captured rather than rewritten.
+`compressInjected: false` so the request is forwarded as-is (re-serialized JSON,
+§12.5) and the response leg is captured rather than rewritten.
 
 The response leg is captured in `src/server/relay.ts` by tee-ing the upstream
 SSE stream: the client branch is piped through byte-exact while the capture
@@ -433,13 +436,22 @@ parser. `reconstructClaudeMessage` is text-only for now (§12.7).
 
 ### 12.5 Identity fidelity
 
-Per §10.2 ("bili mints nothing"): the client's `message.id` chain is observed
-and recorded, never invented; the captured assistant message's id is derived
-deterministically from its own text (`deriveCanonicalMessageId`), so replaying
-the op log reproduces the same ids the client saw. Wire bytes are never
-rewritten on the way out — the request is forwarded verbatim (`stream` +
-`compressInjected: false`), matching the Interactions lane's verbatim
-behaviour.
+Per §10.2 ("bili mints nothing"): bili **invents no identity** — recorded message
+ids are content-derived (`deriveCanonicalMessageId`), deterministic from the
+message's own text and stable across turns, so `reconstructLiveView`'s id-dedup
+converges and replaying the op log reproduces the same recorded ids. The lane's
+reliable base is the **session-scoped op log** (live view = op-log base ++ client
+tail), **not** the client's `previous_message_id` chain — the lane does not
+consume `previous_message_id`, and it does not record the upstream
+`message_start` id either. Consequence: if a captured turn is ever lost (e.g. a
+fail-open capture error), the divergence is not detected today; closing that gap
+is part of the reforge/fold follow-up (§12.8), which will reconcile the op log
+against the client's chain.
+
+The request is forwarded **as-is** — `JSON.stringify(parsed)` (semantically
+identical to the client's payload; `stream` + `compressInjected: false` leave the
+body untouched) — and the response is piped to the client **byte-exact**. This
+matches the Interactions lane's posture.
 
 ### 12.6 Threads-beta decline interaction
 
@@ -473,7 +485,8 @@ collide; the lane only ever sees the former.
   completed (`stop_reason: end_turn`, context-coherent); the op log recorded the
   request turns plus the five captured assistant replies, fired preflight
   compression (`acp_summary` carriers) and re-folded on later turns, and the
-  wire bytes were verbatim (`inbound == outbound` per turn).
+  forwarded request matched the client's payload (`inbound == outbound` bytes per
+  turn; the body is re-serialized JSON, §12.5).
 
 ### 12.8 Limits / follow-ups (same posture as Interactions)
 

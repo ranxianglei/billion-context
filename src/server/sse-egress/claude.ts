@@ -100,13 +100,14 @@ export async function* parseClaudeStream(
     const decoder = new TextDecoder();
     const framer = createSseFramer();
     try {
-        let text = "";
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            text += decoder.decode(value, { stream: true });
-            for (const frame of framer.push(text)) {
-                text = "";
+            // Feed ONLY the newly decoded chunk. The framer is stateful and holds
+            // the unfinished event across calls (sse-util.ts createSseFramer);
+            // re-feeding an accumulated buffer duplicates the held partial line
+            // and corrupts any frame split across reads (silent event loss).
+            for (const frame of framer.push(decoder.decode(value, { stream: true }))) {
                 const ev = parseClaudeStreamFrame(frame);
                 if (!ev) continue;
                 yield ev;
@@ -115,10 +116,11 @@ export async function* parseClaudeStream(
                 if (ev.type === "message_stop" || ev.type === "error") return;
             }
         }
-        // Drain any residual frame the framer held.
-        const residual = decoder.decode();
-        if (residual) text += residual;
-        for (const frame of framer.finish()) {
+        // Flush the decoder's tail into the framer, then drain everything the
+        // framer still holds (a partial event at EOF).
+        const tail = decoder.decode();
+        const frames = tail ? framer.push(tail) : [];
+        for (const frame of [...frames, ...framer.finish()]) {
             const ev = parseClaudeStreamFrame(frame);
             if (ev) yield ev;
         }

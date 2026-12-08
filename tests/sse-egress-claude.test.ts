@@ -178,6 +178,75 @@ test("claude parse: parseClaudeStream drains a stream and stops at message_stop"
     assert.ok(!events.some((e) => e.delta?.text === "AFTER"), "parse stops at the terminal message_stop");
 });
 
+// ── M1 regression: the stateful framer must survive adversarial chunking ──────
+// createSseFramer (sse-util.ts) is STATEFUL: it holds the unfinished event across
+// push() calls and expects ONLY the newly decoded chunk. parseClaudeStream must
+// feed each decoded chunk once — re-feeding an accumulated buffer duplicates the
+// held partial line and silently corrupts/drops any frame split across reads
+// (review M1, probe-confirmed). A stream where every event boundary falls inside
+// a read is exactly the real-wire case the old accumulator got wrong.
+
+// Enqueue each byte chunk as its own read, so a read may end mid-event.
+function chunkedStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+        start(c) { for (const ch of chunks) c.enqueue(ch); c.close(); },
+    });
+}
+
+const SSE_FIXTURE = [
+    `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n`,
+    `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n`,
+    `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello "}}\n\n`,
+    `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}\n\n`,
+    `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+].join("");
+
+async function drainChunks(chunks: Uint8Array[]): Promise<ClaudeStreamEvent[]> {
+    const events: ClaudeStreamEvent[] = [];
+    for await (const ev of parseClaudeStream(chunkedStream(chunks))) events.push(ev);
+    return events;
+}
+
+const deltaTexts = (events: ClaudeStreamEvent[]): (string | undefined)[] =>
+    events.filter((e) => e.delta?.type === "text_delta").map((e) => e.delta?.text);
+
+test("claude framer M1: byte-by-byte drip keeps every event intact", async () => {
+    const bytes = new TextEncoder().encode(SSE_FIXTURE);
+    const drip = Array.from(bytes, (b) => new Uint8Array([b]));
+    const events = await drainChunks(drip);
+    assert.deepEqual(deltaTexts(events), ["hello ", "world"], "both text_delta events survive a byte-by-byte drip");
+    assert.ok(events.some((e) => e.type === "message_start"));
+    assert.ok(events.some((e) => e.type === "message_stop"));
+    const msg = reconstructClaudeMessage(events);
+    assert.ok(msg);
+    assert.equal(msg!.text, "hello world", "the folded text is complete — no event lost, none corrupted");
+});
+
+test("claude framer M1: a frame split across two reads is not corrupted", async () => {
+    // Land the split INSIDE the first content_block_delta event (the classic
+    // double-feed corruption case): read 1 holds a partial frame, read 2 the rest.
+    const bytes = new TextEncoder().encode(SSE_FIXTURE);
+    const splitAt = SSE_FIXTURE.indexOf('"text_delta","text":"hello ') + 8;
+    const events = await drainChunks([bytes.slice(0, splitAt), bytes.slice(splitAt)]);
+    assert.deepEqual(deltaTexts(events), ["hello ", "world"]);
+    const msg = reconstructClaudeMessage(events);
+    assert.ok(msg);
+    assert.equal(msg!.text, "hello world");
+});
+
+test("claude framer M1: a split multi-byte UTF-8 character survives", async () => {
+    const sse = [
+        `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n`,
+        `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}\n\n`,
+        `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+    ].join("");
+    const bytes = new TextEncoder().encode(sse);
+    // Split between the 1st and 2nd byte of 你 (E4 BD A0) — a naive decoder would mangle it.
+    const byteIdx = new TextEncoder().encode(sse.slice(0, sse.indexOf("你"))).length;
+    const events = await drainChunks([bytes.slice(0, byteIdx + 1), bytes.slice(byteIdx + 1)]);
+    assert.deepEqual(deltaTexts(events), ["你好"], "the multi-byte character is intact across the split");
+});
+
 // ── e2e: the reply lands in the op log; the NEXT turn sees it ────────────────
 
 test("claude capture e2e: the reply is appended to the op log so the next turn's reconstructLiveView sees it", async () => {

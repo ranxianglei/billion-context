@@ -55,6 +55,7 @@ billion-context/
 │   │   │   ├── convert.ts        #   Interactions ↔ kernel core conversions (interactionsToCore / coreToInteractions)
 │   │   │   ├── inbound.ts        #   reconstruct live view + resolve egress authority (protocol-agnostic; Interactions + claude lanes)
 │   │   │   ├── outbound.ts       #   outbound SSE client: drive + parse upstream CreateInteractionStream, reforge primitive, capture the reply into the op-log
+│   │   │   ├── prepare-turn.ts   #   shared prepare orchestration for both lanes: inbound reconstruct+arm → kernel compression → op-log record → Prepared (runSseEgressPrepare)
 │   │   │   └── wire.ts           #   Interactions wire types (request/event/status) + event-name normalization
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
 │   ├── knobs.ts                  # Single knob resolver: env > config file > default (#2030)

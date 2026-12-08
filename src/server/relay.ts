@@ -2494,15 +2494,18 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         };
         if (prepared && (prepared.interactionsLane || prepared.claudeEgressLane) && prepared.stream && (upstream.headers.get("content-type") ?? "").includes("text/event-stream")) {
             // sse-egress SSE lane (Interactions #8401 / claude Message-Threads):
-            // the CLIENT leg pipes the upstream SSE stream through VERBATIM (the
-            // chat strip pipes below expect one wire's SSE shape and would mangle
-            // step/content or message/block events). The CAPTURE leg parses the
+            // these are STATEFUL incremental lanes — the upstream holds a chain
+            // (previous_interaction_id / previous_message_id) that the client
+            // advances by delta reference instead of re-sending history. The client
+            // leg therefore pipes the upstream SSE stream through VERBATIM, and we
+            // bypass the chat-strip pipes / fake-completion retry below: those are
+            // built for stateless request/response wires, and reshaping or retrying
+            // a stateful turn risks side effects on the upstream chain (same reason
+            // as the fake-completion exclusion above). The CAPTURE leg parses the
             // SAME bytes server-side and appends the assistant's reply to the op
             // log, so the log holds the full conversation and the NEXT turn's
-            // reconstructLiveView sees this reply even when the client advances by
-            // a delta reference (previous_interaction_id / previous_message_id)
-            // instead of re-sending history. The REQUEST side (kernel compression
-            // + op-log record under arming rule (b)) is already done in
+            // reconstructLiveView sees this reply. The REQUEST side (kernel
+            // compression + op-log record under arming rule (b)) is already done in
             // prepare-interactions / prepare-claude-egress. Response capture is
             // fail-open (a parse/record fault never touches the wire); the
             // reforge/fold compaction stays a rollout-gated follow-up.
