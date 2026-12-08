@@ -139,3 +139,18 @@ test("#8385: genuine drift (mid-body system on an openai wire) still bails loudl
     assert.equal(bails.length, 1, `a mid-body system has no journal source — the walker must bail and log (#8098 observability), got: ${JSON.stringify(lines)}`);
     assert.match(bails[0] ?? "", /openai lane walker bail/);
 });
+
+// The resolver asymmetry that made the misroute fatal (#8385 repro confirmation):
+// laneMsgIdsForOpenAiWire handles a system/developer role inside messages via
+// isSysdevRole (emits a bili-ps slot), but laneMsgIdsForWire has no such branch —
+// anthropic /v1/messages carries system as a TOP-LEVEL field, never inside
+// messages, so a system role there is classified {kind:"skip"} → null slot → the
+// whole alignment returns undefined. Pin the contrast so a future change to either
+// resolver's system-role handling is flagged. Resolver-level only (no bail-log spy),
+// so it is independent of the #8389 log-channel change.
+test("#8385: resolver asymmetry — anthropic lane bails on system-inside-messages, openai lane stamps it", () => {
+    const wire = [{ role: "system", content: "S" }, { role: "user", content: "hi" }];
+    const branch = [mUser("a", "hi")];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["bili-ps-0", "a"]);
+    assert.equal(laneMsgIdsForWire(wire, branch), undefined);
+});
