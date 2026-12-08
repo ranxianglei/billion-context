@@ -188,3 +188,100 @@ test("#8098 guards: a non-object wire element bails instead of throwing (T1 revi
     assert.equal(laneMsgIdsForResponsesWire([{ type: "message", role: "user", content: [{ type: "input_text", text: "q" }] }, 42], [mUser("u1", "q")]), undefined);
     assert.equal(laneMsgIdsForWire([{ role: "user", content: "q" }, "oops"], [mUser("u1", "q")]), undefined);
 });
+
+// --- #8452-restart: pi mid-turn kill leaves an orphaned toolCall ------------
+// pi's transformMessages synthesizes a "No result provided" toolResult for any
+// assistant toolCall with no journal toolResult (pi-ai transform-messages.js:
+// 125-184). The wire carries it; the candidate pool must too, or the walk bails
+// the whole turn to h_ (a hard 400 under #8452 — the restart lane's P0/P1/P2).
+
+const mAsstStop = (id: string, blocks: unknown[], stopReason: string) => ({
+    type: "message", id, message: { role: "assistant", content: blocks, stopReason },
+});
+const asstCall = (id: string) => ({ role: "assistant", content: "working", tool_calls: [{ id, type: "function", function: { name: "read", arguments: "{}" } }] });
+const toolEl = (id: string, content = "ok") => ({ role: "tool", tool_call_id: id, content });
+
+test("#8452-restart openai: orphaned toolCall at branch end (host killed mid-tool) → synthetic toolres rides a derived id, no bail", () => {
+    // Journal: user + assistant(toolCall c1) with NO toolResult (kill mid-turn).
+    // Wire: pi synthesized the tool result → [user, assistant, tool].
+    const branch = [mUser("u1", "q"), mAsst("a2", [txt("working"), call("c1")])];
+    const wire = [
+        { role: "user", content: "q" },
+        asstCall("c1"),
+        toolEl("c1", "No result provided"),
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "a2", "a2-sr0"]);
+});
+
+test("#8452-restart openai: orphaned toolCall before the resume user turn → synthetic slot sits between them", () => {
+    // Resume appends a fresh user message after the orphaned turn.
+    const branch = [mUser("u1", "q"), mAsst("a2", [txt("working"), call("c1")]), mUser("u3", "Reply with the single word DONE.")];
+    const wire = [
+        { role: "user", content: "q" },
+        asstCall("c1"),
+        toolEl("c1", "No result provided"),
+        { role: "user", content: "Reply with the single word DONE." },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "a2", "a2-sr0", "u3"]);
+});
+
+test("#8452-restart openai: a journal toolResult fulfills the call → NO synthetic slot (control)", () => {
+    const branch = [mUser("u1", "q"), mAsst("a2", [txt("working"), call("c1")]), mTool("t3", "c1")];
+    const wire = [
+        { role: "user", content: "q" },
+        asstCall("c1"),
+        toolEl("c1", "ok"),
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "a2", "t3"]);
+});
+
+test("#8452-restart openai: two toolCalls, one answered one orphaned → only the orphan synthesizes, ordinal preserved", () => {
+    // c1 answered by t3; c2 orphaned. pi order: assistant, tool(c1), tool(synth c2).
+    const branch = [mUser("u1", "q"), mAsst("a2", [call("c1"), call("c2")]), mTool("t3", "c1")];
+    const wire = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: "", tool_calls: [
+            { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+            { id: "c2", type: "function", function: { name: "read", arguments: "{}" } },
+        ] },
+        toolEl("c1", "ok"),
+        toolEl("c2", "No result provided"),
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "a2", "t3", "a2-sr1"]);
+});
+
+test("#8452-restart openai: errored/aborted assistant is skipped by pi → no candidate AND no synthetic for its calls", () => {
+    // pi transform-messages.js:159-160 skips error/aborted assistants entirely;
+    // their toolCalls are never tracked, so no synthetic result is synthesized.
+    const branch = [mUser("u1", "q"), mAsstStop("a2", [call("c1")], "aborted"), mUser("u3", "n")];
+    const wire = [
+        { role: "user", content: "q" },
+        { role: "user", content: "n" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "u3"]);
+});
+
+test("#8452-restart responses: orphaned toolCall → function_call_output rides the derived synthetic id", () => {
+    const branch = [mUser("u1", "q"), mAsst("a2", [txt("a"), call("c1")])];
+    const wire = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "q" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "a" }] },
+        { type: "function_call", name: "read", call_id: "c1" },
+        { type: "function_call_output", call_id: "c1", output: "No result provided" },
+    ];
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2-sr0"]);
+});
+
+test("#8452-restart anthropic: orphaned toolCall → merged tool_result element stamps the derived synthetic id", () => {
+    // Full resumed wire (pi replays the whole branch): user → assistant(tool_use)
+    // → user(tool_result synthesized by pi for the orphaned call). The walker
+    // maps user→u1, assistant→a2, and the synthesized tool_result rides the
+    // derived id (a2-sr0) instead of bailing to "no ids" (→ h_ → #8452 400).
+    const branch = [mUser("u1", "q"), mAsst("a2", [call("c1")])];
+    const wire = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "read", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "No result provided" }] },
+    ];
+    assert.deepEqual(laneMsgIdsForWire(wire, branch), ["u1", "a2", "a2-sr0"]);
+});
