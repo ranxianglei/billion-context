@@ -173,6 +173,9 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // applyRanges) — the SUMMARY text itself lives in the FLOW as the
         // summary message. Both sides of that split, asserted on the raw data:
         assert.ok((bsnap.full ?? "").includes("lorem ipsum"), "block table keeps the covered originals");
+        assert.equal(bsnap.summaryText, blk.summary, "ingest carries the kernel summary for refold diffs");
+        assert.equal(bsnap.runId, blk.runId, "ingest carries the kernel run id for refold diffs");
+        assert.equal(JSON.stringify(bsnap.block), JSON.stringify(blk), "ingest carries the verbatim kernel block for load rebuild");
         assert.ok(row2.some((r) => String(r.bytes).includes("refactor the cache layer")), "flow keeps the summary message");
 
         // ---------------- turn 3: the message ops AFTER the fold -----------

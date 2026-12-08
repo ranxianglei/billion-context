@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
+import type { CompressionBlock } from "../../kernel/src/types.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import {
@@ -40,6 +41,7 @@ import {
 } from "./egress-state.js";
 import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { elementOfCore } from "../msgid-pin.js";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -63,7 +65,7 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, egressIsCompressCallName, type EgressIdentityInput } from "./egress-record.js";
 import {
     egressUsageAppend,
     egressUsageDelete,
@@ -2336,15 +2338,18 @@ export class UnifiedStore {
                 }
             }
 
-            // #7577: EGRESS BLOCK LIFECYCLE LOG — record the block set for
-            // egress-on sessions (dual clocks: the block table numbers itself;
-            // each row carries the flow watermark pointer). Snapshots are
-            // built from the incoming blocks + the transcript-resolved
-            // coordinates collected above. Gated on the egress-on latch (set
-            // by resolveEgressAuthority) AND a non-envelope save (envelope
-            // imports preserve the stored lineage — the block flow is not
-            // updated for them). A live block leaving the set emits a terminal
-            // reaped U (D6), not a DELETE + orphan_blocks copy.
+            // #7577: EGRESS BLOCK LIFECYCLE LOG on the unified-index leg.
+            // Egress-on sessions normally record their block ledger inside
+            // recordEgressTurn (see egress-lane-io.ts); this path covers
+            // unified ingest that still runs while the egress latch is set
+            // (notably a plane rollback), so both recorders must emit the
+            // same full snapshot shape. Dual clocks remain: the block table
+            // numbers itself and every row carries the flow watermark pointer.
+            // Snapshots are built from the incoming blocks plus the
+            // transcript-resolved coordinates collected above. Gated on the
+            // egress-on latch AND a non-envelope save (envelope imports
+            // preserve the stored lineage). A live block leaving the set emits
+            // a terminal reaped U (D6), not a DELETE + orphan_blocks copy.
             if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
                     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
@@ -2364,6 +2369,12 @@ export class UnifiedStore {
                             ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
                             : blockCoords.get(b.blockId);
                         if (!coords) continue;
+                        let kernelBlock: CompressionBlock | null = null;
+                        try {
+                            kernelBlock = b.payloadJson ? JSON.parse(b.payloadJson) as CompressionBlock : null;
+                        } catch {
+                            kernelBlock = null;
+                        }
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
                             startMsgid: coords.startMsgid,
@@ -2375,6 +2386,17 @@ export class UnifiedStore {
                             reaped: false,
                             one: b.one,
                             full: b.summary,
+                            summaryText: typeof kernelBlock?.summary === "string" ? kernelBlock.summary : null,
+                            runId: typeof kernelBlock?.runId === "string" ? kernelBlock.runId : null,
+                            effectiveMessageIds: Array.isArray(kernelBlock?.effectiveMessageIds) ? [...kernelBlock.effectiveMessageIds] : null,
+                            directMessageIds: Array.isArray(kernelBlock?.directMessageIds) ? [...kernelBlock.directMessageIds] : null,
+                            directBlockIds: Array.isArray(kernelBlock?.directBlockIds) ? [...kernelBlock.directBlockIds] : null,
+                            compressedTokens: typeof kernelBlock?.compressedTokens === "number" ? kernelBlock.compressedTokens : null,
+                            createdAt: typeof kernelBlock?.createdAt === "number" ? kernelBlock.createdAt : null,
+                            survivedCount: typeof kernelBlock?.survivedCount === "number" ? kernelBlock.survivedCount : null,
+                            generation: null,
+                            expanded: kernelBlock?.expanded === true ? true : null,
+                            block: kernelBlock,
                         });
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
@@ -3067,6 +3089,41 @@ export class UnifiedStore {
         return Number(row.mx) || 0;
     }
 
+    /** #8439: does the element (msgid) have a compress tool-call row in the
+     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
+     *  hidden-compress-exchange residue exemption probes this to tell "the
+     *  head of an exchange the kernel hid earlier" from "an arbitrary row
+     *  vanished". Rows per element are few (the parts of ONE element), so
+     *  this is a bounded scan. The msgid column holds the ELEMENT id with an
+     *  explicit part_num ordinal (Path A, discussions/7836 — verified against
+     *  the trace3 flow: head and part rows both carry the bare element id);
+     *  the LIKE branch covers the "<element>#pN" wire-id form as
+     *  belt-and-suspenders, and the element re-check keeps the match exact. */
+    egressCompressCallRecorded(sessionId: string, msgid: string): boolean {
+        const escaped = msgid.replace(/[%_\\]/g, (c) => `\\${c}`);
+        const rows = this.db
+            .prepare(
+                `SELECT msgid, bytes FROM egress_flow
+                 WHERE session_id = ? AND row_type = 'I'
+                   AND (msgid = ? OR msgid LIKE ? ESCAPE '\\')`,
+            )
+            .all(sessionId, msgid, `${escaped}#%`) as { msgid: string; bytes: string | null }[];
+        for (const r of rows) {
+            const hash = r.msgid.indexOf("#");
+            const element = hash > 0 ? r.msgid.slice(0, hash) : r.msgid;
+            if (element !== msgid) continue;
+            if (r.bytes === null) continue;
+            try {
+                const c: unknown = JSON.parse(r.bytes);
+                if (typeof c === "object" && c !== null && !Array.isArray(c)) {
+                    const rec = c as Record<string, unknown>;
+                    if (rec.contentType === "tool-call" && egressIsCompressCallName(rec.toolName)) return true;
+                }
+            } catch { /* unparsable bytes: no evidence — the exemption stays off for this row */ }
+        }
+        return false;
+    }
+
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —
      *  the allocator for a session's next row ids. */
     egressStateMaxRid(sessionId: string): number {
@@ -3593,6 +3650,19 @@ export class UnifiedStore {
      *  ids come back absent and retired rows stay excluded, exactly like the
      *  ref-number sibling. */
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        // #8378: egress-on sessions freeze the unified projection (#7474 P2
+        // egressProjectionFrozen), and a 7-table install (KDD #25) has no
+        // messages table at all — the legacy query below then answers [] for
+        // exactly the messages the web detail page needs to hydrate, and
+        // every folded block message renders "gone from the session". The op
+        // log IS the authority for these sessions (ruling 7439): serve from
+        // egress_flow's self-contained I/U bytes instead. Fold-covered
+        // messages keep their I rows forever ("pruned ≠ gone", #4738); a
+        // per-message D row (a real delete) still excludes, matching the
+        // retired-row discipline of the legacy query.
+        if (egressPlaneGateOn() && this.egressFlowHasRows(sessionId)) {
+            return this.messageContentByMsgIdsFromFlow(sessionId, msgIds);
+        }
         if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
@@ -3607,6 +3677,84 @@ export class UnifiedStore {
                 const base = this.getContent(r.content_hash);
                 if (base !== null) out.push({ msgId: r.msg_id, role: r.role, kind: r.kind, content: this.hydrateMedia(base) });
             }
+        }
+        return out;
+    }
+
+    /** #8378: does this session have ANY egress op-log row? The authority
+     *  test for the content lookup below — same shape as the pin channel's
+     *  ledger probe (snapPinLiveIds): false when the egress tables are
+     *  absent (legacy install) or the session simply never armed, so a
+     *  legacy session never takes the flow branch. */
+    private egressFlowHasRows(sessionId: string): boolean {
+        try {
+            const row = this.db.prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? LIMIT 1").get(sessionId) as { one?: number } | undefined;
+            return row !== undefined;
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8378: message bodies from the egress op log — the LAST I/U row's
+     *  self-contained core JSON per (msgid, part ordinal). Requested ids may
+     *  be head element ids or part-suffixed wire ids (elem#pN): both decode
+     *  through elementOfCore to the (msgid, part_num) pair the flow table
+     *  stores (head rows carry part_num NULL; the ordinal is the INT the
+     *  #pN suffix carries, 2026-12-02 owner re-ruling #8098). Last-write-wins
+     *  by op_seq mirrors the state materializer (a U edits in place); a
+     *  per-message D row excludes the key (a real delete — retired-row
+     *  discipline), while the fold's RANGE D rows carry no msgid and never
+     *  enter this lookup, so folded messages stay readable. Unknown ids come
+     *  back absent; role is read from the stored core JSON (the bytes ARE
+     *  the final message — no media hydration, no conversion). */
+    private messageContentByMsgIdsFromFlow(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        if (msgIds.length === 0) return [];
+        const ids = [...new Set(msgIds)];
+        const keyOf = (msgid: string, partNum: number | null): string => `${msgid}\u0000${partNum ?? 0}`;
+        // Requested wire ids grouped by their flow-table key (several ids
+        // could decode to one row only through aliasing — the map keeps the
+        // output keyed to the REQUESTED id, never the storage key).
+        const wanted = new Map<string, string[]>();
+        const elements = new Set<string>();
+        for (const id of ids) {
+            const { element, ordinal } = elementOfCore(id);
+            elements.add(element);
+            const key = keyOf(element, ordinal === 0 ? null : ordinal);
+            const list = wanted.get(key);
+            if (list === undefined) wanted.set(key, [id]);
+            else list.push(id);
+        }
+        const latest = new Map<string, { type: string | null; bytes: string }>();
+        const deleted = new Set<string>();
+        const elems = [...elements];
+        const CHUNK = 500;
+        for (let i = 0; i < elems.length; i += CHUNK) {
+            const chunk = elems.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const r of this.db
+                .prepare(`SELECT msgid, part_num, row_type, type, bytes FROM egress_flow WHERE session_id = ? AND msgid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { msgid: string; part_num: number | null; row_type: string; type: string | null; bytes: string | null }[]) {
+                const key = keyOf(r.msgid, r.part_num === null ? null : Number(r.part_num));
+                if (r.row_type === "D") {
+                    deleted.add(key);
+                    latest.delete(key);
+                    continue;
+                }
+                if (r.bytes === null) continue; // range-D / twin-less rows carry nothing to serve
+                latest.set(key, { type: r.type, bytes: r.bytes });
+            }
+        }
+        const out: MessageIdContentRow[] = [];
+        for (const [key, rawIds] of wanted) {
+            if (deleted.has(key)) continue;
+            const hit = latest.get(key);
+            if (hit === undefined) continue;
+            let role = "";
+            try {
+                const parsed = JSON.parse(hit.bytes) as { role?: unknown };
+                if (typeof parsed.role === "string") role = parsed.role;
+            } catch { /* unparsable bytes: the consumer's storedMessageText degrades to null the same way */ }
+            for (const raw of rawIds) out.push({ msgId: raw, role, kind: hit.type ?? "text", content: hit.bytes });
         }
         return out;
     }

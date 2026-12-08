@@ -500,6 +500,10 @@ function flowWatermark(db: SqliteDatabase, sessionId: string): number {
     return Number(flow?.o) || 0;
 }
 
+function sameJson(a: unknown, b: unknown): boolean {
+    return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
         && a.startMsgid === b.startMsgid
@@ -510,7 +514,18 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.active === b.active
         && a.reaped === b.reaped
         && a.one === b.one
-        && a.full === b.full;
+        && a.full === b.full
+        && a.summaryText === b.summaryText
+        && a.runId === b.runId
+        && sameJson(a.effectiveMessageIds, b.effectiveMessageIds)
+        && sameJson(a.directMessageIds, b.directMessageIds)
+        && sameJson(a.directBlockIds, b.directBlockIds)
+        && a.compressedTokens === b.compressedTokens
+        && a.createdAt === b.createdAt
+        && a.survivedCount === b.survivedCount
+        && sameJson(a.generation, b.generation)
+        && a.expanded === b.expanded
+        && sameJson(a.block ?? null, b.block ?? null);
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
