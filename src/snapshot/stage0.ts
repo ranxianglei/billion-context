@@ -751,7 +751,16 @@ function tryEgressPin(
         // PAST-anchor ledger id belonging to a different message (a tool row's id
         // onto an assistant text) — the identity gate then 400'd every retry and
         // bricked the session.
-        if (anchored && (j < 0 || matchedJ.has(j)) && k < ledgerEls.length) {
+        // Third clause (stale-list guard, c6 test D): a view element that ITSELF
+        // carries the ledger element's identity at rank k takes the canonical
+        // ledger id even when its list slot is stale (carries a fresh id) — ids
+        // are never reused, so a view element whose own id equals ledgerEls[k]
+        // IS that message; the ledger cannot be a different one. Without this, a
+        // stale list that skips a ledger element (anchor a1 + new u2 while the
+        // ledger already grew z1) fell through to the list slot and mis-stamped
+        // the view's z1 element with u2.
+        const viewElem = elementOfCore(msgs[el.cores[0]!]!.id).element;
+        if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
         // REANCHOR_NOW (no overlap) or a fresh increment past the ledger.
