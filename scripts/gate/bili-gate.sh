@@ -7,7 +7,7 @@
 # nothing host-specific belongs in this repo (that is the contract the
 # operator docs enforce for gate tooling).
 #
-#   usage: bili-gate.sh --config <path> [--rev REF] [--skip a,b,u,i,x,p,r,w,c]
+#   usage: bili-gate.sh --config <path> [--rev REF] [--skip a,b,u,i,x,p,r,w,c,e]
 #                                    [--keep] [--dry-run] [--help]
 #
 # Lanes (all on by default):
@@ -87,6 +87,8 @@ CC_CORPUS=$(jget cc.corpusTokens "80000")
 CC_WINDOW=$(jget cc.window "16384")
 CC_TURNS=$(jget cc.steadyTurns "4")
 CC_CACHE=$(jget cc.cacheRatio "0.5")
+IT_CORPUS=$(jget it.corpusTokens "20000")
+IT_WINDOW=$(jget it.window "16000")
 NETWORK=$(jget network "host")
 OUT_DIR=$(jget outDir "$PWD/out")
 KEEP_CFG=$(jget keep "0")
@@ -151,6 +153,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_R_CAP_RATIO="$R_CAP" -e GATE_R_CACHE_RATIO="$R_CACHE" \
   -e GATE_CC_CORPUS_TOKENS="$CC_CORPUS" -e GATE_CC_WINDOW="$CC_WINDOW" \
   -e GATE_CC_STEADY_TURNS="$CC_TURNS" -e GATE_CC_CACHE_RATIO="$CC_CACHE" \
+  -e GATE_IT_CORPUS_TOKENS="$IT_CORPUS" -e GATE_IT_WINDOW="$IT_WINDOW" \
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
   -v bili-gate-npm-cache:/root/.npm \
@@ -170,7 +173,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs interactions-lanes.mjs interactions-client.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

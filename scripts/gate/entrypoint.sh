@@ -154,11 +154,11 @@ CONCURRENT=${GATE_CONCURRENT:-1}
 # Every lane PID gets initialized up front: with `set -u` an unassigned
 # skip-listed lane crashes the wait block ("W_PID: unbound variable") —
 # the wait loop below tests each one with [ -n "$X_PID" ].
-P_PID=""; W_PID=""; R_PID=""; C_PID=""
+P_PID=""; W_PID=""; R_PID=""; C_PID=""; IT_PID=""
 # Fresh per-run rc files: a stale copy left in a persistent outDir by an
 # earlier run must never be read back if the subshell dies before its final
 # echo (that failure direction HIDES a red in release verification).
-rm -f "$WORK/.rc-plugins" "$WORK/.rc-restart" "$WORK/.rc-wire" "$WORK/.rc-cache"
+rm -f "$WORK/.rc-plugins" "$WORK/.rc-restart" "$WORK/.rc-wire" "$WORK/.rc-cache" "$WORK/.rc-interactions"
 if echo ",${SKIP}," | grep -q ",p,"; then
   sub "GATE_SKIP contains p — plugin lanes skipped"
   RC_PLUGINS=0
@@ -257,6 +257,44 @@ else
   fi
 fi
 
+# ---- 5.95 Interactions (E) lane: synthetic Interactions client -> bili's
+# Interactions lane (SSE-egressPlane, PR #8401) -> bridge -> real model.
+# Regression gate for review finding #7: an Interactions request must be routed
+# to the egress-plane lane (egress-authority in bili.log), NOT relayed verbatim
+# as an "unrecognized path". Also asserts op-log serving + kernel compression on
+# a long session + OpenAI-wire truthfulness. Needs a model (MODEL1_*) and the
+# repo's bridge + tsx (resolved via GATE_REPO / the candidate's own tree).
+if echo ",${SKIP}," | grep -q ",e,"; then
+  sub "GATE_SKIP contains e — interactions lane skipped"
+  RC_INTERACTIONS=0
+else
+  # Prefer the candidate repo's OWN lane script (same rev as the bridge it
+  # drives); fall back to the bundled /gate-tools copy.
+  IT_LANE="${GATE_IT_LANE_SCRIPT:-}"
+  for cand in "$IT_LANE" "$REPO/scripts/gate/interactions-lanes.mjs" /gate-tools/interactions-lanes.mjs; do
+    if [ -n "$cand" ] && [ -f "$cand" ]; then IT_LANE="$cand"; break; fi
+  done
+  if [ -z "$IT_LANE" ]; then
+    sub "interactions-lanes.mjs not found — interactions lane skipped"
+    RC_INTERACTIONS=0
+  else
+    echo "interactions-lanes: using $IT_LANE"
+    IT_ENV=(TGZ="$TGZ" REPO="$REPO" GATE_REPO="$REPO" GATE_IT_CAND_DIR="$REPO" WORKDIR="$WORK" GATE_SKIP="$SKIP"
+      MODEL1_BASE_URL="$MODEL1_BASE_URL" MODEL1_MODEL="$MODEL1_MODEL" MODEL1_API_KEY="$MODEL1_API_KEY"
+      GATE_IT_TURN_TIMEOUT_MS="${GATE_TURN_TIMEOUT_MS:-300000}"
+      GATE_IT_CORPUS_TOKENS="${GATE_IT_CORPUS_TOKENS:-20000}"
+      GATE_IT_WINDOW="${GATE_IT_WINDOW:-16000}")
+    if [ "$CONCURRENT" = "1" ]; then
+      ( env "${IT_ENV[@]}" node "$IT_LANE" 2>&1 | tee "$WORK/interactions-lanes.log"
+        echo "${PIPESTATUS[0]}" > "$WORK/.rc-interactions" ) &
+      IT_PID=$!
+    else
+      env "${IT_ENV[@]}" node "$IT_LANE" 2>&1 | tee "$WORK/interactions-lanes.log"
+      RC_INTERACTIONS=${PIPESTATUS[0]}
+    fi
+  fi
+fi
+
 
 # Wait for whichever lane group(s) were launched in the background and pick up
 # their exit codes from the rc files (the subshell itself always exits 0).
@@ -275,6 +313,10 @@ fi
 if [ -n "$C_PID" ]; then
   wait "$C_PID"
   if [ -f "$WORK/.rc-cache" ]; then RC_CACHE=$(cat "$WORK/.rc-cache"); else RC_CACHE=2; fi
+fi
+if [ -n "$IT_PID" ]; then
+  wait "$IT_PID"
+  if [ -f "$WORK/.rc-interactions" ]; then RC_INTERACTIONS=$(cat "$WORK/.rc-interactions"); else RC_INTERACTIONS=2; fi
 fi
 
 # ---- 6. container-only lanes ---------------------------------------------------
@@ -300,9 +342,9 @@ fi
 # ---- summary --------------------------------------------------------------------
 log "SUMMARY"
 echo "repo $GATE_REPO_URL @ $GATE_REV ($REV_SHA) — candidate $V"
-echo "gate-local exit=$RC_GATE | plugin-lanes exit=$RC_PLUGINS | restart-lanes exit=$RC_RESTART | wire-lanes exit=$RC_WIRE | cache-lanes exit=$RC_CACHE | docker-lanes exit=$RC_LANES"
-echo "evidence: $WORK (gate-local.log, plugin-lanes.log, restart-lanes.log, wire-lanes.log, cache-lanes.log, docker-lanes.log, verdaccio.log, gate-scratch/, plugin-lanes/, restart-lanes/, wire-lanes/, cache-lanes/)"
-if [ "$RC_GATE" = "0" ] && [ "$RC_LANES" = "0" ] && [ "$RC_PLUGINS" = "0" ] && [ "$RC_RESTART" = "0" ] && [ "$RC_WIRE" = "0" ] && [ "$RC_CACHE" = "0" ]; then
+echo "gate-local exit=$RC_GATE | plugin-lanes exit=$RC_PLUGINS | restart-lanes exit=$RC_RESTART | wire-lanes exit=$RC_WIRE | cache-lanes exit=$RC_CACHE | interactions-lanes exit=$RC_INTERACTIONS | docker-lanes exit=$RC_LANES"
+echo "evidence: $WORK (gate-local.log, plugin-lanes.log, restart-lanes.log, wire-lanes.log, cache-lanes.log, interactions-lanes.log, docker-lanes.log, verdaccio.log, gate-scratch/, plugin-lanes/, restart-lanes/, wire-lanes/, cache-lanes/, interactions-lanes/)"
+if [ "$RC_GATE" = "0" ] && [ "$RC_LANES" = "0" ] && [ "$RC_PLUGINS" = "0" ] && [ "$RC_RESTART" = "0" ] && [ "$RC_WIRE" = "0" ] && [ "$RC_CACHE" = "0" ] && [ "$RC_INTERACTIONS" = "0" ]; then
   echo "OVERALL: GREEN"
   exit 0
 else

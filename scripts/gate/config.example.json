@@ -45,6 +45,12 @@
     "cacheRatio": 0.5
   },
 
+  "_doc_it": "Lane E (Interactions) only: a synthetic Google Interactions client drives bili's Interactions egress lane (SSE-egressPlane); a small bridge translates Interactions->OpenAI for the local model. corpusTokens must EXCEED window so kernel compression fires on the long session. Regression gate for the Interactions wire being routed to the egress plane (not relayed verbatim). Needs model1; runs by default (skip with 'e').",
+  "it": {
+    "corpusTokens": 20000,
+    "window": 16000
+  },
+
   "network": "host",
   "outDir": "./out",
   "keep": false
