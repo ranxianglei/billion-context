@@ -110,7 +110,7 @@ type RecoveryEvent =
 interface LedgerLine {
     captureId?: string;
     captureRound?: number;
-    evidence?: "out-of-order";
+    evidence?: "out-of-order" | "clipped-head";
     seq: number;
     at: number;
     input: number;
@@ -1160,6 +1160,7 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
     };
     let f: ReturnType<typeof seamLcp> | undefined;
+    let clippedHeadOnly = false;
     if (cur !== undefined && prev !== undefined) {
         f = seamLcp(prev.head, cur.head);
         // #2131: a body stored at full length is readable; one clipped at
@@ -1191,44 +1192,34 @@ function detectSeam(session: Session, led: CacheLedger): void {
             agg.rewindMissed += line.tr;
             return;
         }
-        if (f.lcpBytes >= cur.head.byteLength) {
-            // Wire was byte-stable against the previous request — the
-            // upstream simply did not serve its cache. Provider-side. Above
-            // the cap this covers the identical-recorded-head case: anything
-            // past SEAM_BODY_CAP is beyond recorded evidence either way.
+        if (prev.digest === cur.digest) {
             bookProvider();
             return;
         }
-        // #2059: tail-append turns — the previous request's ENTIRE message list
-        // survives byte-identically as this one's prefix (msgIndex == prevMsgs)
-        // and only the tail grew, so there is NO mid-history break: provider-side
-        // again. The byte-LCP test above can't see it (it demands the whole body
-        // match, which a growing conversation never satisfies), so before this the
-        // common append+no-cache case falsely cried seam. Both bodies must be
-        // uncapped: one truncated at SEAM_BODY_CAP parses to zero messages and
-        // would fake the msgIndex == prevMsgs == 0 signature; prevMsgs > 0 keeps
-        // an empty prior list out.
+        // #2059: both message lists parsed, and the prior list is a prefix.
         if (!prevCapped && !curCapped && f.prevMsgs > 0 && f.msgIndex === f.prevMsgs && f.curMsgs > f.prevMsgs) {
             bookProvider();
             return;
         }
-        if (prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4) {
-            // #2131: the WHOLE previous payload survives inside the longer
-            // current one (JSON appends diverge only in the previous body's
-            // closing-bracket region — the 4-byte tolerance). Under the cap the
-            // #2059 arm above already decided clean appends, so reaching here
-            // means a clipped side was involved and the parsed counts are blind;
-            // the exact counts captured at send time must prove pure tail
-            // growth. Without them the pair is indistinguishable from a real
-            // break and falls through to suspect.
-            if (prev.msgs !== null && cur.msgs !== null && cur.msgs > prev.msgs) {
-                bookProvider();
-                return;
+        // A matching clipped head and a larger message count cannot rule out
+        // a rewrite after the cap. Only inspect the retained body when the
+        // recorded head has no break (or ends at a possible append boundary).
+        const appendBoundaryInHead = prev.head.byteLength < cur.head.byteLength && f.lcpBytes >= prev.head.byteLength - 4;
+        if ((prevCapped || curCapped) && (f.lcpBytes >= cur.head.byteLength || appendBoundaryInHead)) {
+            const prevFull = prev.full;
+            const curFull = cur.full;
+            const lcpBytes = prevFull !== null && curFull !== null ? (line.bl ?? byteLcp(prevFull, curFull)) : f.lcpBytes;
+            if (prevFull !== null && curFull !== null) f = { ...f, lcpBytes };
+            if (prevFull !== null && cur.msgs !== null) {
+                const prevMsgs = prev.msgs;
+                const end = prevMsgs !== null && cur.msgs > prevMsgs ? messagesArrayCloseOffset(prevFull) : null;
+                if (end !== null && lcpBytes === end && (curFull ?? cur.head)[end] === 0x2c) {
+                    bookProvider();
+                    return;
+                }
             }
+            clippedHeadOnly = prevFull === null || curFull === null;
         }
-        // No decisive byte/count shape (visible break in the recorded region,
-        // or capped evidence without exact counts): suspect — unless the CLIENT
-        // pair proves the break is host-owned (#3023).
     }
     // #3023: client-side mid-history rewrite — the client's own resent list
     // broke mid-list (insert/rewrite at index k, k < min(prevMsgs, curMsgs)),
@@ -1258,6 +1249,10 @@ function detectSeam(session: Session, led: CacheLedger): void {
         }
         // Inbound prefix-stable or a clean tail boundary: the outbound
         // mid-list break is bili-side — fall through to the seam bucket.
+    }
+    if (clippedHeadOnly) {
+        line.evidence = "clipped-head";
+        return;
     }
     // #3769: a proactive failed-compress cleanup (orphan rotation) landed in this
     // window. After the fold-gated fix such a cleanup only rides along a committed
@@ -2472,7 +2467,7 @@ interface BiliCacheReport extends CacheReport {
     recovery?: RecoveryReport;
     stability: BodyStability;
     /** #2131: line set widened with the per-call body-stability fields. */
-    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" }>;
+    lines: Array<CacheReportLine & { captureId?: string; captureRound?: number; evidence?: "out-of-order" | "clipped-head"; bodyDigest?: string; bodyEqual?: 0 | 1; bodyLcp?: number; bodyClass?: "head" | "append" | "mid" | "tail" | "unknown"; keyFp?: string; sysFp?: string; efp?: string; seam?: 1; prov?: "ttl" | "side" | "rewind" | "client" | "orphan-sweep" }>;
     modelSwitches: ModelSwitchStats;
     /** #3803: host generation-parameter switches (reasoning effort / thinking config) — a provider cache-namespace flip that re-bills the whole stable prefix once, distinct from any byte change. */
     effSwitches: ModelSwitchStats;
@@ -2965,7 +2960,7 @@ function formatSeam(r: BiliCacheReport): string {
     }
     if (r.seam.providerSide.count > 0) {
         out.push("▲ PROVIDER-SIDE MISS (previous request's message list fully preserved)");
-        out.push(`  ${r.seam.providerSide.count} sample(s) · ${fmtTok(r.seam.providerSide.missed)} tok — the previous request's message list is preserved in this one (byte-for-byte under the 512 KiB forensics cap; above it, proven by the stable recorded head plus exact message-count growth — any difference is only the appended tail), and the sample arrived within ${Math.round(PROVIDER_TTL_GAP_MS / 60_000)} min of the previous one, so this is an ABNORMAL provider miss (eviction / relay node rotation), not TTL ageing. Not a bili rebuild seam.`);
+        out.push(`  ${r.seam.providerSide.count} sample(s) · ${fmtTok(r.seam.providerSide.missed)} tok — the prior message list was preserved (identical full-body digest or a verified message prefix), and the sample arrived within ${Math.round(PROVIDER_TTL_GAP_MS / 60_000)} min of the previous one, so this is an ABNORMAL provider miss (eviction / relay node rotation), not TTL ageing. Not a bili rebuild seam.`);
         out.push(`  stateful-upstream check (#2483): if your upstream keeps a live session per conversation and validates the echoed history against its own transcript (claude-code-based relays such as magpie), bili's render tags on assistant text trip that check even though bili's own list is unchanged — set diagnostics.renderNone=true until per-route render-tags control ships; expect exactly ONE replay when flipping the flag mid-session`);
     }
     if (r.seam.client.count > 0) {
@@ -2978,6 +2973,11 @@ function formatSeam(r: BiliCacheReport): string {
     if (r.seam.orphanSweep.count > 0) {
         out.push("🧹 ORPHAN CLEANUP SEAM (proactive failed-compress rotation — #3769)");
         out.push(`  ${r.seam.orphanSweep.count} sample(s) · ${fmtTok(r.seam.orphanSweep.missed)} tok re-billed when failed-compress records were rotated out of history without a fold claiming the break — bili's own cleanup, not an upstream or host rewrite`);
+    }
+    const clippedHeadSamples = r.lines.filter((line) => line.evidence === "clipped-head").length;
+    if (clippedHeadSamples > 0) {
+        out.push("? CLIPPED BODY EVIDENCE (recent retained samples)");
+        out.push(`  ${clippedHeadSamples} sample(s) · recorded heads match or reach a possible append boundary, but the missing bytes leave the cause unattributed.`);
     }
     if (r.seam.abortCorrelated > 0) {
         out.push("⏻ ABORT-CORRELATED");
@@ -3000,14 +3000,9 @@ function formatInvalidation(r: BiliCacheReport): string {
     out.push(`    wire switch:     ${fmtTok(b.wire)} (${r.wireSwitches.count})`);
     out.push(`    upstream switch: ${fmtTok(b.upstream)} (${r.upstreamSwitches.count})`);
     out.push(`    restart/refork:  ${fmtTok(b.restart)} (${r.restartDrops.count})`);
-    // #1847: a dominant unattributed residual with NO observed cause is the misleading case — the README
-    // triage order would steer users to "③ bili bug". Name it explicitly as expected provider-side behavior.
     if (b.remaining > 0 && total > 0 && b.remaining / total >= 0.5) {
         const pct = Math.round((b.remaining / total) * 100);
-        const noCauseEver = r.modelSwitches.count === 0 && r.effSwitches.count === 0 && r.keySwitches.count === 0 && r.promptSwitches.count === 0 && r.projSwitches.count === 0 && r.wireSwitches.count === 0 && r.upstreamSwitches.count === 0 && r.restartDrops.count === 0;
-        out.push(noCauseEver
-            ? `  ⚠ ${pct}% of your stable-prefix re-bill has no observable cause (no model/wire/upstream switch or restart seen) — expected provider-side behavior (cache TTL expiry / eviction / relay rotation), NOT a bili bug; if reproducible see #1195 coverage-mismatch`
-            : `  ⚠ ${pct}% of your stable-prefix re-bill is unnameable provider-side behavior (cache TTL expiry / eviction / relay rotation) beyond the causes listed above`);
+        out.push(`  ⚠ ${pct}% of your stable-prefix re-bill is outside the structural causes listed above. Use the body-pair evidence to distinguish upstream cache behavior from request rewrites; the residual alone does not establish a cause.`);
     }
     if (r.unmeasured.samples > 0) {
         out.push(`  unmeasured (provider reported no cache tokens): ${r.unmeasured.samples} sample(s) · ${fmtTok(r.unmeasured.inputTokens)} tok — excluded from hit rate`);
