@@ -1551,6 +1551,109 @@ test("apply() runtime-info (#1942): binds resolveModelInfo to its service receiv
     }
 });
 
+// #5841: the FIRST request of a fresh process must carry the host window, not
+// race the async resolveModelInfo. headersFor is synchronous (the fetch path
+// consults it without awaiting) and used to fire refreshModelInfo itself, then
+// stamp from a still-empty cache — so a fresh session sent its whole history
+// unfolded and overflowed the host's real window (dsh reports 16K; bili sized
+// against its configured 262K → CONTEXT_WINDOW_EXCEEDED). beforeSend now awaits
+// the resolve (bounded) in the pre-send slot, so headersFor finds a warm cache
+// on the very first request. The single synchronous headersFor below — no
+// waitFor loop — is the regression pin: a waitFor would let the async resolve
+// land and stamp even WITHOUT the fix, hiding the bug.
+test("beforeSend (#5841): warms the model-window cache so the FIRST synchronous headersFor stamps the host window", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // The session routes to a DIFFERENT model than the global default, so
+            // the boot-time inject (no session yet) resolves the global model and
+            // never warms the session model's cache entry — cache[session] stays
+            // cold until beforeSend warms it.
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) =>
+                        model === "swift-local"
+                            ? { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 }
+                            : { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // The awaited pre-send slot must warm the cache BEFORE the request leaves...
+            await beforeSend(url, init);
+            // ...so ONE synchronous headersFor read (no waitFor — that would mask
+            // the bug by giving the async resolve time to land) finds it warm.
+            const headers = headersFor(url);
+            assert.equal(headers?.["x-bili-plugin-context-window"], "16384", "the first request stamps the host window (#5841)");
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-max-output"], "4096");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+// #5841 (negative direction, gate discipline #3617): a resolve that FAILS must
+// not hang or throw out of the pre-send slot — the warm-up is bounded, so the
+// request proceeds degraded (model id kept from the failure-shaped cache, no
+// window) exactly like the pre-fix behavior, instead of stalling dispatch.
+test("beforeSend (#5841): a failing window resolve degrades gracefully — no hang, no throw, request proceeds windowless", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-fail-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) => {
+                        if (model === "swift-local") throw new Error("host llm catalog unavailable");
+                        return { context: { contextWindow: 262144 } };
+                    },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841-fail)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841-fail", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // must not throw, must not hang (the bounded warm-up absorbs the failure)
+            await beforeSend(url, init);
+            const headers = headersFor(url);
+            // the model id is still stamped (the failure-shaped cache keeps it),
+            // but no window — the request proceeds and the proxy sizes against configured
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-context-window"], undefined, "a failed resolve stamps no window");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 // #2381: the stamped model/window must follow the SESSION's actual routing,
 // not the host's GLOBAL default selection. Pre-fix, a session on a non-default
 // model stamped the default model's name + window; the proxy's exact-match
