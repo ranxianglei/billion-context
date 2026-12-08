@@ -1,9 +1,8 @@
 // Model-backed Anthropic Messages SSE ↔ OpenAI bridge.
 //
-// PURPOSE: the claude-lane sibling of interactions-bridge.ts — simulate an
-// **Anthropic SSE environment** backed by a REAL local OpenAI-compatible model
-// (e.g. sglang), so a Message-Threads client can drive bili's claude egress
-// lane end-to-end against a local model with real compression tasks.
+// PURPOSE: a dev/sim shim that lets a Message-Threads (Anthropic SSE) client
+// drive bili's claude egress lane end-to-end against a REAL local
+// OpenAI-compatible model (e.g. sglang), with real compression tasks.
 //
 //   frontend (client side):  Anthropic Messages SSE — POST /v1/messages
 //                            with thread:{type:"create"} / thread:{type:
@@ -54,6 +53,12 @@ interface ChainState {
     messages: AnthropicWireMessage[];
 }
 const chains = new Map<string, ChainState>();
+
+// Cap the in-memory chain history so a long-lived bridge process doesn't grow
+// without bound. Eviction is FIFO; a `continue` turn whose previous_message_id
+// was evicted starts a fresh chain — the same lenient shim as an unknown id
+// (the real API would 404 thread_not_found and the client replays a full create).
+const MAX_CHAINS = 256;
 
 let msgCounter = 0;
 
@@ -145,6 +150,11 @@ function saveChain(messageId: string, system: string, mergedMessages: AnthropicW
         system,
         messages: [...mergedMessages, { role: "assistant", content: reply }],
     });
+    while (chains.size > MAX_CHAINS) {
+        const oldest = chains.keys().next().value;
+        if (oldest === undefined) break;
+        chains.delete(oldest);
+    }
     if (process.env["BRIDGE_DEBUG"]) {
         // eslint-disable-next-line no-console
         console.error(

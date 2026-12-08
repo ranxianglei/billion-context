@@ -247,6 +247,19 @@ test("claude framer M1: a split multi-byte UTF-8 character survives", async () =
     assert.deepEqual(deltaTexts(events), ["你好"], "the multi-byte character is intact across the split");
 });
 
+test("claude framer: a final event with no trailing blank line is still drained at EOF", async () => {
+    // The last event ends without the usual blank-line terminator; the tail-push
+    // + finish() drain must still surface it so no event is lost at EOF.
+    const sse = [
+        `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n`,
+        `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"final"}}\n\n`,
+        `event: message_stop\ndata: {"type":"message_stop"}`, // no trailing \n\n
+    ].join("");
+    const events = await drainChunks([new TextEncoder().encode(sse)]);
+    assert.deepEqual(deltaTexts(events), ["final"], "the text_delta survives");
+    assert.ok(events.some((e) => e.type === "message_stop"), "the final event (no trailing blank line) is still drained");
+});
+
 // ── e2e: the reply lands in the op log; the NEXT turn sees it ────────────────
 
 test("claude capture e2e: the reply is appended to the op log so the next turn's reconstructLiveView sees it", async () => {
