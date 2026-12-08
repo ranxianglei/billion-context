@@ -66,7 +66,7 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, egressIsCompressCallName, type EgressIdentityInput } from "./egress-record.js";
 import {
     egressUsageAppend,
     egressUsageDelete,
@@ -3151,6 +3151,41 @@ export class UnifiedStore {
         // row's rid (I rows only, never re-issued) and is not a row cursor.
         const row = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
         return Number(row.mx) || 0;
+    }
+
+    /** #8439: does the element (msgid) have a compress tool-call row in the
+     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
+     *  hidden-compress-exchange residue exemption probes this to tell "the
+     *  head of an exchange the kernel hid earlier" from "an arbitrary row
+     *  vanished". Rows per element are few (the parts of ONE element), so
+     *  this is a bounded scan. The msgid column holds the ELEMENT id with an
+     *  explicit part_num ordinal (Path A, discussions/7836 — verified against
+     *  the trace3 flow: head and part rows both carry the bare element id);
+     *  the LIKE branch covers the "<element>#pN" wire-id form as
+     *  belt-and-suspenders, and the element re-check keeps the match exact. */
+    egressCompressCallRecorded(sessionId: string, msgid: string): boolean {
+        const escaped = msgid.replace(/[%_\\]/g, (c) => `\\${c}`);
+        const rows = this.db
+            .prepare(
+                `SELECT msgid, bytes FROM egress_flow
+                 WHERE session_id = ? AND row_type = 'I'
+                   AND (msgid = ? OR msgid LIKE ? ESCAPE '\\')`,
+            )
+            .all(sessionId, msgid, `${escaped}#%`) as { msgid: string; bytes: string | null }[];
+        for (const r of rows) {
+            const hash = r.msgid.indexOf("#");
+            const element = hash > 0 ? r.msgid.slice(0, hash) : r.msgid;
+            if (element !== msgid) continue;
+            if (r.bytes === null) continue;
+            try {
+                const c: unknown = JSON.parse(r.bytes);
+                if (typeof c === "object" && c !== null && !Array.isArray(c)) {
+                    const rec = c as Record<string, unknown>;
+                    if (rec.contentType === "tool-call" && egressIsCompressCallName(rec.toolName)) return true;
+                }
+            } catch { /* unparsable bytes: no evidence — the exemption stays off for this row */ }
+        }
+        return false;
     }
 
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —

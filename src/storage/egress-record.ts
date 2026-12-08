@@ -281,6 +281,16 @@ const EGRESS_COMPRESS_LOGGED = new Set<string>();
 // retired carrier D's out of the view without its content ever leaving the
 // ledger (flow is append-only, the block snapshot keeps the content).
 const EGRESS_CARRIER_LOGGED = new Set<string>();
+// #8439: one warn per (session, element) for the D-gate's hidden-compress-
+// exchange RESIDUE exemption — when the kernel hides a consumed compress
+// exchange (hideConsumedCompressCalls) the element's tool-call + receipt
+// retire, but a SPLIT element's non-tool head (reasoning/text) survives as
+// head-only residue (split→single is a structural shape change, so the diff
+// re-mints it under a fresh rid). When that residue leaves the view later
+// (#651 drops closed compress-turn reasoning; hosts trim volatile reasoning)
+// it matches no exemption — the exchange it belonged to retired batches
+// earlier. The exemption must stay visible (T1 review finding 9).
+const EGRESS_RESIDUE_LOGGED = new Set<string>();
 /** #8098: D-gate fault-path diagnostic log (one line per distinct deletion
  *  event; see the throw site in assertEgressOpsInvariants). */
 const EGRESS_FAULT_DIAG_LOGGED = new Set<string>();
@@ -310,8 +320,9 @@ const EGRESS_COMPRESS_RECEIPT_PREFIXES = [
 ] as const;
 
 /** The compress-call half in any hosted dialect (#4289): the bare
- *  "compress" plus the MCP lanes' mcp__<server>__compress. */
-function egressIsCompressCallName(toolName: unknown): boolean {
+ *  "compress" plus the MCP lanes' mcp__<server>__compress. Exported for the
+ *  storage layer's flow probe (#8439) — the predicate must not drift. */
+export function egressIsCompressCallName(toolName: unknown): boolean {
     return (
         typeof toolName === "string" &&
         (toolName === "compress" || /^mcp__[a-z0-9]+__compress$/i.test(toolName))
@@ -366,7 +377,7 @@ function egressIsCompressExchangeRow(
  *      command). One firing = the record path itself regressed →
  *      EgressInvariantFaultError (500). The system row is EXEMPT (its byte
  *      change is the designed cache-anchor refresh — owner-confirmed).
- *  D — a ledger row may vanish from the view ONLY under one of the seven
+ *  D — a ledger row may vanish from the view ONLY under one of the eight
  *      designed shapes: (1) a fold covers its ELEMENT (any of the element's
  *      wire ids — the part-level #pN OR the bare msgid — sits in the
  *      in-memory kernel block set, active OR superseded this turn; the
@@ -394,7 +405,16 @@ function egressIsCompressExchangeRow(
  *      the carrier set (a new fold supersedes/consolidates), the retired
  *      carrier D's out of the view while its content stays in the ledger
  *      (flow is append-only, the block snapshot keeps it). The kernel's
- *      own invariant judge exempts carriers ("exempt carrier=N"). Content-
+ *      own invariant judge exempts carriers ("exempt carrier=N");
+ *      (7) a RESIDUE of a compress exchange the kernel hid in an EARLIER
+ *      batch (#8439: hideConsumedCompressCalls retired the call + receipt,
+ *      but the element's non-tool head survived as head-only residue; when
+ *      #651 or a client volatile-trim retires that head too, the exchange is
+ *      NOT in this run, the element has no surviving siblings, and no fold
+ *      block ever covered the caller — so (1)/(5) cannot fire. The element's
+ *      OWN flow history proves it was a compress exchange (the store's
+ *      egressCompressCallRecorded probe); a store without the probe keeps the
+ *      pre-#8439 set and the residue faults loud, never silent). Content-
  *      derived h_
  *      rows are exempt too: they were recorded by a DEGRADED record-only
  *      turn (pin failure — the one sanctioned non-authority write) and
@@ -448,6 +468,11 @@ function assertEgressOpsInvariants(
     ops: EgressOp[],
     reanchor: boolean,
     blockLedger: EgressBlockLedgerInput | undefined,
+    /** #8439: probe — true when the element (msgid) has a compress tool-call
+     *  row in the FLOW HISTORY (recorded in an earlier batch). Optional: a
+     *  store without the probe keeps the pre-#8439 exemption set (a residue
+     *  retirement then faults, loud rather than silent). */
+    compressResidue?: (msgid: string) => boolean,
 ): void {
     for (const op of ops) {
         if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
@@ -618,6 +643,32 @@ function assertEgressOpsInvariants(
                 }
                 continue;
             }
+            if (compressResidue?.(r.msgid)) {
+                // (f) HIDDEN-COMPRESS-EXCHANGE RESIDUE (#8439): the element's
+                // compress tool-call was recorded in an EARLIER batch and has
+                // since retired with the fold (exemption (d) fired then; the
+                // flow is append-only, so the call row is still there to
+                // prove it). The element's non-tool head survived that
+                // retirement as head-only residue (split→single is a
+                // structural shape change — the diff re-mints the head under
+                // a fresh rid), and NOW the residue leaves the view too:
+                // #651 drops closed compress-turn reasoning, or the host
+                // trims volatile reasoning. Both ends are designed; neither
+                // matches (a)-(e) — the exchange is not in THIS run, the
+                // element has no surviving siblings, no fold block ever
+                // covered the CALLER (it is outside every folded range), and
+                // no carrier flanks it. Exempt: the element's whole lifecycle
+                // was the compress exchange the kernel owns.
+                if (!EGRESS_RESIDUE_LOGGED.has(`${sessionId}\u0000${r.msgid}`)) {
+                    if (EGRESS_RESIDUE_LOGGED.size >= 4096) EGRESS_RESIDUE_LOGGED.clear();
+                    EGRESS_RESIDUE_LOGGED.add(`${sessionId}\u0000${r.msgid}`);
+                    loggerLog(
+                        "warn",
+                        `[storage] egress session=${sessionId}: ledger row rid ${r.rid} (msgid ${r.msgid}) retired — residue of a compress exchange the kernel hid earlier (its call row is in the flow history); the head survived the hide, now #651/client trimming retires it too; NOT a client deletion`,
+                    );
+                }
+                continue;
+            }
             // #8098 fault-path diagnostics: one line per distinct deletion
             // event so an unclassified drop shape is classifiable from the
             // log alone (the T3 e07d0ff8 incident dropped an element the six
@@ -632,7 +683,7 @@ function assertEgressOpsInvariants(
                 );
             }
             throw new EgressInvariantFaultError(
-                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier (the client deleted history it was told to keep)`,
+                `ledger row rid ${r.rid} (msgid ${r.msgid}) disappeared from the view with its whole element — not covered by a fold, not a reanchor, not a fork/branch, not flanked by a fold carrier, not a hidden compress exchange, not a kernel summary carrier${compressResidue === undefined ? ", and the residue exemption is unavailable (this store provides no egressCompressCallRecorded probe — a residue row faults here by design)" : ""} (the client deleted history it was told to keep)`,
             );
         }
     }
@@ -740,6 +791,14 @@ export interface EgressOpLogStore {
     egressStateViewAt(sessionId: string, opSeq: number): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
+    /** #8439: does the element (msgid) have a compress tool-call row in the
+     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
+     *  residue exemption probes this to tell "head of an exchange the kernel
+     *  hid earlier" from "arbitrary row vanished". Optional: a store without
+     *  it keeps the pre-#8439 exemption set (a residue retirement then
+     *  faults — loud, never silent). The production UnifiedStore implements
+     *  it. */
+    egressCompressCallRecorded?(sessionId: string, msgid: string): boolean;
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
@@ -894,7 +953,26 @@ export function recordEgressTurn(args: {
     // #8098: armed turns hard-assert the op batch BEFORE anything is written
     // (U never non-system / D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
-    if (args.armed) assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger);
+    if (args.armed) {
+        // #8439: memoized lazy probe for the D-gate's residue exemption —
+        // only built when the store can answer; the flow is static during
+        // the assertion (the batch has not been appended yet), so memoizing
+        // is safe. The call goes through `store` (never a detached method
+        // reference — the store method reads `this.db`).
+        const compressResidue = store.egressCompressCallRecorded
+            ? (() => {
+                const cache = new Map<string, boolean>();
+                return (msgid: string): boolean => {
+                    const hit = cache.get(msgid);
+                    if (hit !== undefined) return hit;
+                    const value = store.egressCompressCallRecorded!(sessionId, msgid);
+                    cache.set(msgid, value);
+                    return value;
+                };
+            })()
+            : undefined;
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, compressResidue);
+    }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
