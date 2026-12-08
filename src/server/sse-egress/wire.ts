@@ -157,9 +157,9 @@ export interface StreamEvent {
  *
  *  Three wire shapes are recognized:
  *   1. Connect / REST stateful+stateless: a body carrying
- *      `previous_interaction_id`, `initial_steps`, `step_list`, a
- *      client-proposed `interaction_id`, or a Connect `config` oneof member
- *      (`model_interaction` / `agent_interaction`).
+ *      `previous_interaction_id`, `initial_steps`, the current-turn `inputs`,
+ *      `step_list`, a client-proposed `interaction_id`, or a Connect `config`
+ *      oneof member (`model_interaction` / `agent_interaction`).
  *   2. gRPC/Connect bidi client-event batch: `create_interaction` /
  *      `reconnect_interaction` (events.proto ClientEventBatch oneof members),
  *      plus the legacy `{ interaction: { type: "create" | "continue" } }` wrapper.
@@ -172,8 +172,10 @@ export function isInteractionsRequest(parsed: unknown, urlPath?: string): boolea
     const obj = parsed as Record<string, unknown>;
     // (1) REST/Connect body: a steps/inputs payload, an explicit interaction id,
     //     or a Connect `config` oneof member. Every Connect create carries a
-    //     `model_interaction` or `agent_interaction`; neither key appears in the
-    //     OpenAI / Anthropic / Google wire families, so this never mis-routes them.
+    //     `model_interaction` or `agent_interaction`, and the current-turn field
+    //     is the plural `inputs`; none of these keys appears in the OpenAI /
+    //     Anthropic / Google wire families (Responses uses the singular `input`),
+    //     so this never mis-routes them.
     if (obj["previous_interaction_id"] !== undefined || obj["initial_steps"] !== undefined
         || obj["inputs"] !== undefined || obj["step_list"] !== undefined
         || obj["interaction_id"] !== undefined || obj["model_interaction"] !== undefined

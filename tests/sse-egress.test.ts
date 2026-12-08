@@ -555,6 +555,16 @@ test("detect: isInteractionsRequest matches every Interactions request shape", (
     // The Connect current-turn input field on its own identifies the wire —
     // no OpenAI / Anthropic / Google family uses the plural `inputs`.
     assert.equal(isInteractionsRequest({ inputs: [{ type: "user_input", content: "hi" }] }), true);
+    // Detection is an OR: a legacy field coexisting with `inputs` still matches
+    // (pins precedence — Interactions wins even when `messages` is present).
+    assert.equal(isInteractionsRequest({ messages: [{ role: "user", content: "hi" }], inputs: [] }), true);
+    // Presence, not content: an empty `inputs` array still identifies the wire
+    // (pins `!== undefined`, not a length/Array.isArray check).
+    assert.equal(isInteractionsRequest({ inputs: [] }), true);
+    // Key-presence semantics (consistent with every sibling key above): a
+    // non-array `inputs` (here null) still matches; downstream interactionsToCore
+    // ignores it and the body is still forwarded, so the consequence is benign.
+    assert.equal(isInteractionsRequest({ inputs: null }), true);
 });
 
 test("detect: isInteractionsRequest never matches a legacy wire body (misroute guard)", () => {
