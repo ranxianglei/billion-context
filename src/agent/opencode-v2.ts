@@ -54,7 +54,7 @@
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
-import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, __debugHarvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
@@ -463,7 +463,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // whole-turn degrade (the legacy header lane carries the pin).
             const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body) ?? opencodeV2MsgIdList(e.messages)));
             if (env === undefined) {
-                if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
+                if (envelopeAttach.lastBail.length > 0) {
+                    logEnvelopeBail(sid, envelopeAttach.lastBail);
+                    // TEMP DIAGNOSTIC (#8464): why entries unavailable on turn wires.
+                    const inputArr = (body as { input?: unknown }).input;
+                    const inputTypes = Array.isArray(inputArr)
+                        ? inputArr.map((it) => (it !== null && typeof it === "object" ? String((it as { type?: unknown }).type ?? (it as { role?: unknown }).role ?? "?") : "?")).join(",")
+                        : "nonarray";
+                    logHostEvent("warn", "[native-client]", `[bili-opencode][diag] sid=${sid} bail="${envelopeAttach.lastBail}" autoIds=${JSON.stringify(alignedMsgIdsForWireAuto(sid, body))} harvest=${JSON.stringify(__debugHarvestState(sid))} wireTypes=[${inputTypes}]`);
+                }
                 return;
             }
             // The stamped x-bili-msg-ids header rides along (replaceRequestPayload

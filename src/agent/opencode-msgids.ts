@@ -579,3 +579,10 @@ export function alignedMsgIdsForWire(sid: string, wire: unknown): string[] | und
 export function __resetOpencodeMsgIdsForTests(): void {
     harvests.clear();
 }
+
+/** TEMP DIAGNOSTIC (#8464): harvest state for a session, for turn-bail triage. */
+export function __debugHarvestState(sid: string): { count: number; entries: { id: string; role: string | null; toks: number }[] } | undefined {
+    const stored = harvests.get(sid);
+    if (stored === undefined) return undefined;
+    return { count: stored.entries.length, entries: stored.entries.map((e) => ({ id: e.id, role: e.shape?.role ?? null, toks: e.shape?.toks?.length ?? -1 })) };
+}
