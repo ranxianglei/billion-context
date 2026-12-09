@@ -15,6 +15,10 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #2960 ② fork_base checkpoint / session-deletion storage, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #2960 ② hermeticity: plain-JSON codec + pinned config + legacy baseline;
 // the convergence legs below flip BILI_STORAGE_UNIFIED explicitly.

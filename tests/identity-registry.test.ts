@@ -6,6 +6,10 @@ import * as path from "node:path";
 import { SessionStore, relPathFor } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import type { Session } from "../src/session.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// legacy unified-index identity registry (#2960 R2/R2.1), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * #2960 identity registry (R2 v1): the unified index keys sessions by the

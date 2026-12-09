@@ -8,6 +8,10 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
 import { SqliteBackend } from "../src/storage/backend.ts";
 import type { SqliteDatabase } from "../src/storage/driver.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// storage bounded cold-load discipline, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function fixture(): LegacySessionLike {
     const messages: NonNullable<LegacySessionLike["lastMessages"]> = Array.from({ length: 80 }, (_, i) => ({
