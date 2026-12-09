@@ -682,16 +682,22 @@ function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowT
 function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
-        // 2026-12-09 owner ruling: the egress_flow table records HOST/client
-        // ids ONLY. A self-generated content-hash id (kernel deriveMessageId
-        // mint, "h_" + 16 hex) reaching THIS write means the request lost its
-        // identity (the #8098 disconnect remint class) — fail the WHOLE
-        // request here, before anything is written. The lane catches map
-        // EgressIdentityFaultError to a hard 400 + x-bili-env-fault
-        // (nothing is recorded; the client reanchors next turn).
+        // 2026-12-09 owner ruling + 2026-12-10 amendment (server-issued
+        // identity): the egress_flow table records HOST/client ids or the
+        // server-issued "" (no client identity — the rid IS the identity;
+        // buildEgressViewRows maps kernel content-hash ids to ""). A
+        // self-generated content-hash id (kernel deriveMessageId mint, "h_" +
+        // 16 hex) reaching THIS write means an op was built around a
+        // fingerprint instead of an identity — fail the WHOLE request here,
+        // before anything is written. This is now the DEFENSE layer: the
+        // record path (buildEgressViewRows + the recordEgressTurn pre-check)
+        // maps or rejects h_ before ops exist, so a firing gate means a
+        // future writer regressed. The lane catches map EgressIdentityFaultError
+        // to a hard 400 + x-bili-env-fault (nothing is recorded; the client
+        // reanchors next turn).
         if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
             throw new EgressIdentityFaultError(
-                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — the egress plane records host/client ids only; the request failed, nothing was recorded`,
+                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
             );
         }
         const opSeq = firstOpSeq + i;

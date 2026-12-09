@@ -3582,7 +3582,24 @@ async function handleRequest(
                                 if (base0 !== null) {
                                     const flowCore = rebuildCoreFromLog(base0.view);
                                     if (flowCore !== null) {
-                                        const seen = new Set(base0.view.map((r) => r.msgid));
+                                        // 2026-12-10 (server-issued identity): an
+                                        // idless row carries msgid "", so msgid is no
+                                        // longer a unique dedup key. Harvest the
+                                        // deterministic kernel id from each row's
+                                        // recorded bytes too — an identical resend
+                                        // (the preflight re-prepare shape) is then
+                                        // still recognized and records nothing.
+                                        const seen = new Set<string>();
+                                        for (const r of base0.view) {
+                                            if (r.msgid && r.msgid !== EGRESS_SYSTEM_MSGID) seen.add(r.msgid);
+                                            try {
+                                                const p = JSON.parse(r.bytes) as { id?: unknown };
+                                                if (typeof p.id === "string" && p.id.length > 0) {
+                                                    seen.add(p.id);
+                                                    seen.add(elementOfCore(p.id).element);
+                                                }
+                                            } catch { /* system row bytes are plain text */ }
+                                        }
                                         const core = [
                                             ...flowCore,
                                             ...b3Fresh.msgs.filter((m) => !seen.has(m.id) && !seen.has(elementOfCore(m.id).element)),

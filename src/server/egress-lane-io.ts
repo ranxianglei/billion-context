@@ -546,7 +546,22 @@ export function stampEgressSeqs(
     if (view.length === 0) return msgs as BiliMessage[];
     const byId = new Map<string, number>();
     for (const row of view) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) byId.set(row.msgid, row.rid);
+        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) {
+            if (row.msgid !== "") {
+                byId.set(row.msgid, row.rid);
+                continue;
+            }
+            // 2026-12-10 (server-issued identity): a "" row carries no client
+            // id — the core id recorded in its BYTES is the only handle the
+            // compress face has (deterministic content hash; a resend matches
+            // byte-for-byte). First-wins: duplicate-content rows share one
+            // hash (ClusterCounter gives the _N variants distinct hashes), so
+            // the map stays injective; the live lane stamps positionally.
+            try {
+                const parsed = JSON.parse(row.bytes) as { id?: unknown };
+                if (typeof parsed.id === "string" && parsed.id.length > 0 && !byId.has(parsed.id)) byId.set(parsed.id, row.rid);
+            } catch { /* not core JSON — the row stays unkeyed here */ }
+        }
     }
     if (byId.size === 0) return msgs as BiliMessage[];
     let touched = false;

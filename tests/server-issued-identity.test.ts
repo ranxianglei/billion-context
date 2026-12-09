@@ -1,0 +1,198 @@
+/**
+ * 2026-12-10 (owner task — server-issued identity): the IDLESS lane.
+ *
+ * A client without stable message ids (pure proxy, MCP, any lane that never
+ * sends an envelope / msgid header) used to be unable to record at all: the
+ * kernel content-hash id (h_) reached the flow write and the 2026-12-09
+ * universal gate failed the WHOLE request. The ruling is amended: an h_ id
+ * is a FINGERPRINT, not an identity — the ledger records such rows under the
+ * server-issued "" msgid, and the rid diffEgressView allocates IS the
+ * message's stable number (the ACP tag "m"+rid). Matching never depends on
+ * the hash: structural key + occurrence order pair a resend with its row,
+ * so an edited message is a +U on the SAME rid, not a re-base.
+ *
+ * Pinned here:
+ *  1. first turn records: msgid "", rids dense from 1, system row 0;
+ *  2. an identical resend is a no-op (zero ops, rids preserved);
+ *  3. an EDIT on an idless row is a +U on the same rid (record-only
+ *     permissive — no hash match involved);
+ *  4. an append continues the rid sequence above the frontier;
+ *  5. duplicate-content rows (ClusterCounter _N variants) stay distinct —
+ *     occurrence matching, no collapse;
+ *  6. a server restart preserves every rid, and the cold-load overlay seeds
+ *     the citation space from the recorded BYTES ids (no tag drift);
+ *  7. stampEgressRids (positional) and stampEgressSeqs (bytes-id fallback)
+ *     both stamp the issued numbers onto idless cores.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { stampEgressRids, stampEgressSeqs } from "../src/server/egress-lane-io.ts";
+import type { BiliMessage } from "acp-kernel/wire";
+
+process.env.BILI_PERSIST_ZSTD = "0";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-server-issued-"));
+process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+
+setRegistryForTest({});
+const stores: SessionStore[] = [];
+function openStore(): EgressOpLogStore {
+    const s = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(s);
+    _setStoreForTest(s);
+    const st = s.egressOpLogStore();
+    assert.ok(st, "unified egress op-log store present");
+    return st;
+}
+const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
+
+/** The kernel h_ shape (deriveMessageId): "h_" + 16 hex (+ ClusterCounter _N). */
+const H = (n: number, suffix?: number) => `h_${n.toString(16).padStart(16, "0")}${suffix === undefined ? "" : `_${suffix}`}`;
+const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
+    ({ id, role, contentType, text }) as EgressSourceMsg;
+
+let now = 5_000;
+function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}) {
+    return recordEgressTurn({
+        store: st,
+        sessionId: sid,
+        prev: st.egressStateView(sid),
+        baseSeq: st.egressStateMaxSeq(sid),
+        conversation: msgs,
+        systemText: opts.systemText ?? "SYS",
+        nowMs: (now += 1_000),
+        armed: opts.armed ?? false,
+    });
+}
+const flowOps = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
+    (db.prepare("SELECT row_type, rid, msgid FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as Array<{ row_type: string; rid: number | null; msgid: string | null }>);
+const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) => flowOps(db, sid).length;
+
+test("1: an idless first turn records under the server-issued \"\" identity — rids dense from 1", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-1";
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    assert.deepEqual(
+        view.map((r) => [r.msgid, r.rid]),
+        [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2]],
+        "system sentinel 0; both idless rows under msgid \"\" with issued rids 1,2",
+    );
+    assert.ok(flowOps(dbOf(st), sid).every((o) => o.msgid === null || o.msgid !== "" || o.row_type === "I"), "flow rows carry the \"\" identity");
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+});
+
+test("2: an identical idless resend is a no-op — zero ops, rids preserved", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-2";
+    const t1 = [M(H(1), "hello"), M(H(2), "the answer", "assistant")];
+    turn(st, sid, t1);
+    const before = flowCount(dbOf(st), sid);
+    const view = turn(st, sid, t1);
+    assert.equal(flowCount(dbOf(st), sid), before, "an unchanged resend records NOTHING (the diff is sparse)");
+    assert.deepEqual(view.map((r) => r.rid), [0, 1, 2], "rids preserved");
+});
+
+test("3: an EDIT on an idless row is a +U on the SAME rid — no hash match, no re-base", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-3";
+    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    // the client edits its own history: the content hash CHANGES (the kernel
+    // re-mints), yet the row is matched by structure + occurrence order —
+    // the rid is the identity, not the fingerprint.
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(9), "the answer, corrected", "assistant")]);
+    assert.deepEqual(view.map((r) => [r.msgid, r.rid]), [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2]], "same rids — no re-base");
+    const u = flowOps(dbOf(st), sid).filter((o) => o.row_type === "U");
+    assert.equal(u.length, 1, "exactly one U — the edited row");
+    assert.equal(u[0]!.rid, 2, "the U lands on the row's issued rid");
+    const row = view.find((r) => r.rid === 2)!;
+    assert.ok(row.bytes.includes("corrected"), "the edited bytes are live");
+});
+
+test("4: an idless append continues the rid sequence above the frontier", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-4";
+    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "follow-up")]);
+    assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "the fresh row takes rid 3 (above the flow frontier)");
+});
+
+test("5: duplicate-content rows stay distinct — occurrence matching, no collapse", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-5";
+    // the kernel's ClusterCounter gives identical content distinct _N ids —
+    // both map to the "" identity; the diff pairs them by occurrence order.
+    const t1 = [M(H(1), "same text"), M(H(1, 1), "same text"), M(H(1, 2), "same text")];
+    const view = turn(st, sid, t1);
+    assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "three distinct rows, three rids");
+    const before = flowCount(dbOf(st), sid);
+    const view2 = turn(st, sid, t1);
+    assert.equal(flowCount(dbOf(st), sid), before, "the resend collapses nothing and records nothing");
+    assert.deepEqual(view2.map((r) => r.rid), [0, 1, 2, 3], "rids preserved through the duplicate group");
+});
+
+test("6: a server restart preserves every rid and seeds the citation space from the recorded bytes", { timeout: 60_000 }, () => {
+    const sid = "s-idless-6";
+    const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(store1);
+    _setStoreForTest(store1);
+    const st1 = store1.egressOpLogStore()!;
+    const t1 = [M(H(1), "hello"), M(H(2), "the answer", "assistant")];
+    turn(st1, sid, t1);
+    const before = st1.egressStateView(sid).map((r) => [r.msgid, r.rid]);
+
+    // the process dies; a new one opens the SAME directory (cold load).
+    store1.closeQuietly();
+    stores.splice(stores.indexOf(store1), 1);
+    const store2 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(store2);
+    _setStoreForTest(store2);
+    const st2 = store2.egressOpLogStore()!;
+
+    assert.deepEqual(st2.egressStateView(sid).map((r) => [r.msgid, r.rid]), before, "the view survives the restart byte-for-byte");
+    // the cold-load overlay: "" rows are keyed by their recorded bytes ids,
+    // so the kernel's citation space re-seeds with the ISSUED numbers.
+    const db = dbOf(st2);
+    const blk = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(sid) as { mx: number };
+    const replay = Number(blk.mx) > 0
+        ? egressBlockReplay(db, sid, Number(blk.mx))
+        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
+    const overlay = rebuildEgressKstateOverlay(replay, st2.egressStateView(sid)) as {
+        messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
+    };
+    assert.equal(overlay.messageRefs?.byRaw[H(1)], "m00001", "the cold seed keys the recorded bytes id at its issued number");
+    assert.equal(overlay.messageRefs?.byRaw[H(2)], "m00002", "second row, second number");
+    assert.equal(overlay.messageRefs?.byRef["m00001"], H(1), "byRef maps the number back to the wire id");
+
+    // the live stamp after the restart: every row is now IN the view, so the
+    // positional stamp re-issues the same numbers (no tag drift).
+    const stamped = stampEgressRids(st2, sid, t1 as unknown as BiliMessage[], undefined) as Array<{ ledgerSeq?: number }>;
+    assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "stampEgressRids re-stamps the issued numbers after the restart");
+});
+
+test("7: both stampers reach idless cores — msgid path (bytes-id fallback) and the positional path", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-7";
+    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    const seqs = stampEgressSeqs(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")] as unknown as BiliMessage[]) as Array<{ ledgerSeq?: number }>;
+    assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampEgressSeqs keys the \"\" rows by their recorded bytes ids");
+    // the positional stamper (the prepare lanes): rows already in the view
+    // keep their issued numbers; a FRESH row takes the kernel counter number,
+    // which IS the rid the diff will allocate (one space by construction —
+    // the system row consumes no number, 2026-11-29).
+    const rids = stampEgressRids(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")] as unknown as BiliMessage[], undefined) as Array<{ ledgerSeq?: number }>;
+    assert.deepEqual(rids.map((m) => m.ledgerSeq), [1, 2], "stampEgressRids re-stamps the recorded rows positionally");
+    // and after the record, the fresh row's number is its rid:
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "fresh")]);
+    assert.equal(view[3]!.rid, 3, "the fresh row's issued number is rid 3 — the same number the counter hands it live");
+});

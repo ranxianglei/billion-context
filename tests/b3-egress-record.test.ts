@@ -114,7 +114,11 @@ test("B3 × egress plane: string-input continuation is recorded once, empty/dupl
         assert.equal(r1.status, 200, `bootstrap turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         const v1 = view();
         assert.ok(v1.some((r) => r.msgid === EGRESS_SYSTEM_MSGID), `the bootstrap turn must record the system row (got: ${JSON.stringify(v1)})`);
-        const before = v1.map((r) => r.msgid);
+        // 2026-12-10 (server-issued identity): an idless client's rows carry
+        // the server-issued "" msgid — the rid IS the identity, and the
+        // deterministic kernel id now lives in the recorded BYTES. Dedupe by
+        // rid (msgid is no longer unique across idless rows).
+        const beforeRids = new Set(v1.map((r) => r.rid));
 
         // 2. B3 round with a BARE-STRING input — the fast path. Upstream
         //    must see the verbatim continuation (#6181), and the op log
@@ -128,13 +132,14 @@ test("B3 × egress plane: string-input continuation is recorded once, empty/dupl
         assert.equal(b3Upstream.body.input, "hello continuation", "the fast path forwards the string input verbatim");
         const v2 = view();
         const fresh = responsesToCore({ model: MODEL, stream: false, previous_response_id: "resp-1", input: "hello continuation" } as ResponsesRequestBody);
-        const expectedId = elementOfCore(fresh.msgs[0]!.id).element;
-        const added = v2.filter((r) => !before.includes(r.msgid));
+        const expectedKernelId = elementOfCore(fresh.msgs[0]!.id).element;
+        const added = v2.filter((r) => !beforeRids.has(r.rid));
         assert.equal(added.length, 1, `the B3 string turn must add exactly one flow row (got: ${JSON.stringify(added)}; view: ${JSON.stringify(v2)})`);
-        assert.equal(added[0]!.msgid, expectedId, `the new row must carry the deterministic kernel id (got ${added[0]!.msgid}, want ${expectedId})`);
+        assert.equal(added[0]!.msgid, "", `the new row carries the server-issued "" identity (got ${JSON.stringify(added[0]!.msgid)})`);
+        assert.ok(added[0]!.bytes!.includes(expectedKernelId), `the deterministic kernel id is preserved in the recorded bytes (want ${expectedKernelId}, got ${added[0]!.bytes})`);
         assert.equal(added[0]!.role, "user");
-        for (const id of before) {
-            assert.ok(v2.some((r) => r.msgid === id), `the flow must not lose ${id} (append-only) — got: ${JSON.stringify(v2.map((r) => r.msgid))}`);
+        for (const r of v1) {
+            assert.ok(v2.some((x) => x.rid === r.rid), `the flow must not lose rid ${r.rid} (append-only) — got: ${JSON.stringify(v2.map((x) => x.rid))}`);
         }
         const sysBefore = v1.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
         const sysAfter = v2.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
@@ -177,10 +182,13 @@ function v3rows(rows: EgressViewRow[]): Array<string> {
     return rows.map((r) => `${r.msgid}|${r.type}|${r.role}|${r.bytes ?? ""}`);
 }
 
-test("B3 × egress plane OFF (default): the fast path is untouched, no op-log rows", async () => {
-    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+test("B3 × egress plane OFF (explicit): the fast path is untouched, no op-log rows", async () => {
+    // 2026-12-10: the egress plane DEFAULTS ON since #8452 (commit 3da8707e) —
+    // the old "OFF (default)" premise is stale and this test went red on
+    // master. Turn the plane off EXPLICITLY to exercise the inert path.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = freshDir();
-    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    test.after(() => { rmSync(dir, { recursive: true, force: true }); delete process.env.BILI_ROLLOUT_EGRESS_PLANE; });
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
     let store: SessionStore | null = null;
