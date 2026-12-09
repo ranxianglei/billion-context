@@ -21,12 +21,12 @@
 // /bili/ rewrite launch (BILI_PROVIDER_REWRITES) or an opt-out
 // (BILLION_CONTEXT_PLUGIN=0 / BILI_NATIVE_OMP=0).
 
-import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "../launcher.js";
+import { ensureProxyRunningLite as ensureProxyRunning, LAUNCHER_DEFAULT_HOST } from "./native-proxy-launch.js";
 import { createBiliPlugin, createOmpDirectSendGuard } from "./pi.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
 import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, setDeclaredModelEndpoints, type NativeInterceptState } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
-import { clearIncrementalProbe, hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
+import { clearIncrementalProbe, hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, rememberParsedRawBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
@@ -163,8 +163,11 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
         } catch {
             return;
         }
-        if (parsed === null || typeof parsed !== "object") return;
-        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown };
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown } & Record<string, unknown>;
+        // Stash parsed object by raw body reference so createOmpDirectSendGuard
+        // avoids a duplicate JSON.parse on fallback direct sends.
+        rememberParsedRawBody(init.body, b);
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) { return; }
         const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
@@ -198,7 +201,7 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
         // #3304: stash the pre-swap body under this turn's id — if the proxy
         // dies before the send lands, the direct-send guard restores these
         // bytes instead of forwarding the lane-only payload upstream.
-        rememberOriginalBody(turnId, init.body);
+        rememberOriginalBody(turnId, init.body, b);
         init.body = plan.body;
         const headers = new Headers(init.headers);
         headers.set("x-bili-plugin", "omp");
@@ -268,6 +271,7 @@ async function bootstrap(): Promise<string | undefined> {
         const origin = handle.origin;
         state.origin = origin;
         process.env.BILLION_CONTEXT_PROXY = origin;
+        void probeIncrementalTurns(origin).catch(() => undefined);
         return origin;
     } catch (err) {
         logHostEvent("error", "[native-client]", `bili-native: proxy bootstrap failed — model traffic goes direct (uncompressed): ${errMessage(err)}`);
@@ -370,6 +374,7 @@ export function armNativeOmp(p: typeof plan): void {
             // state.origin freeze: the fetch intercept resolves live per
             // request via readyOrigin(state).
             process.env.BILLION_CONTEXT_PROXY = attachOrigin;
+            void probeIncrementalTurns(attachOrigin).catch(() => undefined);
             const start = singleFlight(() => verifyAttachAndRecover(attachOrigin));
             state.respawn = start;
             state.onGiveUp = () => {
