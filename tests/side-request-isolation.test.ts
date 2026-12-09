@@ -17,6 +17,10 @@ import { createHash } from "node:crypto";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { getSession, peekSession, _resetSessionsForTest } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// side-request isolation / fork adoption (#8206/#388), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #388: side requests (title-gen / small utility calls) share the main session
 // key but must not touch kernel state. The proxy routes them as pure passthrough

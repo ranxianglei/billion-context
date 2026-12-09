@@ -37,6 +37,10 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { closeServers } from "./server-close-guard.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the pf full-resend watermark prefix/ledger (#7346), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const ROLLOUT_ENV = "BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK";
 const UNIFIED_ENV = "BILI_STORAGE_UNIFIED";

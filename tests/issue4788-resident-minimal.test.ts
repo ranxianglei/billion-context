@@ -49,6 +49,10 @@ process.env.BILI_PERSIST_TAIL_TOKENS = "600";
 // run at every landed-save boundary regardless (item B), which is what
 // tests (a)-(d) assert behaviorally.
 process.env.BILI_SESSION_RESIDENT_HARD_MAX_BYTES = "4096";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// resident-memory minimization / narrow-read reconstruction (#4788), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function rawTail(n: number): CoreMessage[] {
     const out: CoreMessage[] = [];
