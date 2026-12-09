@@ -62,6 +62,37 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
     return msgs;
 }
 
+/** One materialized core message for a historian reader (export/handoff):
+ *  the rebuilt core JSON plus the source log row's message number (`rid`) and
+ *  host/client `msgid`, so the dump keeps each message's canonical identity.
+ *  `message` is the same final core JSON the wire lanes serve — egress bytes
+ *  are self-contained (no content table), so there is nothing left to hydrate. */
+export interface EgressExportMessage {
+    rid?: number;
+    msgid: string;
+    role: string;
+    message: unknown;
+}
+
+/** Materialize an egress op-log session for the JSONL export (#8453).
+ *  An egress-only session has no legacy `messages` table (KDD #25), so the
+ *  export's `getMessages` read returns [] and the dump would be header-only.
+ *  This reuses `rebuildCoreFromLog` — the SAME rebuild the wire lanes serve —
+ *  and zips each core message with its source row. The zip is 1:1 by
+ *  construction: `rebuildCoreFromLog` emits exactly one message per non-system
+ *  row and returns null on any unparseable row, so a length mismatch means the
+ *  invariant broke and we degrade to null (export falls through to empty). */
+export function rebuildCoreForExport(view: readonly EgressViewRow[]): EgressExportMessage[] | null {
+    const core = rebuildCoreFromLog(view);
+    if (core === null || core.length === 0) return null;
+    const nonSystem = view.filter((r) => r.type !== "system");
+    if (core.length !== nonSystem.length) return null;
+    return core.map((m, i) => {
+        const r = nonSystem[i]!;
+        return { rid: r.rid, msgid: r.msgid, role: m.role, message: m };
+    });
+}
+
 /** Rebuild the outbound core-message portion from a replayed log view.
  * Returns null when ANY row cannot be rebuilt byte-exactly (see
  * rebuildCoreFromLog). */
