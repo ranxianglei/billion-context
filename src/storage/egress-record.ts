@@ -446,6 +446,64 @@ function egressContentKey(bytes: string): string | undefined {
     for (const k of EGRESS_SIDEKEY_DROP) delete rec[k];
     return egressStableStringify(rec);
 }
+/** Pull the canonical content-hash id (`bytes.id`) out of a recorded row's
+ *  bytes. Used by the record-at-generation reconcile pass: an orphan row is
+ *  stored with an EMPTY msgid but its canonical id in bytes.id, so when the
+ *  client echoes the row back the kernel-minted `h_…` msgid can be matched
+ *  against this value and blanked. Returns undefined for non-object bytes
+ *  (the system row) or rows without a string id. */
+function egressRowBytesId(bytes: string): string | undefined {
+    if (typeof bytes !== "string" || bytes.length === 0 || bytes.charCodeAt(0) !== 123 /* '{' */) return undefined;
+    let obj: unknown;
+    try {
+        obj = JSON.parse(bytes);
+    } catch {
+        return undefined;
+    }
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return undefined;
+    const id = (obj as Record<string, unknown>).id;
+    return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+/** The ClusterCounter-suffix-free BASE of a kernel h_ id: `h_<16hex>[_N]` →
+ *  `h_<16hex>`. The generation-side orphan records the BASE id (baseIdOfCore),
+ *  while the echoed row's msgid carries whatever `_<N>` ordinal the next
+ *  converter pass assigned over the WHOLE resent conversation — the two counts
+ *  need not agree, so the reconcile compares BASES. The base is a content
+ *  hash, so base-matching is content-exact (distinct content → distinct base);
+ *  the `_<N>` suffix only ever disambiguates duplicate content. */
+const EGRESS_H_BASE_RE = /^(h_[0-9a-f]{16})(?:_\d+)?$/;
+function egressHBase(id: string): string {
+    const m = EGRESS_H_BASE_RE.exec(id);
+    return m !== null ? m[1]! : id;
+}
+/** Record-at-generation reconcile pass. An assistant response recorded the
+ *  moment it was generated (before the client ever sees it) is stored with an
+ *  EMPTY msgid — the server has no client identity for it yet, and the
+ *  kernel's self-generated `h_…` content-hash id is forbidden on the op log
+ *  (#8452). When the NEXT turn echoes that row back, the kernel mints its
+ *  `h_…` id from the content and the client sends it as the row's msgid. This
+ *  pass blanks that echoed msgid WHEN — and ONLY when — it equals the
+ *  bytes.id of a recorded empty-msgid orphan: the structural-key match then
+ *  treats the echoed row as the SAME row (no spurious U/I), and the `h_…` id
+ *  never reaches the log. Narrow by construction: an echoed `h_…` with no
+ *  recorded orphan counterpart is left untouched, so the #8098-7/-8 hard
+ *  fault (a degraded/disconnected turn's self-hash with nothing to reconcile
+ *  against) still fires downstream. Mutates `next` in place. */
+function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): void {
+    const orphanIds = new Set<string>();
+    for (const row of prev) {
+        if (row.msgid === "") {
+            const bid = egressRowBytesId(row.bytes);
+            if (bid !== undefined) orphanIds.add(egressHBase(bid));
+        }
+    }
+    if (orphanIds.size === 0) return;
+    for (const row of next) {
+        if (row.msgid !== EGRESS_SYSTEM_MSGID && EGRESS_H_ROOT_RE.test(row.msgid) && orphanIds.has(egressHBase(row.msgid))) {
+            row.msgid = "";
+        }
+    }
+}
 function assertEgressOpsInvariants(
     sessionId: string,
     prev: EgressViewRow[],
@@ -698,6 +756,16 @@ export interface EgressSourceMsg {
     text?: unknown;
     /** #7439 follow-up (C6): per-turn flow stamp (never recorded). */
     ledgerSeq?: number;
+    /** Server-generated response recorded BEFORE the client echoes it back
+     *  (the "record-at-generation" seam). The row is stored with an EMPTY
+     *  msgid — the server-side message has no client identity yet, and the
+     *  kernel's self-generated content-hash id (`h_…`) is forbidden on the op
+     *  log (#8452). The canonical content-hash id lives in `bytes.id` ONLY,
+     *  so the NEXT turn's reconcile pass (recordEgressTurn) can match the
+     *  echoed row back to this orphan by content and blank its msgid — the
+     *  structural-key match then keeps it a single row (no spurious U/I).
+     *  Stripped from the recorded bytes, never serialized. */
+    orphan?: boolean;
 }
 
 /** Build this turn's view rows: [system?] + one row per conversation
@@ -732,8 +800,12 @@ export function buildEgressViewRows(
         // whole-flow U drift). The stamp is per-process, per-turn state —
         // re-derived from the flow on every request; the identity hash
         // already ignores it (identity.ts strips ledgerSeq).
-        const record = m.ledgerSeq === undefined ? m : Object.assign({}, m, { ledgerSeq: undefined });
+        // `orphan` (record-at-generation marker) is likewise a recording
+        // hint, never part of the recorded bytes — strip it from a COPY so
+        // the caller's message array is never mutated.
+        const record = (m.ledgerSeq !== undefined || m.orphan) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
+        delete (record as { orphan?: boolean }).orphan;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression/CCR need per-core
@@ -751,7 +823,11 @@ export function buildEgressViewRows(
         // number on every restart (every restart became a byte-changing U).
         const { element: elementId, ordinal } = elementOfCore(m.id);
         rows.push({
-            msgid: elementId,
+            // Record-at-generation orphans carry NO msgid (the client has not
+            // echoed them yet; the `h_…` self-hash is forbidden on the log by
+            // #8452). The canonical id stays in bytes.id for the reconcile
+            // pass to match the echoed row back to this orphan.
+            msgid: m.orphan ? "" : elementId,
             ...(ordinal > 0 ? { partNum: ordinal } : {}),
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
@@ -927,6 +1003,11 @@ export function recordEgressTurn(args: {
         prev = store.egressStateView(sessionId);
     }
     const next = buildEgressViewRows(conversation, systemText);
+    // Record-at-generation reconcile: blank an echoed `h_…` msgid that matches
+    // a previously recorded empty-msgid orphan (bytes.id) so it stays the same
+    // row and the self-hash never reaches the op log (#8452). Narrow — only
+    // rows with a recorded orphan counterpart; #8098-7/-8 still fault.
+    reconcileEchoedOrphans(prev, next);
     // #8098: armed turns freeze accepted rows (ledger bytes win; an id
     // reused for a different message throws BEFORE any write).
     if (args.armed) applyEgressFreeze(sessionId, prev, next);
@@ -1027,6 +1108,44 @@ export function recordEgressTurn(args: {
         }
         throw err;
     }
+}
+
+/** Record-at-generation seam: persist a server-generated assistant response
+ *  into the egress flow the moment it is minted — before the client echoes it
+ *  back. The row lands with an empty msgid (the kernel `h_…` self-hash is
+ *  forbidden on the log by #8452), the canonical content hash living only in
+ *  `bytes.id`. The next turn's `reconcileEchoedOrphans` matches the echoed
+ *  `h_…` row to this orphan by content and blanks it, so the response never
+ *  faults on the identity guard and never duplicates a row.
+ *
+ *  Appends a single row on top of the current flow view; it deliberately does
+ *  NOT run the turn freeze/invariants (there is nothing to freeze — the row is
+ *  new and an empty msgid already passes #8452). Idempotency is the reconcile's
+ *  job (the echoed row matches this orphan), not this function's. Throws only
+ *  on a genuine storage fault; callers wrap in try/catch so a recording failure
+ *  never breaks the response path. */
+export function recordEgressGenerationOrphan(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    /** The generated message. `id` should already be the canonical base id
+     *  (baseIdOfCore); the caller sets `orphan` so buildEgressViewRows emits
+     *  an empty-msgid row with this id in bytes. */
+    message: EgressSourceMsg;
+    nowMs: number;
+}): void {
+    const prev = args.store.egressStateView(args.sessionId);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    const orphanRow = built[0];
+    if (orphanRow === undefined) return;
+    // Idempotent: a retry of save() must not duplicate the row. If this exact
+    // orphan (same canonical id + content bytes) is already in the flow, skip.
+    if (prev.some((r) => r.bytes === orphanRow.bytes)) return;
+    const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
+    if (ops.length === 0) return;
+    for (const op of ops) {
+        if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    }
+    args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
 }
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE

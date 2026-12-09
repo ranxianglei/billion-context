@@ -4,6 +4,8 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
+import { getStore } from "../persist.js";
+import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -117,6 +119,34 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discard,
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // Record-at-generation (#8452 h_ orphan): persist each reply message
+            // into the egress flow NOW — before the client echoes it back — so the
+            // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
+            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
+            // h_… rows by content and blanks them, so the response never faults on
+            // the identity guard and never duplicates a row. No-op when the egress
+            // plane is off (no egress store); a recording failure never breaks the
+            // reply path.
+            try {
+                const egressStore = getStore()?.egressOpLogStore?.();
+                if (egressStore != null) {
+                    const nowMs = Date.now();
+                    for (const entry of messages.values()) {
+                        const m = restampForJoin(protocol, entry.message);
+                        const base = baseIdOfCore(m);
+                        if (base === null) continue;
+                        recordEgressGenerationOrphan({
+                            store: egressStore,
+                            sessionId: session.id,
+                            message: { ...m, id: base, orphan: true },
+                            nowMs,
+                        });
+                    }
+                }
+            } catch {
+                // egress recording is best-effort (shadow lane, zero impact):
+                // a store or write failure must never break the reply path.
+            }
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
