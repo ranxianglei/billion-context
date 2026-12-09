@@ -481,7 +481,17 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
     const items = input as Record<string, unknown>[];
     const classify = (it: Record<string, unknown>, i: number): SlotSpec => {
         const type = it.type;
-        if (type === "message") {
+        // #8453: the OpenAI Responses API — and the OpenAI SDK dsh drives — also
+        // accepts shorthand message items `{role, content}` carrying no `type`.
+        // Only message items ever bear `role` (function_call / reasoning / tool
+        // items are type-tagged), so a role-bearing item without a type IS a
+        // message: treat it as one, or pairing bails to undefined and the whole
+        // turn degrades to h_ (which the #8452 egress gate then rejects). The IC
+        // resolver (laneMsgIdsForOpenAiWire) keys on role and never had this gap;
+        // the responses resolver did — dsh's IR cells hit it the moment egress
+        // flipped on by default.
+        const isMessage = type === "message" || (type === undefined && typeof it.role === "string");
+        if (isMessage) {
             const role = it.role;
             if (isSysdevRole(role)) {
                 let lead = true;
