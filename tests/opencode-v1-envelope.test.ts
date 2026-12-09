@@ -28,6 +28,33 @@ function initFor(body: unknown, headers: Record<string, string> = {}): RequestIn
 }
 
 describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/#6539)", () => {
+    // The legacy x-bili-msg-ids header lane is the FALLBACK for a turn the
+    // envelope (x_bili_env) does NOT take over. Both rollout gates default ON
+    // now — pluginEnvelope is percent:100 (src/rollout.ts) and the egress plane
+    // is default-on (#8452) — so a proven turn swaps to the envelope and this
+    // suite's header expectations would all read null. Pin BOTH gates off for
+    // this suite to exercise the header lane in isolation, the same shape the
+    // x_bili_env suite pins for its PLUGIN_ENVELOPE:0 degrade case. The XDG
+    // tier is emptied so env > file > default resolves to the pin (issue7884
+    // pattern). These tests are the V1 header-lane contract; the envelope lane
+    // has its own suite below.
+    const HEADER_LANE_KEYS = ["BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE"];
+    const HEADER_LANE_XDG = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
+    let headerLaneXdg = "";
+    let headerLaneSaved: Record<string, string | undefined> = {};
+    before(async () => {
+        headerLaneXdg = await fs.mkdtemp(path.join(os.tmpdir(), "bili-oc1-headerlane-"));
+        for (const k of [...HEADER_LANE_XDG, ...HEADER_LANE_KEYS]) headerLaneSaved[k] = process.env[k];
+        for (const k of HEADER_LANE_XDG) process.env[k] = headerLaneXdg;
+        for (const k of HEADER_LANE_KEYS) process.env[k] = "0";
+    });
+    after(async () => {
+        for (const [k, v] of Object.entries(headerLaneSaved)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        await fs.rm(headerLaneXdg, { recursive: true, force: true });
+    });
     beforeEach(() => {
         __resetOpencodeMsgIdsForTests();
     });
