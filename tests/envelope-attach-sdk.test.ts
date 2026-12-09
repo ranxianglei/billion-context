@@ -73,11 +73,14 @@ test("gate off (either gate) → silent undefined, walker never runs", () => {
     const sdk = createEnvelopeAttach();
     let walked = 0;
     for (const gates of [
-        {}, // both off (egress plane defaults off; pluginEnvelope GA percent 100 but plane-off dominates)
+        // #8452 flipped the egress plane to default-ON, so "gate off" now needs an
+        // EXPLICIT "0" — absent/deleted means ON for BOTH gates (#8279 GA ships
+        // pluginEnvelope at percent 100). Exercise both arms of the AND:
+        { BILI_ROLLOUT_EGRESS_PLANE: "0" }, // plane off, feature absent(=ON) → AND off
         // plane on, feature OFF (#7884 shape). #8279 GA: pluginEnvelope ships
         // percent 100, so "off" is an EXPLICIT "0" — deleting the env means ON.
         { BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" },
-        { BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, // feature on, plane off
+        { BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" }, // feature off (explicit), plane absent(=ON) → AND off
     ]) {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
