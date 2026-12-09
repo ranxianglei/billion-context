@@ -10,6 +10,10 @@ import path from "node:path";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-resign-"));
 process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`/kv resign tables); this suite exercises the legacy resign-pending
+// kv path, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");

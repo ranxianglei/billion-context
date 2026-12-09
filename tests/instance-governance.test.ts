@@ -27,6 +27,11 @@ import { pluginInstall } from "../src/plugin-install.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`/plugin-conversations projection); this instance-governance suite
+// exercises the legacy plugin-conversations path, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 function tmpStateDir(): { dir: string; restore: () => void } {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-inst-state-"));
     const prev = process.env.XDG_STATE_HOME;

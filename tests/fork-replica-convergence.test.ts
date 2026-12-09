@@ -21,6 +21,10 @@ import { resetToolRingForTest } from "../src/tool-ring.ts";
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "bili-fkcv-hermetic-")), "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this fork-replica convergence suite exercises the legacy path,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fkcv-"));
