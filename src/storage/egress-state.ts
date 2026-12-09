@@ -550,24 +550,61 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         if (occs) occs.push(i);
         else prevOcc.set(k, [i]);
     });
+    // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
+    // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
+    // semantics). A next row whose bytes exactly equal a prev occurrence strictly
+    // after the pointer is the same content in the same relative order: pin it to
+    // that rid. This is what keeps a mid-conversation insertion from shifting the
+    // positional consumption and re-binding a stable row's rid onto different
+    // content (the pre-fix single pass let an inserted row's fallback steal the
+    // next stable row's occurrence, cascading every rid after it onto the wrong
+    // bytes — silent permanent corruption on unarmed record-only idless turns).
+    // Rows that cannot pin positionally — reordered past the pointer (moves), or
+    // new/edited content — are left for pass 2.
+    // PASS 2 — positional fallback for the rows pass 1 left (new or edited
+    // content). An occurrence is eligible ONLY if its bytes do NOT appear in any
+    // still-unmatched next row of the same structural key: an occurrence whose
+    // bytes a stable/moved row will claim belongs to that row (a moved row retires
+    // its old rid and re-enters on a fresh one — move=D+I; a byte-identical
+    // survivor must never be stolen by a fallback match). A genuinely new or edited
+    // row (its bytes appear nowhere among its key group's unmatched rows) takes the
+    // first unclaimed occurrence → U (edit) — or falls through to I (new). Identical
+    // bytes imply an identical structural key (bytes carry the full record incl. the
+    // element id the key is derived from), so a flat byte-set never cross-claims.
     const spinePrev = new Map<number, number>();
+    const consumed = new Set<number>();
     let p = -1;
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
         const occs = prevOcc.get(nextKeys[j]);
         if (!occs) continue;
+        for (const i of occs) {
+            if (i > p && !consumed.has(i) && prev[i].bytes === r.bytes) {
+                spinePrev.set(j, i);
+                consumed.add(i);
+                p = i;
+                break;
+            }
+        }
+    }
+    const unmatched: number[] = [];
+    for (let j = 0; j < next.length; j++) if (!spinePrev.has(j)) unmatched.push(j);
+    const unmatchedBytes = new Set<string>();
+    for (const j of unmatched) unmatchedBytes.add(next[j].bytes);
+    for (const j of unmatched) {
+        const r = next[j];
+        const occs = prevOcc.get(nextKeys[j]);
+        if (!occs) continue;
         let match = -1;
         for (const i of occs) {
-            if (i > p && prev[i].bytes === r.bytes) { match = i; break; }
-        }
-        if (match === -1) {
-            for (const i of occs) {
-                if (i > p) { match = i; break; }
-            }
+            if (consumed.has(i)) continue;
+            if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
+            match = i;
+            break;
         }
         if (match !== -1) {
             spinePrev.set(j, match);
-            p = match;
+            consumed.add(match);
         }
     }
     const matchedPrev = new Set<number>();

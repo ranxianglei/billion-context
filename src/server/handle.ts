@@ -3589,20 +3589,46 @@ async function handleRequest(
                                         // recorded bytes too — an identical resend
                                         // (the preflight re-prepare shape) is then
                                         // still recognized and records nothing.
-                                        const seen = new Set<string>();
+                                        // Occurrence-aware dedup (2026-12-10, review
+                                        // m6): a Set over-filters a genuinely new B3
+                                        // message whose content exactly repeats a
+                                        // recorded row (same derived kernel hash) — it
+                                        // would be forwarded upstream but silently drop
+                                        // out of the authoritative op log (a transcript
+                                        // hole; the B3 fast path has no other ingest).
+                                        // Count each recorded id instead; a fresh message
+                                        // consumes one recorded occurrence (→ duplicate,
+                                        // filtered) only while a count remains, so
+                                        // repeated content BEYOND the recorded count is
+                                        // kept. A re-prepare (every fresh id matches a
+                                        // recorded occurrence) still collapses to zero ops.
+                                        const seenCounts = new Map<string, number>();
+                                        const bumpSeen = (id: string) => { if (id) seenCounts.set(id, (seenCounts.get(id) ?? 0) + 1); };
                                         for (const r of base0.view) {
-                                            if (r.msgid && r.msgid !== EGRESS_SYSTEM_MSGID) seen.add(r.msgid);
+                                            const rowIds = new Set<string>();
+                                            if (r.msgid && r.msgid !== EGRESS_SYSTEM_MSGID) rowIds.add(r.msgid);
                                             try {
                                                 const p = JSON.parse(r.bytes) as { id?: unknown };
                                                 if (typeof p.id === "string" && p.id.length > 0) {
-                                                    seen.add(p.id);
-                                                    seen.add(elementOfCore(p.id).element);
+                                                    rowIds.add(p.id);
+                                                    rowIds.add(elementOfCore(p.id).element);
                                                 }
                                             } catch { /* system row bytes are plain text */ }
+                                            for (const id of rowIds) bumpSeen(id);
                                         }
                                         const core = [
                                             ...flowCore,
-                                            ...b3Fresh.msgs.filter((m) => !seen.has(m.id) && !seen.has(elementOfCore(m.id).element)),
+                                            ...b3Fresh.msgs.filter((m) => {
+                                                const id = m.id;
+                                                const el = elementOfCore(m.id).element;
+                                                const cId = seenCounts.get(id) ?? 0;
+                                                if (cId > 0) { seenCounts.set(id, cId - 1); return false; }
+                                                if (el !== id) {
+                                                    const cEl = seenCounts.get(el) ?? 0;
+                                                    if (cEl > 0) { seenCounts.set(el, cEl - 1); return false; }
+                                                }
+                                                return true;
+                                            }),
                                         ];
                                         const auth = resolveEgressAuthority({ session, st, sessionId: session.id, core, log, armed: false });
                                         const sysFromFlow = base0.view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";

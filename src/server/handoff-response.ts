@@ -5,6 +5,8 @@ import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
 import { recordEgressReply } from "./egress-lane-io.js";
+import { getStore } from "../persist.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -180,15 +182,30 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // so without this the reply would be lost on restart (the #6947
             // idle-persistence gap, egress flavour). Kernel ids are derived
             // EXACTLY as the stash does (ClusterCounter pre-seeded from the
-            // snapshot) and the same case the stash skips is skipped here: a
-            // folded re-render snapshot is a pruned view, so seeding the
-            // counter from it would mint the wrong cluster numbers and the
-            // re-send would churn the recorded row. Best-effort — never breaks
-            // the response.
-            if (session.lastMessagesFolded !== true && Array.isArray(snapshot)) {
+            // conversation) and the same case the stash skips is skipped here.
+            // Best-effort — never breaks the response.
+            //
+            // m7 (review): a folded re-render snapshot is a PRUNED view, so
+            // seeding the cluster counter from it under-counts occurrences and
+            // mints reply ids that won't join the re-send (churn). The egress
+            // ledger is the full, unpruned history — seed from it when the
+            // snapshot is folded so the reply is STILL recorded (fold state must
+            // not block reply persistence; a restart in this window used to lose
+            // it, and chain-continuation clients never re-send to self-heal).
+            // When the ledger is unavailable the snapshot fallback degrades to
+            // the pre-m7 best effort — recordEgressReply self-guards on the same
+            // ledger, so a wrong-seed recording is rejected before it lands.
+            if (Array.isArray(snapshot)) {
                 try {
+                    let ledgerCore: BiliMessage[] | null = null;
+                    if (session.lastMessagesFolded === true) {
+                        const st = getStore()?.egressOpLogStore();
+                        const view = st?.egressStateView(session.id) ?? [];
+                        if (view.length > 0) ledgerCore = rebuildCoreFromLog(view);
+                    }
                     const egressClusters = new ClusterCounter();
-                    for (const m of snapshot) {
+                    const seed: readonly BiliMessage[] = ledgerCore ?? snapshot;
+                    for (const m of seed) {
                         const b = baseIdOfCore(m);
                         if (b !== null) egressClusters.next(b);
                     }
@@ -199,7 +216,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         if (b === null) continue; // image-part core — skip (same rule as the stash)
                         derived.push({ ...m, id: egressClusters.next(b) });
                     }
-                    if (derived.length > 0) recordEgressReply(session.id, derived);
+                    if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
                 } catch {
                     /* best-effort: reply recording must never break the response */
                 }

@@ -948,7 +948,11 @@ export function recordEgressTurn(args: {
     // identity loss it would cause is exactly what the 2026-12-09 flow-write
     // gate existed to prevent. Fail it here — before the diff, atomically,
     // nothing recorded — with the same 400-class fault the gate threw
-    // (recovery: the client re-anchors with a fresh create).
+    // (recovery: the client re-anchors with a fresh create). Server-issued
+    // REPLIES never reach this guard: recordEgressReply records only on
+    // idless ledgers (a host ledger is skipped — the host re-sends its
+    // conversation on restart), so an idless ledger has no host ids and the
+    // guard below cannot fire for a reply.
     const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
     if (ledgerHasHostIds && conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element))) {
         throw new EgressIdentityFaultError(

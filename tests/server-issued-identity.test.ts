@@ -253,3 +253,79 @@ test("8: the server-issued reply is recorded at return time and survives a resta
     );
     assert.ok(survived.some((r) => r.role === "assistant" && r.bytes!.includes(H(2))), "the recorded reply is still there after the restart");
 });
+
+test("9: a server reply is NOT recorded on a HOST-id ledger — op-log reply persistence is idless-only (the host re-sends its conversation on restart; a \"\" reply row would collide with the idless sentinel and break fork/fold)", { timeout: 60_000 }, () => {
+    const sid = "s-host-9";
+    const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(store1);
+    _setStoreForTest(store1);
+    const st1 = store1.egressOpLogStore()!;
+    // A HOST/client-id ledger (the plugin lane): the request row carries its
+    // client msgid, NOT "". This is the lane the request re-base guard protects.
+    turn(st1, sid, [M("host-u1", "what is 2+2?", "user")]);
+    const before = st1.egressStateView(sid);
+    assert.ok(before.some((r) => r.msgid === "host-u1"), "the request row carries its host id");
+
+    // The server returns a reply. On a HOST ledger it is deliberately NOT
+    // recorded in the op log: the host re-sends its whole conversation
+    // (replies included) on restart, so the reply is not lost — it lives in the
+    // host's own history. Recording a msgid "" reply row here would collide
+    // with the idless sentinel: fork copies the op log verbatim and tail-drops
+    // by msgid, and fold indexes rows positionally, so the extra "" row every
+    // turn produces breaks both (egress-fork-host-e2e T2/T4/T10/T11,
+    // egress-fold-coords-e2e, egress-switch-fold-db). recordEgressReply
+    // detects a host ledger (any host-id row) and skips — the reply is the
+    // host's to keep. Reply persistence in the op log is for IDLESS sessions
+    // (proxy/MCP), which have no other durable record (test 8).
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, undefined, st1);
+    assert.equal(ok, false, "a host-ledger reply is NOT recorded in the op log (idless-only persistence)");
+
+    // The host ledger is untouched — no "" reply row, no re-base, no extra row.
+    const after = st1.egressStateView(sid);
+    assert.deepEqual(
+        after.map((r) => [r.msgid, r.rid, r.bytes]),
+        before.map((r) => [r.msgid, r.rid, r.bytes]),
+        "the host ledger is unchanged — no reply row was appended",
+    );
+    assert.ok(!after.some((r) => r.msgid === ""), "no \"\" reply row leaked into the host ledger");
+    assert.equal(after.length, before.length, "the row count is unchanged");
+});
+
+test("10: a multi-part reply is idempotent — a repeated 2-message reply at the tail is NOT re-recorded (review M3/M1)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-10";
+    // An idless request turn.
+    turn(st, sid, [M(H(1), "do both", "user")]);
+    const before = st.egressStateView(sid);
+    // A multi-part server reply (the chain-continuation shape: assistant text +
+    // a second part). Record it.
+    const reply = [
+        { id: H(2), role: "assistant", contentType: "text", text: "sure" },
+        { id: H(3), role: "assistant", contentType: "text", text: "and again" },
+    ] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, undefined, st);
+    assert.equal(ok, true, "the multi-part reply is recorded");
+    const after = st.egressStateView(sid);
+    assert.equal(after.length, before.length + 2, "exactly two new rows — the reply pair");
+
+    // The SAME multi-part reply again (a retry / degenerate continuation — a
+    // chain client uses previous_response_id and NEVER re-sends history, so this
+    // tail comparison is the only signal). The generalized guard compares the
+    // whole tail sequence (same count, same role + kernel id per position) → a
+    // retry → NOT re-recorded. PRE-FIX the guard was gated on length===1, so a
+    // multi-part reply duplicated PERMANENTLY (no later request diff can remove
+    // it, and a restart shows the reply twice to the model).
+    const ok2 = recordEgressReply(sid, reply, undefined, st);
+    assert.equal(ok2, false, "a repeated 2-message reply at the tail is not re-recorded");
+    assert.equal(st.egressStateView(sid).length, after.length, "no duplicate rows");
+
+    // A genuinely DIFFERENT continuation (different kernel ids) still records.
+    const reply2 = [
+        { id: H(4), role: "assistant", contentType: "text", text: "next" },
+        { id: H(5), role: "assistant", contentType: "text", text: "steps" },
+    ] as unknown as BiliMessage[];
+    const ok3 = recordEgressReply(sid, reply2, undefined, st);
+    assert.equal(ok3, true, "a genuinely different continuation is recorded");
+    assert.equal(st.egressStateView(sid).length, after.length + 2, "the new continuation adds two rows");
+});

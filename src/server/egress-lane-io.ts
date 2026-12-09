@@ -672,19 +672,43 @@ export function recordEgressReply(
         // also land here: their view is empty, so the metadata stash stays the
         // persistence path for them.)
         if (view.length === 0) return false;
-        // Idempotency / degenerate-continuation guard: a single-message reply
-        // identical to the ledger's current tail (same role + same kernel id)
-        // is a re-continuation or a retry — the ledger already holds it, and
-        // recording it again would duplicate the row (an empty-input
-        // continuation whose mock/upstream reply matches the previous one).
-        // Real continuations differ in content → differ in kernel id → record.
-        if (replyMessages.length === 1) {
-            const tail = view[view.length - 1]!;
-            const only = replyMessages[0]!;
-            if (tail.msgid !== EGRESS_SYSTEM_MSGID && only.role === tail.role) {
-                let tailId: string | undefined;
-                try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { /* unparseable tail → record */ }
-                if (tailId !== undefined && only.id === tailId) return false;
+        // Reply persistence in the op log is for IDLESS sessions (proxy/MCP/
+        // no-msgid), which have no other durable record — without it the last
+        // reply is lost on restart and the model's view goes stale. Host
+        // (pluginMode) sessions are deliberately NOT recorded here: the host
+        // re-sends its whole conversation on restart (replies included), and a
+        // msgid "" reply row would collide with the idless sentinel — fork
+        // copies the op log verbatim and tail-drops by msgid, and fold
+        // coordinates index rows positionally, so extra "" rows break both
+        // (every turn's reply would shift lengths and re-light dropped tails).
+        // A ledger holding any host-id row IS a host session; skip it.
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
+        if (ledgerIsHost) return false;
+        // Idempotency / degenerate-continuation guard (review M3/M1): a reply
+        // SEQUENCE identical to the ledger's current tail (same count, same role
+        // + same kernel id at every position) is a re-continuation or a retry —
+        // the ledger already holds it, and recording it again would duplicate
+        // the rows (an empty-input continuation whose mock/upstream reply
+        // matches the previous one). This generalizes the original single-message
+        // guard: a multi-part reply (assistant text + tool_calls) from a
+        // chain-continuation client (previous_response_id, never re-sends
+        // history) would otherwise accumulate duplicates PERMANENTLY — no later
+        // request diff can remove them (the client never re-sends the history),
+        // and a restart/cold load shows the reply twice to the model. Real
+        // continuations differ in content → differ in kernel id → record.
+        {
+            const n = replyMessages.length;
+            if (view.length >= n) {
+                let allMatch = true;
+                for (let i = 0; i < n; i++) {
+                    const tail = view[view.length - n + i]!;
+                    const msg = replyMessages[i]!;
+                    if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
+                    let tailId: string | undefined;
+                    try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { tailId = undefined; }
+                    if (tailId === undefined || tailId !== msg.id) { allMatch = false; break; }
+                }
+                if (allMatch) return false;
             }
         }
         // Rebuild the recorded request conversation from the log, then append
@@ -704,9 +728,12 @@ export function recordEgressReply(
             conversation: [...requestCore, ...replyMessages],
             systemText,
             nowMs: Date.now(),
-            // Record-only: the reply is server-generated and trusted, and an
-            // append never trips the armed U/D/I invariants. Keeping it
+            // Record-only (unarmed): the reply is server-generated and trusted,
+            // and an append never trips the armed U/D/I invariants. Keeping it
             // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
+            // The narrowing above already restricted this to IDLESS ledgers, so
+            // the request re-base guard in recordEgressTurn cannot fire here
+            // (an idless ledger has no host ids) — no bypass is needed.
         });
         return recorded.length > before;
     } catch (err) {

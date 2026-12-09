@@ -225,10 +225,17 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **机制。**
 - **无 id 行以 `msgid = ""` 记录。** `buildEgressViewRows`(`src/storage/egress-record.ts`)把内容哈希 element id 映射为 `""` 而非放行;`diffEgressView` 分配的 `rid` 才是身份。host id 或 client id 则原样记录。
 - **host-id 账本永不在哈希 id 下重基。** `recordEgressTurn` 的前置检查:当已存视图带 host id 而传入对话带 `h_` id 时,该轮是 400(`EgressIdentityFaultError`——"……到达了 host-id 账本……绝不在哈希 id 下重基……客户端通过 re-anchor 恢复")。这正是 #8452 防止的永久身份丢失;host 会话上的一轮降级(无 id)是响亮的,不是静默的。空——或完全无 id——的账本加一段 `h_` 对话才是服务端派发路径:以 `msgid = ""` 记录。`writeFlowOps` 的 `h_` 门(`src/storage/egress-state.ts`)作为其下的防御层保留。
-- **服务端 reply 在返回时进入 op log。** `recordEgressReply`(`src/server/egress-lane-io.ts`),由 reply 写回(`src/server/handoff-response.ts` 的 `save()`)调用,在响应返回时把 assistant reply 记为一行 `I`(`msgid = ""`、服务端派发 rid)。reply 不再是 metadata-only——它像其它任何行一样在重启后存活。该钩子幂等(等于尾部行的 reply 跳过),并在折叠重渲染快照上跳过(被裁剪的视图会以错误方式播种 cluster 计数器)。
+- **服务端 reply 在返回时进入 op log。** `recordEgressReply`(`src/server/egress-lane-io.ts`),由 reply 写回(`src/server/handoff-response.ts` 的 `save()`)调用,在响应返回时把 assistant reply 记为一行 `I`(`msgid = ""`、服务端派发 rid)。reply 不再是 metadata-only——它像其它任何行一样在重启后存活。该钩子对整个 reply 序列幂等(等于尾部行的 reply——同数量、逐位置同 role 与 bytes-id——跳过,所以 chain-continuation 客户端重发相同多部分 reply 不会累积重复),并在折叠重渲染快照上从完整 op-log 账本(`rebuildCoreFromLog`)播种 cluster 计数器而非被裁剪的快照——所以 watermark 轮里的 reply 仍会持久化(被裁剪的视图会以错误方式播种计数器,但账本视图才是权威)。
 - **无 id 匹配是结构化的,绝不靠哈希。** `diffEgressView` 的 occurrence-aware 脊按到达位置 + element 形状 + `contentType`(tool 行按 `toolCallId`)匹配一行,所以一行无 id 行以相同内容重发会保留其 `rid`(零 `U` op),同一行上的编辑内容则是该 rid 上的一条 `U`。`stampEgressRids` 从同一 rid 空间 stamp 活路径,所以活编号与冷重建编号按构造一致。
 - **冷加载 tag 保持稳定。** `rebuildEgressKstateOverlay`(`src/storage/egress-block.ts`)用一行 `""` 行所记字节内的内核 id 来键它,所以一条消息携带的 `m`+`rid` tag 在重启后存活,即便该行没有 msgid。
 
 **这还不做什么(暂时)。** 回显提取——客户端把服务端派发的 id 回显回来(经由 ACP tag `m`+`rid`),好让服务端仅凭 id 匹配——需要 reply 在返回客户端途中被打 tag,这是一处 wire 可见的改动。无 id 客户端目前依赖结构化匹配,它对相同重发与编辑(同一 rid 上的 `U`)都是正确的;tag-echo 精细化是未来工作。
+
+**局限与已知边界。**
+- **身份升级的重基是单向的。** 前置检查拒绝危险方向(host-id 账本在 `h_` 内容哈希下重基 → 400);反方向——无 id(`""`)账本收到 host-id 对话——把升级记为合法 re-anchor(`""` 行退役 `D`、host-id 行插入 `I`),客户端*获得*身份通道。对称 gate 需要逐账本 mode tracking(超出本 PR 范围)。推论:host-id 账本的 host 行全删后(只剩 system + `""`)不再注册为 host-id,故后续 `h_` 轮在 `""` 下 re-anchor——同一形态。
+- **armed freeze 路径按到达序配对无 id 行。** `applyEgressFreeze` 只在 armed 轮跑(plugin 模式 + pinned);无 id proxy/MCP 客户端永不 armed——`diffEgressView` 的结构化匹配才是其权威。*降级*的 plugin-mode 客户端开始带 `""` 行时,中插入会撞上 freeze 路径的到达序配对(role-flip 抛误导性 identity fault;同 role 插入可能丢插入字节)。可达性窄 + #8351/#8098 freeze 逻辑复杂 ⇒ 文档化,不重写。
+- **B3 dedup 分不开单次精确内容重复。** occurrence-aware dedup 每条新消息消耗一个账本 occurrence,故 re-prepare(同 id)正确 collapse;但真正新的 B3 消息内容恰等于早一行的时不可区分,会从 op log 过滤(仍转发 upstream)。仅单次重复 case 受影响;多 occurrence 内容已处理。
+- **`h_`-形 client id 被视为 kernel 内容哈希。** `validateIdEntries` 拒 `acp_summary_` / `x` 保留前缀但不拒 `h_…`;`buildEgressViewRows` 把任何 `h_`-形 element 映射 `""`。铸 `h_<16hex>`-形 id 的 host 被静默降级 idless——host 铸 hex/uuid id(非 `h_`-前缀 kernel-hash 形),故这是文档化约束,非受支持配置。
+- **reply 记录 O(n)/响应**(全史 rebuild + diff),长会话每轮存储工作加倍;符合现有 per-request 成本模型;trailing-region 快速路径是未来工作。
 
 **测试。** `tests/server-issued-identity.test.ts`(无 id 首轮以递增 rid 记录 `""` 行;相同重发零 op;编辑是同一 rid 上的 `U`;重复内容保持在不同 rid;reply 在返回时记录并在重启后存活;幂等;冷加载 overlay 加 `stampEgressRids`/`stampEgressSeqs` 键 `""` 行)。`tests/egress-assertions-8098.test.ts`(#7/-8 重切:无 id 账本以 `""` 记录 `h_`;host-id 账本以 400 拒绝 `h_`,flow 不动)。
