@@ -49,6 +49,12 @@ async function harness(pin: boolean): Promise<Harness> {
     else delete process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // #8452 flipped the egress plane default ON; an egress-on store no longer
+    // creates the legacy `messages`/`content` projection (KDD #25: the op log
+    // is the authority). This suite asserts the LEGACY msgid-lane ingest into
+    // `messages`, so it must run with the plane explicitly OFF — the same
+    // explicit pin #8465 applies to the other #8452-collateral suites.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
