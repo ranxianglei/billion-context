@@ -311,10 +311,16 @@ export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[]
         // `tool` message therefore pairs with a `user`-shaped harvest entry.
         const expectedRole = role === "tool" ? "user" : role;
         if (expectedRole !== entry.shape.role) return undefined;
+        // The openai wire never carries reasoning back (openAiWireToks emits
+        // no o:r — reasoning_content is provider-ephemeral and not resent),
+        // while the harvest may carry o:r for reasoning parts. o:r has no
+        // content fingerprint, so drop it from the harvest side; the identity
+        // proof on the text/call tokens is unchanged.
+        const hToks = entry.shape.toks.filter((t) => t !== "o:r");
         const toks = openAiWireToks(msg);
-        if (toks === null || toks.length !== entry.shape.toks.length) return undefined;
+        if (toks === null || toks.length !== hToks.length) return undefined;
         for (let j = 0; j < toks.length; j++) {
-            if (!openAiTokMatches(toks[j], entry.shape.toks[j])) return undefined;
+            if (!openAiTokMatches(toks[j], hToks[j])) return undefined;
         }
         if (seen.has(entry.id)) return undefined;
         seen.add(entry.id);
@@ -366,8 +372,12 @@ function responsesContentToks(content: unknown): string[] | null {
  *     the entries — a system/developer MESSAGE item in `input` has no harvest
  *     counterpart and bails (the kernel's zipWireEntries does not skip a lead
  *     run for the responses wire).
- *  Reasoning items and server-side items (local_shell_call, file_search_call)
- *  have no proven host counterpart in the toks harvest → those turns degrade.
+ *  Reasoning items carry no content fingerprint, so they prove nothing — but
+ *  each still takes an id slot (riding the current assistant entry's id) so
+ *  `ids` stays 1:1 with `input` for zipWireEntries; a reasoning-only assistant
+ *  turn (every harvest token o:r) consumes its entry on the reasoning item.
+ *  Server-side items (local_shell_call, file_search_call) have no proven host
+ *  counterpart → those turns degrade.
  *  opencode2's responses mode is stateless (store=false, no
  *  previous_response_id), so `input` carries the FULL conversation and every
  *  harvest entry must be consumed. */
@@ -407,8 +417,10 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
                 curCToks = cToksOf(entry);
                 curCIdx = 0;
                 // The message item proves the entry's text/media tokens; the
-                // c␀ tokens are proven by the sibling function_call items.
-                const msgToks = entry.shape.toks.filter((t) => !t.startsWith(`c${T}`));
+                // c␀ tokens ride the sibling function_call items, and o:r
+                // (reasoning) is proven by the sibling reasoning item — neither
+                // participates here (reasoning carries no content fingerprint).
+                const msgToks = entry.shape.toks.filter((t) => !t.startsWith(`c${T}`) && t !== "o:r");
                 if (toks.length !== msgToks.length) return undefined;
                 for (let j = 0; j < toks.length; j++) if (toks[j] !== msgToks[j]) return undefined;
                 fcBudget = curCToks.length;
@@ -464,7 +476,31 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
             fcBudget = 0;
             continue;
         }
-        // reasoning / local_shell_call / file_search_call / item_reference / …:
+        if (type === "reasoning") {
+            // A reasoning item carries no content fingerprint of its own (the
+            // harvest's o:r is a bare marker), so it proves nothing — but it
+            // MUST still occupy an id slot to keep `ids` 1:1 with the `input`
+            // items (the kernel's zipWireEntries rejects a length mismatch, so
+            // dropping the slot would bail the whole envelope). A reasoning
+            // item belongs to the CURRENT assistant turn (entries[p]):
+            //   - reasoning-only assistant turn (every harvest token o:r): no
+            //     sibling message/function_call item exists to ride, so the
+            //     entry is consumed here;
+            //   - reasoning alongside text/calls: it RIDES the assistant
+            //     entry's id (peek — the entry is NOT consumed; the sibling
+            //     message item, or a leading function_call, consumes it and
+            //     pushes the same id). Several reasoning items each take a
+            //     slot. The responses wire orders an assistant turn
+            //     reasoning-first, so the entry is always still at p here.
+            const e = p < entries.length ? entries[p] : undefined;
+            if (e === undefined || e.id === "" || e.shape === null || e.shape.role !== "assistant") {
+                return undefined; // no assistant entry to ride → structural drift
+            }
+            ids.push(e.id);
+            if (e.shape.toks.length > 0 && e.shape.toks.every((t) => t === "o:r")) p++;
+            continue;
+        }
+        // local_shell_call / file_search_call / item_reference / …:
         // no proven host counterpart in the toks harvest → degrade this turn.
         return undefined;
     }

@@ -20,6 +20,7 @@ process.env.NODE_TEST_CONTEXT = "1";
 const { maybeIncrementalOpencode, opencodeIncrementalOnResponse, __resetOpencodeIncrementalForTests, createV1ServerHooks } = await import("../src/agent/opencode-native.ts");
 const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
 const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
+const { envelopeWireEntries } = await import("../src/agent/envelope-attach.ts");
 import type { V2HttpRequestEvent, V2State } from "../src/agent/opencode-v2.ts";
 
 const MODEL_URL = "https://api.anthropic.com/v1/messages";
@@ -555,6 +556,72 @@ test("opencode msgids: responses wire tool-call-only assistant (no message item)
     ];
     assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ra1"],
         "a function_call with no preceding message item starts the assistant turn and consumes the harvest entry");
+});
+
+test("opencode msgids: responses wire reasoning item rides the assistant id so ids stay 1:1 with input (#8464)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_reason";
+    // A reasoning model (the gate's qwen4-35b-a3b) emits a reasoning part; the
+    // assistant entry's harvest tokens are [o:r, t␀text, c␀call␀name].
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "reasoning", text: "hmm…" },
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+    ]);
+    const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+        { type: "reasoning", id: "rs_1", summary: [] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reading." }] },
+        { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"README\"}" },
+    ];
+    const ids = alignedMsgIdsForResponsesWire(sid, input);
+    assert.deepEqual(ids, ["msg_ru1", "msg_ra1", "msg_ra1", "msg_ra1"],
+        "the reasoning item takes its OWN id slot (riding the assistant id) — the sibling message item + function_call ride the same id");
+    assert.equal(ids?.length, input.length,
+        "ids is 1:1 with the input items so the kernel zipWireEntries (length-match) does not bail the envelope");
+});
+
+test("opencode msgids: responses wire reasoning-only assistant turn consumes its entry on the reasoning item", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_reason_only";
+    fireContext(sid, [
+        ctxMessage("msg_ra1", "assistant", [{ type: "reasoning", text: "thinking…" }]),
+    ]);
+    const input = [{ type: "reasoning", id: "rs_1", summary: [] }];
+    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ra1"],
+        "a reasoning-only assistant turn (every harvest token o:r) has no sibling item, so the reasoning item consumes the entry");
+});
+
+test("opencode msgids: a reasoning responses turn produces an attachable envelope (ids 1:1, #8464)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_env";
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "reasoning", text: "hmm…" },
+            { type: "text", text: "Reading." },
+ { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+    ]);
+    const payload = {
+        model: "qwen4-35b-a3b",
+        input: [
+            { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+            { type: "reasoning", id: "rs_1", summary: [] },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reading." }] },
+            { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"README\"}" },
+        ],
+    };
+    const ids = alignedMsgIdsForResponsesWire(sid, payload.input);
+    const entries = envelopeWireEntries(payload, ids);
+    assert.notEqual(entries, undefined,
+        "the reasoning turn must produce wire entries (not bail) — otherwise the envelope never attaches and the server derives an h_ id (400)");
+    assert.equal(entries?.length, 4, "one entry per input item (1:1)");
+    assert.deepEqual(entries?.map((e) => e.id), ["msg_ru1", "msg_ra1", "msg_ra1", "msg_ra1"],
+        "the reasoning item rides the assistant id; the message item + function_call ride the same id");
 });
 
 test("opencode msgids: responses wire drift / reasoning / system / unexhausted degrade to undefined", () => {
