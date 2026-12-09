@@ -23,13 +23,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { defaultConfig } from "acp-kernel";
-import { responsesToCore, type ResponsesRequestBody } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
-import { setLogCapture } from "../src/logger.ts";
-import { elementOfCore } from "../src/msgid-pin.ts";
-import { EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { type EgressViewRow } from "../src/storage/egress-state.ts";
 
 const MODEL = "gpt-test";
 
@@ -42,7 +39,7 @@ function freshDir(): string {
     return mkdtempSync(join(tmpdir(), "b3-egress-record-"));
 }
 
-test("B3 × egress plane: string-input continuation is recorded once, empty/duplicate turn record nothing (#7857 review F2)", async () => {
+test("B3 × egress plane ON: a no-id turn hits the universal h_ gate and fails atomically (#8452; B3 id support deferred)", async () => {
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     const dir = freshDir();
     test.after(() => {
@@ -51,8 +48,6 @@ test("B3 × egress plane: string-input continuation is recorded once, empty/dupl
     });
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
-    const logs: string[] = [];
-    setLogCapture((_lvl, m) => { logs.push(m); });
     let store: SessionStore | null = null;
     let srv: http.Server | null = null;
     let upstream: http.Server | null = null;
@@ -105,66 +100,41 @@ test("B3 × egress plane: string-input continuation is recorded once, empty/dupl
             return st.egressStateView("b3-egress");
         };
 
-        // 1. Bootstrap: a FULL-form plugin-lane Responses turn — this is
-        //    what records the initial flow (record-only: no wire ids).
+        // #8452 (owner ruling 2026-12-09) made the h_ gate UNIVERSAL: any
+        // self-generated content-hash (h_) id reaching an egress_flow write
+        // fails the whole request — no exemptions, no silent skips. The B3
+        // record-only path (string-input continuations off previous_response_id)
+        // carries no wire ids, so the kernel mints h_ ids for it — which the
+        // universal gate now rejects. Teaching B3 rounds to carry host ids
+        // ("没有的客户端 后面想办法搞") is deferred; until then a no-id B3
+        // turn fails loudly (400 + x-bili-env-fault) instead of silently
+        // logging h_ rows. These assertions pin exactly that.
+
+        // 1. Bootstrap: a FULL-form plugin-lane Responses turn with NO wire
+        //    ids — rejected by the universal gate, atomically (nothing lands).
         const r1 = await post("/v1/responses", "b3-egress", {
             model: MODEL, stream: false, instructions: "you are terse",
             input: [{ type: "message", role: "user", content: "first" }],
         });
-        assert.equal(r1.status, 200, `bootstrap turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
+        assert.equal(r1.status, 400, `a no-id bootstrap must hit the universal h_ gate (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         const v1 = view();
-        assert.ok(v1.some((r) => r.msgid === EGRESS_SYSTEM_MSGID), `the bootstrap turn must record the system row (got: ${JSON.stringify(v1)})`);
-        const before = v1.map((r) => r.msgid);
+        assert.ok(
+            !v1.some((r) => typeof r.msgid === "string" && r.msgid.startsWith("h_")),
+            `the rejected bootstrap must leave no h_ row in the flow (atomic zero-write) — got: ${JSON.stringify(v1)}`,
+        );
 
-        // 2. B3 round with a BARE-STRING input — the fast path. Upstream
-        //    must see the verbatim continuation (#6181), and the op log
-        //    must gain exactly one row for the string.
+        // 2. B3 round with a BARE-STRING input (the #6181 fast-path shape) —
+        //    no wire ids either, so the universal gate rejects it the same
+        //    way. The verbatim-forward contract (#6181) still holds for
+        //    clients that DO carry host ids; a no-id turn simply cannot
+        //    record until B3 id support lands.
         const r2 = await post("/v1/responses", "b3-egress", {
             model: MODEL, stream: false, previous_response_id: "resp-1", input: "hello continuation",
         });
-        assert.equal(r2.status, 200, `B3 string turn must succeed (got ${r2.status}: ${r2.body.slice(0, 200)})`);
-        const b3Upstream = seen.at(-1)!;
-        assert.equal(b3Upstream.body.previous_response_id, "resp-1", "the fast path keeps previous_response_id verbatim (the full path strips it — #6181)");
-        assert.equal(b3Upstream.body.input, "hello continuation", "the fast path forwards the string input verbatim");
-        const v2 = view();
-        const fresh = responsesToCore({ model: MODEL, stream: false, previous_response_id: "resp-1", input: "hello continuation" } as ResponsesRequestBody);
-        const expectedId = elementOfCore(fresh.msgs[0]!.id).element;
-        const added = v2.filter((r) => !before.includes(r.msgid));
-        assert.equal(added.length, 1, `the B3 string turn must add exactly one flow row (got: ${JSON.stringify(added)}; view: ${JSON.stringify(v2)})`);
-        assert.equal(added[0]!.msgid, expectedId, `the new row must carry the deterministic kernel id (got ${added[0]!.msgid}, want ${expectedId})`);
-        assert.equal(added[0]!.role, "user");
-        for (const id of before) {
-            assert.ok(v2.some((r) => r.msgid === id), `the flow must not lose ${id} (append-only) — got: ${JSON.stringify(v2.map((r) => r.msgid))}`);
-        }
-        const sysBefore = v1.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
-        const sysAfter = v2.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
-        assert.ok(sysBefore && sysAfter, "the system row must survive the B3 turn");
-
-        // 3. B3 round with EMPTY input (pure continuation) — nothing new
-        //    to record; the flow must be byte-for-byte the same.
-        const r3 = await post("/v1/responses", "b3-egress", {
-            model: MODEL, stream: false, previous_response_id: "resp-2",
-        });
-        assert.equal(r3.status, 200, `B3 empty turn must succeed (got ${r3.status}: ${r3.body.slice(0, 200)})`);
-        const b3EmptyUpstream = seen.at(-1)!;
-        assert.equal(b3EmptyUpstream.body.previous_response_id, "resp-2");
-        assert.equal(b3EmptyUpstream.body.input, undefined, "no input was sent — none may appear");
-        assert.deepEqual(v3rows(view()), v3rows(v2), "the empty-continuation turn must not touch the flow");
-
-        // 4. The SAME string again (different chain anchor) — the row is
-        //    already in the flow (deterministic id) → records nothing.
-        //    This is also the preflight re-prepare shape: same body, the
-        //    flow has already advanced.
-        const r4 = await post("/v1/responses", "b3-egress", {
-            model: MODEL, stream: false, previous_response_id: "resp-3", input: "hello continuation",
-        });
-        assert.equal(r4.status, 200, `B3 duplicate turn must succeed (got ${r4.status}: ${r4.body.slice(0, 200)})`);
-        assert.deepEqual(v3rows(view()), v3rows(v2), "an identical resend must record nothing (idempotent)");
-
-        assert.ok(
-            !logs.some((l) => l.includes("b3-egress") && l.includes("pin rejected"))
-            && !logs.some((l) => l.includes("b3-egress") && l.includes("probe failed")),
-            `the B3 record must stay on the record-only path (log: ${logs.filter((l) => l.includes("b3-egress")).join(" || ")})`,
+        assert.equal(r2.status, 400, `a no-id B3 string turn must hit the universal h_ gate (got ${r2.status}: ${r2.body.slice(0, 200)})`);
+        assert.deepEqual(
+            v3rows(view()), v3rows(v1),
+            "the rejected B3 turn must record nothing (atomic zero-write)",
         );
     } finally {
         await srv?.close();
@@ -177,8 +147,10 @@ function v3rows(rows: EgressViewRow[]): Array<string> {
     return rows.map((r) => `${r.msgid}|${r.type}|${r.role}|${r.bytes ?? ""}`);
 }
 
-test("B3 × egress plane OFF (default): the fast path is untouched, no op-log rows", async () => {
-    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+test("B3 × egress plane OFF (explicitly disabled — default flipped ON by #8452): the fast path is untouched, no op-log rows", async () => {
+    // #8452 flipped egressPlane DEFAULT-ON, so "unset" no longer means off —
+    // pin it off explicitly to keep testing the inert fast path.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = freshDir();
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;

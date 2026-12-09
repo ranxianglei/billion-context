@@ -1240,10 +1240,11 @@ const dshTurn = async (ctx, prompt, sid, tag) => {
   if (sid.v) args.push("--session-id", sid.v);
   args.push("--json", prompt);
   const r = sh("dsh", args, { cwd: ctx.workDir, env: ctx.dshEnv, timeout: ctx.TMO });
+  ctx.lastHostPid = r.pid;
   fs.appendFileSync(path.join(ctx.laneDir, "turn-stderr.log"), `\n=== ${tag} exit=${r.status} ===\n${r.stderr}\n`);
   const { sid: s, final } = parseEvents(r.stdout);
   if (s) sid.v = s;
-  return { ok: r.status === 0 && !!final, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
+  return { ok: r.status === 0 && !!final, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final, pid: r.pid };
 };
 
 const dshSmallWindow = (ctx, lastP) => {
@@ -1261,6 +1262,12 @@ function dshRecipe(api) {
   const baseSuffix = api === "anthropic-messages" ? "" : api === "google-generative-ai" ? "/v1beta" : "/v1";
   return {
     type: "native", pluginAgent: "dsh", wireApi: api,
+    // Ephemeral native host (like pi): each `dsh headless` is a fresh process,
+    // so the phase-4 restart proof compares host PIDs. The marathon drives the
+    // same fold + egress-DB verdict (no h_ ids) the pi lane gets — dsh must
+    // record host message ids on the egress plane too (#8452).
+    hostEphemeral: true,
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 36),
     // guarantee ≥2 LLM requests per turn so the model-info retry (see
     // BILI_MODEL_INFO_RETRY_MS) gets a second request to stamp the window on
     warmupPrefix: DSH_WARMUP_PREFIX,
@@ -1392,6 +1399,13 @@ const RECIPES = {
   // ---- opencode v1: native lane, openai-chat -----------------------------
   opencode: {
     type: "native", pluginAgent: "opencode",
+    // Ephemeral native host (like pi): each `opencode run` is a fresh process,
+    // so the phase-4 restart proof compares host PIDs instead of looking for a
+    // long-lived proxy instance record. The marathon drives the same fold +
+    // egress-DB verdict (no h_ ids) the pi lane gets — opencode must record
+    // host message ids on the egress plane too (the opencode-eg-host-ids fix).
+    hostEphemeral: true,
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 36),
     async setup(ctx) {
       const ocCfg = path.join(ctx.laneDir, "xdg/config/opencode");
       fs.mkdirSync(ocCfg, { recursive: true });
@@ -1433,6 +1447,7 @@ const RECIPES = {
       if (sid.v) args.push("-s", sid.v);
       args.push(prompt);
       const r = sh((process.env.GATE_OC1_BIN || "opencode").trim(), args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      ctx.lastHostPid = r.pid;
       // v1 CLI does NOT print the session id — capture it from storage:
       // newest ses_*.json under $XDG_DATA_HOME/opencode/storage (message/ &
       // session_diff/ are both keyed by session id; the lane XDG is hermetic).
@@ -1446,7 +1461,7 @@ const RECIPES = {
           : [];
         if (files[0]) sid.v = files[0].f.replace(/\.json$/, "");
       }
-      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
+      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
     },
   },
 
@@ -1457,6 +1472,11 @@ const RECIPES = {
   // it as `opencode2` (GATE_OC2_BIN="opencode2").
   opencode2: {
     type: "native", pluginAgent: "opencode",
+    // Ephemeral native host (like pi/opencode): each `opencode run` is a fresh
+    // process, so the phase-4 restart proof compares host PIDs. The marathon
+    // drives the same fold + egress-DB verdict (no h_ ids) the pi lane gets.
+    hostEphemeral: true,
+    marathon: Number(process.env.GATE_MARATHON_CHUNKS || 36),
     async setup(ctx) {
       const shim = path.join(ctx.laneDir, "native-plugin");
       fs.mkdirSync(shim, { recursive: true });
@@ -1498,13 +1518,14 @@ const RECIPES = {
       if (sid.v) args.push("-s", sid.v);
       args.push(prompt);
       const r = sh(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      ctx.lastHostPid = r.pid;
       if (!sid.v) {
         // --format json emits event lines; capture the session id either from
         // the JSON events or the v1-style storage tree (both keyed ses_*).
         const m = /ses_[A-Za-z0-9_]+/.exec(r.stdout + r.stderr);
         if (m) sid.v = m[0];
       }
-      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
+      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
     },
   },
 

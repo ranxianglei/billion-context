@@ -49,6 +49,11 @@ async function harness(pin: boolean): Promise<Harness> {
     else delete process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // Legacy msgid-lane flow test: asserts against the `messages` table. The
+    // egress plane is DEFAULT-ON (2026-12-09 owner ruling), and an eg instance
+    // creates only the 7-table schema (no `messages`) — force the legacy mode
+    // this test exercises. eg behaviour has its own suites (tests/eg-*.test.ts).
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
