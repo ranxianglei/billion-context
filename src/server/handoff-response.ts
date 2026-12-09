@@ -4,6 +4,7 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
+import { recordEgressReply } from "./egress-lane-io.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -172,6 +173,33 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // bounded by the HANDOFF_REPLY_MAX_BYTES cap) — accepted to
                 // close the idle-persistence gap without touching the view.
                 if (rows.length > 0) session.metadata["handoffReply"] = { request, rows };
+            }
+            // 2026-12-10 (server-issued identity): record the reply into the
+            // egress op log so it carries a server-issued rid and survives a
+            // restart. The metadata stash above is stripped for egress sessions,
+            // so without this the reply would be lost on restart (the #6947
+            // idle-persistence gap, egress flavour). Kernel ids are derived
+            // exactly as the stash does (ClusterCounter pre-seeded from the
+            // snapshot) so an identical re-send matches the recorded rows by
+            // bytes. Best-effort — never breaks the response.
+            try {
+                const egressClusters = new ClusterCounter();
+                if (Array.isArray(snapshot)) {
+                    for (const m of snapshot) {
+                        const b = baseIdOfCore(m);
+                        if (b !== null) egressClusters.next(b);
+                    }
+                }
+                const derived: BiliMessage[] = [];
+                for (const entry of messages.values()) {
+                    const m = restampForJoin(protocol, entry.message);
+                    const b = baseIdOfCore(m);
+                    if (b === null) continue; // image-part core — skip (same rule as the stash)
+                    derived.push({ ...m, id: egressClusters.next(b) });
+                }
+                if (derived.length > 0) recordEgressReply(session.id, derived);
+            } catch {
+                /* best-effort: reply recording must never break the response */
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);

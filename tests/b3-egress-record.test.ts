@@ -134,10 +134,18 @@ test("B3 × egress plane: string-input continuation is recorded once, empty/dupl
         const fresh = responsesToCore({ model: MODEL, stream: false, previous_response_id: "resp-1", input: "hello continuation" } as ResponsesRequestBody);
         const expectedKernelId = elementOfCore(fresh.msgs[0]!.id).element;
         const added = v2.filter((r) => !beforeRids.has(r.rid));
-        assert.equal(added.length, 1, `the B3 string turn must add exactly one flow row (got: ${JSON.stringify(added)}; view: ${JSON.stringify(v2)})`);
-        assert.equal(added[0]!.msgid, "", `the new row carries the server-issued "" identity (got ${JSON.stringify(added[0]!.msgid)})`);
-        assert.ok(added[0]!.bytes!.includes(expectedKernelId), `the deterministic kernel id is preserved in the recorded bytes (want ${expectedKernelId}, got ${added[0]!.bytes})`);
-        assert.equal(added[0]!.role, "user");
+        // 2026-12-10 (server-issued identity): the turn now also records the
+        // assistant reply at save() time (the reply is a server-issued row).
+        // The B3 fast path's contribution is the USER row — assert that
+        // specifically; the reply row is asserted separately below.
+        const addedUser = added.filter((r) => r.role === "user");
+        const addedReply = added.filter((r) => r.role === "assistant");
+        assert.equal(addedUser.length, 1, `the B3 string turn must add exactly one user flow row (got: ${JSON.stringify(added)}; view: ${JSON.stringify(v2)})`);
+        assert.equal(addedUser[0]!.msgid, "", `the new row carries the server-issued "" identity (got ${JSON.stringify(addedUser[0]!.msgid)})`);
+        assert.ok(addedUser[0]!.bytes!.includes(expectedKernelId), `the deterministic kernel id is preserved in the recorded bytes (want ${expectedKernelId}, got ${addedUser[0]!.bytes})`);
+        assert.equal(addedUser[0]!.role, "user");
+        assert.equal(addedReply.length, 1, `the turn's assistant reply is recorded once (server-issued identity) (got: ${JSON.stringify(addedReply)})`);
+        assert.equal(addedReply[0]!.msgid, "", `the reply row carries the server-issued "" identity`);
         for (const r of v1) {
             assert.ok(v2.some((x) => x.rid === r.rid), `the flow must not lose rid ${r.rid} (append-only) — got: ${JSON.stringify(v2.map((x) => x.rid))}`);
         }

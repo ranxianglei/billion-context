@@ -35,7 +35,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
-import { stampEgressRids, stampEgressSeqs } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids, stampEgressSeqs, recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -195,4 +195,61 @@ test("7: both stampers reach idless cores — msgid path (bytes-id fallback) and
     // and after the record, the fresh row's number is its rid:
     const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "fresh")]);
     assert.equal(view[3]!.rid, 3, "the fresh row's issued number is rid 3 — the same number the counter hands it live");
+});
+
+test("8: the server-issued reply is recorded at return time and survives a restart", { timeout: 60_000 }, () => {
+    const sid = "s-idless-8";
+    const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(store1);
+    _setStoreForTest(store1);
+    const st1 = store1.egressOpLogStore()!;
+    // The idless request turn (the client sent no id).
+    turn(st1, sid, [M(H(1), "what is 2+2?")]);
+    const before = st1.egressStateView(sid);
+    const frontierBefore = Math.max(...before.map((r) => r.rid ?? 0));
+
+    // The server returns the reply — recordEgressReply mints its rid NOW
+    // (2026-12-10 server-issued identity: the reply is a first-class ledger
+    // row, not a metadata stash that egress sessions strip on persist).
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, undefined, st1);
+    assert.equal(ok, true, "the reply is recorded");
+
+    const after = st1.egressStateView(sid);
+    assert.equal(after.length, before.length + 1, "exactly one new row — the reply");
+    const replyRow = after[after.length - 1]!;
+    assert.equal(replyRow.msgid, "", "the reply carries the server-issued \"\" identity");
+    assert.ok((replyRow.rid ?? 0) > frontierBefore, "the reply rid is above the request frontier");
+    assert.equal(replyRow.role, "assistant");
+    assert.ok(replyRow.bytes!.includes(H(2)), "the reply bytes carry the deterministic kernel id");
+    // The request rows are untouched — the rebuild is byte-faithful, so the
+    // diff sees them unchanged and records ONLY the reply tail (no spurious U).
+    assert.deepEqual(
+        after.slice(0, before.length).map((r) => [r.msgid, r.rid, r.bytes]),
+        before.map((r) => [r.msgid, r.rid, r.bytes]),
+        "the request rows are unchanged — no spurious ops",
+    );
+
+    // Idempotency: re-recording the SAME reply (a retry / degenerate
+    // continuation) is a no-op — the ledger already holds it at the tail.
+    const ok2 = recordEgressReply(sid, reply, undefined, st1);
+    assert.equal(ok2, false, "an identical reply at the tail is not re-recorded");
+    assert.equal(st1.egressStateView(sid).length, after.length, "no duplicate row");
+
+    // The restart: the reply SURVIVES. The old behaviour lost it — the reply
+    // lived only in the session-metadata stash, which egress sessions strip on
+    // persist, so an idle session's last turn was gone after a restart.
+    store1.closeQuietly();
+    stores.splice(stores.indexOf(store1), 1);
+    const store2 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    stores.push(store2);
+    _setStoreForTest(store2);
+    const st2 = store2.egressOpLogStore()!;
+    const survived = st2.egressStateView(sid);
+    assert.deepEqual(
+        survived.map((r) => [r.msgid, r.rid, r.role]),
+        after.map((r) => [r.msgid, r.rid, r.role]),
+        "the reply survives the restart byte-for-byte",
+    );
+    assert.ok(survived.some((r) => r.role === "assistant" && r.bytes!.includes(H(2))), "the recorded reply is still there after the restart");
 });

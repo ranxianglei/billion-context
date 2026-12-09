@@ -56,6 +56,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
@@ -634,4 +635,82 @@ export function stampEgressRids(
         return { ...m, ledgerSeq: n };
     });
     return touched ? out : (msgs as BiliMessage[]);
+}
+
+/**
+ * 2026-12-10 (server-issued identity): record the assistant REPLY into the
+ * egress op log the moment it is captured, so the reply carries a
+ * server-issued rid and survives a restart. This closes the "server reply is
+ * not persisted" gap: the reply used to live only in the session-metadata
+ * stash (which egress sessions strip on persist) and reached the ledger only
+ * when a LATER request re-sent it — an idle session's last turn was lost.
+ *
+ * The reply is appended to the recorded request conversation. The diff
+ * matches every existing row (rid preserved, bytes untouched) and mints fresh
+ * rids for the reply rows only. Idless reply rows carry msgid "" — the
+ * deterministic kernel id lives in the recorded bytes, and an identical re-send
+ * matches by occurrence + bytes (no hash identity match).
+ *
+ * Best-effort by contract: a recording failure NEVER breaks the response path
+ * (the reply still goes out to the client). Returns true when rows were
+ * appended. No-op (false) when the plane is off, the store is unavailable, the
+ * session has no recorded request yet, or the conversation cannot be rebuilt
+ * byte-exactly (degrade, never guess).
+ */
+export function recordEgressReply(
+    sessionId: string,
+    replyMessages: readonly BiliMessage[],
+    log?: LaneLog,
+    store?: EgressOpLogStore | null,
+): boolean {
+    if (!egressPlaneGateOn() || replyMessages.length === 0) return false;
+    const st = store ?? getStore()?.egressOpLogStore();
+    if (!st) return false;
+    try {
+        const view = st.egressStateView(sessionId);
+        // No recorded request yet → nothing to append to. (Non-egress sessions
+        // also land here: their view is empty, so the metadata stash stays the
+        // persistence path for them.)
+        if (view.length === 0) return false;
+        // Idempotency / degenerate-continuation guard: a single-message reply
+        // identical to the ledger's current tail (same role + same kernel id)
+        // is a re-continuation or a retry — the ledger already holds it, and
+        // recording it again would duplicate the row (an empty-input
+        // continuation whose mock/upstream reply matches the previous one).
+        // Real continuations differ in content → differ in kernel id → record.
+        if (replyMessages.length === 1) {
+            const tail = view[view.length - 1]!;
+            const only = replyMessages[0]!;
+            if (tail.msgid !== EGRESS_SYSTEM_MSGID && only.role === tail.role) {
+                let tailId: string | undefined;
+                try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { /* unparseable tail → record */ }
+                if (tailId !== undefined && only.id === tailId) return false;
+            }
+        }
+        // Rebuild the recorded request conversation from the log, then append
+        // the reply. The rebuild is byte-faithful (the row bytes ARE the core
+        // JSON), so the diff sees the request rows unchanged and records only
+        // the reply tail.
+        const requestCore = rebuildCoreFromLog(view);
+        if (requestCore === null) return false;
+        const baseSeq = st.egressStateMaxSeq(sessionId);
+        const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
+        const before = view.length;
+        const recorded = recordEgressTurn({
+            store: st,
+            sessionId,
+            prev: view,
+            baseSeq,
+            conversation: [...requestCore, ...replyMessages],
+            systemText,
+            nowMs: Date.now(),
+            // Record-only: the reply is server-generated and trusted, and an
+            // append never trips the armed U/D/I invariants. Keeping it
+            // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
+        });
+        return recorded.length > before;
+    } catch (err) {
+        log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+    }
 }
