@@ -470,7 +470,20 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     const inputTypes = Array.isArray(inputArr)
                         ? inputArr.map((it) => (it !== null && typeof it === "object" ? String((it as { type?: unknown }).type ?? (it as { role?: unknown }).role ?? "?") : "?")).join(",")
                         : "nonarray";
-                    logHostEvent("warn", "[native-client]", `[bili-opencode][diag] sid=${sid} bail="${envelopeAttach.lastBail}" autoIds=${JSON.stringify(alignedMsgIdsForWireAuto(sid, body))} harvest=${JSON.stringify(__debugHarvestState(sid))} wireTypes=[${inputTypes}]`);
+                    // per-item structure: type/role/id/content-block-types so the wire can be compared 1:1 with the harvest
+                    const inputStruct = Array.isArray(inputArr)
+                        ? inputArr.map((it, i) => {
+                            if (it === null || typeof it !== "object") return `${i}:${typeof it}`;
+                            const o = it as Record<string, unknown>;
+                            const t = String(o.type ?? o.role ?? "?");
+                            const role = o.role !== undefined ? String(o.role) : "";
+                            const id = o.id !== undefined ? String(o.id) : "";
+                            let cb = "";
+                            if (Array.isArray(o.content)) cb = "[" + o.content.map((c) => (c !== null && typeof c === "object" ? String((c as { type?: unknown }).type ?? "?") : typeof c)).join("|") + "]";
+                            return `${i}:{t=${t}${role ? `,role=${role}` : ""}${id ? `,id=${id}` : ""}${cb ? `,cb=${cb}` : ""}}`;
+                        }).join(" ")
+                        : "nonarray";
+                    logHostEvent("warn", "[native-client]", `[bili-opencode][diag] sid=${sid} bail="${envelopeAttach.lastBail}" autoIds=${JSON.stringify(alignedMsgIdsForWireAuto(sid, body))} harvest=${JSON.stringify(__debugHarvestState(sid))} wireTypes=[${inputTypes}] wireStruct=${inputStruct}`);
                 }
                 return;
             }
