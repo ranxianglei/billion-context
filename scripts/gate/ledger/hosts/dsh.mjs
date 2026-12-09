@@ -64,7 +64,13 @@ export async function materialize(ctx) {
   fs.mkdirSync(profileDir, { recursive: true });
   fs.writeFileSync(path.join(profileDir, "package.json"), JSON.stringify({
     name: "dsh-profile-gate", private: true, dependencies: {},
-    dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"] } },
+    // #8453: CB (egress-on) cells MUST load the bili bundle so the dsh-native
+    // plugin stamps host msgids onto the wire. Without it dsh sends id-less
+    // messages, bili's kernel mints content-hash h_ ids, and the egress_identity
+    // gate (#8452) rejects every turn (cell crashes with no verdicts). CA (legacy)
+    // cells keep the stock profile — the legacy identity plane tolerates the H6
+    // msgid-quality red by design (ALLOWED_RED), so they do not need the plugin.
+    dsh: { profile: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", ...(ctx.egressPlane ? ["billion-context"] : [])] } },
   }, null, 2) + "\n");
   fs.writeFileSync(path.join(profileDir, "cordis.yml"), "[]\n");
   fs.writeFileSync(path.join(profileDir, "pnpm-workspace.yaml"), ["packages:", "  - .", "nodeLinker: hoisted", "autoInstallPeers: false", ""].join("\n"));
@@ -98,7 +104,13 @@ export function writeConfig(ctx, { window, ew, model }) {
   const baseSuffix = ew === "AM" || ew === "GA" ? "" : "/v1";
   fs.writeFileSync(ctx.biliConfig, JSON.stringify({
     providers: { [ctx.REC_URL]: { models: { [model]: { context: window, output: window === ctx.G.bigWindow ? 32768 : 4096 } } } },
-    ...(ctx.egressPlane ? { rollout: { features: { egressPlane: true } } } : {}),
+    // Explicit, never default-dependent: #8452 flipped the egressPlane default to
+    // ON (knobs.ts egressPlaneGateOn: unset → true). The CA (legacy) cells must pin
+    // it OFF explicitly — omitting the key would let them silently become egress-on,
+    // where the #8100 h_ fallback (a tolerated red on the legacy identity plane)
+    // trips the fatal egress_identity gate and crashes the cell before it emits any
+    // verdict. CB (ctx.egressPlane === true) stays on, unchanged.
+    rollout: { features: { egressPlane: ctx.egressPlane } },
   }, null, 2));
   fs.writeFileSync(path.join(ctx.profileDir, "cordis.patch.yml"), [
     "- id: agent-default-model",
@@ -122,9 +134,30 @@ export function writeConfig(ctx, { window, ew, model }) {
 /** One dsh headless turn. Writes dsh-<label>.jsonl capture. */
 export function turnDsh(ctx, label, prompt) {
   const { G } = ctx;
+  // #8453: CB (egressPlane) cells need the bili plugin loaded so dsh stamps
+  // host msgids onto the wire (maybeStampEnvelopeMsgIds). The stock cell
+  // disables every native bootstrap with BILI_PROVIDER_REWRITES="" (the cell
+  // owns the proxy lifecycle for the S0 window shrink), which also kills the
+  // plugin -> no msgids -> kernel mints content-hash h_ ids -> the #8452
+  // egress_identity gate 400s every turn (cell crashes, no verdicts). An
+  // EXPLICIT attach (BILLION_CONTEXT_ATTACH -> the cell's own bili proxy) lets
+  // the plugin stamp + route THROUGH the cell's proxy (recorder untouched) and
+  // never spawns a second one — fail-closed on proxy death, which is exactly
+  // compatible with the cell's kill/start lifecycle. planNativeDsh returns
+  // "off" while BILI_PROVIDER_REWRITES is *defined* (even ""), so it must be
+  // removed for the attach branch to engage. CA (legacy) cells stay stock —
+  // the H6 msgid-quality red is tolerated there by design (ALLOWED_RED).
+  const runEnv = ctx.egressPlane
+    ? (() => {
+        const e = { ...ctx.childEnv };
+        e.BILLION_CONTEXT_ATTACH = `http://127.0.0.1:${ctx.port}`;
+        delete e.BILI_PROVIDER_REWRITES;
+        return e;
+      })()
+    : ctx.childEnv;
   const runOnce = (sid, attempt) => {
     const r = spawnSync(G.dshBin, ["--profile", "gate", "headless", "--json", ...(sid ? ["--session-id", sid] : []), prompt], {
-      encoding: "utf8", timeout: G.turnTimeout, cwd: ctx.workDir, env: ctx.childEnv,
+      encoding: "utf8", timeout: G.turnTimeout, cwd: ctx.workDir, env: runEnv,
     });
     fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}${attempt > 1 ? `-retry${attempt}` : ""}.jsonl`), r.stdout || "");
     if (r.stderr) fs.writeFileSync(path.join(ctx.baseDir, `dsh-${label}${attempt > 1 ? `-retry${attempt}` : ""}.err`), r.stderr);
