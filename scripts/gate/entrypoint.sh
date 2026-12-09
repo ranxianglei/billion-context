@@ -122,6 +122,10 @@ log "5. release-gate-local (lanes A compression / B switch / U registry)"
 rm -rf "$SCRATCH"
 KEEP_FLAG=""
 [ "${GATE_KEEP:-0}" = "1" ] && KEEP_FLAG="--keep"
+# GATE_TURN_ALIGNED=1 also turns the mode on for the container's fast A/B/U
+# lanes (release-gate-local reads the flag from argv, not env — forward it).
+TA_FLAG=""
+[ "${GATE_TURN_ALIGNED:-0}" = "1" ] && TA_FLAG="--turn-aligned"
 set +e
 env \
   GATE_DSH_BIN=dsh GATE_PNPM_BIN=pnpm \
@@ -136,7 +140,7 @@ env \
   GATE_SKIP="$SKIP" \
   node "$REPO/scripts/release-gate-local.mjs" \
     --tarball "$TGZ" --base-dir "$SCRATCH" --with-update $KEEP_FLAG \
-    ${ABU_SKIP:+--skip "$ABU_SKIP"} \
+    ${ABU_SKIP:+--skip "$ABU_SKIP"} ${TA_FLAG} \
   2>&1 | tee "$WORK/gate-local.log"
 RC_GATE=${PIPESTATUS[0]}
 

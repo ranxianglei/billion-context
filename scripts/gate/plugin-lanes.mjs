@@ -51,7 +51,11 @@
 //      window; by default it derives from the live t2-end payload),
 //      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
 //      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
-//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE)
+//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE),
+//      GATE_TURN_ALIGNED (#8432: "1" injects compress.turnAligned into every
+//      lane's bili.json and adds two hard wire assertions — the turn-aligned
+//      mode note rides the wire nudge, and the t1 user message (turn anchor)
+//      is still verbatim on post-fold wire requests)
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -287,6 +291,14 @@ function buildChunk(i) {
   return out.join("\n");
 }
 const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached — compress now/;
+// #8432 turn-aligned folding (GATE_TURN_ALIGNED=1): the mode note rides the
+// nudge text, so a wire nudge must carry it; and turn-start user messages are
+// anchors — post-fold wire requests must still carry the t1 prompt verbatim
+// (the anchor-protection promise at the wire, not just in kernel unit tests).
+// The probe is the fixed prefix of t1Prompt; t2/t3/t4 prompts never contain it.
+const TURN_ALIGNED = String(process.env.GATE_TURN_ALIGNED || "") === "1";
+const TURN_NOTE_WIRE_RE = /Turn-aligned mode is ON/;
+const TURN_ANCHOR_WIRE_PROBE = "Read corpus.md in your cwd fully";
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
 // A refusal that quotes the marker prefix ("I won't invent a `GATE-MARK-S07-…` word")
 // must not pass — hence full codeword + TITLE anchor.
@@ -394,7 +406,7 @@ async function runLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0 },
+      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
@@ -1025,6 +1037,29 @@ async function runLane(agent, recipe) {
   const nudgeGuaranteed = wireNudge || (marathonFast && logIdle);
   record(agent, marathonFast ? "nudge evidence (fast subset: not guaranteed)" : "nudge reached the model (hard)", nudgeGuaranteed,
     `${wireNudge ? "wire:seen" : "wire:MISSING"} / ${logNudge ? "log:INJECT" : "log:none"}${logSuppressed ? " / log:ARMED-SUPPRESSED(#3401 shape)" : ""}${logIdle ? " / log:idle" : ""}${logNudge && !wireNudge && !logSuppressed ? " / INJECT-but-never-forwarded: nudge text never reached upstream (check preflight fail-fast loops)" : ""}${marathonFast && !wireNudge && logIdle ? " / fast subset did not cross the 50K pending threshold; full 36-chunk gate keeps this hard" : ""}`);
+
+  // ---- #8432 turn-aligned folding (GATE_TURN_ALIGNED=1) -------------------
+  // Two wire-truth assertions on top of the shared flow:
+  if (TURN_ALIGNED) {
+    // (1) The mode note rides the nudge text (kernel TURN_ALIGNED_NOTE). When
+    // a nudge actually rode the wire it MUST carry the note; with no wire
+    // nudge this check is vacuous — the hard nudge assertion above owns
+    // delivery. Never adds a red beyond a nudge-delivery failure.
+    const noteOnWire = reqs.some((r) => TURN_NOTE_WIRE_RE.test(JSON.stringify(r.body || {})));
+    record(agent, "turn-aligned note rides the wire nudge", !wireNudge || noteOnWire,
+      wireNudge ? (noteOnWire ? "wire:nudge+note" : "wire:nudge-seen-but-note-MISSING (#8432 note not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
+    // (2) Anchor protection at the wire: the t1 user message is a turn anchor
+    // — post-fold wire requests must still carry it verbatim. Every fold
+    // path makes the LAST request post-fold (preflight folds before
+    // forwarding the overshooting request; a model-side fold is followed by
+    // more requests; with no fold the anchor is trivially on the wire and
+    // the fold assertion above is the red one). Checking the last 10
+    // requests absorbs host-side request-shape quirks.
+    const tail = reqs.slice(-10);
+    const anchorSeen = tail.some((r) => JSON.stringify(r.body || {}).includes(TURN_ANCHOR_WIRE_PROBE));
+    record(agent, "turn anchor verbatim on post-fold wire", anchorSeen,
+      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
+  }
 
   const noise = (log.match(/unknown tool "[^"]+"/gi) || []).slice(0, 3);
   record(agent, "no unknown-tool loops", noise.length === 0, noise.join(" | "));

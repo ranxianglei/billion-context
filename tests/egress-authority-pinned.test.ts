@@ -184,19 +184,20 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
         );
         assert.ok(store!.snapPinLiveIds("conv-armed").length > flowLedgerAfterT2.length, "the flow ledger kept growing while the projection froze");
 
-        // 3. Unpinned control: the seam never logs egress-authority.
+        // 3. Unpinned control: the seam never logs egress-authority. Since
+        //    the 2026-12-09 hardening (ANY h_ id at the flow write fails the
+        //    WHOLE request) a plain NO-ID session can no longer be recorded:
+        //    the kernel content-hashes its messages and the universal h_ gate
+        //    400s the request. The authority seam stays unarmed (no
+        //    egress-authority log) and nothing lands in the flow.
         const r3 = await post("conv-plain", [msg("user", 0)], undefined);
-        assert.equal(r3.status, 200);
-        const r3b = await post("conv-plain", [msg("user", 0), msg("assistant", 1)], undefined);
-        assert.equal(r3b.status, 200);
+        assert.equal(r3.status, 400, `a plain no-id client under the egress plane must hard-fail (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.headers.get("x-bili-env-fault"), "egress_identity", "the fault is the egress identity class");
         assert.ok(
             !logs.some((l) => l.includes("conv-plain") && l.includes("egress-authority")),
             "the authority seam is pinned-lane only — no egress-authority log for an unpinned session",
         );
-        assert.ok(
-            logs.some((l) => l.includes("conv-plain") && l.includes("egress-serve: served")),
-            "egress-serve still runs for the unpinned session",
-        );
+        assert.equal(flowRows("conv-plain"), 0, "the fault is atomic: nothing recorded for the failed session");
 
         // 4. Hard-fail: corrupt EVERY egress row (state + flow) while the
         //    server is live. The store holds no persistent read snapshot, so

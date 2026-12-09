@@ -4,8 +4,8 @@
  * ruling 1, #6785 perf work). Each turn diffs the outbound conversation view
  * against the previous turn's and appends the sparse op batch to the dual
  * tables. Outbound bytes are served from the log only behind the serve key
- * (segment 4b). Gated by rollout key `egressPlane` (default 0 = no recording
- * at all).
+ * (segment 4b). Gated by rollout key `egressPlane` (DEFAULT-ON since the
+ * 2026-12-09 owner ruling — see knobs.ts egressPlaneGateOn).
  *
  * SELF-CONTAINED BYTES (ruling 7439-1): each view row carries the message's
  * FINAL core JSON string directly (the system row carries the system text).
@@ -42,7 +42,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -61,28 +61,13 @@ export class EgressAuthorityRejectError extends Error {
     }
 }
 
-/** #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
- * (deriveMessageId, kernel/src/wire/message-id.ts) — "h_" + 16 hex, plus the
- * ClusterCounter's optional _<N> suffix. A host-id session must never mint
- * these into the ledger: their arrival means the client shipped an
- * envelope-less full body after losing its ids (the disconnect remint — the
- * #8098 incident: upstream drop → every msgid lost → the kernel mints h_ →
- * the diff retires ALL host-id rows and re-bases the session under hash ids
- * = permanent, unrecoverable identity loss). */
-const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
-
-/** #8098 (owner ruling 2026-12-02): 400-class fault — the client's identity
- * contract is broken (a content-derived id minted into a host-id session, or
- * a wire id reused for a DIFFERENT message). The lane catch maps it to a
- * hard 400 + x-bili-env-fault:egress_identity; the client's recovery is to
- * forget its ack and reanchor (one create next turn) — recoverable, and
- * NOTHING is recorded (the whole op batch is rejected before the write). */
-export class EgressIdentityFaultError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "EgressIdentityFaultError";
-    }
-}
+// #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
+// (EGRESS_H_ROOT_RE) and the 400-class EgressIdentityFaultError now live in
+// egress-state.ts — the flow WRITE chokepoint throws them there (2026-12-09
+// owner ruling: with the egress plane ON, ANY self-generated h_ id reaching
+// an egress_flow write fails the whole request). Re-exported here so the
+// existing importers (prepare-openai, egress-lane-io, tests) keep working.
+export { EgressIdentityFaultError } from "./egress-state.js";
 
 /** #8098 (owner ruling 2026-12-02): 500-class fault — a ledger invariant the
  * freeze semantics make impossible by construction (an update op on a
