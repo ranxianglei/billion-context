@@ -121,6 +121,22 @@ test("#8509 negative: a 413 is NOT labeled generic (it is the #4452/#7537 size p
     assert.ok(!has8509(captured), `413 must not produce the #8509 generic line, got: ${captured.map((c) => c.msg).join(" | ")}`);
 });
 
+test("#8509 negative: an English size-verdict 400 is handled by the #7537 branch, NOT labeled generic", async () => {
+    // The else-if ordering pins the discrimination (#3617): a 400 whose body matches
+    // SIZE_ERROR_RE takes the #7537 size branch, so the generic #8509 line stays dark.
+    // A future reordering of the two blocks would surface here. "Request entity too
+    // large" matches SIZE_ERROR_RE but NO CONTEXT_OVERFLOW_PATTERNS entry (the
+    // /request_too_large/i pattern requires underscores, this has spaces), so it
+    // isolates the size path rather than the overflow path.
+    const body = '{"error":{"message":"Request entity too large; reduce your payload","type":"invalid_request_error"}}';
+    const { captured } = await runOnce(400, body);
+    assert.ok(!has8509(captured), `a size-verdict 400 must not produce the #8509 generic line, got: ${captured.map((c) => c.msg).join(" | ")}`);
+    assert.ok(
+        captured.some((c) => c.msg.includes("upstream size verdict")),
+        `expected the #7537 size-verdict line on the size 400, got: ${captured.map((c) => c.msg).join(" | ")}`,
+    );
+});
+
 test("#8509 negative: a CJK overflow 400 self-heals and is NOT labeled generic", async () => {
     // #3787-shaped CJK overflow: matches an overflow marker, so the overflow
     // self-heal arms and the generic-evidence branch must stay dark.
