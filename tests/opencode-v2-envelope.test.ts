@@ -73,7 +73,13 @@ const withEnv = async (vars: Record<string, string | undefined>, fn: () => Promi
 };
 
 const GATE_ON = { BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" };
-const GATE_OFF = { BILI_ROLLOUT_EGRESS_PLANE: undefined, BILI_ROLLOUT_PLUGIN_ENVELOPE: undefined };
+// #8452: a DEFAULT install now resolves both gates ON (egress plane defaults
+// on, pluginEnvelope is {percent:100}), so "gates off" can no longer be
+// expressed by leaving the rollout env unset — that would arm the envelope.
+// Force both gates explicitly off so this lane still proves the pre-envelope
+// safety property: with the bili gates disarmed, the vendor body goes out
+// byte-identical (no x_bili_env, messages array intact).
+const GATE_OFF = { BILI_ROLLOUT_EGRESS_PLANE: "0", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" };
 
 function req(url: string, body: unknown, headers: Record<string, string> = {}): Request {
     return new Request(url, {
@@ -277,7 +283,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 
-    it("gates off (default install): the vendor body goes out untouched", async () => {
+    it("gates off (explicit): the vendor body goes out untouched", async () => {
         await withEnv(GATE_OFF, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);

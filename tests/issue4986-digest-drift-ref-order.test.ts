@@ -22,6 +22,12 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4986-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// #8452: the egress plane now defaults ON, and an egress-on store does not
+// create the legacy messages/content projections (KDD #25) — the ingest
+// read-back verify this suite pins (#4986) is the LEGACY path. Pin the plane
+// off so the legacy verify still runs; same hermeticity pin as the other
+// legacy storage suites.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 

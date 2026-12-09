@@ -28,6 +28,26 @@ function initFor(body: unknown, headers: Record<string, string> = {}): RequestIn
 }
 
 describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/#6539)", () => {
+    // #8452: the envelope gate (egress plane AND pluginEnvelope) now defaults
+    // ON, which swaps a proven turn to the x_bili_env body and SKIPS the legacy
+    // x-bili-msg-ids stamp (opencode-native.ts: v1Envelope.attach returns the
+    // envelope, the legacy header lane below it never runs). This whole suite
+    // pins the LEGACY header lane (#6525/#6539), so it forces the envelope
+    // gate OFF for the describe — the same explicit-gate discipline the
+    // x_bili_env lane suite below uses. featureEnabled() resolves per call, so
+    // the env override is picked up without a restart; XDG is already hermetic
+    // (tests/preload-test-env.mjs), so no real rollout config can leak in.
+    const savedGateEnv: Record<string, string | undefined> = {};
+    before(() => {
+        for (const k of ["BILI_ROLLOUT_PLUGIN_ENVELOPE", "BILI_ROLLOUT_EGRESS_PLANE"]) savedGateEnv[k] = process.env[k];
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+    });
+    after(() => {
+        for (const [k, v] of Object.entries(savedGateEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    });
     beforeEach(() => {
         __resetOpencodeMsgIdsForTests();
     });

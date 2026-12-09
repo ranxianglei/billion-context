@@ -34,6 +34,11 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-watermark-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// #8452: the egress plane now defaults ON, and an egress-on store skips the
+// legacy messages/content projections (KDD #25). The watermark suite drives
+// the LEGACY ingest path (UnifiedStore/UnifiedShadow directly), so it pins the
+// plane off to keep exercising that path.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
