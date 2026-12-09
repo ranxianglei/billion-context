@@ -1,0 +1,23 @@
+<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>billion-context benchmark</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:40px auto;padding:0 20px;color:#222;line-height:1.6}
+h1{border-bottom:2px solid #0969da;padding-bottom:8px}h2{margin-top:32px;color:#0969da}
+table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #d0d7de;padding:6px 12px;text-align:left}
+th{background:#f6f8fa}tr:nth-child(even){background:#fafbfc}blockquote{border-left:4px solid #0969da;margin:16px 0;padding:8px 16px;background:#f6f8fa;color:#57606a}
+code{background:#f6f8fa;padding:2px 6px;border-radius:3px}</style></head><body>
+<h1>billion-context benchmark 统一报告</h1>
+
+生成:2026-12-10T03:45:25.330Z
+
+<blockquote>A/B 对比:同模型(qwen4-35b-a3b)、同任务、同判分器,唯一变量 = 带不带 billion-context(plugin)。</blockquote>
+<blockquote>垃圾 run(steps=0 且无输出,超时/争用废数据)已自动剔除。</blockquote>
+
+<h2>总览</h2>
+
+<table><tr><th>数据集</th><th>full</th><th>bc</th><th>样本</th></tr><tr><td>LongMemEval-S(记忆问答)</td><td>80.2%</td><td>72.2%</td><td>full 500 / bc 500</td></tr><tr><td>MemoryAgentBench(记忆问答)</td><td>60.8%</td><td>71.2%</td><td>full 32 / bc 31</td></tr></table>
+<h2>LongMemEval-S(记忆问答)</h2>
+
+<table><tr><th>指标</th><th>full(不用)</th><th>bc(用)</th></tr><tr><td>有效样本</td><td>500(弃垃圾 0)</td><td>500(弃垃圾 0)</td></tr><tr><td>准确率</td><td>80.2% (401/500)</td><td>72.2% (361/500)</td></tr><tr><td>平均步骤</td><td>7</td><td>10</td></tr><tr><td>平均上下文 tokens</td><td>554196</td><td>702975</td></tr><tr><td>平均缓存命中</td><td>444952</td><td>404264</td></tr><tr><td>平均输出 tokens</td><td>181</td><td>5568</td></tr><tr><td>平均总 tokens</td><td>554377</td><td>708543</td></tr><tr><td>平均耗时</td><td>29.0s</td><td>217.2s</td></tr></table>
+<h2>MemoryAgentBench(记忆问答)</h2>
+
+<table><tr><th>指标</th><th>full(不用)</th><th>bc(用)</th></tr><tr><td>有效样本</td><td>32(弃垃圾 0)</td><td>31(弃垃圾 0)</td></tr><tr><td>准确率</td><td>60.8% (291/479)</td><td>71.2% (331/465)</td></tr><tr><td>平均步骤</td><td>26</td><td>41</td></tr><tr><td>平均上下文 tokens</td><td>2715582</td><td>3256241</td></tr><tr><td>平均缓存命中</td><td>2480056</td><td>2400244</td></tr><tr><td>平均输出 tokens</td><td>1264</td><td>22763</td></tr><tr><td>平均总 tokens</td><td>2716846</td><td>3279004</td></tr><tr><td>平均耗时</td><td>189.0s</td><td>890.5s</td></tr></table>
+</body></html>
