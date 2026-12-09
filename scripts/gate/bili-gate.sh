@@ -16,6 +16,14 @@
 #   W wire switch (mid-session) | C compressed cache (daemon steady state)
 #
 # See config.example.json for the full key list.
+#
+# Caller env knobs honored from the host (default off/empty = unchanged):
+#   GATE_CONCURRENT / GATE_P_CONC / GATE_R_CONC — lane concurrency.
+#   GATE_TURN_ALIGNED=1 — run Lane P with compress.turnAligned on and assert
+#   the turn-aligned nudge note + fold-anchor visibility on the recorded
+#   wire (scripts/gate/plugin-lanes.mjs), AND turn the mode on for the
+#   container's fast A/B/U lanes (forwarded as --turn-aligned to
+#   scripts/release-gate-local.mjs via entrypoint.sh). Opt-in per run.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -157,6 +165,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_CC_STEADY_TURNS="$CC_TURNS" -e GATE_CC_CACHE_RATIO="$CC_CACHE" \
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
+  -e GATE_TURN_ALIGNED="${GATE_TURN_ALIGNED:-}" \
   -v bili-gate-npm-cache:/root/.npm \
   -v "$OUT_DIR:/work" \
   -e GATE_REV="$REV" -e GATE_SKIP="$SKIP" -e GATE_KEEP="$KEEP" \
