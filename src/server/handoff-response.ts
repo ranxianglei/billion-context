@@ -179,27 +179,30 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // restart. The metadata stash above is stripped for egress sessions,
             // so without this the reply would be lost on restart (the #6947
             // idle-persistence gap, egress flavour). Kernel ids are derived
-            // exactly as the stash does (ClusterCounter pre-seeded from the
-            // snapshot) so an identical re-send matches the recorded rows by
-            // bytes. Best-effort — never breaks the response.
-            try {
-                const egressClusters = new ClusterCounter();
-                if (Array.isArray(snapshot)) {
+            // EXACTLY as the stash does (ClusterCounter pre-seeded from the
+            // snapshot) and the same case the stash skips is skipped here: a
+            // folded re-render snapshot is a pruned view, so seeding the
+            // counter from it would mint the wrong cluster numbers and the
+            // re-send would churn the recorded row. Best-effort — never breaks
+            // the response.
+            if (session.lastMessagesFolded !== true && Array.isArray(snapshot)) {
+                try {
+                    const egressClusters = new ClusterCounter();
                     for (const m of snapshot) {
                         const b = baseIdOfCore(m);
                         if (b !== null) egressClusters.next(b);
                     }
+                    const derived: BiliMessage[] = [];
+                    for (const entry of messages.values()) {
+                        const m = restampForJoin(protocol, entry.message);
+                        const b = baseIdOfCore(m);
+                        if (b === null) continue; // image-part core — skip (same rule as the stash)
+                        derived.push({ ...m, id: egressClusters.next(b) });
+                    }
+                    if (derived.length > 0) recordEgressReply(session.id, derived);
+                } catch {
+                    /* best-effort: reply recording must never break the response */
                 }
-                const derived: BiliMessage[] = [];
-                for (const entry of messages.values()) {
-                    const m = restampForJoin(protocol, entry.message);
-                    const b = baseIdOfCore(m);
-                    if (b === null) continue; // image-part core — skip (same rule as the stash)
-                    derived.push({ ...m, id: egressClusters.next(b) });
-                }
-                if (derived.length > 0) recordEgressReply(session.id, derived);
-            } catch {
-                /* best-effort: reply recording must never break the response */
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);
