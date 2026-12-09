@@ -578,11 +578,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         const hookReg = await ctx.session?.hook?.("http.request", httpRequestHook);
         if (hookReg) registrations.push(hookReg);
 
-        // #5825: the `http.request` payload itself carries the structured turn
-        // (event.messages with host ids) — extraction lives in stampHeaders
-        // above, same event, so there is deliberately NO separate `context`
-        // hook here (that seam fired pre-request in older builds and could
-        // race the wire; reading this event can't).
+        // #5825→#8464: host msg ids are harvested by the `context` hook
+        // (registered below), NOT off this event — the `http.request` payload
+        // carries NO ids on real builds (its event.messages is undefined). The
+        // context hook fires right before request assembly with the full
+        // {id,role,content}[] list; this http.request hook then proves the
+        // harvested ids onto the wire (alignedMsgIdsForWireAuto) and stamps the
+        // envelope (maybeAttachEnvelope). The original #5825 design read ids
+        // off this event directly and broke once real builds stopped carrying
+        // them — which is exactly the h_-degrade this branch fixes.
         // http.response: the incremental adapter's ack seam (native mode only)
         // AND the envelope's ack bookkeeping (EVERY mode — launcher included:
         // the envelope client state needs the ack to shape append vs create
