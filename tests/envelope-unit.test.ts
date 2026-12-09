@@ -239,7 +239,13 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
     try {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        assert.equal(envelopeGateOn(SID), false, "both gates absent → plane off dominates");
+        // #8452 flipped the egress-plane default ON and pluginEnvelope ships
+        // percent 100, so ABSENT env now means ON for BOTH gates (the old
+        // "plane off dominates" premise is gone).
+        assert.equal(envelopeGateOn(SID), true, "both gates absent → both default ON");
+        // the egress plane is the MASTER gate: explicitly off → envelope off.
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        assert.equal(envelopeGateOn(SID), false, "plane explicitly off → envelope off regardless of the feature");
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         // #8279 GA: pluginEnvelope ships percent 100, so "feature off" is now an
         // EXPLICIT "0" — deleting the env means ON.
