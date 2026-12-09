@@ -558,6 +558,39 @@ test("opencode msgids: responses wire tool-call-only assistant (no message item)
         "a function_call with no preceding message item starts the assistant turn and consumes the harvest entry");
 });
 
+test("opencode msgids: responses wire tool result with no host id rides the assistant that issued the call (#8464)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_toolres_noid";
+    // opencode2 does NOT assign persistent host `msg_` ids to tool-result
+    // messages — the harvested tool entry carries id="". The function_call_output
+    // must ride the owning assistant's id (fcOwnerId) instead of bailing the
+    // whole envelope, which degraded every agentic turn to content-hash ids
+    // (the #8464 egress_flow h_ root cause). The r␀ token still proves the
+    // call_id pairing, so the alignment stays sound.
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+        ctxMessage("", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
+        ]),
+    ]);
+    const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+        { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"README\"}" },
+        { type: "function_call_output", call_id: "call_1", output: "file contents" },
+    ];
+    const ids = alignedMsgIdsForResponsesWire(sid, input);
+    assert.deepEqual(ids, ["msg_ru1", "msg_ra1", "msg_ra1"],
+        "the tool result (harvested with no host id) rides the assistant that issued the call, not a content-hash");
+    // The ids stay 1:1 with the wire input, so the envelope attaches instead of
+    // bailing to the legacy lane (which would let the server derive h_ ids).
+    const entries = envelopeWireEntries({ model: "m", input }, ids as string[]);
+    assert.ok(entries !== undefined, "the envelope attaches — ids are 1:1 with the responses wire input");
+    assert.equal(entries?.length, input.length, "one envelope entry per wire input item");
+});
+
 test("opencode msgids: responses wire reasoning item rides the assistant id so ids stay 1:1 with input (#8464)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_resp_reason";

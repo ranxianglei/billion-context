@@ -479,7 +479,12 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
         }
         if (type === "function_call_output" || type === "custom_tool_call_output") {
             const entry = p < entries.length ? entries[p] : undefined;
-            if (entry === undefined || entry.id === "" || entry.shape === null) return undefined;
+            // opencode2 does NOT assign persistent host `msg_` ids to tool
+            // result messages, so the harvested entry can legitimately carry
+            // id==="" — the r␀ token still proves the call_id pairing below.
+            // Rejecting an empty id here bailed the WHOLE envelope on every
+            // agentic turn (#8464), degrading it to content-hash ids.
+            if (entry === undefined || entry.shape === null) return undefined;
             if (entry.shape.role !== "user") return undefined; // tool results normalize to user
             const rToks = entry.shape.toks.filter((t) => t.startsWith(`r${T}`));
             if (rToks.length !== 1) return undefined; // one tool result per entry (merged results bail)
@@ -490,7 +495,13 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
             // match on the call-id anchor only (same contract as the openai
             // wire's tool message via openAiTokMatches).
             if (!openAiTokMatches(`r${T}${callId}`, rToks[0])) return undefined;
-            ids.push(entry.id);
+            // A tool result with no host id of its own belongs to the assistant
+            // turn that issued the calls — stamp it with that assistant's id
+            // (fcOwnerId, set by the sibling function_call / message item) so
+            // the envelope stays 1:1 with the wire instead of degrading.
+            const resultId = entry.id !== "" ? entry.id : fcOwnerId ?? "";
+            if (resultId === "") return undefined; // no owning assistant to ride → structural drift
+            ids.push(resultId);
             p++;
             fcBudget = 0;
             continue;
