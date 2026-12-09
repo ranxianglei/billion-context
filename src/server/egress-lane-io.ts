@@ -186,13 +186,27 @@ export function egressTinyBudget(parsed: unknown): boolean {
     return typeof value === "number" && value > 0 && value <= 200;
 }
 
-/** #7664 (PR-A): the in-memory kernel block set for the egress block ledger —
- *  present only for egress-on sessions (the latch set by
- *  resolveEgressAuthority). The lane passes it to recordAuthorityTurn / the
- *  inline recordEgressTurn call so the block tables get their per-turn diff
- *  (the unified-leg recorder never runs for these sessions). */
+/** #7664 (PR-A): the in-memory kernel block set for the egress block ledger.
+ *  The lane passes it to recordAuthorityTurn / the inline recordEgressTurn
+ *  call so the block tables get their per-turn diff (the unified-leg recorder
+ *  never runs for these sessions).
+ *
+ *  #8453: record-only egress sessions — proxy-mode clients with no pluginMode
+ *  (e.g. codex), never armed, never latched — fold too, and their fold state
+ *  must survive a cold resume. Pre-#8452 the gate was OFF by default and the
+ *  legacy `blocks` table carried those folds; #8452 (gate ON) dropped that
+ *  table (KDD #25) while this ledger stayed latch-gated, so a record-only
+ *  fold was persisted NOWHERE → cold resume replayed raw (#3573, "0 block(s)")
+ *  and the folded summary vanished from the wire (e2e-codex-persona launcher
+ *  mode). Recording AND the block-ledger consumption inside recordEgressTurn
+ *  are already gated on egressPlaneGateOn(), so widening this to every
+ *  egress-on install is safe: the armed-only freeze/invariant gates live
+ *  inside recordEgressTurn keyed on args.armed (#8098 — record-only turns keep
+ *  the permissive diff), not here. The cold-load read path rebuilds blocks for
+ *  ANY session with flow rows (shadow.ts egressOn = latch || egressStateMaxSeq
+ *  > 0) — it simply found an empty ledger before. */
 export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput | undefined {
-    return session.metadata?.["egressAuthority"] === true
+    return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents }
         : undefined;
 }
