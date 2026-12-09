@@ -15,6 +15,10 @@
 // runner's legacy preload cannot flip the story under them; the no-store test
 // builds an explicit enabled:false store and is mode-independent.
 process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this compress-from-store suite exercises the legacy ingest path,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";

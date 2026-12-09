@@ -30,6 +30,10 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this JSONL export suite renders from the legacy unified tables,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 

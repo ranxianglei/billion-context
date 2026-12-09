@@ -47,6 +47,11 @@ import { setLogCapture } from "../src/logger.js";
 import { SessionStore } from "../src/persist.js";
 import { _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.js";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`/web-summary tables); this storage-corruption suite exercises the
+// legacy unified path, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
 const SKIP = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 

@@ -12,6 +12,11 @@ import { SqliteBackend } from "../src/storage/backend.ts";
 import { planIngest } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this CCR-originals export suite renders from the legacy unified
+// tables, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const REF = "m00002";
 const PLACEHOLDER = buildStoredPlaceholder({ ref: REF, kind: "file read", tokens: 7, head: "original head", retrieveToolName: "acp_retrieve" });
 

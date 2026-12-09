@@ -8,6 +8,11 @@ import { exportSession } from "../src/export.ts";
 import { SessionStore } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this JSONL export suite renders from the legacy unified tables,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 function session(): Session {
     return {
         id: "jsonl-output", meta: { title: "Export output", protocol: "responses" },
