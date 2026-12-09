@@ -700,6 +700,33 @@ test("opencode msgids: responses wire skips a LEADING developer/system run (open
     }
 });
 
+test("opencode msgids: responses wire skips a LEADING developer run even when the harvest ALSO recorded the system prompt (shape:null, #8464)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_lead_harvest";
+    // The host context hook may include the system prompt as a leading
+    // system message; deriveOpencodeEntry maps it to shape:null (no wire
+    // counterpart). The aligner must skip BOTH the leading wire developer item
+    // AND the leading shape:null harvest entry so the conversation aligns.
+    fireContext(sid, [
+        ctxMessage("msg_rs1", "system", [{ type: "text", text: "be terse" }]),
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [{ type: "text", text: "Reading." }]),
+    ]);
+    const input = [
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "be terse" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reading." }] },
+    ];
+    const ids = alignedMsgIdsForResponsesWire(sid, input);
+    assert.deepEqual(ids, ["msg_ru1", "msg_ra1"],
+        "the leading shape:null harvest entry (system prompt) AND the leading wire developer item are both skipped; the conversation proves its ids");
+    const payload = { model: "qwen4-35b-a3b", input };
+    const entries = envelopeWireEntries(payload, ids);
+    assert.notEqual(entries, undefined, "the envelope must attach — otherwise the server derives an h_ id (400)");
+    assert.equal(entries?.length, 2, "one entry per conversation item (leading developer run excluded)");
+    assert.deepEqual(entries?.map((e) => e.id), ["msg_ru1", "msg_ra1"]);
+});
+
 test("opencode msgids: alignedMsgIdsForWireAuto lowers a responses payload through the responses aligner", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_resp_auto";

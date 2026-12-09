@@ -388,6 +388,14 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
     const entries = stored.entries;
     const ids: string[] = [];
     let p = 0; // harvest-entry pointer
+    // The host context hook may record the system prompt as a leading
+    // system/developer message; deriveOpencodeEntry maps those to shape:null
+    // (no wire counterpart — the prompt rides x_bili_system / the server's
+    // systemParts hoist, envelope.ts assertLaneWireEntry). Skip those leading
+    // shape:null harvest entries so the first user/assistant wire item aligns
+    // with the first content-bearing harvest entry. A no-op when the harvest
+    // carries no system message.
+    while (p < entries.length && entries[p].shape === null) p++;
     let fcBudget = 0; // function_call items still owed by the current assistant
     let fcOwnerId: string | null = null;
     let curCToks: string[] = []; // current assistant entry's c␀ tokens (call proof)
@@ -400,13 +408,14 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
             const role = str(it.role);
             if (role === "system" || role === "developer") {
                 // opencode2 puts its system prompt at `input[0]` as a
-                // developer message. It has no harvest counterpart AND the
-                // server rejects system/developer in envelope entries (it
-                // rides x_bili_system / the server's own systemParts hoist —
-                // envelope.ts assertLaneWireEntry). Skip it while still in
-                // the leading run; a system/developer item mid-conversation
-                // is structural drift → degrade.
-                if (p === 0 && ids.length === 0) continue;
+                // developer message. The server rejects system/developer in
+                // envelope entries (it rides x_bili_system / the server's own
+                // systemParts hoist — envelope.ts assertLaneWireEntry), and the
+                // harvest's leading shape:null counterpart (if the host recorded
+                // the prompt) was skipped above. Skip it while still in the
+                // leading run; a system/developer item mid-conversation is
+                // structural drift → degrade.
+                if (ids.length === 0) continue;
                 return undefined;
             }
             if (role !== "user" && role !== "assistant") return undefined;
