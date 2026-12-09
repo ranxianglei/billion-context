@@ -632,16 +632,24 @@ test("opencode msgids: responses wire drift / reasoning / system / unexhausted d
     assert.equal(alignedMsgIdsForResponsesWire(sid, [
         { type: "message", role: "user", content: [{ type: "input_text", text: "hello EDITED" }] },
     ]), undefined);
-    // reasoning item → no proven host counterpart → degrade
+    // a reasoning item with no assistant entry to ride → degrade (a reasoning
+    // WITH an assistant sibling rides its id — see the reasoning tests above)
     assert.equal(alignedMsgIdsForResponsesWire(sid, [
         { type: "reasoning", id: "rs_1", summary: [] },
         { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
     ]), undefined);
-    // system/developer message item → no harvest counterpart → degrade
+    // system/developer MID-conversation → no harvest counterpart → degrade.
+    // (A LEADING system/developer run is skipped, not degraded — opencode2
+    // puts its system prompt at input[0]; see the leading-run test below.)
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "hello" }]),
+        ctxMessage("msg_ru2", "user", [{ type: "text", text: "world" }]),
+    ]);
     assert.equal(alignedMsgIdsForResponsesWire(sid, [
-        { type: "message", role: "system", content: [{ type: "input_text", text: "be terse" }] },
         { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
-    ]), undefined);
+        { type: "message", role: "system", content: [{ type: "input_text", text: "be terse" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "world" }] },
+    ]), undefined, "a system/developer item mid-conversation is structural drift → degrade");
     // harvest not exhausted (input shorter than the full conversation) → refuse
     fireContext(sid, [
         ctxMessage("msg_ru1", "user", [{ type: "text", text: "a" }]),
@@ -654,6 +662,42 @@ test("opencode msgids: responses wire drift / reasoning / system / unexhausted d
     assert.equal(alignedMsgIdsForResponsesWire("ses_missing", [
         { type: "message", role: "user", content: [{ type: "input_text", text: "a" }] },
     ]), undefined);
+});
+
+test("opencode msgids: responses wire skips a LEADING developer/system run (opencode2 input[0] = system prompt, #8464)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_lead";
+    // opencode2 puts its system prompt at `input[0]` as a developer message.
+    // It has no harvest counterpart AND the server rejects system/developer
+    // in entries (envelope.ts assertLaneWireEntry) — so the aligner skips the
+    // leading run (it rides x_bili_system / the server's own systemParts
+    // hoist), and the conversation proves its ids 1:1.
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [{ type: "text", text: "Reading." }]),
+    ]);
+    const input = [
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "be terse" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reading." }] },
+    ];
+    const ids = alignedMsgIdsForResponsesWire(sid, input);
+    assert.deepEqual(ids, ["msg_ru1", "msg_ra1"],
+        "the leading developer run is skipped (no id slot); the conversation proves its harvested ids");
+    // envelope level: zipWireEntries lead-skips the responses developer run,
+    // so the envelope covers the conversation (developer excluded) 1:1.
+    const payload = { model: "qwen4-35b-a3b", input };
+    const entries = envelopeWireEntries(payload, ids);
+    assert.notEqual(entries, undefined,
+        "the envelope must attach (ids 1:1 with the conversation minus the leading developer run) — otherwise the server derives an h_ id (400)");
+    assert.equal(entries?.length, 2, "one entry per conversation item (the leading developer run is excluded)");
+    assert.deepEqual(entries?.map((e) => e.id), ["msg_ru1", "msg_ra1"]);
+    // no entry carries a developer/system role (the server rejects those).
+    for (const e of entries ?? []) {
+        const role = (e.msg as { role?: string }).role;
+        assert.ok(role !== "developer" && role !== "system",
+            `entry must not carry a system/developer role, got ${role}`);
+    }
 });
 
 test("opencode msgids: alignedMsgIdsForWireAuto lowers a responses payload through the responses aligner", () => {

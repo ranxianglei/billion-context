@@ -398,7 +398,17 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
         const type = str(it.type);
         if (type === "message") {
             const role = str(it.role);
-            if (role === "system" || role === "developer") return undefined; // no harvest counterpart
+            if (role === "system" || role === "developer") {
+                // opencode2 puts its system prompt at `input[0]` as a
+                // developer message. It has no harvest counterpart AND the
+                // server rejects system/developer in envelope entries (it
+                // rides x_bili_system / the server's own systemParts hoist —
+                // envelope.ts assertLaneWireEntry). Skip it while still in
+                // the leading run; a system/developer item mid-conversation
+                // is structural drift → degrade.
+                if (p === 0 && ids.length === 0) continue;
+                return undefined;
+            }
             if (role !== "user" && role !== "assistant") return undefined;
             const entry = p < entries.length ? entries[p] : undefined;
             if (entry === undefined || entry.id === "" || entry.shape === null) return undefined;
