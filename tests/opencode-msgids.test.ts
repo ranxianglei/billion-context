@@ -19,7 +19,7 @@ process.env.NODE_TEST_CONTEXT = "1";
 
 const { maybeIncrementalOpencode, opencodeIncrementalOnResponse, __resetOpencodeIncrementalForTests, createV1ServerHooks } = await import("../src/agent/opencode-native.ts");
 const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
-const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
+const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
 import type { V2HttpRequestEvent, V2State } from "../src/agent/opencode-v2.ts";
 
 const MODEL_URL = "https://api.anthropic.com/v1/messages";
@@ -495,5 +495,106 @@ test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai payload + no
     fireContext(sid, [ctxMessage("msg_au1", "user", [{ type: "text", text: "hi" }])]);
     assert.deepEqual(alignedMsgIdsForWireAuto(sid, { messages: [{ role: "user", content: "hi" }] }), ["msg_au1"],
         "an openai-shaped payload proves its harvested ids through the auto entry point");
-    assert.equal(alignedMsgIdsForWireAuto(sid, { contents: [] }), undefined, "a non-messages payload (google/responses) rides without ids");
+    assert.equal(alignedMsgIdsForWireAuto(sid, { contents: [] }), undefined, "a non-messages/non-input payload (google) rides without ids");
+});
+
+// ── responses-wire alignment (envelope seam — opencode2's /v1/responses lane).
+// opencode2 rides the Responses API statelessly (store=false, no
+// previous_response_id): `input` carries the FULL conversation as typed items
+// (message / function_call / function_call_output / reasoning …). One assistant
+// host message splits into a message item + one function_call item per tool
+// call, so the call items ride on the owning assistant's id (fc budget), and a
+// tool result is a function_call_output paired on the call-id anchor. The
+// leading system run rides `instructions`, never `input` — a system/developer
+// MESSAGE item in `input` has no harvest counterpart and bails.
+
+test("opencode msgids: responses wire proves harvested ids (single user message = the gate case)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_1";
+    fireContext(sid, [ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }])]);
+    const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+    ];
+    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ru1"],
+        "a single user message item proves its harvested host id (the opencode2 gate shape)");
+});
+
+test("opencode msgids: responses wire proves a full tool session (assistant splits into message + function_call)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_2";
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+        ctxMessage("msg_rt1", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
+        ]),
+    ]);
+    const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Reading." }] },
+        { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"README\"}" },
+        { type: "function_call_output", call_id: "call_1", output: "file contents" },
+    ];
+    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ru1", "msg_ra1", "msg_ra1", "msg_rt1"],
+        "the assistant's function_call item rides on the assistant's own id (fc budget); the tool result pairs on the call-id anchor");
+});
+
+test("opencode msgids: responses wire tool-call-only assistant (no message item) consumes the entry", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_3";
+    fireContext(sid, [
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+    ]);
+    const input = [
+        { type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
+    ];
+    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ra1"],
+        "a function_call with no preceding message item starts the assistant turn and consumes the harvest entry");
+});
+
+test("opencode msgids: responses wire drift / reasoning / system / unexhausted degrade to undefined", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_4";
+    fireContext(sid, [ctxMessage("msg_ru1", "user", [{ type: "text", text: "hello" }])]);
+    // content drift → no proof
+    assert.equal(alignedMsgIdsForResponsesWire(sid, [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hello EDITED" }] },
+    ]), undefined);
+    // reasoning item → no proven host counterpart → degrade
+    assert.equal(alignedMsgIdsForResponsesWire(sid, [
+        { type: "reasoning", id: "rs_1", summary: [] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+    ]), undefined);
+    // system/developer message item → no harvest counterpart → degrade
+    assert.equal(alignedMsgIdsForResponsesWire(sid, [
+        { type: "message", role: "system", content: [{ type: "input_text", text: "be terse" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+    ]), undefined);
+    // harvest not exhausted (input shorter than the full conversation) → refuse
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "a" }]),
+        ctxMessage("msg_ru2", "user", [{ type: "text", text: "b" }]),
+    ]);
+    assert.equal(alignedMsgIdsForResponsesWire(sid, [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "a" }] },
+    ]), undefined, "a delta wire that leaves harvest entries unconsumed is refused, not misaligned");
+    // no harvest at all → undefined
+    assert.equal(alignedMsgIdsForResponsesWire("ses_missing", [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "a" }] },
+    ]), undefined);
+});
+
+test("opencode msgids: alignedMsgIdsForWireAuto lowers a responses payload through the responses aligner", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_auto";
+    fireContext(sid, [ctxMessage("msg_ru1", "user", [{ type: "text", text: "hi" }])]);
+    assert.deepEqual(
+        alignedMsgIdsForWireAuto(sid, { model: "gpt-test", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] }),
+        ["msg_ru1"],
+        "a responses-shaped payload (input) proves its harvested ids through the auto entry point");
 });

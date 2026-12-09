@@ -323,19 +323,172 @@ export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[]
     return ids;
 }
 
+/** Token sequence of one RESPONSES-WIRE message item's `content`, or null on
+ *  any unmatchable block. Mirrors the host token alphabet (t/o) so the SAME
+ *  harvest proves onto the responses wire: input_text/output_text/text → t␀text,
+ *  input_image/output_image/input_file/file → o:m. (The Responses API has no
+ *  tool-call-in-content form — calls ride in sibling function_call items, so
+ *  this never emits c␀/r␀ tokens.) */
+function responsesContentToks(content: unknown): string[] | null {
+    if (content === undefined || content === null) return [];
+    if (typeof content === "string") return [`t${T}${content}`];
+    if (!Array.isArray(content)) return null;
+    const toks: string[] = [];
+    for (const block of content) {
+        const b = obj(block);
+        if (b === undefined) return null;
+        const type = str(b.type);
+        if (type === "input_text" || type === "output_text" || type === "text") {
+            const text = str(b.text);
+            if (text === undefined) return null;
+            toks.push(`t${T}${text}`);
+        } else if (type === "input_image" || type === "output_image" || type === "input_file" || type === "file") {
+            toks.push("o:m");
+        } else {
+            // reasoning summary / refusal / unknown block: no proven host
+            // counterpart in the harvest — degrade rather than misalign.
+            return null;
+        }
+    }
+    return toks;
+}
+
+/** Client ids for one RESPONSES-WIRE `input` array, or undefined when
+ *  alignment cannot be proven. Same all-or-nothing contract as
+ *  alignedMsgIdsForWire, with two responses-specific wrinkles:
+ *   - ONE assistant host message splits into SEVERAL wire items (a message
+ *     item per text block + a function_call item per tool call), so ids are
+ *     ELEMENT-aligned (one per wire item) and the call items ride on the
+ *     owning assistant's id via an fc budget — mirroring pi's
+ *     laneMsgIdsForResponsesWire/walkSlots, but token-proven against the
+ *     harvest instead of positionally;
+ *   - the leading system/developer run rides the `instructions` field, never
+ *     the entries — a system/developer MESSAGE item in `input` has no harvest
+ *     counterpart and bails (the kernel's zipWireEntries does not skip a lead
+ *     run for the responses wire).
+ *  Reasoning items and server-side items (local_shell_call, file_search_call)
+ *  have no proven host counterpart in the toks harvest → those turns degrade.
+ *  opencode2's responses mode is stateless (store=false, no
+ *  previous_response_id), so `input` carries the FULL conversation and every
+ *  harvest entry must be consumed. */
+export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): string[] | undefined {
+    const stored = harvests.get(sid);
+    if (stored === undefined || !Array.isArray(input) || input.length === 0) return undefined;
+    for (const it of input) if (typeof it !== "object" || it === null) return undefined;
+    const entries = stored.entries;
+    const ids: string[] = [];
+    let p = 0; // harvest-entry pointer
+    let fcBudget = 0; // function_call items still owed by the current assistant
+    let fcOwnerId: string | null = null;
+    let curCToks: string[] = []; // current assistant entry's c␀ tokens (call proof)
+    let curCIdx = 0;
+    const cToksOf = (e: HarvestedEntry): string[] => e.shape === null ? [] : e.shape.toks.filter((t) => t.startsWith(`c${T}`));
+    for (let i = 0; i < input.length; i++) {
+        const it = input[i] as Record<string, unknown>;
+        const type = str(it.type);
+        if (type === "message") {
+            const role = str(it.role);
+            if (role === "system" || role === "developer") return undefined; // no harvest counterpart
+            if (role !== "user" && role !== "assistant") return undefined;
+            const entry = p < entries.length ? entries[p] : undefined;
+            if (entry === undefined || entry.id === "" || entry.shape === null) return undefined;
+            const toks = responsesContentToks(it.content);
+            if (toks === null) return undefined;
+            if (role === "user") {
+                // A plain user entry carries t␀/o:m tokens; a tool-result entry
+                // (harvest normalizes host `tool` → wire `user`) carries r␀ and
+                // is consumed by a function_call_output item instead.
+                if (entry.shape.role !== "user") return undefined;
+                if (entry.shape.toks.some((t) => t.startsWith(`r${T}`))) return undefined;
+                if (toks.length !== entry.shape.toks.length) return undefined;
+                for (let j = 0; j < toks.length; j++) if (toks[j] !== entry.shape.toks[j]) return undefined;
+            } else {
+                if (entry.shape.role !== "assistant") return undefined;
+                curCToks = cToksOf(entry);
+                curCIdx = 0;
+                // The message item proves the entry's text/media tokens; the
+                // c␀ tokens are proven by the sibling function_call items.
+                const msgToks = entry.shape.toks.filter((t) => !t.startsWith(`c${T}`));
+                if (toks.length !== msgToks.length) return undefined;
+                for (let j = 0; j < toks.length; j++) if (toks[j] !== msgToks[j]) return undefined;
+                fcBudget = curCToks.length;
+                fcOwnerId = entry.id;
+            }
+            ids.push(entry.id);
+            p++;
+            continue;
+        }
+        if (type === "function_call" || type === "custom_tool_call") {
+            const callId = str(it.call_id);
+            const name = str(it.name);
+            if (callId === undefined || name === undefined) return undefined;
+            const want = `c${T}${callId}${T}${name}`;
+            if (fcBudget > 0) {
+                // Ride on the current owner; prove call_id+name against its next c␀.
+                if (curCToks[curCIdx] !== want) return undefined;
+                curCIdx++;
+                fcBudget--;
+                ids.push(fcOwnerId as string);
+            } else if (p < entries.length && entries[p].shape !== null && entries[p].shape!.role === "assistant") {
+                // A function_call with no preceding message item starts the
+                // assistant turn (tool-call-only assistant): consume the entry.
+                const entry = entries[p];
+                curCToks = cToksOf(entry);
+                curCIdx = 0;
+                if (curCToks[curCIdx] !== want) return undefined;
+                curCIdx++;
+                fcBudget = Math.max(0, curCToks.length - 1);
+                fcOwnerId = entry.id;
+                ids.push(entry.id);
+                p++;
+            } else {
+                return undefined;
+            }
+            continue;
+        }
+        if (type === "function_call_output" || type === "custom_tool_call_output") {
+            const entry = p < entries.length ? entries[p] : undefined;
+            if (entry === undefined || entry.id === "" || entry.shape === null) return undefined;
+            if (entry.shape.role !== "user") return undefined; // tool results normalize to user
+            const rToks = entry.shape.toks.filter((t) => t.startsWith(`r${T}`));
+            if (rToks.length !== 1) return undefined; // one tool result per entry (merged results bail)
+            const callId = str(it.call_id);
+            if (callId === undefined) return undefined;
+            // The harvest r␀ token carries id+error flag, NOT the output text;
+            // the wire function_call_output carries call_id but no error flag —
+            // match on the call-id anchor only (same contract as the openai
+            // wire's tool message via openAiTokMatches).
+            if (!openAiTokMatches(`r${T}${callId}`, rToks[0])) return undefined;
+            ids.push(entry.id);
+            p++;
+            fcBudget = 0;
+            continue;
+        }
+        // reasoning / local_shell_call / file_search_call / item_reference / …:
+        // no proven host counterpart in the toks harvest → degrade this turn.
+        return undefined;
+    }
+    // Stateless responses (store=false): `input` is the full conversation, so
+    // every harvest entry must be consumed. A leftover entry means structural
+    // drift (or a delta wire) → refuse rather than misalign.
+    if (p < entries.length) return undefined;
+    return ids;
+}
+
 /** Format-agnostic entry point for the envelope seam: extract the
  *  conversation from a request body and prove harvested ids onto it. Tries
- *  the anthropic lowering first, then openai — both are token-proven, so a
- *  false positive would require an exact fingerprint collision (the ledger
- *  joins those as one message anyway). Google (`contents`) / responses
- *  (`input`) conversations are not yet lowered — those turns ride without
- *  ids and the universal egress gate fails them loudly rather than silently.
+ *  the responses lowering first (`input`), then anthropic, then openai — all
+ *  are token-proven, so a false positive would require an exact fingerprint
+ *  collision (the ledger joins those as one message anyway). Google (`contents`)
+ *  conversations are not yet lowered — those turns ride without ids and the
+ *  universal egress gate fails them loudly rather than silently.
  *
  *  Returns undefined (whole turn degrades) when no harvest exists, the
  *  conversation shape is unhandled, or no lowering proves 1:1. */
 export function alignedMsgIdsForWireAuto(sid: string, payload: unknown): string[] | undefined {
     const p = obj(payload);
     if (p === undefined) return undefined;
+    if (Array.isArray(p.input)) return alignedMsgIdsForResponsesWire(sid, p.input);
     const messages = p.messages;
     if (!Array.isArray(messages)) return undefined;
     return alignedMsgIdsForWire(sid, messages) ?? alignedMsgIdsForOpenAiWire(sid, messages);
