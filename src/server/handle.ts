@@ -3406,6 +3406,18 @@ async function handleRequest(
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
+            // #8452 fold-rebuild identity: an envelope (x_bili_env) session's
+            // conversation rides entirely under the envelope field, and
+            // stripEnvelopeField DELETES it from the shared parsed body during
+            // the first prepare. When a server-side preflight fold later
+            // triggers a re-prepare (runPrepare -> runPrepareInner), the shared
+            // body no longer carries the envelope, so the pin handoff is
+            // skipped and the kernel re-derives content-hash (h_) ids -> the
+            // #8452 egress_identity gate rejects the fold write and the fold
+            // never persists. Capture the envelope before the first strip and
+            // re-inject it on a re-prepare so the fold turn re-pins the client
+            // host ids (the bottom line: keep real msgids, never mint h_).
+            let envelopeReplay: { env: unknown; sys: string | undefined } | undefined;
             // #4753: `let` + `| undefined` so releaseRequestInput below can drop
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
@@ -3413,7 +3425,7 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
-                const runPrepareInner = async (): Promise<Prepared> => {
+                const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #1820: this prepare consumes one unit of post-rebuild anchor
                     // validity (the last one deletes it — see session.ts).
                     tickPostRebuildAnchor(session);
@@ -3488,6 +3500,23 @@ async function handleRequest(
                         session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
+                    // #8452 fold-rebuild identity: capture the envelope on the
+                    // first prepare (before any lane strips it off the shared
+                    // body); on a re-prepare (server-side preflight fold),
+                    // re-inject it and clear the spliced `messages` so the
+                    // lane's envelope splice re-runs and re-pins the client
+                    // host ids instead of re-deriving h_ content hashes.
+                    if (isReprepare) {
+                        if (envelopeReplay !== undefined && work !== null && typeof work === "object") {
+                            const w = work as Record<string, unknown>;
+                            w["x_bili_env"] = envelopeReplay.env;
+                            if (envelopeReplay.sys !== undefined) w["x_bili_system"] = envelopeReplay.sys;
+                            delete w["messages"];
+                        }
+                    } else if (work !== null && typeof work === "object" && "x_bili_env" in work) {
+                        const w = work as Record<string, unknown>;
+                        envelopeReplay = { env: w["x_bili_env"], sys: w["x_bili_system"] as string | undefined };
+                    }
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same
@@ -3514,18 +3543,18 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare);
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare)
                           : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide);
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3534,8 +3563,8 @@ async function handleRequest(
                 };
                 // #1295: stamp the envelope meta onto every Prepared for this
                 // request (initial AND preflight re-prepares both flow through).
-                const runPrepare = async (): Promise<Prepared> => {
-                    const p = await runPrepareInner();
+                const runPrepare = async (isReprepare?: boolean): Promise<Prepared> => {
+                    const p = await runPrepareInner(isReprepare);
                     // C5 (PR #7684): a wire-lane change for this session is an
                     // EVENT — one loud line with the explicit cross-wire loss
                     // list (the stored history re-renders on the new lane from

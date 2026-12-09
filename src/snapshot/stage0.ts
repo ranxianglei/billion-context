@@ -76,6 +76,16 @@ export interface Stage0Input {
      *  last measured T, openai wire). */
     incomingTailIds?: string[] | null;
     pluginMode: boolean;
+    /** #8276 mode-2 provenance: the declared ids were lifted off the
+     *  responses WIRE (input[].id) by the lane's wire-native harvester, not
+     *  pushed on a plugin channel. Proxy-mode codex never stamps headers —
+     *  the lift IS its identity channel, so the pin consumes these ids
+     *  exactly like the plugin-mode declared array (without this, the lifted
+     *  ids died here and the egress recorder wrote content-hash h_ rows →
+     *  the #8452 identity hard gate 400'd every proxy-mode codex turn).
+     *  The R3 fault path stays plugin-gated (armed0 below): a broken lift
+     *  degrades to content-derived ids, never a 400. */
+    wireNative?: boolean;
     /** Identity consolidation (discussions/7591): the lane's IN-MEMORY
      *  conversation-bound verdict for an egress-on session
      *  (metadata.pluginAgent set → bound). When provided it REPLACES the
@@ -116,7 +126,7 @@ export interface Stage0Result {
 }
 
 export function runStage0(opts: Stage0Input): Stage0Result {
-    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wpHit, log } = opts;
+    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wireNative, wpHit, log } = opts;
     // Identity consolidation (discussions/7591): the lane-supplied
     // conversation-bound verdict (egress-on sessions — no conversations row
     // exists or will ever exist for them) wins; otherwise the legacy store
@@ -194,8 +204,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // array is captured pre-watermark (prepare-openai:83) and aligns to the
     // FULL view length on hit exactly as on miss, so validation and the pin
     // are unchanged; only the R3 consequences stay behind the `armed` gate.
-    if (pluginMode && declaredIds !== null) {
-        if (rollout) {
+    if ((pluginMode || wireNative) && declaredIds !== null) {
+        // wireNative rides the LIFT's own gate (responsesWireIds), not the
+        // plugin-lane rollout: proxy-mode codex has no other identity channel,
+        // and stripping its wire ids here would send every egress-on turn
+        // back to h_ → 400. R3 stays plugin-gated (armed0 below).
+        if (rollout || wireNative) {
             if (fullForm) {
             // Wire form when the declared length is the GROUP count (a split
             // group guarantees group count < core count, so the two modes

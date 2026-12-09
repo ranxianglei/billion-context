@@ -79,6 +79,7 @@ export async function prepareResponses(
     visibilityMarkers: boolean,
     billingUpstream?: string,
     decide?: DecideConfig,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
@@ -342,7 +343,10 @@ export async function prepareResponses(
         // exactly as the openai lane does (same shared stage-0 helper).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId);
-            checkAppendReplay(env, sessionId);
+            // #8452 fold-rebuild: skip the replay fence for the internal
+            // post-fold re-prepare (same envelope, tail already recorded);
+            // a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
@@ -353,10 +357,15 @@ export async function prepareResponses(
         // aligned to the projection's wire groups, all-or-nothing. Feeds the
         // SAME runStage0 consumer below (incomingMsgIds), so codex gets exact
         // host ids instead of content-derived h_ with zero client change.
+        // `wireNative` marks this provenance so stage-0 pins it even without
+        // pluginMode — a proxy codex turn has no other identity channel, and
+        // dropping the lift would send every egress-on turn to h_ → 400.
+        let wireNative = false;
         if (incomingMsgIds === undefined && featureEnabled("responsesWireIds")) {
             const wireIds = extractResponsesWireIds(parsed.input, msgs);
             if (wireIds !== undefined) {
                 incomingMsgIds = wireIds;
+                wireNative = true;
                 log("info", `[${sessionId}] responses wire-native: lifted ${wireIds.length} stable input[].id(s) — host identity, not content-hash`);
             }
         }
@@ -383,6 +392,7 @@ export async function prepareResponses(
             incomingMsgIds,
             incomingSeqs,
             pluginMode,
+            wireNative,
             // Identity consolidation (discussions/7591): egress-on sessions
             // carry no conversations row — the in-memory metadata field is
             // the row's source of truth, use it instead of the store lookup.
