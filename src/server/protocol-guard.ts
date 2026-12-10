@@ -39,6 +39,7 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "user-agent",
     "content-type",
     "content-length",
+    "content-encoding", // request body compression directive (WS→HTTP egress fallback stamps it)
     "connection",
     "cache-control", // request cache directive (codex / many HTTP clients stamp it)
     "pragma", // legacy HTTP/1.0 cache directive (Pragma: no-cache)
@@ -92,6 +93,31 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "openai-project", // OpenAI project id (src/codex-catalog-cache.ts cache key)
     "chatgpt-account-id", // ChatGPT account id (src/codex-catalog-cache.ts cache key)
     "x-client-request-id", // client-generated request id (tracing / idempotency)
+    // --- bili's own hop / tunnel protocol markers ---
+    // NOT legacy carriers: x-bili-hop is the per-server identity stamped on the
+    // outbound upstream WS transport (#300, the only signal an upstream bili
+    // already ran the request; src/ws-bridge.ts + src/server/context-window.ts),
+    // and x-bili-tunnel is the tunnel marker (src/tunnel-guard.ts). The guard
+    // rejected them on the pi codex-responses WS lane (e2e-pi-codex-ws:
+    // "x-bili-hop, x-bili-tunnel" rejected) — they are bili protocol, must pass.
+    "x-bili-hop",
+    "x-bili-tunnel",
+    // --- distributed-tracing metadata (W3C trace-context / B3) ---
+    // Injected by client runtimes (opencode et al.) that carry tracing SDKs.
+    // bili has no consumer for them, but they are unavoidable on every real
+    // host and cannot be retired from a third-party client, so the guard must
+    // tolerate them (same reasoning as sec-fetch-/x-stainless- below). The
+    // opencode native e2e lane proved it: "b3, traceparent" rejected.
+    "b3",
+    "traceparent",
+    "tracestate",
+    // --- opencode client metadata ---
+    // opencode stamps its client / project identity on every request; a
+    // third-party client header the guard cannot ask opencode to drop. The
+    // opencode native e2e lane proved it: "x-opencode-client, x-opencode-project"
+    // rejected alongside b3 / traceparent.
+    "x-opencode-client",
+    "x-opencode-project",
     // --- vendor client SDK auth header ---
     // The anthropic SDK authenticates with `x-api-key` (NOT `authorization`).
     // The dsh-anthropic native lane stamps it on every request; rejecting it
@@ -120,7 +146,7 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
  * (#8551 allowlist baseline missed them; the local gate dsh-anthropic / dsh-google
  * lanes proved it — anthropic-version / x-goog-api-key / ... rejected).
  */
-export const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
+const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "sec-fetch-", // sec-fetch-mode / -site / -dest / -user / -port (fetch, undici, browsers)
     "x-stainless-", // OpenAI (stainless) SDK telemetry
     "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta

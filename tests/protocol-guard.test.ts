@@ -3,16 +3,23 @@
  * a plugin-lane request must speak the x-bili-env envelope protocol and carry
  * nothing but allowlisted headers. This suite pins both directions (#3617):
  *
- *   - a request carrying non-protocol headers (W3C/B3 tracing junk, opencode's
- *     x-opencode-client/-project, or a legacy x-bili-* transport carrier) is
- *     flagged for rejection, with the offending names surfaced;
- *   - a request whose headers are all on-protocol is NOT flagged;
+ *   - a request carrying a legacy x-bili-* transport carrier (x-bili-msg-ids,
+ *     the x-bili-pf-* watermark handshake, x-bili-plugin-turn, ...) or a truly
+ *     unknown header is flagged for rejection, with the offending names surfaced;
+ *   - a request whose headers are all on-protocol — including the client-runtime
+ *     families (sec-fetch-*, x-stainless-*, anthropic-*, x-goog-*), the codex /
+ *     OpenAI wire headers, bili's own hop/tunnel markers, and the third-party
+ *     tracing / opencode metadata that real clients cannot drop — is NOT flagged;
  *   - the guard does not apply at all when the egress plane is off or the
  *     request is not on the plugin lane (no x-bili-plugin).
  *
  * The header fixture below is the real opencode title-sidecar request the owner
- * pasted when asking for the guard — the four rejected names are exactly the
- * injected junk; everything else on that request is legitimate protocol.
+ * pasted when asking for the guard. Its b3 / traceparent / x-opencode-client /
+ * x-opencode-project names were the original strict-baseline rejections; they
+ * are unavoidable third-party client metadata, so they were walked back into
+ * the allowlist (the guard's documented "re-add as proven to belong" process)
+ * and the whole request now passes — rejecting them 400'd every real opencode
+ * request (the e2e-opencode-native lane proved it).
  */
 import { strict as assert } from "node:assert";
 import test from "node:test";
@@ -27,8 +34,9 @@ const EG_ON = "1";
 const EG_OFF = "0";
 
 /** The exact header set of the owner's real opencode title-sidecar request.
- *  b3 / traceparent / x-opencode-client / x-opencode-project are injected
- *  junk; the rest is the legitimate envelope-protocol surface. */
+ *  Every header here is now on-protocol or tolerated (b3 / traceparent /
+ *  x-opencode-client / x-opencode-project are unavoidable third-party client
+ *  metadata, walked back into the allowlist), so the whole request passes. */
 const OWNER_DUMP_HEADERS: Record<string, string> = {
     authorization: "Bearer x",
     "content-type": "application/json",
@@ -55,9 +63,14 @@ const OWNER_DUMP_HEADERS: Record<string, string> = {
     "content-length": "2225",
 };
 
-test("inspectProtocolHeaders flags the injected junk on the owner's real request", () => {
-    const rejected = inspectProtocolHeaders(OWNER_DUMP_HEADERS);
-    assert.deepEqual(rejected, ["b3", "traceparent", "x-opencode-client", "x-opencode-project"]);
+test("inspectProtocolHeaders passes the owner's real opencode request", () => {
+    // The owner's real request must pass: its b3 / traceparent / x-opencode-*
+    // names are unavoidable third-party client metadata, walked back into the
+    // allowlist (the guard's documented "re-add as proven to belong" process).
+    // Rejecting them 400'd every real opencode request — the e2e-opencode-native
+    // lane proved it: "Non-protocol header(s) rejected: b3, traceparent,
+    // x-opencode-client, x-opencode-project."
+    assert.deepEqual(inspectProtocolHeaders(OWNER_DUMP_HEADERS), []);
 });
 
 test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () => {
@@ -85,32 +98,22 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
     }
 });
 
-test("inspectProtocolHeaders passes a fully on-protocol header set", () => {
-    // The owner's dump minus the four junk headers is clean.
-    const clean: Record<string, string> = { ...OWNER_DUMP_HEADERS };
-    delete clean.b3;
-    delete clean.traceparent;
-    delete clean["x-opencode-client"];
-    delete clean["x-opencode-project"];
-    assert.deepEqual(inspectProtocolHeaders(clean), []);
-});
-
 test("inspectProtocolHeaders is case-insensitive and surfaces every offender", () => {
     // Header names are case-insensitive on the wire; the guard lowercases them.
+    // A legacy carrier in any casing is still flagged under its lowercased name.
     assert.deepEqual(
-        inspectProtocolHeaders({ B3: "a", Traceparent: "b", Accept: "*/*" }),
-        ["b3", "traceparent"],
+        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "x-bili-pf-count": "b" }),
+        ["x-bili-msg-ids", "x-bili-pf-count"],
     );
 });
 
-test("inspectProtocolHeaders returns a sorted, de-duplicated-by-name list", () => {
+test("inspectProtocolHeaders returns a sorted list of offenders", () => {
     const rejected = inspectProtocolHeaders({
-        "x-opencode-project": "p",
-        b3: "t",
-        tracestate: "s",
-        "x-opencode-client": "c",
+        "x-bili-plugin-turn": "t",
+        "x-bili-msg-ids": "m",
+        "x-zzz-unknown": "u",
     });
-    assert.deepEqual(rejected, ["b3", "tracestate", "x-opencode-client", "x-opencode-project"]);
+    assert.deepEqual(rejected, ["x-bili-msg-ids", "x-bili-plugin-turn", "x-zzz-unknown"]);
 });
 
 test("protocolGuardApplies: fires only for plugin-lane traffic with egress on", () => {
@@ -172,20 +175,19 @@ test("inspectProtocolHeaders tolerates auto-attached client-runtime families", (
 });
 
 test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () => {
-    // Negative direction of #3617: the prefix tolerance is exactly the two
-    // runtime families — unrelated headers (tracing junk, opencode sidecar
-    // stamps, legacy pf carriers) still fail loudly, and a header that merely
-    // CONTAINS the family name but does not start with it is still rejected.
+    // Negative direction of #3617: the prefix tolerance is exactly the runtime
+    // families — a legacy pf carrier, an unrelated unknown header, and a header
+    // that merely CONTAINS a family name but does not START with it all still
+    // fail loudly.
     assert.deepEqual(
         inspectProtocolHeaders({
             "sec-fetch-mode": "cors",
             "x-stainless-arch": "arm64",
-            b3: "t",
-            "x-opencode-client": "cli",
             "x-bili-pf-count": "5",
             "xsec-fetch-mode": "evil",
+            "x-random-thing": "r",
         }),
-        ["b3", "x-bili-pf-count", "x-opencode-client", "xsec-fetch-mode"],
+        ["x-bili-pf-count", "x-random-thing", "xsec-fetch-mode"],
     );
 });
 
@@ -277,4 +279,45 @@ test("inspectProtocolHeaders vendor prefix tolerance does not over-widen", () =>
         }),
         ["anthropically-metadata", "x-googly-thing"],
     );
+});
+
+test("inspectProtocolHeaders tolerates bili hop/tunnel + tracing + opencode metadata + content-encoding", () => {
+    // Positive direction of #3617: x-bili-hop / x-bili-tunnel are bili's OWN
+    // protocol markers (#300 per-server hop chain, src/tunnel-guard.ts tunnel
+    // guard); b3 / traceparent / tracestate are W3C/B3 tracing and
+    // x-opencode-client / -project are opencode metadata; content-encoding rides
+    // the WS→HTTP egress fallback. All are unavoidable on real clients — the
+    // e2e-opencode-native and e2e-pi-codex-ws lanes proved rejecting them 400'd
+    // every real request ("rejected: x-bili-hop, x-bili-tunnel" / "rejected:
+    // content-encoding" / "rejected: b3, traceparent, x-opencode-client,
+    // x-opencode-project"). These MUST pass.
+    const tolerated: Record<string, string> = {
+        "x-bili-hop": "instance-1",
+        "x-bili-tunnel": "1",
+        b3: "trace-id-span-id-1",
+        traceparent: "00-d9c7ebec3c92d36d75db4779e5ef7337-419dec9e582bc0b4-01",
+        tracestate: "es=1",
+        "x-opencode-client": "cli",
+        "x-opencode-project": "proj-123",
+        "content-encoding": "gzip",
+    };
+    assert.deepEqual(inspectProtocolHeaders(tolerated), []);
+});
+
+test("allowlist keeps the hop/tunnel + tracing + opencode metadata headers", () => {
+    // Regression guard: if any of these is dropped, real opencode / codex WS
+    // traffic 400s under egress-on.
+    const mustKeep = [
+        "x-bili-hop",
+        "x-bili-tunnel",
+        "b3",
+        "traceparent",
+        "tracestate",
+        "x-opencode-client",
+        "x-opencode-project",
+        "content-encoding",
+    ];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
 });
