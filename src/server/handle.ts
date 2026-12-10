@@ -3418,6 +3418,12 @@ async function handleRequest(
             // re-inject it on a re-prepare so the fold turn re-pins the client
             // host ids (the bottom line: keep real msgids, never mint h_).
             let envelopeReplay: { env: unknown; sys: string | undefined } | undefined;
+            // #8469: the wire's declared msg ids are captured here because the
+            // fold/overflow re-prepare re-runs prepare against the SAME `parsed`,
+            // and the first prepare strips MSG_IDS_BODY_FIELD from it. Without a
+            // re-stamp the re-prepare falls back to content-derived h_ ids and
+            // trips the #8452 egress identity guard (hard 400).
+            let declaredMsgIds: unknown[] | undefined;
             // #4753: `let` + `| undefined` so releaseRequestInput below can drop
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
@@ -3426,6 +3432,16 @@ async function handleRequest(
                 overflowWindow?: number,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
+                    // #8469: capture the declared msg ids on the first prepare and
+                    // re-stamp them on every re-prepare — prepare-* deletes
+                    // MSG_IDS_BODY_FIELD from `parsed` before rebuilding, so without
+                    // this the re-prepare's messages carry no host ids at all.
+                    const rawMsgIds = (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+                    if (Array.isArray(rawMsgIds)) {
+                        declaredMsgIds = [...rawMsgIds];
+                    } else if (declaredMsgIds !== undefined) {
+                        (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD] = [...declaredMsgIds];
+                    }
                     // #1820: this prepare consumes one unit of post-rebuild anchor
                     // validity (the last one deletes it — see session.ts).
                     tickPostRebuildAnchor(session);
