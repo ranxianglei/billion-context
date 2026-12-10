@@ -36,6 +36,32 @@
 // pool exhausted before the walk ended. Each is structural, not
 // content-based — no byte comparison anywhere.
 
+import { createHash } from "node:crypto";
+
+/** #IR-CB: deterministic, stable wire id for a server-side opaque item
+ *  (web_search_call / computer_call / file_search_call / image_generation_call
+ *  / code_interpreter_call / mcp_call and their *_output forms). These items
+ *  have NO journal source, so the walker used to bail the WHOLE turn — which
+ *  degraded every host id to content-derived h_ (the #8452 egress gate then
+ *  rejects), and the next turn's anchor failed (IR-CB stub crash). The
+ *  envelope must stay 1:1 with the wire (zipWireEntries), so instead of
+ *  bailing we stamp a client-derived id; the server pins it positionally
+ *  exactly as it would its own canonicalOpaqueSeed-derived coreId
+ *  (kernel/src/wire/responses.ts). Seed = item minus the volatile `id`
+ *  (provider-minted, changes on every replay) and `status` (lifecycle) — the
+ *  same fields the server strips — so the id is byte-stable across resends.
+ *  The `bilisrv-` prefix keeps it out of the h_ (content-hash), `bili-ps-`
+ *  (hoisted system), `acp_summary_` (fold carrier) and SIBMARK `x` namespaces,
+ *  and it carries no whitespace/control/# so validateIdEntries accepts it. */
+function serverItemWireId(item: Record<string, unknown>): string {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(item)) {
+        if (k === "id" || k === "status") continue;
+        out[k] = item[k];
+    }
+    return "bilisrv-" + createHash("sha256").update(JSON.stringify(out), "utf8").digest("hex").slice(0, 24);
+}
+
 type CandidateCls = "user" | "asst" | "toolres";
 
 /** One stampable journal entry. `id` null = the entry produced a wire
@@ -267,6 +293,7 @@ type SlotSpec =
     | { kind: "ps" } // leading system/developer → synthetic bili-ps-N slot
     | { kind: "skip" } // no journal source → null slot → bail
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
+    | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
     | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
@@ -291,6 +318,7 @@ function walkSlots(
     opts?: { elementAligned?: boolean },
 ): string[] | undefined {
     const slots: (string | null)[] = [];
+    const srvCounts = new Map<string, number>(); // #IR-CB: disambiguate byte-identical opaque items
     let p = 0;
     let fcBudget = 0;
     let fcOwnerId: string | null = null;
@@ -298,6 +326,18 @@ function walkSlots(
         const spec = classify(wire[i], i);
         if (spec.kind === "ps") {
             slots.push(`bili-ps-${i}`);
+            continue;
+        }
+        if (spec.kind === "srv") {
+            // #IR-CB: server-side opaque item — no journal source, but a real
+            // wire element the envelope must cover 1:1. Stamp a derived stable
+            // id (NOT null) so the turn does not bail. The `-N` suffix keeps two
+            // byte-identical items distinct (coreAlignEnvelopeIds refuses
+            // duplicates); occurrence order is stable on an append-only wire.
+            const base = serverItemWireId(wire[i]);
+            const n = srvCounts.get(base) ?? 0;
+            srvCounts.set(base, n + 1);
+            slots.push(n === 0 ? base : `${base}-${n}`);
             continue;
         }
         if (spec.kind === "skip") {
@@ -531,7 +571,24 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         // no signed thinking in the journal means the wire was not produced
         // from this branch (drift). Structural fact, never bytes.
         if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, needSig: true };
-        return { kind: "skip" }; // local_shell_call, file_search_call, …
+        // #IR-CB: server-side opaque items — no journal source, but real wire
+        // elements the envelope must cover 1:1. Bail-on-them degraded the whole
+        // turn to h_ (the #8452 gate then rejects, and the next turn's anchor
+        // fails). Mirror the kernel's opaque-item case list
+        // (kernel/src/wire/responses.ts:554-560) and stamp a derived stable id
+        // via the "srv" slot instead of bailing.
+        if (
+            type === "computer_call" ||
+            type === "computer_call_output" ||
+            type === "file_search_call" ||
+            type === "web_search_call" ||
+            type === "image_generation_call" ||
+            type === "code_interpreter_call" ||
+            type === "mcp_call"
+        ) {
+            return { kind: "srv" };
+        }
+        return { kind: "skip" }; // unknown item type → structural drift, bail (unchanged)
     };
     return walkSlots(items, cands, classify);
 }
