@@ -191,6 +191,14 @@ test("isV1BackgroundSideRequest classifies checkpoint vs agent turns", () => {
     assert.equal(isV1BackgroundSideRequest(agent.meta, agent.inner), false, "agent turn with Conversation ID is not bypassed");
     const agentLite = unwrapV1Internal(v1Request({ convId: CONV_ID, model: "gemini-3.5-flash-lite", tools: true }));
     assert.equal(isV1BackgroundSideRequest(agentLite.meta, agentLite.inner), false, "flash-lite with tools + conv-id is not bypassed");
+    // #8184: custom_agent (agy --agent) is the MAIN loop, not a background side request —
+    // it must be managed exactly like agent. Both directions asserted (gate discipline).
+    const customAgent = unwrapV1Internal(v1Request({ requestType: "custom_agent", convId: CONV_ID, tools: true }));
+    assert.equal(isV1BackgroundSideRequest(customAgent.meta, customAgent.inner), false, "custom_agent turn with Conversation ID + tools is the main loop, not bypassed");
+    const customAgentConvOnly = unwrapV1Internal(v1Request({ requestType: "custom_agent", convId: CONV_ID }));
+    assert.equal(isV1BackgroundSideRequest(customAgentConvOnly.meta, customAgentConvOnly.inner), false, "custom_agent turn with Conversation ID is not bypassed");
+    const customAgentMicro = unwrapV1Internal(v1Request({ requestType: "custom_agent", convId: undefined, model: "gemini-3.5-flash-lite", tools: false }));
+    assert.equal(isV1BackgroundSideRequest(customAgentMicro.meta, customAgentMicro.inner), true, "custom_agent flash-lite micro (no conv-id, no tools) still bypasses");
 });
 
 test("response json/frame envelope helpers are idempotent and pass-through safe", () => {
@@ -273,6 +281,38 @@ test("#3129 A: an enveloped Antigravity turn round-trips the envelope end-to-end
             const fr = f as Record<string, unknown>;
             assert.ok(fr.response !== undefined, "client frame re-wrapped in {response}");
             assert.ok(((fr.response as Record<string, unknown>).candidates as Array<Record<string, unknown>> | undefined)?.[0]?.content);
+        }
+        assert.match(text, /hello from cloudcode/);
+    } finally {
+        proxy.close(); upstream.close();
+    }
+});
+
+test("#8184: a custom_agent main turn (agy --agent) is managed, not passed through verbatim", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(upstreamPort);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const { status, text } = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", v1Request({ requestType: "custom_agent", convId: CONV_ID, tools: true }));
+        assert.equal(status, 200, `custom_agent main turn must succeed, got HTTP ${status}: ${text.slice(0, 300)}`);
+
+        const seen = JSON.parse(calls[0].raw) as Record<string, unknown>;
+        assert.equal(seen.requestType, "custom_agent", "egress re-wrap preserves the custom_agent requestType");
+        assert.equal(seen.project, "aicode-consumers", "egress re-wrap restores the outer envelope");
+        const inner = seen.request as Record<string, unknown>;
+        assert.ok(Array.isArray(inner.contents) && inner.contents.length > 0, "request.contents carried inside the envelope");
+        assert.ok(Array.isArray(inner.tools) && (inner.tools as unknown[]).length >= 1, "custom_agent main turn enters the pipeline (compress tool injected), not verbatim passthrough");
+
+        const frames = ssePayloads(text);
+        assert.ok(frames.length >= 1, `expected at least one SSE frame, got: ${text.slice(0, 300)}`);
+        for (const f of frames) {
+            const fr = f as Record<string, unknown>;
+            assert.ok(fr.response !== undefined, "client frame re-wrapped in {response}");
         }
         assert.match(text, /hello from cloudcode/);
     } finally {
