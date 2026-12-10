@@ -25,7 +25,7 @@ function filler(chars: number, tag: string): string {
     return unit.repeat(Math.ceil(chars / unit.length)).slice(0, chars);
 }
 
-interface FixtureOpts { limit: number; blockCount: number; blockChars: number; tailChars: number; }
+interface FixtureOpts { limit: number; blockCount: number; blockChars: number; sourceChars?: number; tailChars: number; }
 
 // Builds a session whose history is already folded into `blockCount` tier-1
 // blocks (large summaries) plus a small foldable early message (so raw
@@ -41,7 +41,7 @@ function buildFixture(o: FixtureOpts) {
         { id: "early", role: "user", contentType: "text", text: filler(500, "EARLY") },
     ];
     for (let i = 0; i < o.blockCount; i++) {
-        messages.push({ id: `u${i}`, role: "user", contentType: "text", text: filler(o.blockChars, `HISTU${i}`) });
+        messages.push({ id: `u${i}`, role: "user", contentType: "text", text: filler(o.sourceChars ?? o.blockChars, `HISTU${i}`) });
         messages.push({ id: `a${i}`, role: "assistant", contentType: "text", text: filler(120, `HISTA${i}`) });
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: filler(o.tailChars, "TAIL") });
@@ -99,6 +99,61 @@ test("#2952: tier-enabled overflow recovers by distilling T1 blocks when the raw
         assert.ok(logs.some((l) => l.includes("#2952")), `must log the deferred tier-distillation recovery (logs: ${logs.join(" | ")})`);
     } finally {
         server.close();
+    }
+});
+
+test("#6440: the coverage bound counts the visible folds and keeps charging uncovered history", async (t) => {
+    const { server, url } = await startSummaryUpstream(openAiBody(filler(300, "CONDENSED")));
+    let calls = 0;
+    server.on("request", () => calls++);
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    for (const scenario of ["distill", "already fits", "oversized current turn", "lost coverage", "large pinned opener"] as const) {
+        await t.test(scenario, async () => {
+            const limit = 12_000;
+            const { core, config, messages, session, activeBlocks } = buildFixture({
+                limit, blockCount: 6, sourceChars: scenario === "large pinned opener" ? 1_200_000 : 200_000,
+                blockChars: scenario === "distill" ? 18_000 : 600,
+                tailChars: scenario === "oversized current turn" ? 56_000 : 200,
+            });
+            assert.equal(activeBlocks.length, 6);
+            if (scenario === "oversized current turn") {
+                config.preserveRecentMessages = 5;
+            } else if (scenario === "lost coverage") {
+                // Same amount of incoming text, but none of it belongs to the saved blocks.
+                for (const m of messages) m.id = `replacement-${m.id}`;
+            } else if (scenario === "large pinned opener") {
+                // Even a covered opening user message survives the kernel's wire pin.
+                messages.shift();
+            }
+            const before = calls;
+            const result = await preflightCompress({
+                core, session, config, prompts: defaultPrompts, protocol: "responses",
+                url, headers: {}, model: "test", externalSummary: makePlan(url), log: () => {},
+                unknownBaseline: scenario === "already fits",
+            }, messages);
+            if (scenario === "distill") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.ok(session.state.blocks.some((b) => b.active && b.tier >= 2));
+                assert.ok(calls > before && calls - before <= CAP);
+            } else if (scenario === "oversized current turn") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.ok(calls > before);
+                assert.ok(session.state.blocks.some((block) => block.active && block.effectiveMessageIds.includes("tail")),
+                    "a current turn that alone exceeds the window remains foldable under overflow (#330)");
+            } else if (scenario === "already fits") {
+                assert.equal(result.failure, undefined, result.failure?.detail);
+                assert.equal(result.fitsWindow, true);
+                assert.equal(calls, before);
+            } else {
+                assert.equal(result.failure?.kind, "exhausted");
+                assert.equal(result.failure?.deterministic, true);
+                assert.equal(result.fitsWindow, false);
+                assert.equal(calls, before);
+            }
+        });
     }
 });
 
