@@ -451,7 +451,7 @@ function reportDshSessionName(base: string | undefined, sid: string | undefined,
     const key = `${base}\u0000${sid}`;
     const prev = lastReportedTitles.get(key);
     if (prev === name || (name === "" && prev === undefined)) return;
-    lastReportedTitles.set(key, name);
+    rememberTitle(lastReportedTitles, key, name);
     fetch(`${base}/__bili/plugin/session-name`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1639,6 +1639,47 @@ function noteForkGateOnce(key: string, level: "info" | "warn", line: string): vo
     logHostEvent(level, "[dsh-client]", line);
 }
 
+export const TITLE_MEMO_MAX = 512;
+
+export function rememberTitle(memo: Map<string, string>, key: string, name: string, max: number = TITLE_MEMO_MAX): void {
+    memo.delete(key);
+    memo.set(key, name);
+    while (memo.size > Math.max(1, max)) {
+        const oldest = memo.keys().next();
+        if (oldest.done === true) return;
+        memo.delete(oldest.value);
+    }
+}
+
+export function forgetSessionTitles(memo: Map<string, string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    let dropped = 0;
+    for (const key of [...memo.keys()]) {
+        const sep = key.lastIndexOf("\u0000");
+        if (sep < 0 || key.slice(sep + 1) !== sid) continue;
+        memo.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+export function forgetSessionForkNotes(noted: Set<string>, sid: string): number {
+    if (sid.length === 0) return 0;
+    const gateSuffix = `:${sid}`;
+    let dropped = 0;
+    for (const key of [...noted]) {
+        if (key !== `lineage:${sid}` && !(key.startsWith("gate:") && key.endsWith(gateSuffix))) continue;
+        noted.delete(key);
+        dropped += 1;
+    }
+    return dropped;
+}
+
+function forgetDshSessionState(sid: string): void {
+    forgetSessionTitles(lastReportedTitles, sid);
+    forgetSessionForkNotes(forkGateNoted, sid);
+}
+
 function noteForkVerdict(verdict: Extract<ForkChildVerdict, { ok: false }>): void {
     switch (verdict.reason) {
         case "not-seeded":
@@ -2228,6 +2269,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
             const title = event.data?.title;
             if (typeof title !== "string" || title.length === 0) return;
             reportDshSessionName(register.base, typeof session.id === "string" ? session.id : undefined, title);
+        });
+        ctx.on("session/disposed", (session: { id?: unknown }) => {
+            if (typeof session?.id === "string") forgetDshSessionState(session.id);
         });
     }
 
