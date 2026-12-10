@@ -76,6 +76,7 @@ import type {
   ProcessTurnResult,
   Recommendation,
   StatusReport,
+  ViewLatchEntry,
 } from "./types.js";
 
 export interface Ports {
@@ -2805,6 +2806,21 @@ function computeContextBreakdown(
   return { system, tool, summaries, code, text, total, growth };
 }
 
+// Deep-copies the view-latch map (same copy contract as the sync clone in
+// kernel/src/sync.ts). A for-of over Object.entries instead of
+// Object.fromEntries: compress.ts is in the verif guarded set
+// (verif/guarded-files.ts) and fromEntries is outside the verifiable subset.
+function cloneViewLatches(
+  viewLatches: Record<string, ViewLatchEntry> | undefined,
+): Record<string, ViewLatchEntry> | undefined {
+  if (viewLatches === undefined) return undefined;
+  const out: Record<string, ViewLatchEntry> = {};
+  for (const [ref, entry] of Object.entries(viewLatches)) {
+    out[ref] = { ...entry };
+  }
+  return out;
+}
+
 function cloneState(state: CompressionState): CompressionState {
   return {
     blocks: state.blocks.map((block) => ({
@@ -2843,6 +2859,22 @@ function cloneState(state: CompressionState): CompressionState {
     // too — same contract as the sync clone (kernel/src/sync.ts); dropping it
     // re-arms the restamp on every applyCompression.
     refLedgerAligned: state.refLedgerAligned,
+    // #3939 ③②⑤/#3691/#3805/#8012: the clone is also the ROLLBACK state —
+    // a rejected or all-no-op batch returns it and the host commits it, so
+    // these latches must be carried through. Dropping them here re-derives
+    // transform output mid-history on the next turn (#3805): the truncation
+    // watermark re-evaluates (#3691 oscillation), migration tags re-stamp,
+    // and still-cached carriers lose their latched bytes (#3939 ⑤). A fold
+    // that LANDS still retires the three view latches at the commit point
+    // below, so the success-side behavior is unchanged.
+    emergencyTruncateLatch: state.emergencyTruncateLatch
+      ? state.emergencyTruncateLatch.map((e) => ({ ref: e.ref, text: e.text }))
+      : undefined,
+    renderDeferredRefs: state.renderDeferredRefs
+      ? [...state.renderDeferredRefs]
+      : undefined,
+    viewLatches: cloneViewLatches(state.viewLatches),
+    viewLatchConfigDigest: state.viewLatchConfigDigest,
     // #5608-C/#5608-B: the visibility mark and the honest-NULL arm ride the
     // fold clone with the same contract — losing either re-opens its window.
     // Conditional spread: legacy states carry neither key and must stay
