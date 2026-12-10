@@ -22,6 +22,8 @@ const IMG =
 // resends it verbatim (and sends this sentinel when its compat required it on
 // the first functionCall).
 const SENTINEL = "skip_thought_signature_validator";
+const COMPAT_SIGNATURE =
+  "Y29udGV4dF9lbmdpbmVlcmluZ19pc190aGVfd2F5IHRvIGdv";
 
 function ompBody(): GoogleRequestBody {
   return {
@@ -242,8 +244,29 @@ test("google: model content rebuilds parts in reasoning/text/tool-call order", (
   assert.deepEqual(contents[1]!.parts, [
     { thought: true, text: "thinking" },
     { text: "after the call" },
-    { functionCall: { name: "read", args: { path: "a" }, id: "c1" } },
+    {
+      functionCall: { name: "read", args: { path: "a" }, id: "c1" },
+      thoughtSignature: COMPAT_SIGNATURE,
+    },
   ]);
+});
+
+test("google: reconstructed unsigned function calls use a wire-safe compatibility signature", () => {
+  const body: GoogleRequestBody = {
+    contents: [
+      { role: "user", parts: [{ text: "go" }] },
+      {
+        role: "model",
+        parts: [
+          { functionCall: { name: "read", args: { path: "a" }, id: "c1" } },
+          { functionCall: { name: "glob", args: { pattern: "*" }, id: "c2" } },
+        ],
+      },
+    ],
+  };
+  const calls = coreToGoogle(googleToCore(body).msgs)[1]!.parts;
+  assert.equal(calls[0]!.thoughtSignature, COMPAT_SIGNATURE);
+  assert.equal(calls[1]!.thoughtSignature, undefined);
 });
 
 test("google: ids and synthesized toolCallIds are deterministic across passes", () => {
@@ -441,7 +464,12 @@ test("coreToGoogle rebuilds a mixed user run with plain text before functionResp
       { role: "user", parts: [{ text: "go" }] },
       {
         role: "model",
-        parts: [{ functionCall: { name: "add", args: { a: 37, b: 29 }, id: "c1" } }],
+        parts: [
+          {
+            functionCall: { name: "add", args: { a: 37, b: 29 }, id: "c1" },
+            thoughtSignature: COMPAT_SIGNATURE,
+          },
+        ],
       },
       {
         role: "user",
@@ -465,7 +493,12 @@ test("an already-safe user part order round-trips byte-identical through coreToG
       { role: "user", parts: [{ text: "go" }] },
       {
         role: "model",
-        parts: [{ functionCall: { name: "add", args: { a: 37, b: 29 }, id: "c1" } }],
+        parts: [
+          {
+            functionCall: { name: "add", args: { a: 37, b: 29 }, id: "c1" },
+            thoughtSignature: COMPAT_SIGNATURE,
+          },
+        ],
       },
       {
         role: "user",
