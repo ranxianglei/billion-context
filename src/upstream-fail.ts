@@ -180,6 +180,14 @@ export interface UpstreamFailureDetail {
     /** #4254: seconds until the next half-open probe (circuitOpen only) — becomes
      *  the Retry-After header so compliant hosts back off instead of resending. */
     retryAfterSeconds?: number;
+    /** #8230: the config tier that won the proxy decision (provider / global /
+     *  env-var name / windows-system / direct) — names WHICH config entry picked
+     *  the proxy so a stale explicit per-provider proxy is actionable in the
+     *  client-facing error without reading the server log. */
+    proxySource?: string;
+    /** #8230: the provider route key (longest URL-prefix match) when proxySource
+     *  is "provider" — the exact config key to fix. */
+    proxyRouteKey?: string;
 }
 
 const UPSTREAM_FAILURE = Symbol("upstreamFailure");
@@ -257,6 +265,8 @@ export function buildProxyFailureResponse(msg: string, err: unknown): { status: 
     if (uf && uf.host !== undefined) diag.host = uf.host;
     if (uf && uf.circuitOpen === true) diag.circuitOpen = true;
     if (uf && typeof uf.retryAfterSeconds === "number") diag.retryAfterSeconds = uf.retryAfterSeconds;
+    if (uf && uf.proxySource !== undefined) diag.proxySource = uf.proxySource;
+    if (uf && uf.proxyRouteKey !== undefined) diag.proxyRouteKey = uf.proxyRouteKey;
     const body = JSON.stringify({ error: errorField, detail: msg, ...(Object.keys(diag).length > 0 ? { upstreamFailure: diag } : {}) });
     return { status, headers, body };
 }
