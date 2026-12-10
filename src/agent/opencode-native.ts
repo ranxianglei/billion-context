@@ -376,25 +376,30 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             return;
         }
         if (v1Envelope.lastBail.length > 0) {
+            // Envelope gate is ON but the envelope did not attach (no usable
+            // ids this turn). Per AGENTS.md principle 0 (never fall back)
+            // there is NO legacy-header fallback: the turn proceeds with the
+            // original body and no id channel — the server decides identity.
             const key = `${sid}\u0000${v1Envelope.lastBail}`;
             if (!v1EnvelopeBailLogged.has(key)) {
                 if (v1EnvelopeBailLogged.size > 64) v1EnvelopeBailLogged.clear();
                 v1EnvelopeBailLogged.add(key);
-                logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${v1Envelope.lastBail} — this turn rides the legacy x-bili-msg-ids lane`);
+                logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${v1Envelope.lastBail} — turn proceeds WITHOUT client ids; the server assigns identity (no fallback lane)`);
             }
+        } else {
+            // Envelope gate is OFF — the legacy x-bili-msg-ids header IS the
+            // id channel here (not a fallback), so stamp it from the same
+            // positional ids the envelope would have used. #7064 §8 phase 2:
+            // steady-state turns ride the TAIL form (anchor + new cores); the
+            // server's two-form rule accepts it. Full form is the bootstrap /
+            // reanchor / degraded shape.
+            const sendIds = pfChannel.pfIdTailForm(sid.trim(), ids) ?? ids;
+            if (sendIds === undefined || sendIds.length === 0 || sendIds.length > V1_ENVELOPE_MAX_IDS) return;
+            const joined = sendIds.join(",");
+            if (Buffer.byteLength(joined, "utf8") > V1_ENVELOPE_MAX_BYTES) return;
+            headers.set(V1_ENVELOPE_MSG_IDS_HEADER, joined);
+            init.headers = headers;
         }
-        // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns ride the
-        // TAIL form on this same header (anchor + new cores from the
-        // previous full list) — the server's two-form rule accepts it and
-        // pins the prefix from the ledger (anthropic lane); the mode
-        // signal on the response flips this switch on. Full form stays the
-        // bootstrap / reanchor / degraded shape.
-        const sendIds = pfChannel.pfIdTailForm(sid.trim(), ids) ?? ids;
-        if (sendIds === undefined || sendIds.length === 0 || sendIds.length > V1_ENVELOPE_MAX_IDS) return;
-        const joined = sendIds.join(",");
-        if (Buffer.byteLength(joined, "utf8") > V1_ENVELOPE_MAX_BYTES) return;
-        headers.set(V1_ENVELOPE_MSG_IDS_HEADER, joined);
-        init.headers = headers;
     } catch {
         // never break the host's request on adapter failure
     }
