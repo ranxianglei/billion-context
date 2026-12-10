@@ -7,7 +7,8 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphan, EGRESS_SYSTEM_MSGID } from "../storage/egress-record.js";
+import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -130,19 +131,43 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
             try {
-                const egressStore = getStore()?.egressOpLogStore?.();
-                if (egressStore != null) {
-                    const nowMs = Date.now();
-                    for (const entry of messages.values()) {
-                        const m = restampForJoin(protocol, entry.message);
-                        const base = baseIdOfCore(m);
-                        if (base === null) continue;
-                        recordEgressGenerationOrphan({
-                            store: egressStore,
-                            sessionId: session.id,
-                            message: { ...m, id: base, orphan: true },
-                            nowMs,
-                        });
+                if (egressPlaneGateOn()) {
+                    const egressStore = getStore()?.egressOpLogStore?.();
+                    if (egressStore != null) {
+                        // Host-skip — the SAME policy recordEgressReply enforces
+                        // (src/server/egress-lane-io.ts): orphan rows exist for
+                        // IDLESS sessions (proxy/MCP/no-msgid), whose reply has
+                        // no other durable record. Host (pluginMode) sessions
+                        // re-send their whole conversation on restart (replies
+                        // included), and a "" row would collide with the idless
+                        // sentinel — fork copies the op log verbatim and
+                        // tail-drops by msgid, and fold coordinates index rows
+                        // positionally, so extra "" rows break both (every turn
+                        // would churn +1I+1D retiring the orphan the host echo
+                        // never matches). A ledger holding any host-id row IS a
+                        // host session; skip it. #8514 sticky rule: a session
+                        // that EVER held a real msgid stays skipped even if a
+                        // fold retired those rows from the view. No recorded
+                        // request yet → nothing to append to (same precondition
+                        // as recordEgressReply).
+                        const view = egressStore.egressStateView(session.id);
+                        const ledgerIsHost =
+                            view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "")
+                            || (egressStore.egressHasHostMsgid?.(session.id) ?? false);
+                        if (view.length > 0 && !ledgerIsHost) {
+                            const nowMs = Date.now();
+                            for (const entry of messages.values()) {
+                                const m = restampForJoin(protocol, entry.message);
+                                const base = baseIdOfCore(m);
+                                if (base === null) continue;
+                                recordEgressGenerationOrphan({
+                                    store: egressStore,
+                                    sessionId: session.id,
+                                    message: { ...m, id: base, orphan: true },
+                                    nowMs,
+                                });
+                            }
+                        }
                     }
                 }
             } catch {

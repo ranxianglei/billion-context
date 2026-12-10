@@ -204,7 +204,10 @@ test("wiring: reply.save() records the generated reply via getStore() — the ho
     const sid = session.id;
     session.stats.requests = 1;
     // A request turn first (mirrors production: the flow exists before the reply).
-    turn(st, sid, [M("u1", "q")]);
+    // IDLESS session on purpose (kernel-shaped h_ id, demoted to "" on record):
+    // save()'s orphan hook host-skips — a ledger holding a real host msgid is a
+    // host session and gets no "" rows (see the host-skip policy test below).
+    turn(st, sid, [M(H(5), "q")]);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
     reply.save();
@@ -212,4 +215,26 @@ test("wiring: reply.save() records the generated reply via getStore() — the ho
     const orphans = rows.filter((r) => r.msgid === "");
     assert.ok(orphans.length >= 1, `save() should record the generated reply as an egress orphan via getStore(), got ${JSON.stringify(rows)}`);
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `a generated h_ id must never reach the log: ${r.msgid}`);
+});
+
+test("policy: a host session (ledger holds a host msgid) records NO generation orphan from save()", () => {
+    const st = openStore();
+    const session = createSession("s-host-skip");
+    const sid = session.id;
+    session.stats.requests = 1;
+    // Host request turn: the ledger now holds a host msgid (u1) → host session.
+    turn(st, sid, [M("u1", "q")]);
+    const before = flowRows(st, sid);
+    const reply = createHandoffReply(session);
+    reply.append("0", "text", "the answer");
+    reply.save();
+    const rows = flowRows(st, sid);
+    // Same policy as recordEgressReply: host sessions re-send their whole
+    // conversation (replies included), so a "" orphan row would only churn —
+    // fork tail-drop and fold positional coords break on extra "" rows.
+    assert.equal(rows.length, before.length,
+        `host session must not gain any flow row from save(): ${JSON.stringify(rows.slice(before.length))}`);
+    assert.equal(rows.filter((r) => r.msgid === "").length, 0,
+        `host session must not gain "" orphan rows: ${JSON.stringify(rows)}`);
+    for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id must never reach the log: ${r.msgid}`);
 });
