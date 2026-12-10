@@ -1987,7 +1987,14 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     } catch {
                         branch = undefined;
                     }
-                    const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
+                    // #8385: pick the id lane by wire PROTOCOL — detectWireFormat,
+                    // the same judgment the envelope path (resolveEnvelopeIdsForFullResend)
+                    // uses — not by the message-shape heuristic: a pure-text OpenAI
+                    // wire (system+user, no tool fields yet) looks anthropic to
+                    // wireMessagesLookAnthropic, and the anthropic id walker then
+                    // bails on the system slot, stripping host msgids from the
+                    // first request of every new session.
+                    const laneIsAnthropic = detectWireFormat(payload) === "anthropic";
                     const ids = Array.isArray(msgs) && msgs.length > 0
                         ? laneIsAnthropic
                             ? laneMsgIdsForWire(msgs, branch)
