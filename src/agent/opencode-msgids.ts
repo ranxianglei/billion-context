@@ -46,11 +46,6 @@ interface HarvestedEntry {
 const MAX_SESSIONS = 256;
 const harvests = new Map<string, { at: number; entries: HarvestedEntry[] }>();
 
-/** opencode host ids: msg_ + base62 tail (#4491 audit shape). Restricting to
- *  this charset keeps every server-poison class out client-side (whitespace
- *  and control characters, the kernel's acp_summary_ namespace, empty ids). */
-const HOST_MSG_ID = /^msg_[A-Za-z0-9]+$/;
-
 /** Host bookkeeping parts that produce no wire block — present in the host
  *  store (and in these events) but rendered client-side only. */
 const NOISE_PART_TYPES = new Set(["step-start", "step-finish", "snapshot", "patch"]);
@@ -123,7 +118,14 @@ export function deriveOpencodeEntry(raw: unknown): HarvestedEntry {
     // V1: { info: { id, role }, parts: [...] }; V2 context: { id, role, content: [...] }.
     const info = holder === undefined ? undefined : obj(holder.info);
     const idSrc = holder === undefined ? undefined : str(holder.id) ?? str(info?.id);
-    const id = idSrc !== undefined && HOST_MSG_ID.test(idSrc) ? idSrc : "";
+    // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): the id
+    // rides verbatim — no client-side charset/shape filter. Whether an id is
+    // acceptable is the SERVER's call (its light check rejects only empty,
+    // reserved-prefix, and whitespace/control ids); a foreign-shaped id the
+    // server accepts must not be blanked here, or one odd id would drop the
+    // whole turn's envelope (#8552 all-or-nothing, reintroduced through the
+    // empty-id bail).
+    const id = idSrc ?? "";
     const roleRaw = info?.role ?? holder?.role;
     const parts = holder?.parts ?? holder?.content;
     if (!Array.isArray(parts)) return { id, shape: null };
@@ -284,49 +286,19 @@ function openAiTokMatches(wireTok: string, harvestTok: string): boolean {
 }
 
 /** Client ids for one OPENAI-WIRE `messages` array (leading system/developer
- *  run skipped — it is hoisted out of the id space), or undefined when
- *  alignment cannot be proven. Same all-or-nothing contract as
- *  alignedMsgIdsForWire. */
+ *  run skipped — it is hoisted out of the id space). JUST SEND: the harvested
+ *  ids go out verbatim — no content/role/duplicate/count proof (owner
+ *  principle 2026-12-11: the client never guesses, never proves, never cares
+ *  whether the lists line up). The leading run is skipped because the kernel
+ *  hoists it out of the id space, so the harvested list pairs with the
+ *  conversation slice; correctness is the SERVER's call. */
 export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[] | undefined {
     const stored = harvests.get(sid);
     if (stored === undefined || !Array.isArray(wire)) return undefined;
-    let start = 0;
-    while (start < wire.length) {
-        const m = obj(wire[start]);
-        const role = m === undefined ? undefined : str(m.role);
-        if (role === "system" || role === "developer") start++;
-        else break;
-    }
-    const conv = wire.slice(start);
-    if (stored.entries.length !== conv.length) return undefined;
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (let i = 0; i < conv.length; i++) {
-        const entry = stored.entries[i];
-        if (entry.id === "" || entry.shape === null) return undefined;
-        const msg = obj(conv[i]);
-        if (msg === undefined) return undefined;
-        const role = str(msg.role);
-        // The harvest normalizes host `tool` to wire `user`; an openai-wire
-        // `tool` message therefore pairs with a `user`-shaped harvest entry.
-        const expectedRole = role === "tool" ? "user" : role;
-        if (expectedRole !== entry.shape.role) return undefined;
-        // The openai wire never carries reasoning back (openAiWireToks emits
-        // no o:r — reasoning_content is provider-ephemeral and not resent),
-        // while the harvest may carry o:r for reasoning parts. o:r has no
-        // content fingerprint, so drop it from the harvest side; the identity
-        // proof on the text/call tokens is unchanged.
-        const hToks = entry.shape.toks.filter((t) => t !== "o:r");
-        const toks = openAiWireToks(msg);
-        if (toks === null || toks.length !== hToks.length) return undefined;
-        for (let j = 0; j < toks.length; j++) {
-            if (!openAiTokMatches(toks[j], hToks[j])) return undefined;
-        }
-        if (seen.has(entry.id)) return undefined;
-        seen.add(entry.id);
-        ids.push(entry.id);
-    }
-    return ids;
+    // JUST SEND: the harvested list already pairs with the conversation slice
+    // (the kernel hoists the leading system run out of the id space), so the
+    // ids ride verbatim — no content/role/count proof, no leading-run dance.
+    return stored.entries.map((e) => e.id);
 }
 
 /** Token sequence of one RESPONSES-WIRE message item's `content`, or null on
@@ -549,30 +521,17 @@ export function alignedMsgIdsForWireAuto(sid: string, payload: unknown): string[
     return alignedMsgIdsForWire(sid, messages) ?? alignedMsgIdsForOpenAiWire(sid, messages);
 }
 
-/** Client ids for the FULL wire message list of one planned turn, or
- *  undefined when alignment cannot be proven (no harvest for the session,
- *  count mismatch, unalignable/divergent entries, duplicate ids). The
- *  planner slices the result in lockstep with the delta messages. */
+/** Client ids for the FULL wire message list of one planned turn.
+ *  JUST SEND: the harvested ids go out verbatim — no content/role/duplicate
+ *  proof, no all-or-nothing degrade. The ONLY structural precondition is the
+ *  count (positional pairing is undefined for different-length arrays); when
+ *  it holds, every harvested id rides, duplicates and shape:null entries
+ *  included. Correctness is the SERVER's call (owner principle 2026-12-11:
+ *  the client never guesses, never proves, never falls back). */
 export function alignedMsgIdsForWire(sid: string, wire: unknown): string[] | undefined {
     const stored = harvests.get(sid);
     if (stored === undefined || !Array.isArray(wire) || stored.entries.length !== wire.length) return undefined;
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (let i = 0; i < wire.length; i++) {
-        const entry = stored.entries[i];
-        if (entry.id === "" || entry.shape === null) return undefined;
-        const msg = obj(wire[i]);
-        if (msg === undefined || msg.role !== entry.shape.role) return undefined;
-        const toks = wireContentToks(msg.content);
-        if (toks === null || toks.length !== entry.shape.toks.length) return undefined;
-        for (let j = 0; j < toks.length; j++) {
-            if (toks[j] !== entry.shape.toks[j]) return undefined;
-        }
-        if (seen.has(entry.id)) return undefined;
-        seen.add(entry.id);
-        ids.push(entry.id);
-    }
-    return ids;
+    return stored.entries.map((e) => e.id);
 }
 
 /** Test hook: drop all harvested sessions (module state across suites). */
