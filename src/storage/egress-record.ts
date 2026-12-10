@@ -42,7 +42,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -67,7 +67,7 @@ export class EgressAuthorityRejectError extends Error {
 // owner ruling: with the egress plane ON, ANY self-generated h_ id reaching
 // an egress_flow write fails the whole request). Re-exported here so the
 // existing importers (prepare-openai, egress-lane-io, tests) keep working.
-export { EgressIdentityFaultError } from "./egress-state.js";
+export { EgressIdentityFaultError, EgressChainAnchorError } from "./egress-state.js";
 
 /** #8098 (owner ruling 2026-12-02): 500-class fault — a ledger invariant the
  * freeze semantics make impossible by construction (an update op on a
@@ -942,6 +942,18 @@ export function recordEgressTurn(args: {
      *  not a legitimate idless client, so the host-id guard fires even before
      *  any msgid row exists (the sticky `everProven` tier alone would wait). */
     capabilityDeclared?: boolean;
+    /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
+     *  caller declares this turn a CHAIN turn — the responses lane passes it
+     *  when the body carries a non-empty previous_response_id, i.e. the client
+     *  states the turn continues a response this server cannot resolve (no
+     *  response-id registry exists; upstream resp ids are never persisted).
+     *  When such a turn's diff would rewrite or retire existing rows
+     *  (non-system U / any D), the declaration is unverifiable AND the record
+     *  corrupts the ledger (tail-only vs full history — the permissive diff
+     *  cannot tell "append" from "my history is now only this tail"): throw
+     *  EgressChainAnchorError before any write. Clean full resends (I-only
+     *  diffs, system-text churn) are unaffected. */
+    chainDeclared?: boolean;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -995,6 +1007,23 @@ export function recordEgressTurn(args: {
     // spent forever, and an I takes a FRESH number above every number ever
     // issued — the old cited-number collision class is impossible.
     const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0);
+    // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
+    // anchor guard. A declared chain turn whose record diff would rewrite or
+    // retire existing rows fails HERE — atomically, before any write, nothing
+    // recorded — with the same 400-class treatment as the re-base guard above
+    // (recovery: resend the full input without previous_response_id; the WS
+    // lane's existing contract). The system row is exempt: its U is a
+    // controlled update (the armed gate's only allowed U), never corruption.
+    // Precedes the armed gate: this precise 400-class fault supersedes the
+    // invariant assertion's 500 for the chain-declaration case.
+    if (
+        args.chainDeclared === true
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID))
+    ) {
+        throw new EgressChainAnchorError(
+            `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
+        );
+    }
     // #8098: armed turns hard-assert the op batch BEFORE anything is written
     // (U never non-system / D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.

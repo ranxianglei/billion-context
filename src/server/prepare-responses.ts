@@ -714,6 +714,14 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
+                    // declaration rides the body; the storage layer faults it
+                    // (400 + chain_anchor_unresolved, nothing recorded) when
+                    // this turn's diff would rewrite or retire ledger rows —
+                    // an unverifiable anchor and a corrupting tail-only
+                    // record in one check (see recordEgressTurn chainDeclared).
+                    // A clean full resend carrying the id is unaffected.
+                    chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
