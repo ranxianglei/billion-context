@@ -27,6 +27,7 @@
 | [msgid-infrastructure](msgid-infrastructure.md) / [中文](msgid-infrastructure.zh-CN.md) / [日本語](msgid-infrastructure.ja.md) | Where sessionid+msgid is produced, validated (six copies), pinned, and consumed |
 | [msgid-protocol-convergence](proposals/msgid-protocol-convergence.md) / [中文](proposals/msgid-protocol-convergence.zh-CN.md) | **Proposal (architecture ruling)**: converge the five-generation message-identity protocol into one envelope protocol + three acquisition modes (client-push / wire-native / harvest) + one consumption chain + one fallback; retires the prior client carriers (PR #8279) |
 | [opencode-responses-websocket](opencode-responses-websocket.md) / [中文](opencode-responses-websocket.zh-CN.md) / [日本語](opencode-responses-websocket.ja.md) | OpenCode V2 Responses-over-WebSocket integration (#1844) |
+| [codex-cloud-compaction](codex-cloud-compaction.md) / [中文](codex-cloud-compaction.zh-CN.md) | Codex cloud checkpoints ↔ ACP history generations: announced boundary, read-only archive, ref/block-id continuity, cross-generation tools |
 | [plugin-protocol](plugin-protocol.md) | Cooperative plugin protocol v2 (experimental) |
 | [wire-contracts](wire-contracts.md) / [中文](wire-contracts.zh-CN.md) | WC ledger: permanent upstream wire constraints behind the declared custom-wire endpoints (#1295); entries are never deleted, only superseded |
 
