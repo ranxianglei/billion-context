@@ -919,6 +919,8 @@ export interface EgressOpLogStore {
      *  UnifiedStore implements it (identity row + arm-turn l1 cleanup in
      *  one transaction). */
     ensureEgressIdentity?(input: EgressIdentityInput): void;
+    recordEgressTurnAsync?(input: EgressRecordTurnInput): Promise<EgressViewRow[]>;
+    ensureEgressIdentityAsync?(input: EgressIdentityInput): Promise<void>;
 }
 
 /** Input to EgressOpLogStore.ensureEgressIdentity — the column mapping the
@@ -990,8 +992,7 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
  * diff input only. `baseSeq` belongs with a caller-supplied `prev` (the
  * op_seq that view was read at); without it the guard is off
  * (single-writer callers). */
-export function recordEgressTurn(args: {
-    store: EgressOpLogStore;
+export type EgressRecordTurnInput = {
     sessionId: string;
     prev: EgressViewRow[] | undefined;
     /** op_seq `prev` was read at (enables the moved-log guard). */
@@ -1032,7 +1033,9 @@ export function recordEgressTurn(args: {
      *  EgressChainAnchorError before any write. Clean full resends (I-only
      *  diffs, system-text churn) are unaffected. */
     chainDeclared?: boolean;
-}): EgressViewRow[] {
+};
+
+export function recordEgressTurn(args: EgressRecordTurnInput & { store: EgressOpLogStore }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;

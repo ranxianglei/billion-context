@@ -178,6 +178,8 @@ billion-context/
 │   │   ├── slim.ts               #   Slim CCR envelope (envelope-only column, CAS-served originals) + row-backed kstate split (#6785 steps 6/8)
 │   │   ├── snap.ts               #   Snapshot-plane storage primitives: l1_world stage-0 ledger, fold_journal rows, egress_snapshot cache (#5874 v2)
 │   │   ├── sqlite-errors.ts      #   Corruption-shaped SQLite error classification (#5108)
+│   │   ├── sqlite-worker-client.ts # Ordered worker IPC, async calls and synchronous read/write barriers (#8539)
+│   │   ├── sqlite-worker.ts      #   Dedicated SQLite worker entry: one store, one serialized operation stream (#8539)
 │   │   ├── store.ts              #   UnifiedStore: index.db (WAL) + content blobs, one txn per mutation
 │   ├── encrypt.ts                # At-rest encoding: AES-256-GCM (#708) + zstd (#1080), independent
 │   ├── export.ts                 # Session export (block summaries + originals)

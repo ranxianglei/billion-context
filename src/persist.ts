@@ -44,7 +44,7 @@ import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickChe
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
-import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
+import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow, type UnifiedStore } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
 import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
@@ -2654,7 +2654,11 @@ export class SessionStore {
      *  egress_flow). Null when the sqlite lane is unavailable (legacy mode,
      *  network backends) — callers skip recording for the turn (shadow lane,
      *  zero impact). */
-    egressOpLogStore(): import("./storage/store.js").UnifiedStore | null {
+    unifiedStore(): UnifiedShadow | undefined {
+        return this.shadow;
+    }
+
+    egressOpLogStore(): (UnifiedStore & import("./storage/egress-record.js").EgressOpLogStore) | null {
         return this.replicasAvailable() ? this.liveShadow().egressOpLogSync() : null;
     }
 
@@ -3112,7 +3116,7 @@ export class SessionStore {
         record.meta = { ...record.meta, restoredFrom: cp.session_id, restoredCheckpoint: cp.cp_id } as PersistedSession["meta"];
         await this.withPreoomSnapshot(newId, record.meta, () => this.store.writeNow(newId, () => record));
         this.noteMetaFp(newId, record.metadata ?? {}); // #5506: replica restore landed
-        shadow.record(record);
+        await shadow.recordAsync(record);
         // #3049: the replica record was ingested from the checkpoint payload
         // — the ownership token must mirror exactly those counters.
         this.ownCommit.set(newId, {
@@ -3383,7 +3387,7 @@ export class SessionStore {
                 // which the delta path already routes to the full ingest.
                 const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
-                    this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+                    void this.shadow?.recordAsync(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                             : undefined, session.contentStore ?? undefined);
@@ -3407,7 +3411,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session)) void this.shadow?.recordAsync(disk);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3575,7 +3579,7 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                void this.shadow.recordAsync(disk);
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
@@ -3583,7 +3587,7 @@ export class SessionStore {
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
             const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
-            this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
+            void this.shadow.recordAsync(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                     : undefined, session.contentStore ?? undefined);

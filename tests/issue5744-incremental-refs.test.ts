@@ -87,7 +87,7 @@ function mkLegacy(id: string, count: number, dropPrefix = 0): LegacySessionLike 
 
 function openPair(dir: string): { shadow: UnifiedShadow; store: UnifiedStore } {
     const store = UnifiedStore.open(path.join(dir, "index.db"));
-    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike);
+    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike, undefined, undefined, undefined, undefined, { testDisableWorker: true });
     assert.ok(shadow, "shadow mode sidecar must open");
     return { shadow, store };
 }

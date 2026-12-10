@@ -121,7 +121,7 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
     assert.equal(egressAuthorityProbe(base, [M("m9", "fresh")], S, quiet), true, "all-fresh client rows pass");
 });
 
-test("egress-lane-io: authority seam records first, then serves the written view (#7439-4, P1-1 regression)", () => {
+test("egress-lane-io: authority seam records first, then serves the written view (#7439-4, P1-1 regression)", async () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
@@ -130,7 +130,7 @@ test("egress-lane-io: authority seam records first, then serves the written view
         const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
         assert.equal(a1.bootstrapping, true, "row-less session is the turn-1 bootstrap");
         assert.equal(a1.swappedCore, null);
-        const t1 = recordAuthorityTurn(H.store, S, a1, "sys", quiet);
+        const t1 = await recordAuthorityTurn(H.store, S, a1, "sys", quiet);
         assert.ok(t1 !== null, "a bootstrap turn serves the client core");
         assert.deepEqual(t1.map((m) => m.id), ["m1", "m2"], "core rows only — the system row stays out");
         assert.equal(t1[0].text, "alpha");
@@ -144,7 +144,7 @@ test("egress-lane-io: authority seam records first, then serves the written view
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
         assert.ok(a2.swappedCore !== null, "a healthy flow with a passing probe swaps");
-        const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
+        const t2 = await recordAuthorityTurn(H.store, S, a2, "sys", quiet);
         assert.ok(t2 !== null, "turn 2 serves");
         assert.deepEqual(t2.map((m) => m.id), ["m1", "m2", "m3"], "the served core contains THIS turn's new message");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
@@ -155,7 +155,7 @@ test("egress-lane-io: authority seam records first, then serves the written view
     }
 });
 
-test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3617 both directions)", () => {
+test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3617 both directions)", async () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
@@ -166,7 +166,7 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3
         const a = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true });
         assert.equal(a.bootstrapping, false);
         assert.equal(a.swappedCore, null, "probe failure keeps the client core");
-        assert.equal(recordAuthorityTurn(H.store, S, a, "sys", quiet), null, "legacy serves nothing from the seam");
+        assert.equal(await recordAuthorityTurn(H.store, S, a, "sys", quiet), null, "legacy serves nothing from the seam");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on untrusted bytes");
         // ...and the re-attempt with a well-formed echo DOES swap (gate opens again)

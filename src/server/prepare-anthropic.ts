@@ -728,7 +728,7 @@ export async function prepareAnthropic(
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                const recorded = recordEgressTurnSafely(st, sessionId, {
+                const recorded = await recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     conversation: laneCoreForRecord,

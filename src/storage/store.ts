@@ -1064,6 +1064,17 @@ export class UnifiedStore {
         }
     }
 
+    static openReadOnly(path: string, engine?: SqliteEngineName): UnifiedStore {
+        const { db, engine: used, source } = openSqliteDatabase(path, engine, { readOnly: true });
+        db.exec("PRAGMA query_only = ON");
+        return new UnifiedStore(db, used, source, null, null, path);
+    }
+
+    closeReadOnly(): void {
+        if (this.lockPath !== null) throw new Error("closeReadOnly requires a read-only store");
+        this.db.close();
+    }
+
     close(): void {
         // #3250: converge the WAL before releasing the handle so a clean exit
         // leaves nothing for the next boot's recovery to replay. Same isolation

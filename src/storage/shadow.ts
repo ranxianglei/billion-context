@@ -40,13 +40,16 @@ import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveS
 import { dataDirName } from "../paths.js";
 import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
-import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
+import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, SqliteBackend, type StorageBackend } from "./backend.ts";
+import type { WorkerSqliteOptions } from "./sqlite-worker-client.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import type { EgressRecordTurnInput } from "./egress-record.js";
+import type { EgressViewRow } from "./egress-state.js";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -243,7 +246,7 @@ function cap(s: string): string {
 // discipline, #2030); re-exported here for the storage-layer importers.
 export { resolveStorageMode, type StorageMode } from "../knobs.ts";
 
-interface ShadowStats {
+export interface ShadowStats {
     ingests: number;
     deltaIngests: number;
     /** #3133: sampled read-back verifications RUN (verifyOk + verifyDrift
@@ -347,9 +350,13 @@ export class UnifiedShadow {
     private constructor(mode: StorageMode, store: UnifiedStore | null, legacyLoad: (record: unknown) => LegacySessionLike | null, backend?: StorageBackend, dbPath?: string) {
         this.mode = mode;
         this.sync = store;
-        if (store === null) this.backend = backend ?? null;
+        this.backend = backend ?? null;
         this.legacyLoad = legacyLoad;
         this.dbPath = dbPath ?? null;
+    }
+
+    static forWorker(mode: StorageMode, store: UnifiedStore, dbPath: string): UnifiedShadow {
+        return new UnifiedShadow(mode, store, (record) => record as LegacySessionLike, undefined, dbPath);
     }
 
     /** #5103 / 2026-10-30 owner policy (never abandon index writes): record
@@ -437,6 +444,7 @@ export class UnifiedShadow {
         fileWalLimit?: number,
         fileBackend?: string,
         fileJsonWriter?: string,
+        testSqliteOptions: Pick<WorkerSqliteOptions, "testIngestDelayMs" | "testDisableWorker"> = {},
     ): UnifiedShadow | null {
         const mode = resolveStorageMode(env, fileUnified);
         if (mode === "legacy") return null;
@@ -454,9 +462,10 @@ export class UnifiedShadow {
             if (notice) loggerLog("warn", notice);
         }
         let store: UnifiedStore;
+        let backend: StorageBackend;
         try {
             try {
-                store = UnifiedStore.open(`${dir}/index.db`, undefined, {
+                const sqlite = SqliteBackend.open(`${dir}/index.db`, undefined, {
                     walJournalSizeLimitBytes: walLimit,
                     // KDD #25 (discussions/7735): an eg-mode fresh database gets
                     // only the core trio + egress groups; the 12 legacy tables
@@ -465,7 +474,10 @@ export class UnifiedShadow {
                     // asserting the LEGACY table shape while egressPlane=1
                     // simulate a pre-gate DB and set it — production never does.
                     legacyTables: !egressPlaneGateOn() || !!process.env.BILI_TEST_FORCE_FULL_DDL,
+                    ...testSqliteOptions,
                 });
+                backend = sqlite;
+                store = sqlite.store;
             } catch (err) {
                 // #4175: anything else throwing StorageIntegrityError means quick_check
                 // proved the file set corrupt — handled below WITHOUT moving any file
@@ -567,7 +579,7 @@ export class UnifiedShadow {
             recordSidecarOpenFailure(errStr);
             throw err;
         }
-        const shadow = new UnifiedShadow(mode, store, legacyLoad ?? (() => null), undefined, path.join(dir, "index.db"));
+        const shadow = new UnifiedShadow(mode, store, legacyLoad ?? (() => null), backend, path.join(dir, "index.db"));
         if (store.hasLegacyTables() === false) shadow.skipViewVerification = true;
         recordSidecarInstance(shadow);
         const engineTag = ` [engine: ${store.engine}/${store.engineSource}]`;
@@ -667,7 +679,7 @@ export class UnifiedShadow {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
-            this.enqueueAsyncRecord(record, rawTail, liveCcr);
+            void this.enqueueAsyncRecord(record, rawTail, liveCcr);
             return;
         }
         // #5627: which stage is running — the failure forensics must name
@@ -885,6 +897,21 @@ export class UnifiedShadow {
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
         }
+    }
+
+    async ensureEgressIdentityAsync(input: Parameters<UnifiedStore["ensureEgressIdentity"]>[0]): Promise<void> {
+        if (this.backend instanceof SqliteBackend) return this.backend.ensureEgressIdentityAsync(input);
+        this.sync?.ensureEgressIdentity(input);
+    }
+
+    async egressUsageAppendAsync(...args: Parameters<UnifiedStore["egressUsageAppend"]>): Promise<number> {
+        if (this.backend instanceof SqliteBackend) return this.backend.egressUsageAppendAsync(...args);
+        return this.sync?.egressUsageAppend(...args) ?? 0;
+    }
+
+    async writeUsageStatsBestEffortAsync(sessionId: string, json: string): Promise<boolean> {
+        if (this.backend instanceof SqliteBackend) return this.backend.writeUsageStatsBestEffortAsync(sessionId, json);
+        return this.sync?.writeUsageStatsBestEffort(sessionId, json, () => undefined) ?? false;
     }
 
     /** #3133 delta ingest attempt for one record's legacy view — returns
@@ -1349,6 +1376,16 @@ export class UnifiedShadow {
         return this.sync;
     }
 
+    recordEgressTurnAsync(input: EgressRecordTurnInput): Promise<EgressViewRow[]> {
+        return this.enqueue(async () => {
+            if (this.backend instanceof SqliteBackend && this.backend.offloaded) return this.backend.recordEgressTurnAsync(input);
+            const store = this.egressOpLogSync();
+            if (!store) throw new Error("egress op log is unavailable without the SQLite store");
+            const { recordEgressTurn } = await import("./egress-record.js");
+            return recordEgressTurn({ ...input, store });
+        });
+    }
+
     /** #6181 M3: persisted R3 breaker latch (see UnifiedStore.snapR3Latched). */
     snapR3Latched(sessionId: string): boolean {
         if (this.sync === null) return false;
@@ -1564,8 +1601,42 @@ export class UnifiedShadow {
      *  above (orphan guard + #3841 reap journal, #3133 watermark delta,
      *  full ingest, #3133 sampled verify + drift latch). Serialized by the
      *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
-    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
-        void this.enqueue(async () => {
+    recordAsync(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): Promise<void> {
+        if (this.sync !== null && !(this.backend instanceof SqliteBackend && this.backend.offloaded)) {
+            this.record(record, rawTail, liveCcr);
+            return Promise.resolve();
+        }
+        if (this.backend instanceof SqliteBackend && this.backend.offloaded) {
+            const backend = this.backend;
+            let phase = "legacy-load";
+            let sessionId: string | undefined;
+            try {
+                const loaded = this.legacyLoad(record);
+                if (!loaded) return Promise.resolve();
+                sessionId = loaded.id;
+                let legacy = loaded;
+                if (rawTail && rawTail.lastMessages.length > 0) legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
+                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
+                phase = "worker-record";
+                return this.enqueue(async () => {
+                    try {
+                        const result = await backend.recordLegacy(legacy, this.mode);
+                        Object.assign(this.stats, result.stats);
+                        this.consecutiveFailures = result.ingestFailures;
+                    } catch (err) {
+                        this.noteIngestFailure(err, phase, sessionId);
+                    }
+                });
+            } catch (err) {
+                this.noteIngestFailure(err, phase, sessionId);
+                return Promise.resolve();
+            }
+        }
+        return this.enqueueAsyncRecord(record, rawTail, liveCcr);
+    }
+
+    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): Promise<void> {
+        return this.enqueue(async () => {
             // #5627: same failing-stage forensics as the sync record() above.
             let phase = "legacy-load";
             let sessionId: string | undefined;
@@ -1626,7 +1697,7 @@ export class UnifiedShadow {
                                     // identity instead of the O(all rows) remap.
                                     const rp = planIngestReanchor(legacy);
                                     if (rp) {
-                                        applied = this.sync?.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs }) ?? false;
+                                        applied = await backend.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
                                         if (applied) this.stats.deltaIngests++;
                                     }
                                 }
@@ -1958,7 +2029,7 @@ export class UnifiedShadow {
 
     /** Drains the async record queue, then closes the backend pool. */
     async closeAsync(): Promise<void> {
-        if (this.sync !== null) {
+        if (this.sync !== null && !(this.backend instanceof SqliteBackend && this.backend.offloaded)) {
             this.close();
             return;
         }
@@ -1973,7 +2044,8 @@ export class UnifiedShadow {
     close(): void {
         if (this.sync === null) return;
         try {
-            this.sync.close();
+            if (this.backend instanceof SqliteBackend && this.backend.offloaded) this.backend.closeSync();
+            else this.sync.close();
         } catch (err) {
             // shutdown path — never throw, but a swallowed close failure leaves
             // the sqlite handle locked (windows EBUSY on temp-dir teardown); log
