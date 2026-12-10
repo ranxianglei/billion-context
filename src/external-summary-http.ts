@@ -3,6 +3,7 @@ import { summaryAbortSource } from "./external-summary.js";
 import { defaultCountTokens } from "acp-kernel";
 import { classifyUpstreamFailure, isFailFastUpstreamKind, type UpstreamFailureKind } from "./upstream-fail.js";
 import { fetchWithTimeout, isTransientUpstreamError, sleep } from "./fetch-util.js";
+import { quarantineKeyFor, recordQuarantine } from "./external-summary-quarantine.js";
 import { extractSummaryFromSse, extractSummaryText, summaryPayload, type PreflightProtocol } from "./preflight.js";
 import { log as loggerLog } from "./logger.js";
 import { maskUrlForLog, maskUrlsInText } from "./log-mask.js";
@@ -297,14 +298,24 @@ export function createSummaryHttpCandidate(target: SummaryHttpTarget, maxRespons
                 }
                 try {
                     if (!dispatched.response.ok) {
+                        const status = dispatched.response.status;
                         const snippet = await readErrorSnippet(dispatched.response);
                         // Mask only for the log line: the verdict below needs the raw body markers.
-                        loggerLog("warn", `[external-summary] candidate ${plan.model} attempt ${attempt}/${SUMMARY_MAX_ATTEMPTS} rejected: HTTP ${dispatched.response.status} (${diagnostics()}) from ${host}${snippet ? ` — ${maskUrlsInText(snippet)}` : ""}`);
-                        if (attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted && isTransientUpstreamError(dispatched.response.status, snippet)) {
+                        loggerLog("warn", `[external-summary] candidate ${plan.model} attempt ${attempt}/${SUMMARY_MAX_ATTEMPTS} rejected: HTTP ${status} (${diagnostics()}) from ${host}${snippet ? ` — ${maskUrlsInText(snippet)}` : ""}`);
+                        const transient = isTransientUpstreamError(status, snippet);
+                        if (transient && attempt < SUMMARY_MAX_ATTEMPTS && !signal.aborted) {
                             await waitBeforeRetry(retryAfterDelayMs(dispatched.response.headers.get("retry-after"), backoffDelayMs(attempt)), signal);
                             continue;
                         }
-                        throw new Error(`External summary upstream rejected the request with HTTP ${dispatched.response.status}`);
+                        // #8080: a deterministic (non-retryable) 4xx — wrong or removed
+                        // model, bad credentials — parks the target for a cooldown so
+                        // later batches stop re-sending it every compress. 3xx, 5xx and
+                        // transient 4xx (429, rate-limit markers) are NOT quarantined:
+                        // they are not configuration errors.
+                        if (!transient && status >= 400 && status < 500) {
+                            recordQuarantine(quarantineKeyFor(plan.model, plan.url), plan.model, `HTTP ${status}`);
+                        }
+                        throw new Error(`External summary upstream rejected the request with HTTP ${status}`);
                     }
                     const result = parseSummary(plan.protocol, await readResponse(dispatched.response, maxResponseBytes));
                     signal.throwIfAborted();
