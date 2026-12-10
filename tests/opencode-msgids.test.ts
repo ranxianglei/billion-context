@@ -435,7 +435,7 @@ test("opencode msgids: deriveOpencodeEntry unit-level normalization", () => {
     assert.deepEqual(e2.shape?.toks, [`t\u0000hi`, `c\u0000call_7\u0000bash`], "v1 bookkeeping parts (step-start/snapshot) skip; tool part anchors by callID+name");
 
     assert.equal(deriveOpencodeEntry({ info: { role: "system" }, parts: [] }).shape, null, "non-conversation roles poison the entry only");
-    assert.equal(deriveOpencodeEntry({ id: "not-a-host-id", role: "user", content: [] }).id, "", "foreign-shaped ids stay unusable");
+    assert.equal(deriveOpencodeEntry({ id: "not-a-host-id", role: "user", content: [] }).id, "not-a-host-id", "a foreign-shaped id rides verbatim (JUST SEND — the client does not filter id shape; the SERVER decides)");
 });
 
 // ── openai-wire alignment (envelope seam — opencode-v2.ts maybeAttachEnvelope).

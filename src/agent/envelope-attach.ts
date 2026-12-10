@@ -132,21 +132,6 @@ const MINIMAL_BODY_KEYS_BY_WIRE: Record<WireFormat, readonly string[]> = {
 /** Back-compat export (the openai key list — the v1 shape). */
 export const MINIMAL_BODY_KEYS = MINIMAL_BODY_KEYS_BY_WIRE.openai;
 
-/** The wire roles an entry may carry (mirrors the server's
- *  ENV_LANE_ROLES, client-side, so a mis-paired entry bails before send). */
-const LANE_ENTRY_ROLES: Record<WireFormat, readonly string[]> = {
-    openai: ["user", "assistant", "tool"],
-    anthropic: ["user", "assistant"],
-    google: ["user", "model"],
-    // system/developer deliberately ABSENT (mirrors the server's
-    // assertLaneWireEntry, envelope.ts:294): entries are conversation rows
-    // on EVERY lane — a system/developer entry 400s as malformed. The
-    // responses host normalizes a leading system run into `instructions`
-    // (the wire's native carrier) before calling; if one still rides the
-    // entries we refuse to stamp rather than ship a guaranteed 400.
-    responses: ["user", "assistant"],
-};
-
 /** The leading system/developer block as plain text (string content, or a
  *  pure-text parts array). undefined = no system block. "" = an exotic
  *  system (tool-bearing etc.) the minimal body can't carry — the caller
@@ -340,18 +325,11 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 lastBail = `entries unavailable on wire ${wire} (host id seam bail — pairing not provable or no session entries)`;
                 return undefined;
             }
-            // Client-side role sanity: an entry the wire cannot carry means
-            // the host pairing is off — degrade, never ship it (the server
-            // would 400 malformed and the session would loop loudly).
-            const roles = LANE_ENTRY_ROLES[wire];
-            for (let i = 0; i < entries.length; i++) {
-                const m = entries[i]!.msg;
-                const role = m !== null && typeof m === "object" && !Array.isArray(m) ? (m as Record<string, unknown>)["role"] : undefined;
-                if (role !== undefined && !roles.includes(role as string)) {
-                    lastBail = `entry ${i} carries role "${String(role)}" — wire ${wire} cannot carry it (host pairing bail)`;
-                    return undefined;
-                }
-            }
+            // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0):
+            // no client-side role check here either. Whether a wire can carry an
+            // entry's role is the SERVER's call — assertLaneWireEntry rejects a
+            // malformed entry (visible 400 by the 2026-12-04 ruling). The client
+            // never pre-judges a server 400.
             const env = client.shape(sid, entries);
             if (env === undefined) {
                 lastBail = "client state refused (empty branch)";

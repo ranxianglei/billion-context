@@ -46,11 +46,6 @@ interface HarvestedEntry {
 const MAX_SESSIONS = 256;
 const harvests = new Map<string, { at: number; entries: HarvestedEntry[] }>();
 
-/** opencode host ids: msg_ + base62 tail (#4491 audit shape). Restricting to
- *  this charset keeps every server-poison class out client-side (whitespace
- *  and control characters, the kernel's acp_summary_ namespace, empty ids). */
-const HOST_MSG_ID = /^msg_[A-Za-z0-9]+$/;
-
 /** Host bookkeeping parts that produce no wire block — present in the host
  *  store (and in these events) but rendered client-side only. */
 const NOISE_PART_TYPES = new Set(["step-start", "step-finish", "snapshot", "patch"]);
@@ -123,7 +118,14 @@ export function deriveOpencodeEntry(raw: unknown): HarvestedEntry {
     // V1: { info: { id, role }, parts: [...] }; V2 context: { id, role, content: [...] }.
     const info = holder === undefined ? undefined : obj(holder.info);
     const idSrc = holder === undefined ? undefined : str(holder.id) ?? str(info?.id);
-    const id = idSrc !== undefined && HOST_MSG_ID.test(idSrc) ? idSrc : "";
+    // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): the id
+    // rides verbatim — no client-side charset/shape filter. Whether an id is
+    // acceptable is the SERVER's call (its light check rejects only empty,
+    // reserved-prefix, and whitespace/control ids); a foreign-shaped id the
+    // server accepts must not be blanked here, or one odd id would drop the
+    // whole turn's envelope (#8552 all-or-nothing, reintroduced through the
+    // empty-id bail).
+    const id = idSrc ?? "";
     const roleRaw = info?.role ?? holder?.role;
     const parts = holder?.parts ?? holder?.content;
     if (!Array.isArray(parts)) return { id, shape: null };
@@ -293,14 +295,9 @@ function openAiTokMatches(wireTok: string, harvestTok: string): boolean {
 export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[] | undefined {
     const stored = harvests.get(sid);
     if (stored === undefined || !Array.isArray(wire)) return undefined;
-    let start = 0;
-    while (start < wire.length) {
-        const m = obj(wire[start]);
-        const role = m === undefined ? undefined : str(m.role);
-        if (role === "system" || role === "developer") start++;
-        else break;
-    }
-    void start;
+    // JUST SEND: the harvested list already pairs with the conversation slice
+    // (the kernel hoists the leading system run out of the id space), so the
+    // ids ride verbatim — no content/role/count proof, no leading-run dance.
     return stored.entries.map((e) => e.id);
 }
 

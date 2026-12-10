@@ -641,9 +641,16 @@ export function coreAlignEnvelopeIds(
     }
     const elementAligned = wireAligned.slice(lead);
     if (elementAligned.length === 0) return undefined;
-    // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): no
-    // duplicate refusal — duplicates ride verbatim and the SERVER decides
-    // (validateMsgIds rejects them server-side anyway). The client never
-    // guesses, never proves, never falls back.
+    // Format floor — NOT a content/role proof, so it stays under the
+    // strip-the-proof directive. An envelope entry id must be unique: the
+    // server's validateMsgIds rejects a duplicate and the envelope has no
+    // legacy escape, so a duplicate-bearing envelope is a guaranteed 400 loop
+    // that bricks the session. The responses walker stamps an assistant's id
+    // onto every function_call item it owns (#8558 review blocker), so
+    // duplicates are a real shape, not a hypothetical — refuse the pair here
+    // and let the turn ride server-issued identity instead. Same class as the
+    // empty-id bail in zipWireEntries: a wire-format precondition, not a
+    // judgment about whether an id is "correct".
+    if (new Set(elementAligned).size !== elementAligned.length) return undefined;
     return elementAligned;
 }

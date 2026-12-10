@@ -90,12 +90,12 @@ test("coreAlignEnvelopeIds: lead-only (everything hoisted) → nothing to align 
     assert.equal(coreAlignEnvelopeIds(["bili-ps-0"], [{ role: "system", content: "s" }]), undefined);
 });
 
-test("coreAlignEnvelopeIds: duplicate id in the aligned tail → rides verbatim (JUST SEND — the client does not pre-validate; whether to accept duplicates is the server's reject-class call)", () => {
+test("coreAlignEnvelopeIds: duplicate id in the aligned tail → bail (format floor — the client's responses-lane walkers fabricate duplicates; a duplicate entry id is a guaranteed server 400, so bail rather than brick the session)", () => {
     const wire = [
         { role: "user", content: "q" },
         { role: "user", content: "r" },
     ];
-    assert.deepEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), ["u1", "u1"]);
+    assert.strictEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
 });
 
 test("coreAlignEnvelopeIds: aligned array not 1:1 with the wire element count → bail", () => {
@@ -319,9 +319,9 @@ test("coreAlignEnvelopeIds: responses multi-part user splits into N cores → pe
     assert.deepEqual(coreAlignEnvelopeIds(["u0"], wire), ["u0"]);
 });
 
-test("coreAlignEnvelopeIds: responses duplicate id in the tail → rides verbatim (JUST SEND — the server's reject class decides)", () => {
+test("coreAlignEnvelopeIds: responses duplicate id in the tail → bail (format floor — duplicates are a guaranteed server 400; the SERVER assigns identity on full-resend instead)", () => {
     const wire = [{ type: "message", role: "user", content: "q" }, { type: "message", role: "user", content: "r" }];
-    assert.deepEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), ["u1", "u1"]);
+    assert.strictEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
 });
 
 test("resolveEnvelopeIds: responses full-resend pairs the branch → element-aligned host ids", () => {
