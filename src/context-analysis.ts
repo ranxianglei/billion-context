@@ -192,7 +192,9 @@ function fmtKiB(chars: number): string {
 }
 
 function fmtKtok(n: number): string {
-    return n >= 10_000 ? `${(n / 1000).toFixed(0)}K` : `${n}`;
+    const a = Math.abs(n);
+    const s = a >= 10_000 ? `${(a / 1000).toFixed(0)}K` : `${Math.round(a)}`;
+    return n < 0 ? `-${s}` : s;
 }
 
 function fmtHM(ms: number): string {
@@ -245,12 +247,15 @@ function buildVerdict(a: ContextAnalysis, now = Date.now()): string[] {
         );
     }
     if (inflow !== null && drain !== null) {
-        if (inflow > drain * 1.15) {
-            out.push(`usage climbing: new content ≈${fmtKtok(inflow)} tok/h outpaces T1 compression ≈${fmtKtok(drain)} tok/h — the band drifts up until a distillation reset lands`);
-        } else if (inflow < drain * 0.85) {
-            out.push(`usage falling: T1 compression ≈${fmtKtok(drain)} tok/h exceeds new content ≈${fmtKtok(inflow)} tok/h`);
+        // `inflow` is the NET tokenCount slope (gross new content minus what
+        // compression removed), so gross new content = net + drain.
+        const gross = Math.max(0, inflow + drain);
+        if (gross > drain * 1.15) {
+            out.push(`usage climbing: new content ≈${fmtKtok(gross)} tok/h outpaces T1 compression ≈${fmtKtok(drain)} tok/h — the band drifts up until a distillation reset lands`);
+        } else if (gross < drain * 0.85) {
+            out.push(`usage falling: T1 compression ≈${fmtKtok(drain)} tok/h exceeds new content ≈${fmtKtok(gross)} tok/h`);
         } else {
-            out.push(`usage plateau: inflow ≈${fmtKtok(inflow)} tok/h balances T1 drain ≈${fmtKtok(drain)} tok/h — the band is pinned where they meet, not stuck`);
+            out.push(`usage plateau: inflow ≈${fmtKtok(gross)} tok/h balances T1 drain ≈${fmtKtok(drain)} tok/h — the band is pinned where they meet, not stuck`);
         }
     }
     const under = a.harvests.filter((h) => h.ratio < 0.5);
