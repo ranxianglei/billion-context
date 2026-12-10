@@ -21,7 +21,7 @@ import type {
 } from "./types.js";
 import type { CompressionState } from "./types.js";
 import { isToolMessage } from "./message-kind.js";
-import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
+import { blockById, coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
   collectFailedCompressCallIds,
@@ -844,6 +844,28 @@ export function screenRecommendedUnits(
           `dropped unit ${unit.startRef}..${unit.endRef}: ${projection.fatal.error.message}`,
         );
       }
+      return false;
+    }
+    // #8014: mirror the apply guard (compress.ts retiredConsumed) — a unit
+    // whose consumedBlockIds contains a retired block is a GUARANTEED
+    // apply-time throw ("would consume retired block(s) — their summaries are
+    // out of the resident view by explicit user decision"), so it must never
+    // be advertised. The screen previously had no retired judgment at all, so
+    // after a block was retired the top recommendation stayed a guaranteed
+    // rejection on every turn (the #3236 advertise/reject loop reached through
+    // its last shape). Unconditional (no refold carve): in apply the retired
+    // guard fires BEFORE the refold route, and a refold can only target
+    // restoredInline blocks — a retired block is not restoredInline — so a
+    // legitimate refold never consumes a retired block and this drop cannot
+    // break the refold route.
+    const retiredConsumed = projection.consumedBlockIds.filter(
+      (id) => blockById(state, id)?.retired === true,
+    );
+    if (retiredConsumed.length > 0) {
+      warnScreenDrop(
+        warn,
+        `dropped unit ${unit.startRef}..${unit.endRef}: consumes retired block(s) ${retiredConsumed.join(", ")} (out of the resident view by explicit user decision)`,
+      );
       return false;
     }
     if (
