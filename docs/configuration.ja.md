@@ -1086,7 +1086,7 @@
 - **Type:** `{ registry?: string; checkIntervalMs?: number; staggerMinDelayMs?: number | string; staggerMaxDelayMs?: number | string; policyUrl?: string }`
 - **Default:** `{ registry: https://registry.npmjs.org, checkIntervalMs: 180000 }` (stagger フィールド未設定 → 組み込みウィンドウ 15 分 – 48 時間；`policyUrl` 未設定 → 公式リポジトリの raw URL)
 - **Status:** ACTIVE
-- **Description:** セルフアップデーターのソース（対応する環境変数 `BILI_UPDATE_REGISTRY`, `BILI_UPDATE_CHECK_INTERVAL_MS`, `BILI_UPDATE_STAGGER_MIN_MS`, `BILI_UPDATE_STAGGER_MAX_MS`, `BILI_UPDATE_POLICY_URL`）。stagger ファイルフィールドは人間が読める期間文字列（`"15m"`, `"2d"`, `"1d12h"`, 単位 s/m/h/d/w、組み合わせ可能）を受け入れる；環境変数の対応物は生のミリ秒のまま。`registry`/`checkIntervalMs` はインポート時に解決されるため、次の再起動で有効になる — 環境変数と同様。`registry` はハーメティックテスト（verdaccio e2e レーン）のために意図されている；本番環境ではデフォルトのままにすること（#1153）。stagger フィールドおよび `policyUrl` は更新サイクルごとにライブ読み取りされる。
+- **Description:** セルフアップデーターのソース（対応する環境変数 `BILI_UPDATE_REGISTRY`, `BILI_UPDATE_CHECK_INTERVAL_MS`, `BILI_UPDATE_STAGGER_MIN_MS`, `BILI_UPDATE_STAGGER_MAX_MS`, `BILI_UPDATE_POLICY_URL`）。stagger ファイルフィールドは人間が読める期間文字列（`"15m"`, `"2d"`, `"1d12h"`, 単位 s/m/h/d/w、組み合わせ可能）を受け入れる；環境変数の対応物は生のミリ秒のまま。`registry`/`checkIntervalMs` はインポート時に解決されるため、次の再起動で有効になる — 環境変数と同様。`registry` はセルフアップデーター / `bili update` と SQLite エンジンの自己ダウンロードの tarball ミラーリスト（最初に試され、次に組み込みミラー —— `storage.sqliteAutoDownload` 参照）の両方が使う npm レジストリのベース URL を設定する；プライベートミラーはサポートされた本番環境での用法である（社内網/隔離環境ではこれを自分のレジストリに向ける）。ハーメティック e2e レーンがループバックの verdaccio に到達するためのシームでもある（#1153）。stagger フィールドおよび `policyUrl` は更新サイクルごとにライブ読み取りされる。
 
 #### スタグダードロールアウトおよびリモート更新ポリシー (#3619)
 
@@ -2143,7 +2143,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `ACP_AUTO_UPDATE` | `0` に設定すると、自動更新チェックを無効にします。ファイル設定キー: `autoUpdate`。 |
 | `ACP_AUTO_RESTART_ON_UPDATE` | `1` (任意の `0` 以外の値) に設定すると、自動更新インストール後の自己再起動を有効にします (#811): 再起動には進行中のリクエストがゼロであること、インストール健全性チェックをパスすること、10 分間のクールダウンマーカーを尊重すること、失敗時に元のリスナーを再開することが必要です。ファイル設定キー: `autoRestartOnUpdate`。 |
 | `ACP_UPDATE_TAG` | 自動更新プログラムが追跡する dist-tag チャンネル (デフォルト `latest`、例: `dev`)。ファイル設定キー: `updateTag`。ローリング `pr` タグはすべての PR にわたる最新の PR テストビルドを追跡します; レガシーな PR 別 `pr-N` タグはその PR の最後のビルドで凍結され、明示的に設定された場合のみ追跡されます。ローリング `master` タグは master にマージされた最新のビルドを追跡します — すべての非リリースマージが 1 つ公開します (#2049); マージ済み但未リリースの状態を追跡するにはこれを設定してください。 |
-| `BILI_UPDATE_REGISTRY` | 自動更新プログラムと `bili update` が使用する npm レジストリのベース URL のオーバーライド (デフォルト `https://registry.npmjs.org`)。ループバックレジストリ (e2e スイートの `ACP_TEST_REGISTRY` 内の verdaccio インスタンス) に対する密閉テストを想定しています; 本番環境では未設定のままにしてください (#1153)。 |
+| `BILI_UPDATE_REGISTRY` | 自動更新プログラム、`bili update`、および SQLite エンジンの自己ダウンロードの tarball ミラーリスト（最初に試され、次に組み込みミラー —— `storage.sqliteAutoDownload` 参照）が使用する npm レジストリのベース URL のオーバーライド (デフォルト `https://registry.npmjs.org`)。プライベートミラーはサポートされた本番環境での用法である（社内網/隔離環境ではこれを自分のレジストリに向ける）；ハーメティック e2e レーンがループバックレジストリ (e2e スイートの `ACP_TEST_REGISTRY` 内の verdaccio インスタンス) に到達するためのシームでもある (#1153)。 |
 | `BILI_UPDATE_CHECK_INTERVAL_MS` | 自動更新チェックの間隔 (ミリ秒) (デフォルト `180000`、つまり 3 分; 0 以下の値は無視されデフォルトが適用されます)。密閉 e2e スイートでは短縮され、完全なサイクルを待たないようにしています (#1153)。 |
 | `BILI_UPDATE_STAGGER_MIN_MS` | ランダムなアップグレード遅延ウィンドウの下限 (#3619): 新しいバージョンを発見した後、自動アップグレードは [min, max] 内の抽選された時刻まで待機します — 未設定の場合は組み込み 15 分。リモートポリシーの `default` より優先されます; `0` でこのマシンの遅延を無効にします (レガシーの即時アップグレード)。ここでは生の ms; ファイルの双子は期間文字列 (`"15m"`) も受け入れます。 |
 | `BILI_UPDATE_STAGGER_MAX_MS` | ランダムなアップグレード遅延ウィンドウの上限 (#3619) — 未設定の場合は組み込み 48 時間。両方の境界が `0` に設定されている場合、アップグレードは #3619 以前と同様に即時に行われます。ここでは生の ms; ファイルの双子は期間文字列 (`"2d"`) も受け入れます。 |
