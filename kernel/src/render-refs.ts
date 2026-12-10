@@ -1,5 +1,5 @@
 import type { CoreMessage, CompressionState, MessageRefMap } from "./types.js";
-import { refForRaw, BLOCKED_REF } from "./refs.js";
+import { refForRaw, refToIndex, indexToRef, BLOCKED_REF } from "./refs.js";
 import { thinkingTokenValue } from "./tokenize.js";
 import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
 
@@ -96,6 +96,12 @@ function renderMessage(
 ): CoreMessage {
   const ref = refForRaw(map, message.id);
   if (!ref || ref === BLOCKED_REF) return message;
+
+  // Streaming hosts can expose an unfinished message before its durable ref
+  // exists. Never serialize that provisional map value into an ACP tag: only
+  // canonical, allocated message refs are safe to persist/render.
+  const refIndex = refToIndex(ref);
+  if (refIndex === null || indexToRef(refIndex) !== ref) return message;
 
   // #3939 ②/#3805: refs minted by the BLOCKED→numeric migration keep their
   // pre-migration UNTAGGED bytes until the next fold boundary — stamping the
