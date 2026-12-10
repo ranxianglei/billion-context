@@ -6,18 +6,20 @@ import { pluginAgentHeader } from "../plugin.js";
  *
  * When the egress plane is ON, a plugin-lane request MUST speak the x-bili-env
  * envelope protocol and nothing else. Every request header that is not part of
- * the allowed protocol surface is either (a) a legacy transport carrier the
- * envelope supersedes (x-bili-msg-ids, the x-bili-pf-* watermark handshake,
- * the x-bili-plugin-turn incremental marker) or (b) injected noise that has no
- * consumer anywhere in the request path (b3 / traceparent / tracestate from
- * W3C/B3 tracing, opencode's x-opencode-client / x-opencode-project, ...).
- * Both are rejected with a 400 that names the offending headers, so the owner
- * can walk the list back into the allowlist one header at a time.
+ * the allowed protocol surface is rejected with a 400 that names the offending
+ * header.
  *
  * This is deliberately a STRICT allowlist, not a denylist: the goal is to make
- * non-protocol traffic fail loudly (and turn CI red) so the useless headers get
- * retired instead of silently tolerated. The allowlist is the baseline; headers
- * are re-added as they are proven to belong to the protocol.
+ * non-protocol traffic fail loudly (and turn CI red) so the truly useless headers
+ * get retired instead of silently tolerated. The allowlist is a baseline that
+ * grows as headers are proven to belong to the protocol — client SDK families
+ * (sec-fetch-, x-stainless-, anthropic-, x-goog-), vendor wire headers (codex /
+ * OpenAI, hop / tunnel), tracing (b3 / traceparent / tracestate), opencode
+ * metadata, and bili's own protocol families (x-bili-pf-* watermark, x-zcode-*
+ * memory attribution) have all been re-added; each re-add is marked inline with
+ * the test / lane that proved it. What stays rejected are the genuinely legacy
+ * carriers the envelope supersedes (x-bili-msg-ids, the x-bili-plugin-turn
+ * incremental marker) and headers with no known consumer.
  *
  * Scope: only fires when the egress plane is on AND the request announces
  * itself on the plugin lane (carries x-bili-plugin). Non-plugin traffic and
@@ -124,6 +126,21 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // 400s every real anthropic request (#8551 allowlist baseline missed it;
     // the local gate dsh-anthropic lane proved it: x-api-key rejected).
     "x-api-key",
+    // --- zcode memory-attribution query id (src/session-id.ts) ---
+    // zcodeMemoryConversation routes the memory-extract lane on
+    // x-zcode-query-source / x-zcode-session-type (the x-zcode- prefix above)
+    // PLUS a per-query x-query-id ([A-Za-z0-9_-]{1,128}); the prefix does not
+    // cover it. Rejecting it 400s the lane
+    // (tests/zcode-memory-isolation.test.ts: x-query-id, x-zcode-session-type).
+    "x-query-id",
+    // --- client-generated request identifiers (tracing / idempotency / retry) ---
+    // x-request-id is stamped on retries (tests/zcode-memory-isolation.test.ts
+    // sends it; the guard 400'd it), x-request-set-id marks Qoder side-task /
+    // subagent requests (src/session-id.ts qoderSideTaskConversation).
+    // x-client-request-id (codex) is already allowlisted above; these are the
+    // generic siblings.
+    "x-request-id",
+    "x-request-set-id",
 ]);
 
 /**
@@ -151,6 +168,18 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "x-stainless-", // OpenAI (stainless) SDK telemetry
     "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta
     "x-goog-", // google SDK headers: x-goog-api-key, x-goog-api-client
+    // --- bili's own protocol families (re-added: proven to belong) ---
+    // The pf full-resend watermark handshake (src/agent/pf-channel.ts +
+    // src/server/fastpath.ts): -count / -delta / -tail-ids (request) and -seq
+    // (response). The #8551 baseline parked the whole family as "legacy", but
+    // it is a live feature-gated path (rollout.features.pluginFullResendWatermark)
+    // and tests/issue7574-deferred-body-materialize.test.ts sends it on the
+    // plugin lane and expects 200 — the guard 400'd it (x-bili-pf-count rejected).
+    "x-bili-pf-",
+    // zcode memory-attribution family (src/session-id.ts zcodeMemoryConversation):
+    // -query-source, -session-type. tests/zcode-memory-isolation.test.ts sends
+    // them on the plugin lane; the guard 400'd x-zcode-session-type.
+    "x-zcode-",
 ];
 
 /**

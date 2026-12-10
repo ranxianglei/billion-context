@@ -4,12 +4,13 @@
  * nothing but allowlisted headers. This suite pins both directions (#3617):
  *
  *   - a request carrying a legacy x-bili-* transport carrier (x-bili-msg-ids,
- *     the x-bili-pf-* watermark handshake, x-bili-plugin-turn, ...) or a truly
- *     unknown header is flagged for rejection, with the offending names surfaced;
+ *     x-bili-plugin-turn, ...) or a truly unknown header is flagged for
+ *     rejection, with the offending names surfaced;
  *   - a request whose headers are all on-protocol — including the client-runtime
  *     families (sec-fetch-*, x-stainless-*, anthropic-*, x-goog-*), the codex /
- *     OpenAI wire headers, bili's own hop/tunnel markers, and the third-party
- *     tracing / opencode metadata that real clients cannot drop — is NOT flagged;
+ *     OpenAI wire headers, bili's own hop/tunnel markers, the pf watermark +
+ *     zcode memory-attribution families, and the third-party tracing / opencode
+ *     metadata that real clients cannot drop — is NOT flagged;
  *   - the guard does not apply at all when the egress plane is off or the
  *     request is not on the plugin lane (no x-bili-plugin).
  *
@@ -75,12 +76,11 @@ test("inspectProtocolHeaders passes the owner's real opencode request", () => {
 
 test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () => {
     // Each of these is a superseded transport / id channel, not the envelope.
+    // (The x-bili-pf-* watermark family was re-allowlisted — it is a live
+    // feature-gated path consumed by src/server/fastpath.ts, see the pf/zcode
+    // tolerance test below — so it is no longer a rejected carrier.)
     const carriers = [
         "x-bili-msg-ids",
-        "x-bili-pf-count",
-        "x-bili-pf-seq",
-        "x-bili-pf-tail-ids",
-        "x-bili-pf-delta",
         "x-bili-plugin-turn",
         "x-bili-turn-id",
         "x-bili-msgid-mode",
@@ -102,8 +102,8 @@ test("inspectProtocolHeaders is case-insensitive and surfaces every offender", (
     // Header names are case-insensitive on the wire; the guard lowercases them.
     // A legacy carrier in any casing is still flagged under its lowercased name.
     assert.deepEqual(
-        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "x-bili-pf-count": "b" }),
-        ["x-bili-msg-ids", "x-bili-pf-count"],
+        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Turn-Id": "b" }),
+        ["x-bili-msg-ids", "x-bili-turn-id"],
     );
 });
 
@@ -176,18 +176,18 @@ test("inspectProtocolHeaders tolerates auto-attached client-runtime families", (
 
 test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () => {
     // Negative direction of #3617: the prefix tolerance is exactly the runtime
-    // families — a legacy pf carrier, an unrelated unknown header, and a header
+    // families — a legacy turn carrier, an unrelated unknown header, and a header
     // that merely CONTAINS a family name but does not START with it all still
     // fail loudly.
     assert.deepEqual(
         inspectProtocolHeaders({
             "sec-fetch-mode": "cors",
             "x-stainless-arch": "arm64",
-            "x-bili-pf-count": "5",
+            "x-bili-turn-id": "5",
             "xsec-fetch-mode": "evil",
             "x-random-thing": "r",
         }),
-        ["x-bili-pf-count", "x-random-thing", "xsec-fetch-mode"],
+        ["x-bili-turn-id", "x-random-thing", "xsec-fetch-mode"],
     );
 });
 
@@ -320,4 +320,64 @@ test("allowlist keeps the hop/tunnel + tracing + opencode metadata headers", () 
     for (const h of mustKeep) {
         assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
     }
+});
+
+test("inspectProtocolHeaders tolerates pf watermark + zcode memory-attribution families", () => {
+    // Positive direction of #3617: two bili-native protocol families the #8551
+    // strict baseline parked as "legacy" but that are live, consumed paths:
+    //   - x-bili-pf-* : the full-resend watermark handshake (src/agent/
+    //     pf-channel.ts + src/server/fastpath.ts; gated by
+    //     rollout.features.pluginFullResendWatermark).
+    //     tests/issue7574-deferred-body-materialize.test.ts sends it on the
+    //     plugin lane and expects 200 — the guard 400'd x-bili-pf-count.
+    //   - x-zcode-* + x-query-id : zcode memory attribution (src/session-id.ts
+    //     zcodeMemoryConversation). tests/zcode-memory-isolation.test.ts sends
+    //     them; the guard 400'd x-query-id / x-zcode-session-type.
+    const tolerated: Record<string, string> = {
+        "x-bili-pf-count": "4",
+        "x-bili-pf-delta": "2",
+        "x-bili-pf-tail-ids": "id1,id2",
+        "x-zcode-query-source": "project_memory_extract",
+        "x-zcode-session-type": "other",
+        "x-query-id": "q-abc123",
+    };
+    assert.deepEqual(inspectProtocolHeaders(tolerated), []);
+});
+
+test("allowlist keeps the pf watermark + zcode memory-attribution headers", () => {
+    // Regression guard: if any of these is dropped, pf / zcode memory traffic
+    // 400s under egress-on. Checked via tolerance (x-bili-pf- / x-zcode- are
+    // PREFIXES; x-query-id is an exact entry).
+    const mustKeep = [
+        "x-bili-pf-count",
+        "x-bili-pf-delta",
+        "x-bili-pf-tail-ids",
+        "x-bili-pf-seq",
+        "x-zcode-query-source",
+        "x-zcode-session-type",
+        "x-query-id",
+    ];
+    for (const h of mustKeep) {
+        assert.deepEqual(
+            inspectProtocolHeaders({ [h]: "v" }),
+            [],
+            `${h} must stay tolerated (allowlist or prefix)`,
+        );
+    }
+});
+
+test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () => {
+    // Negative direction of #3617: a header that merely CONTAINS a family name
+    // but does not START with it (or is not the exact x-query-id entry) is still
+    // rejected — the new families are as tight as the vendor ones.
+    assert.deepEqual(
+        inspectProtocolHeaders({
+            "x-bili-pf-count": "4", // tolerated (prefix)
+            "x-zcode-session-type": "other", // tolerated (prefix)
+            "x-bili-pfl-count": "x", // rejected (no dash after pf)
+            "x-zcodely-thing": "y", // rejected (contains zcode, not a prefix)
+            "x-query-ids": "z", // rejected (x-query-id is exact, not a prefix)
+        }),
+        ["x-bili-pfl-count", "x-query-ids", "x-zcodely-thing"],
+    );
 });
