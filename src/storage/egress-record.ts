@@ -1071,9 +1071,33 @@ export function recordEgressTurn(args: {
         // the #8514 target and still records under "" (server-issued rid).
         const everProven = store.egressHasHostMsgid?.(sessionId) ?? ledgerHasHostIds;
         if (everProven || args.capabilityDeclared === true) {
-            throw new EgressIdentityFaultError(
-                `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
-            );
+            // Orphan-aware (#8469/#8514 merge): a server-generated reply is
+            // recorded the instant it is minted as an empty-msgid orphan
+            // (bytes.id carries the canonical base hash). When the NEXT turn
+            // echoes that row back, the kernel re-mints the same h_ id — an
+            // EXPECTED echo that reconcileEchoedOrphans blanks below, NOT a
+            // degraded re-base. Fault only when an h_ id has NO recorded
+            // orphan counterpart (the #8098-7/-8 shape: a degraded turn's
+            // self-hash with nothing to reconcile against). The h_ bottom line
+            // holds — an unreconciled h_ still faults atomically (nothing
+            // recorded); a reconciled echo demotes to "" so the self-hash never
+            // reaches the op log.
+            const orphanBases = new Set<string>();
+            for (const row of prev) {
+                if (row.msgid === "") {
+                    const bid = egressRowBytesId(row.bytes);
+                    if (bid !== undefined) orphanBases.add(egressHBase(bid));
+                }
+            }
+            const hasUnreconciledHash = conversation.some((m) => {
+                const el = elementOfCore(m.id).element;
+                return EGRESS_H_ROOT_RE.test(el) && !orphanBases.has(egressHBase(el));
+            });
+            if (hasUnreconciledHash) {
+                throw new EgressIdentityFaultError(
+                    `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
+                );
+            }
         }
     }
     const next = buildEgressViewRows(conversation, systemText);
