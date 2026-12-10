@@ -79,6 +79,23 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Auto-attached CLIENT-RUNTIME header families. These are emitted by the HTTP
+ * client / SDK itself and CANNOT be stripped by the plugin author without
+ * breaking the client: Node's undici `fetch` adds `sec-fetch-mode` (and browsers
+ * add the rest of the `sec-fetch-*` set), and the stainless-generated OpenAI SDK
+ * stamps its `x-stainless-*` telemetry (`-arch`, `-lang`, `-os`, `-runtime`,
+ * `-runtime-version`, `-package-version`, `-retry-count`, `-timeout`, ...).
+ * They are not protocol surface, but they are unavoidable on every real host —
+ * rejecting them would 400 legitimate plugin traffic (the #8551 allowlist
+ * baseline missed them; egress bench / gate-stub-cells dsh cell proved it). So
+ * they are tolerated as PREFIXES; everything still fails loudly by default.
+ */
+export const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
+    "sec-fetch-", // sec-fetch-mode / -site / -dest / -user / -port (fetch, undici, browsers)
+    "x-stainless-", // OpenAI (stainless) SDK telemetry
+];
+
+/**
  * Returns the request header names that are NOT on the allowlist, lowercased
  * and sorted. An empty array means the request header surface is on-protocol.
  * Pure function — no gating, no side effects — so tests can drive it directly.
@@ -89,9 +106,9 @@ export function inspectProtocolHeaders(
     const rejected: string[] = [];
     for (const name of Object.keys(headers)) {
         const lower = name.toLowerCase();
-        if (!PROTOCOL_HEADER_ALLOWLIST.has(lower)) {
-            rejected.push(lower);
-        }
+        if (PROTOCOL_HEADER_ALLOWLIST.has(lower)) continue;
+        if (PROTOCOL_HEADER_ALLOWLIST_PREFIXES.some((p) => lower.startsWith(p))) continue;
+        rejected.push(lower);
     }
     return rejected.sort();
 }

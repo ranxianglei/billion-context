@@ -151,3 +151,40 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
     }
 });
+
+test("inspectProtocolHeaders tolerates auto-attached client-runtime families", () => {
+    // undici `fetch` plumbing (`sec-fetch-mode`, what Node's fetch adds) and the
+    // OpenAI (stainless) SDK telemetry (`x-stainless-*`) are emitted by the HTTP
+    // client itself and cannot be stripped by the plugin author. Rejecting them
+    // 400s every real plugin host under egress-on — the #8551 allowlist baseline
+    // missed them (egress bench + gate-stub-cells dsh cell proved it). Positive
+    // direction of #3617: these MUST pass.
+    const runtimeNoise: Record<string, string> = {
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-dest": "empty",
+        "x-stainless-arch": "arm64",
+        "x-stainless-lang": "js",
+        "x-stainless-runtime-version": "v22.1.0",
+        "x-stainless-retry-count": "0",
+    };
+    assert.deepEqual(inspectProtocolHeaders(runtimeNoise), []);
+});
+
+test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () => {
+    // Negative direction of #3617: the prefix tolerance is exactly the two
+    // runtime families — unrelated headers (tracing junk, opencode sidecar
+    // stamps, legacy pf carriers) still fail loudly, and a header that merely
+    // CONTAINS the family name but does not start with it is still rejected.
+    assert.deepEqual(
+        inspectProtocolHeaders({
+            "sec-fetch-mode": "cors",
+            "x-stainless-arch": "arm64",
+            b3: "t",
+            "x-opencode-client": "cli",
+            "x-bili-pf-count": "5",
+            "xsec-fetch-mode": "evil",
+        }),
+        ["b3", "x-bili-pf-count", "x-opencode-client", "xsec-fetch-mode"],
+    );
+});
