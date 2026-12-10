@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import v8 from "node:v8";
 import type { CompressionCore, Config } from "acp-kernel";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
@@ -1348,11 +1349,20 @@ async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
         // non-linux: peak stays null
     }
     const mu = process.memoryUsage();
+    const hs = v8.getHeapStatistics();
     const report = memoryReport();
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         ok: true,
         process: { rssBytes: mu.rss, heapUsedBytes: mu.heapUsed, heapTotalBytes: mu.heapTotal, externalBytes: mu.external, peakRssBytes },
+        v8: {
+            heapSizeLimitBytes: hs.heap_size_limit,
+            heapSizeTotalBytes: hs.total_heap_size,
+            heapSizeUsedBytes: hs.used_heap_size,
+            heapAvailableBytes: hs.total_available_size,
+            mallocedBytes: hs.malloced_memory,
+            peakMallocedBytes: hs.peak_malloced_memory,
+        },
         pool: report.pool,
         breakdown: report.breakdown,
         sessions: report.sessions.slice(0, 25),
