@@ -10,6 +10,10 @@ import { SqliteBackend } from "../src/storage/backend.ts";
 import { buildStoredPlaceholder, createInitialState } from "acp-kernel";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { Session } from "../src/session.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// export --jsonl table rendering (#2671), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * JSONL export (Phase 2c, #2671).
@@ -30,6 +34,10 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this JSONL export suite renders from the legacy unified tables,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 

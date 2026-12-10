@@ -78,6 +78,7 @@ export async function prepareAnthropic(
      *  `model`, so the diag line below would otherwise print `undefined`. */
     resolvedModel?: string,
     decide?: DecideConfig,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -300,7 +301,10 @@ export async function prepareAnthropic(
         // tryIncrementalPin (anchor + width, the width = the tail elements).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId);
-            checkAppendReplay(env, sessionId);
+            // #8452 fold-rebuild: skip the replay fence for the internal
+            // post-fold re-prepare (same envelope, tail already recorded);
+            // a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);

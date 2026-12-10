@@ -24,6 +24,10 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// persisted tail / messages-table dual-write (#401/#2960), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #401: the persisted record stores a BOUNDED FOLDED-VIEW snapshot —
 // prune() renders summaries in place of folded ranges, then the oldest

@@ -47,6 +47,12 @@ import { setLogCapture } from "../src/logger.js";
 import { SessionStore } from "../src/persist.js";
 import { _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.js";
 
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`/
+// `blocks`; a self-generated h_ id fails the egress_flow write). This suite
+// exercises the dual-writer corruption facets of the legacy/unified tiers, not
+// the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
 const SKIP = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
 

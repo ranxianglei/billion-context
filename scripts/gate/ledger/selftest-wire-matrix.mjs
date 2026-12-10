@@ -129,7 +129,14 @@ let distEntry = null;
 let upPort = 0;
 let upPortUrl = "";
 
-async function startBiliBg({ api, egressPlane = true, extraEnv = {} }) {
+// #8452 (egress default-on): the wire-matrix legs are bare probe requests with
+// no host msgid. In egress mode the h_ identity gate 400s them; the only way to
+// supply msgids is pluginMode (x-bili-plugin), which changes system / thought /
+// signature / pck rendering and breaks these very protocol checks. The upstream
+// wire shape is lane-determined and identical in legacy mode, and egress-mode
+// log-reconstruction fidelity is covered by the e2e egress-serve tests — so run
+// the identity plane OFF here. Mirrors the fault-probe choice (selftest-fault.mjs).
+async function startBiliBg({ api, egressPlane = false, extraEnv = {} }) {
   const port = await freePort();
   const baseDir = mkdtempSync(path.join(os.tmpdir(), "bili-wm-"));
   for (const d of ["xdg/state/billion-context", "xdg/data/billion-context", "xdg/cache/billion-context"])
@@ -409,7 +416,7 @@ async function pckLeg() {
     providers: { [purl]: { models: { [MODEL]: { context: 262144, output: 4096, api: "openai" } } } },
     window: 262144,
     output: 4096,
-    rollout: { features: { egressPlane: true } },
+    rollout: { features: { egressPlane: false } }, // #8452: bare pck-leg probe — identity plane off (see startBiliBg)
   };
   const cfgFile = path.join(baseDir, "config.json");
   writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
@@ -423,7 +430,7 @@ async function pckLeg() {
       XDG_CACHE_HOME: path.join(baseDir, "xdg", "cache"),
       NPM_CONFIG_CACHE: path.join(baseDir, "npm-cache"),
       BILI_CONFIG_FILE: cfgFile,
-      BILI_ROLLOUT_EGRESS_PLANE: "1",
+      BILI_ROLLOUT_EGRESS_PLANE: "0", // #8452: identity plane off (see startBiliBg)
     },
     stdio: ["ignore", "ignore", "ignore"],
     detached: true,

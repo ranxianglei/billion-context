@@ -166,6 +166,30 @@ export class EgressIdentityFaultError extends Error {
     }
 }
 
+/** 2026-12-10 (owner ruling — previous_response_id as identity anchor): 400-class
+ *  fault — the responses lane declared a chain turn (non-empty
+ *  previous_response_id) whose record diff would REWRITE or RETIRE existing
+ *  ledger rows. No response-id registry exists server-side (upstream resp
+ *  ids are never persisted), so the declared anchor is unverifiable — and
+ *  materializing from an opaque chain id is exactly the B3 failure (#6181,
+ *  removed on the eg-flip-green line by #8469): a delta frontier trusted
+ *  without proof. The permissive (record-only) diff cannot tell "append a
+ *  tail" from "my history is now only this tail", so a tail-only record
+ *  against a full ledger corrupts it (U over old rows + D of the rest) —
+ *  silently since the "" server-issued identity (#8514) removed the h_
+ *  hard-fail that used to catch it. Refuse the turn BEFORE any write — the
+ *  lane catch maps it to a hard 400 + x-bili-env-fault:chain_anchor_unresolved;
+ *  recovery = resend the full input without previous_response_id (the WS
+ *  lane's existing contract). A clean full resend (I-only diff) is
+ *  unaffected. Defined HERE (the low layer) because recordEgressTurn throws
+ *  it; re-exported by egress-record.ts for the lane importers. */
+export class EgressChainAnchorError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressChainAnchorError";
+    }
+}
+
 /** One row of the current view. The rid IS the message number (2026-11-28
  * owner ruling — see module header): the model-visible tag is "m" + rid,
  * derived at render time and never stored. `bytes` is the message's FINAL
@@ -550,24 +574,61 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         if (occs) occs.push(i);
         else prevOcc.set(k, [i]);
     });
+    // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
+    // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
+    // semantics). A next row whose bytes exactly equal a prev occurrence strictly
+    // after the pointer is the same content in the same relative order: pin it to
+    // that rid. This is what keeps a mid-conversation insertion from shifting the
+    // positional consumption and re-binding a stable row's rid onto different
+    // content (the pre-fix single pass let an inserted row's fallback steal the
+    // next stable row's occurrence, cascading every rid after it onto the wrong
+    // bytes — silent permanent corruption on unarmed record-only idless turns).
+    // Rows that cannot pin positionally — reordered past the pointer (moves), or
+    // new/edited content — are left for pass 2.
+    // PASS 2 — positional fallback for the rows pass 1 left (new or edited
+    // content). An occurrence is eligible ONLY if its bytes do NOT appear in any
+    // still-unmatched next row of the same structural key: an occurrence whose
+    // bytes a stable/moved row will claim belongs to that row (a moved row retires
+    // its old rid and re-enters on a fresh one — move=D+I; a byte-identical
+    // survivor must never be stolen by a fallback match). A genuinely new or edited
+    // row (its bytes appear nowhere among its key group's unmatched rows) takes the
+    // first unclaimed occurrence → U (edit) — or falls through to I (new). Identical
+    // bytes imply an identical structural key (bytes carry the full record incl. the
+    // element id the key is derived from), so a flat byte-set never cross-claims.
     const spinePrev = new Map<number, number>();
+    const consumed = new Set<number>();
     let p = -1;
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
         const occs = prevOcc.get(nextKeys[j]);
         if (!occs) continue;
+        for (const i of occs) {
+            if (i > p && !consumed.has(i) && prev[i].bytes === r.bytes) {
+                spinePrev.set(j, i);
+                consumed.add(i);
+                p = i;
+                break;
+            }
+        }
+    }
+    const unmatched: number[] = [];
+    for (let j = 0; j < next.length; j++) if (!spinePrev.has(j)) unmatched.push(j);
+    const unmatchedBytes = new Set<string>();
+    for (const j of unmatched) unmatchedBytes.add(next[j].bytes);
+    for (const j of unmatched) {
+        const r = next[j];
+        const occs = prevOcc.get(nextKeys[j]);
+        if (!occs) continue;
         let match = -1;
         for (const i of occs) {
-            if (i > p && prev[i].bytes === r.bytes) { match = i; break; }
-        }
-        if (match === -1) {
-            for (const i of occs) {
-                if (i > p) { match = i; break; }
-            }
+            if (consumed.has(i)) continue;
+            if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
+            match = i;
+            break;
         }
         if (match !== -1) {
             spinePrev.set(j, match);
-            p = match;
+            consumed.add(match);
         }
     }
     const matchedPrev = new Set<number>();
@@ -682,16 +743,22 @@ function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowT
 function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
-        // 2026-12-09 owner ruling: the egress_flow table records HOST/client
-        // ids ONLY. A self-generated content-hash id (kernel deriveMessageId
-        // mint, "h_" + 16 hex) reaching THIS write means the request lost its
-        // identity (the #8098 disconnect remint class) — fail the WHOLE
-        // request here, before anything is written. The lane catches map
-        // EgressIdentityFaultError to a hard 400 + x-bili-env-fault
-        // (nothing is recorded; the client reanchors next turn).
+        // 2026-12-09 owner ruling + 2026-12-10 amendment (server-issued
+        // identity): the egress_flow table records HOST/client ids or the
+        // server-issued "" (no client identity — the rid IS the identity;
+        // buildEgressViewRows maps kernel content-hash ids to ""). A
+        // self-generated content-hash id (kernel deriveMessageId mint, "h_" +
+        // 16 hex) reaching THIS write means an op was built around a
+        // fingerprint instead of an identity — fail the WHOLE request here,
+        // before anything is written. This is now the DEFENSE layer: the
+        // record path (buildEgressViewRows + the recordEgressTurn pre-check)
+        // maps or rejects h_ before ops exist, so a firing gate means a
+        // future writer regressed. The lane catches map EgressIdentityFaultError
+        // to a hard 400 + x-bili-env-fault (nothing is recorded; the client
+        // reanchors next turn).
         if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
             throw new EgressIdentityFaultError(
-                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — the egress plane records host/client ids only; the request failed, nothing was recorded`,
+                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
             );
         }
         const opSeq = firstOpSeq + i;

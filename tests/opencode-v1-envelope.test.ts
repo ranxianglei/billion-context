@@ -28,6 +28,26 @@ function initFor(body: unknown, headers: Record<string, string> = {}): RequestIn
 }
 
 describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/#6539)", () => {
+    // #8452: the envelope gate (egress plane AND pluginEnvelope) now defaults
+    // ON, which swaps a proven turn to the x_bili_env body and SKIPS the legacy
+    // x-bili-msg-ids stamp (opencode-native.ts: v1Envelope.attach returns the
+    // envelope, the legacy header lane below it never runs). This whole suite
+    // pins the LEGACY header lane (#6525/#6539), so it forces the envelope
+    // gate OFF for the describe — the same explicit-gate discipline the
+    // x_bili_env lane suite below uses. featureEnabled() resolves per call, so
+    // the env override is picked up without a restart; XDG is already hermetic
+    // (tests/preload-test-env.mjs), so no real rollout config can leak in.
+    const savedGateEnv: Record<string, string | undefined> = {};
+    before(() => {
+        for (const k of ["BILI_ROLLOUT_PLUGIN_ENVELOPE", "BILI_ROLLOUT_EGRESS_PLANE"]) savedGateEnv[k] = process.env[k];
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+    });
+    after(() => {
+        for (const [k, v] of Object.entries(savedGateEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+    });
     beforeEach(() => {
         __resetOpencodeMsgIdsForTests();
     });
@@ -231,7 +251,7 @@ describe("opencodeV1EnvelopeBeforeSend (x_bili_env lane, #8187 follow-up)", () =
         });
     });
 
-    it("both gates armed, non-anthropic wire (openai tool shape): body stays full", async () => {
+    it("openai-wire tool turn WITHOUT a harvest degrades (body stays full)", async () => {
         await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, async () => {
             const init = initFor(
                 { model: "gpt-x", messages: [{ role: "tool", tool_call_id: "call_1", content: "x" }] },
@@ -239,8 +259,44 @@ describe("opencodeV1EnvelopeBeforeSend (x_bili_env lane, #8187 follow-up)", () =
             );
             await opencodeV1EnvelopeBeforeSend("https://up/v1/chat/completions", init);
             const body = JSON.parse(init.body as string) as Record<string, unknown>;
-            assert.ok(!("x_bili_env" in body), "wireMessagesLookAnthropic gates the lane");
+            assert.ok(!("x_bili_env" in body), "no harvest → nothing to prove → whole turn degrades");
             assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+        });
+    });
+
+    it("both gates armed, openai-wire tool turn proves harvested ids and swaps to the envelope (#8464)", async () => {
+        // The V1 lane used to be anthropic-wire-only (#8187); with the openai
+        // lowering it now proves an openai-compatible tool session too — the
+        // gate's opencode V1 lane rides exactly this shape. assistant tool_calls
+        // anchor by id+name; the tool message pairs via the call-id anchor; the
+        // leading system run is hoisted out of the id space.
+        await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, async () => {
+            harvestOpencodeMsgIds(SID, [
+                { info: { id: "msg_v1o1", role: "user", sessionID: SID }, parts: [{ type: "text", text: "read README" }] },
+                { info: { id: "msg_v1o2", role: "assistant", sessionID: SID }, parts: [
+                    { type: "text", text: "Reading." },
+                    { type: "tool-call", id: "call_1", name: "read" },
+                ] },
+                { info: { id: "msg_v1o3", role: "tool", sessionID: SID }, parts: [
+                    { type: "tool-result", id: "call_1", result: { type: "text", value: "file contents" } },
+                ] },
+            ]);
+            const init = initFor(
+                { model: "gpt-x", messages: [
+                    { role: "system", content: "be terse" },
+                    { role: "user", content: [{ type: "text", text: "read README" }] },
+                    { role: "assistant", content: [{ type: "text", text: "Reading." }], tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+                    { role: "tool", tool_call_id: "call_1", content: "file contents" },
+                ] },
+                { "x-bili-plugin-conversation": SID },
+            );
+            await opencodeV1EnvelopeBeforeSend("https://up/v1/chat/completions", init);
+            const body = JSON.parse(init.body as string) as Record<string, unknown>;
+            const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
+            assert.ok(env !== undefined, "openai-wire tool turn stamps the envelope");
+            assert.deepEqual(env.entries.map((e) => e.id), ["msg_v1o1", "msg_v1o2", "msg_v1o3"],
+                "leading system hoisted out; tool message pairs with the tool→user harvest entry");
+            assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null, "legacy header skipped while the envelope rides");
         });
     });
 });

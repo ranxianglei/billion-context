@@ -40,6 +40,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { _setInvariantJudgeForTest, _setInvariantJudgeFaultForTest, type JudgeVerdict } from "../src/invariant-judge.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the snapshot-render invariant-judge baseline (#4241), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const SUMMARY = "MID-HISTORY-SUMMARY-OF-THE-MIDDLE-REGION-LONG-ENOUGH-FOR-THE-KERNEL-MINIMUM-LENGTH-CHECK";
 

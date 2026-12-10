@@ -7,6 +7,10 @@ import { tmpdir } from "node:os";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// multi-instance persistence convergence (#394/#405/#2401), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // Two LIVE proxy instances over one sessions dir (#394 shape, end-to-end).
 //

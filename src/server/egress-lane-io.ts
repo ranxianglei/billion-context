@@ -49,13 +49,14 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
@@ -186,13 +187,27 @@ export function egressTinyBudget(parsed: unknown): boolean {
     return typeof value === "number" && value > 0 && value <= 200;
 }
 
-/** #7664 (PR-A): the in-memory kernel block set for the egress block ledger —
- *  present only for egress-on sessions (the latch set by
- *  resolveEgressAuthority). The lane passes it to recordAuthorityTurn / the
- *  inline recordEgressTurn call so the block tables get their per-turn diff
- *  (the unified-leg recorder never runs for these sessions). */
+/** #7664 (PR-A): the in-memory kernel block set for the egress block ledger.
+ *  The lane passes it to recordAuthorityTurn / the inline recordEgressTurn
+ *  call so the block tables get their per-turn diff (the unified-leg recorder
+ *  never runs for these sessions).
+ *
+ *  #8453: record-only egress sessions — proxy-mode clients with no pluginMode
+ *  (e.g. codex), never armed, never latched — fold too, and their fold state
+ *  must survive a cold resume. Pre-#8452 the gate was OFF by default and the
+ *  legacy `blocks` table carried those folds; #8452 (gate ON) dropped that
+ *  table (KDD #25) while this ledger stayed latch-gated, so a record-only
+ *  fold was persisted NOWHERE → cold resume replayed raw (#3573, "0 block(s)")
+ *  and the folded summary vanished from the wire (e2e-codex-persona launcher
+ *  mode). Recording AND the block-ledger consumption inside recordEgressTurn
+ *  are already gated on egressPlaneGateOn(), so widening this to every
+ *  egress-on install is safe: the armed-only freeze/invariant gates live
+ *  inside recordEgressTurn keyed on args.armed (#8098 — record-only turns keep
+ *  the permissive diff), not here. The cold-load read path rebuilds blocks for
+ *  ANY session with flow rows (shadow.ts egressOn = latch || egressStateMaxSeq
+ *  > 0) — it simply found an empty ledger before. */
 export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput | undefined {
-    return session.metadata?.["egressAuthority"] === true
+    return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents }
         : undefined;
 }
@@ -410,6 +425,10 @@ export function recordAuthorityTurn(
     // exists for. The identity-twin check still runs (it precedes the
     // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
+    // #8514 defense (capability tier): the caller's pluginMode — a client
+    // that declares msgid capability is held to real ids from its first turn
+    // (the host-id guard fires on an h_ turn even before any msgid row exists).
+    capabilityDeclared = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -424,6 +443,7 @@ export function recordAuthorityTurn(
             blockLedger,
             armed,
             reanchor,
+            capabilityDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -479,6 +499,15 @@ export function recordEgressTurnSafely(
           *  truth — forward it so the D gate's reanchor exemption applies (the
           *  openai lane passes the same; recordAuthorityTurn forwards it too). */
         reanchor?: boolean;
+        /** #8514 defense (capability tier): the caller's pluginMode — held to
+          *  real ids from the first turn (see recordEgressTurn capabilityDeclared). */
+        capabilityDeclared?: boolean;
+        /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
+          *  caller's chain declaration (the responses lane passes it when the body
+          *  carries a non-empty previous_response_id) — see recordEgressTurn
+          *  chainDeclared. An unverifiable chain declaration whose record would
+          *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
+        chainDeclared?: boolean;
     },
 ): EgressViewRow[] | null {
     try {
@@ -493,6 +522,8 @@ export function recordEgressTurnSafely(
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
+            capabilityDeclared: args.capabilityDeclared,
+            chainDeclared: args.chainDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -501,6 +532,14 @@ export function recordEgressTurnSafely(
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+        }
+        // 2026-12-10 (owner ruling — previous_response_id as anchor): the chain
+        // declaration the server cannot verify + a ledger-rewriting diff → 400 +
+        // x-bili-env-fault:chain_anchor_unresolved (recovery = resend the full
+        // input without the id — the WS lane's existing contract). Nothing is
+        // recorded; the fault is the client's to recover, never a silent skip.
+        if (err instanceof EgressChainAnchorError) {
+            throw new EnvelopeRejectError(sessionId, "chain_anchor_unresolved", err.message);
         }
         if (err instanceof EgressInvariantFaultError) {
             throw err;
@@ -546,7 +585,22 @@ export function stampEgressSeqs(
     if (view.length === 0) return msgs as BiliMessage[];
     const byId = new Map<string, number>();
     for (const row of view) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) byId.set(row.msgid, row.rid);
+        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) {
+            if (row.msgid !== "") {
+                byId.set(row.msgid, row.rid);
+                continue;
+            }
+            // 2026-12-10 (server-issued identity): a "" row carries no client
+            // id — the core id recorded in its BYTES is the only handle the
+            // compress face has (deterministic content hash; a resend matches
+            // byte-for-byte). First-wins: duplicate-content rows share one
+            // hash (ClusterCounter gives the _N variants distinct hashes), so
+            // the map stays injective; the live lane stamps positionally.
+            try {
+                const parsed = JSON.parse(row.bytes) as { id?: unknown };
+                if (typeof parsed.id === "string" && parsed.id.length > 0 && !byId.has(parsed.id)) byId.set(parsed.id, row.rid);
+            } catch { /* not core JSON — the row stays unkeyed here */ }
+        }
     }
     if (byId.size === 0) return msgs as BiliMessage[];
     let touched = false;
@@ -619,4 +673,115 @@ export function stampEgressRids(
         return { ...m, ledgerSeq: n };
     });
     return touched ? out : (msgs as BiliMessage[]);
+}
+
+/**
+ * 2026-12-10 (server-issued identity): record the assistant REPLY into the
+ * egress op log the moment it is captured, so the reply carries a
+ * server-issued rid and survives a restart. This closes the "server reply is
+ * not persisted" gap: the reply used to live only in the session-metadata
+ * stash (which egress sessions strip on persist) and reached the ledger only
+ * when a LATER request re-sent it — an idle session's last turn was lost.
+ *
+ * The reply is appended to the recorded request conversation. The diff
+ * matches every existing row (rid preserved, bytes untouched) and mints fresh
+ * rids for the reply rows only. Idless reply rows carry msgid "" — the
+ * deterministic kernel id lives in the recorded bytes, and an identical re-send
+ * matches by occurrence + bytes (no hash identity match).
+ *
+ * Best-effort by contract: a recording failure NEVER breaks the response path
+ * (the reply still goes out to the client). Returns true when rows were
+ * appended. No-op (false) when the plane is off, the store is unavailable, the
+ * session has no recorded request yet, or the conversation cannot be rebuilt
+ * byte-exactly (degrade, never guess).
+ */
+export function recordEgressReply(
+    sessionId: string,
+    replyMessages: readonly BiliMessage[],
+    log?: LaneLog,
+    store?: EgressOpLogStore | null,
+): boolean {
+    if (!egressPlaneGateOn() || replyMessages.length === 0) return false;
+    const st = store ?? getStore()?.egressOpLogStore();
+    if (!st) return false;
+    try {
+        const view = st.egressStateView(sessionId);
+        // No recorded request yet → nothing to append to. (Non-egress sessions
+        // also land here: their view is empty, so the metadata stash stays the
+        // persistence path for them.)
+        if (view.length === 0) return false;
+        // Reply persistence in the op log is for IDLESS sessions (proxy/MCP/
+        // no-msgid), which have no other durable record — without it the last
+        // reply is lost on restart and the model's view goes stale. Host
+        // (pluginMode) sessions are deliberately NOT recorded here: the host
+        // re-sends its whole conversation on restart (replies included), and a
+        // msgid "" reply row would collide with the idless sentinel — fork
+        // copies the op log verbatim and tail-drops by msgid, and fold
+        // coordinates index rows positionally, so extra "" rows break both
+        // (every turn's reply would shift lengths and re-light dropped tails).
+        // A ledger holding any host-id row IS a host session; skip it.
+        // #8514 defense: sticky — a session that EVER held a real msgid is a
+        // host session even if a fold retired those rows from the view (the
+        // view-based check alone would wrongly record a "" reply onto such a
+        // session and collide with the idless sentinel — the exact corruption
+        // this skip exists to prevent).
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "")
+            || (st.egressHasHostMsgid?.(sessionId) ?? false);
+        if (ledgerIsHost) return false;
+        // Idempotency / degenerate-continuation guard (review M3/M1): a reply
+        // SEQUENCE identical to the ledger's current tail (same count, same role
+        // + same kernel id at every position) is a re-continuation or a retry —
+        // the ledger already holds it, and recording it again would duplicate
+        // the rows (an empty-input continuation whose mock/upstream reply
+        // matches the previous one). This generalizes the original single-message
+        // guard: a multi-part reply (assistant text + tool_calls) from a
+        // chain-continuation client (previous_response_id, never re-sends
+        // history) would otherwise accumulate duplicates PERMANENTLY — no later
+        // request diff can remove them (the client never re-sends the history),
+        // and a restart/cold load shows the reply twice to the model. Real
+        // continuations differ in content → differ in kernel id → record.
+        {
+            const n = replyMessages.length;
+            if (view.length >= n) {
+                let allMatch = true;
+                for (let i = 0; i < n; i++) {
+                    const tail = view[view.length - n + i]!;
+                    const msg = replyMessages[i]!;
+                    if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
+                    let tailId: string | undefined;
+                    try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { tailId = undefined; }
+                    if (tailId === undefined || tailId !== msg.id) { allMatch = false; break; }
+                }
+                if (allMatch) return false;
+            }
+        }
+        // Rebuild the recorded request conversation from the log, then append
+        // the reply. The rebuild is byte-faithful (the row bytes ARE the core
+        // JSON), so the diff sees the request rows unchanged and records only
+        // the reply tail.
+        const requestCore = rebuildCoreFromLog(view);
+        if (requestCore === null) return false;
+        const baseSeq = st.egressStateMaxSeq(sessionId);
+        const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
+        const before = view.length;
+        const recorded = recordEgressTurn({
+            store: st,
+            sessionId,
+            prev: view,
+            baseSeq,
+            conversation: [...requestCore, ...replyMessages],
+            systemText,
+            nowMs: Date.now(),
+            // Record-only (unarmed): the reply is server-generated and trusted,
+            // and an append never trips the armed U/D/I invariants. Keeping it
+            // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
+            // The narrowing above already restricted this to IDLESS ledgers, so
+            // the request re-base guard in recordEgressTurn cannot fire here
+            // (an idless ledger has no host ids) — no bypass is needed.
+        });
+        return recorded.length > before;
+    } catch (err) {
+        log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+    }
 }
