@@ -2342,7 +2342,21 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        // Side requests (e.g. a title side request on a client fork) are
+        // passthrough (#388): defer #1486/#1333 so they neither adopt against a
+        // 1-msg body nor set derivedFromSessionId before the first real turn.
+        const dshStickyBound = typeof session.metadata.pluginAgent === "string" && session.metadata.pluginAgent === "dsh";
+        const sideRequestForInheritance = sideRequestLike || (!countTokens && !responsesCompact && protocol !== null && sideAgent !== "main" && (
+            (dshStickyBound && (isDshAutoReviewRequest(protocol, parsed)
+                || (hasSingleShotBudget(parsed) && isDshSingleShotSidecar(protocol, parsed))))
+            || (pluginAgent !== undefined && zcodeMemory === undefined && !pluginLaneDegraded(session)
+                && !pluginCompressionProxyHeader(req.headers)
+                && !(pluginAgent === "pi" && piSubagentChannelFallback(bodyBuffer, parsed).present)
+                && req.headers["x-bili-ws-lane"] === undefined
+                && hasLeakedBiliToolsOnly(parsed)
+                && detectAcpArtifacts(bodyBuffer, parsed) === null)
+        ));
+        if (clientProvided && !anonAffinity && !sideRequestForInheritance && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2531,7 +2545,7 @@ async function handleRequest(
                     log("info", `[${sessionId}] [resume-inheritance] matched tracked chain ${resume.sessionId} but the parent session is not loadable — starting fresh (#1486)`);
                 }
             }
-        } else if (clientProvided && session.stats.requests === 0) {
+        } else if (clientProvided && !sideRequestForInheritance && session.stats.requests === 0) {
             // #4264: a SKIPPED gate must not be silent either — without this
             // line, zero [resume-inheritance] output stays ambiguous between
             // "gate skipped" and "pre-#4265 build / silent miss". First
@@ -2558,7 +2572,7 @@ async function handleRequest(
         // the gate is idempotence, not first-request. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
-        if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
+        if (derivedParent !== undefined && !sideRequestForInheritance && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
             try {
                 // #7421: resolveConversation is memory-only (conversations map +
                 // peekSession), so after a proxy restart even a corrected parent
