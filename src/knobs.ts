@@ -144,17 +144,36 @@ const THROTTLE_429_MAX_CONSECUTIVE = 5;
 const THROTTLE_429_BASE_DELAY_MS = 2_000;
 const THROTTLE_429_MAX_DELAY_MS = 30_000;
 
-/** BILI_THROTTLE_429 > network.throttle429Enabled > false. The egress 429
- *  governor (#4204) is OFF by default (#6639/#5853): upstream 429s are
+/** The egress 429 governor's effective state AND which layer set it (#8006):
+ *  env BILI_THROTTLE_429 > file network.throttle429Enabled > default (off).
+ *  Single source of truth for both the boolean and its provenance, so the
+ *  /__bili/status field can never drift from the value the governor actually
+ *  uses. The governor is OFF by default (#6639/#5853): upstream 429s are
  *  forwarded to the client untouched — the host owns the retry decision —
  *  and bili only warns in the log. Opt in ("1"/"true" here, or
  *  network.throttle429Enabled: true) for accounts where host retry storms
- *  pin a shared concurrency-style provider limit (#4204). Read per request
- *  so the switch flips live. */
-export function throttle429Enabled(): boolean {
+ *  pin a shared concurrency-style provider limit (#4204). Read per call so
+ *  the switch flips live. */
+function throttle429Resolution(): { enabled: boolean; source: "env" | "file" | "default" } {
     const envRaw = process.env.BILI_THROTTLE_429;
-    if (envRaw !== undefined) return !(envRaw === "0" || envRaw === "false");
-    return fileNetwork().throttle429Enabled === true;
+    if (envRaw !== undefined) return { enabled: !(envRaw === "0" || envRaw === "false"), source: "env" };
+    const fileValue = fileNetwork().throttle429Enabled;
+    if (fileValue !== undefined) return { enabled: fileValue === true, source: "file" };
+    return { enabled: false, source: "default" };
+}
+
+/** BILI_THROTTLE_429 > network.throttle429Enabled > false. The egress 429
+ *  governor (#4204) is OFF by default (#6639/#5853). Read per request so the
+ *  switch flips live. */
+export function throttle429Enabled(): boolean {
+    return throttle429Resolution().enabled;
+}
+
+/** #8006: which layer set the egress 429 governor — "env" (BILI_THROTTLE_429),
+ *  "file" (network.throttle429Enabled), or "default" (neither; off). Mirrors
+ *  throttle429Enabled()'s precedence exactly (shared resolution, no drift). */
+export function throttle429Source(): "env" | "file" | "default" {
+    return throttle429Resolution().source;
 }
 
 /** BILI_THROTTLE_429_MAX_CONSECUTIVE > network.throttle429MaxConsecutive > 5.
