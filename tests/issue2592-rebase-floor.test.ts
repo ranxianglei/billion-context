@@ -17,7 +17,6 @@ test("#2592 F5: reconcileNativeCompactionBoundary pins the pre-rebase ref floor"
             blocks: [],
         },
         blockContents: new Map(),
-        pendingRetrievals: [],
         metadata: { nativeCompactionBoundary: { at: 1, pendingRebase: true } },
         stats: {},
     } as unknown as Session;
@@ -39,7 +38,6 @@ test("#2592 F5: a rebase on an empty ref map is a plain reset (no floor entry)",
     const session = {
         state: { messageRefs: { byRaw: {}, byRef: {} }, blocks: [] },
         blockContents: new Map(),
-        pendingRetrievals: [],
         metadata: { nativeCompactionBoundary: { at: 1, pendingRebase: true } },
         stats: {},
     } as unknown as Session;

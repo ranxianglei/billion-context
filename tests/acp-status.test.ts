@@ -29,7 +29,7 @@ function makeCtx(messages: CoreMessage[]): {
         session: {
             id: "acp-status-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -37,7 +37,6 @@ function makeCtx(messages: CoreMessage[]): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         },
         log: () => {},
     };

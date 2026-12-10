@@ -93,7 +93,7 @@ interface EngineBootstrapSpec {
 const ENGINE_SPECS: readonly EngineBootstrapSpec[] = Object.freeze([
     {
         version: "13.0.3",
-        sha512Base64: "RbOBxmLBG8uvFUc15X9+9SFemKcQ0WBuISBVkpuiaUB2qblC8UWlHEjdVVoZ8AdhSwmoEgsiXKfopX0CQxaACQ==",
+        sha512Base64: "RbOBxmLBG8uvFUc15X9+9SFemKcQ0WBuISBVkpuiaUB2qblC8UWlHEjdWVoZ8AdhSwmoEgsiXKfopX0CQxaACQ==",
         minNodeMajor: 22,
         minNapiVersion: 10,
     },

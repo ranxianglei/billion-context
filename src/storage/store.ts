@@ -25,7 +25,6 @@ import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type Sq
 import type { CompressionBlock } from "../../kernel/src/types.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
-import { hydrateSlimCcrStore } from "./slim.js";
 import {
     egressAppendTurn,
     egressStateAt,
@@ -82,7 +81,6 @@ import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome }
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
-import type { MessageContentStore } from "acp-kernel";
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
@@ -182,8 +180,6 @@ export interface SessionRow {
      *  pluginSnapshotSeqs?: number[]|null} (loadLegacyView's contract).
      *  Content itself lives in messages. */
     tailJson: string;
-    /** Verbatim CCR store JSON (dying subsystem, Phase 3 removes it). */
-    ccrJson: string | null;
     /** #3133 ingest watermark: highest absolute message seq whose bytes this
      *  index has verified (NULL = no trusted prefix → next save ingests
      *  fully). Computed by ingestSession only (delta provenance or full-path
@@ -284,23 +280,6 @@ export interface RefRow {
     refNum: number | null;
 }
 
-export interface CcrEntryRow {
-    ord: number;
-    key: string;
-    content: string;
-    /** #5744: sha256(content) from the planner — unchanged entries skip the
-     *  CAS bump/release round-trips entirely on steady-state ingests. */
-    contentHash: string;
-    /** #6785 step 6: the original text behind entry.hash (the byHash half
-     *  of the content store) — the slim ccr_json envelope has no bytes of
-     *  its own, the CAS behind these rows is the content home. */
-    origContent: string | null;
-    /** null with origContent null — the entry HAS a hash but its byHash
-     *  bytes are missing (the file lane stays authority); "" = hashless
-     *  entry (no original exists) or a legitimate empty original. */
-    origHash: string | null;
-}
-
 /** One checkpoint/replica row (Phase 2, #2671). `state_hash` never leaves
  *  the store — list/get return this projection only; the blob itself is
  *  read via checkpointState() when restoring. */
@@ -386,7 +365,6 @@ export interface SessionStorageStats {
         blocks: number;
         deadRefs: number;
         refs: number;
-        ccrEntries: number;
         /** #6785 step 7: the reaped-block journal rows (orphan_blocks). */
         orphanBlocks: number;
         sessionExt: number;
@@ -436,7 +414,6 @@ export interface IngestSessionInput {
     blocks: BlockRow[];
     deadRefs: { ord: number; ref: string; refNum: number; recordedAt: number }[];
     refs: RefRow[];
-    ccrEntries: CcrEntryRow[];
     /** Plan-space pointer sequences (indices into `messages`), if the caller
      *  has them. ingestSession rewrites both the rows and these pointers to
      *  absolute seqs before insert — see remapPlanSeqs. */
@@ -707,7 +684,7 @@ export class UnifiedStore {
     }
 
     /** KDD #25: whether the legacy table group (messages, content, blocks,
-     *  refs, dead_refs, ccr_entries, orphan_blocks, conversations, …) exists
+     *  refs, dead_refs, orphan_blocks, conversations, …) exists
      *  in this store's DB. Egress-plane fresh DBs create only the core group
      *  (schema.ts STORAGE_DDL_V1_CORE) — read getters above return "no data"
      *  and the write path degrades to core-only ingest on this flag. */
@@ -1480,10 +1457,10 @@ export class UnifiedStore {
                 .prepare(
                     `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
                        status, created_at, updated_at, next_block_id, next_run_id,
-                       meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
+                       meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json)
                      VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
                        @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
-                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @ccrJson, @lastIngestedSeq, @orphansJson)
+                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @lastIngestedSeq, @orphansJson)
                      ON CONFLICT(session_id) DO UPDATE SET
                        parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
                        fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
@@ -1513,7 +1490,6 @@ export class UnifiedStore {
                        metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
                        kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
                        tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
                        last_ingested_seq = excluded.last_ingested_seq,
                        orphans_json = excluded.orphans_json`,
                 )
@@ -1537,7 +1513,6 @@ export class UnifiedStore {
                     metadataJson: s.metadataJson,
                     kstateJson,
                     tailJson: s.tailJson,
-                    ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: null,
                     orphansJson,
@@ -1613,7 +1588,7 @@ export class UnifiedStore {
         if (!this.legacyTablesPresent) {
             // KDD #25 WRITE side (#7857 review F3): an egress-plane fresh DB
             // does not create the legacy group (messages, content, blocks,
-            // refs, dead_refs, ccr_entries, orphan_blocks, conversations,
+            // refs, dead_refs, orphan_blocks, conversations,
             // message_media — schema.ts STORAGE_DDL_V1_LEGACY), and the read
             // getters already treat "missing = no data" (:1227/:1242/…).
             // The write path must too: a session whose egress authority is
@@ -1754,7 +1729,7 @@ export class UnifiedStore {
                 messages = full.messages;
                 watermark = full.watermark;
                 // #3285: authoritative-set discipline for messages — same as
-                // blocks / refs / dead_refs / ccr_entries below, but ONLY when
+                // blocks / refs / dead_refs below, but ONLY when
                 // completeLog says the plan IS the whole log (the raw tail).
                 // Envelope-only plans are pruned renders (bounded folded view,
                 // #2960 ⑤; folded-resident re-renders, persist ②a caveat), and
@@ -1839,10 +1814,10 @@ export class UnifiedStore {
                 .prepare(
                     `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
                        status, created_at, updated_at, next_block_id, next_run_id,
-                       meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
+                       meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json)
                      VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
                        @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
-                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @ccrJson, @lastIngestedSeq, @orphansJson)
+                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @lastIngestedSeq, @orphansJson)
                      ON CONFLICT(session_id) DO UPDATE SET
                        parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
                        fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
@@ -1878,9 +1853,8 @@ export class UnifiedStore {
                        END,
                        metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
                        kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
-                       tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
-                       last_ingested_seq = excluded.last_ingested_seq,
+                        tail_json = excluded.tail_json,
+                        last_ingested_seq = excluded.last_ingested_seq,
                        -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
                        -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
                        -- copied onto fresh pages whenever ANY column of this row changes, so a
@@ -1908,7 +1882,6 @@ export class UnifiedStore {
                     metadataJson: s.metadataJson,
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
-                    ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: watermark,
                     // #4216/#4242: orphan journal rides the normal upsert with
@@ -2534,61 +2507,9 @@ export class UnifiedStore {
             }
             }
 
-            // ccr_entries: the content store is a map whose keys can be
-            // dropped — the final state must be EXACTLY the incoming set.
-            // #5744: steady state no longer pays DELETE-all + re-INSERT-all
-            // (which also destroyed and recreated every CAS blob via
-            // release-to-zero each save). Unchanged entries (same key → same
-            // ord AND same content hash) are skipped entirely — no CAS
-            // round-trips. Changed/absent rows are deleted FIRST (frees their
-            // PK ords so renumbered swaps cannot collide), their old hashes
-            // released while nothing references them anymore (#4242
-            // redirect-then-release), then the changed+new entries are
-            // put+inserted.
-            const incomingCcr = new Map<string, CcrEntryRow>();
-            for (const e of input.ccrEntries) incomingCcr.set(e.key, e);
-            const storedCcr = this.db
-                .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ?")
-                .all(s.sessionId) as Array<{ ord: number; ccr_key: string; content_hash: string; orig_hash: string | null }>;
-            const changedCcrKeys: string[] = [];
-            const unchangedCcrKeys = new Set<string>();
-            const releasedOldCcrHashes: string[] = [];
-            for (const row of storedCcr) {
-                const inc = incomingCcr.get(row.ccr_key);
-                if (!inc) {
-                    changedCcrKeys.push(row.ccr_key);
-                    releasedOldCcrHashes.push(row.content_hash);
-                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
-                    continue;
-                }
-                // #6785 step 6: the orig half joins the unchanged test — a
-                // pre-step-6 row (orig NULL) or an archived-restore row
-                // re-puts its original on the next save and self-heals.
-                if (row.ord !== inc.ord || row.content_hash !== inc.contentHash || row.orig_hash !== inc.origHash) {
-                    changedCcrKeys.push(row.ccr_key);
-                    releasedOldCcrHashes.push(row.content_hash);
-                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
-                } else {
-                    unchangedCcrKeys.add(row.ccr_key);
-                }
-            }
-            if (changedCcrKeys.length > 0) {
-                for (let i = 0; i < changedCcrKeys.length; i += SEQ_SPAN_QUERY_BATCH) {
-                    const keys = changedCcrKeys.slice(i, i + SEQ_SPAN_QUERY_BATCH);
-                    this.db
-                        .prepare(`DELETE FROM ccr_entries WHERE session_id = ? AND ccr_key IN (${keys.map(() => "?").join(", ")})`)
-                        .run(s.sessionId, ...keys);
-                }
-            }
-            for (const hash of releasedOldCcrHashes) this.releaseContent(hash);
-            for (const e of input.ccrEntries) {
-                if (unchangedCcrKeys.has(e.key)) continue;
-                const hash = this.putContent(e.content, e.contentHash);
-                const orig = e.origContent === null ? null : this.putContent(e.origContent, e.origHash ?? undefined);
-                this.db
-                    .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
-                    .run(s.sessionId, e.ord, e.key, hash, orig);
-            }
+            // CCR retirement (owner ruling 2026-12-08): ingest no longer
+            // touches ccr storage at all — the table/column are dropped by
+            // the schema retirement migration; nothing reads or writes them.
             return true;
         });
         let ok = false;
@@ -3013,7 +2934,7 @@ export class UnifiedStore {
      *  discussions/7735). Landed from the egress seam on EVERY armed turn —
      *  idempotent upsert = self-healing, and updated_at advancing each turn
      *  keeps the session visible to the list/GC/stale sweeps that all scan
-     *  FROM sessions. Payload columns (stats/kstate/tail/ccr/last_ingested_
+     *  FROM sessions. Payload columns (stats/kstate/tail/last_ingested_
      *  seq/orphans/next_*) are deliberately never touched: an egress-on row
      *  carries identity + metadata only, matching the #7591 freeze.
      *  Conflict semantics mirror the ingest upsert below: first PARENT wins
@@ -3876,12 +3797,6 @@ export class UnifiedStore {
                     refs.push(b.summary_hash);
                     if (b.one_hash !== null) refs.push(b.one_hash);
                 }
-                for (const e of this.db
-                    .prepare("SELECT content_hash, orig_hash FROM ccr_entries WHERE session_id = ?")
-                    .all(sessionId) as { content_hash: string; orig_hash: string | null }[]) {
-                    refs.push(e.content_hash);
-                    if (e.orig_hash !== null) refs.push(e.orig_hash);
-                }
                 // Checkpoints: pinned replicas keep their rows + CAS refcounts; the
                 // rest die with the session.
                 for (const cp of this.db
@@ -3898,7 +3813,6 @@ export class UnifiedStore {
                 this.stateFieldCache.delete(sessionId);
                 this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-                this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM conversations WHERE session_id = ?").run(sessionId);
                 // #5874: the L1 identity entry rides the session (keyed by
                 // ledger_id); no orphan may survive (T6).
@@ -3922,7 +3836,7 @@ export class UnifiedStore {
             SELECT 'sessions' AS kind, COUNT(*) AS n, SUM(
                 LENGTH(CAST(meta_json AS BLOB)) + LENGTH(CAST(stats_json AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) +
                 LENGTH(CAST(kstate_json AS BLOB)) + LENGTH(CAST(tail_json AS BLOB)) +
-                COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
+                COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
             ) AS bytes FROM sessions WHERE session_id = ?
             UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
             UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
@@ -3940,7 +3854,7 @@ export class UnifiedStore {
             inlineBytes += row.bytes ?? 0;
         }
         const emptyProjection = {
-            conversations: 0, messages: 0, media: 0, blocks: 0, deadRefs: 0, refs: 0, ccrEntries: 0,
+            conversations: 0, messages: 0, media: 0, blocks: 0, deadRefs: 0, refs: 0,
             orphanBlocks: 0, checkpoints: 0, pinnedCheckpoints: 0, l1Entries: 0, stateFields: 0,
         };
         if (!this.legacyTablesPresent) {
@@ -3955,14 +3869,13 @@ export class UnifiedStore {
                     "(SELECT COUNT(*) FROM blocks WHERE session_id = ?) AS blocks, " +
                     "(SELECT COUNT(*) FROM dead_refs WHERE session_id = ?) AS deadRefs, " +
                     "(SELECT COUNT(*) FROM refs WHERE session_id = ?) AS refs, " +
-                    "(SELECT COUNT(*) FROM ccr_entries WHERE session_id = ?) AS ccrEntries, " +
                     "(SELECT COUNT(*) FROM orphan_blocks WHERE session_id = ?) AS orphanBlocks, " +
                     "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS checkpoints, " +
                     "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCheckpoints, " +
                     "(SELECT COUNT(*) FROM l1_world WHERE ledger_id = ?) AS l1Entries, " +
                     "(SELECT COUNT(*) FROM state_fields WHERE session_id = ?) AS stateFields",
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as typeof emptyProjection;
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as typeof emptyProjection;
         inlineBytes += (this.db
             .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
             .get(sessionId) as { b: number }).b;
@@ -3973,8 +3886,6 @@ export class UnifiedStore {
                     UNION ALL SELECT media_hash, 1 FROM message_media WHERE session_id = ?
                     UNION ALL SELECT summary_hash, 1 FROM blocks WHERE session_id = ?
                     UNION ALL SELECT one_hash, 1 FROM blocks WHERE session_id = ? AND one_hash IS NOT NULL
-                    UNION ALL SELECT content_hash, 1 FROM ccr_entries WHERE session_id = ?
-                    UNION ALL SELECT orig_hash, 1 FROM ccr_entries WHERE session_id = ? AND orig_hash IS NOT NULL
                     UNION ALL SELECT state_hash, CASE WHEN pinned = 0 THEN 1 ELSE 0 END FROM checkpoints WHERE session_id = ?
                  ), releases AS (SELECT hash, SUM(released) AS n FROM owned_refs GROUP BY hash)
                  SELECT COALESCE(SUM(CASE WHEN r.n > 0 AND c.refcount <= r.n THEN c.byte_len ELSE 0 END), 0) AS exclusiveBytes,
@@ -3982,7 +3893,7 @@ export class UnifiedStore {
                         COALESCE(SUM(CASE WHEN c.refcount > r.n THEN 1 ELSE 0 END), 0) AS sharedBlobs
                    FROM releases r JOIN content c ON c.hash = r.hash`,
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
         return {
             rows: { ...coreRows, ...counts },
             inlineBytes,
@@ -4100,7 +4011,7 @@ export class UnifiedStore {
     static readonly BLOCK_ARCHIVE_LOG_NAME = "block-archive.jsonl";
 
     /** #3901/#3463: archive one session. The full row bodies (messages,
-     *  blocks, refs, dead refs, ccr, session_ext, unpinned checkpoints) are
+     *  blocks, refs, dead refs, session_ext, unpinned checkpoints) are
      *  exported verbatim — content bodies included — as ONE JSON line
      *  appended to `<archiveDir>/archive.jsonl` (the single append-only log;
      *  a crash mid-append leaves at most one truncated line which the
@@ -4140,7 +4051,6 @@ export class UnifiedStore {
         const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const refsRows = (this.db.prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const deadRefs = (this.db.prepare("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
-        const ccr = (this.db.prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const ext = (this.db.prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         const checkpoints = (this.db.prepare("SELECT cp_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM checkpoints WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         // #6785 step 7: the reaped-block journal rides the archive too.
@@ -4151,7 +4061,6 @@ export class UnifiedStore {
         for (const m of messages) wanted.add(m.content_hash as string);
         for (const mm of mediaMaps) wanted.add(mm.media_hash as string);
         for (const b of blocks) { wanted.add(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) wanted.add(b.one_hash as string); }
-        for (const e of ccr) { wanted.add(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) wanted.add(e.orig_hash as string); }
         for (const cp of checkpoints) if (cp.pinned === 0) wanted.add(cp.state_hash as string);
         const content: Record<string, string> = {};
         for (const hash of wanted) {
@@ -4170,7 +4079,7 @@ export class UnifiedStore {
         // and every failed attempt would add another full copy. The line
         // still reaches the log before COMMIT, so a committed sweep always
         // has its export.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
+        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
         // --- sweep the row bodies (refcount discipline; pinned checkpoints survive) ---
         let contentRowsDeleted = 0;
         this.db.transaction(() => {
@@ -4178,7 +4087,6 @@ export class UnifiedStore {
             for (const m of messages) rel.push(m.content_hash as string);
             for (const mm of mediaMaps) rel.push(mm.media_hash as string);
             for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
-            for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
             for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
             this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
@@ -4189,7 +4097,6 @@ export class UnifiedStore {
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
             for (const hash of rel) this.releaseContent(hash);
@@ -4217,7 +4124,6 @@ export class UnifiedStore {
             blocks: Record<string, unknown>[];
             refs: Record<string, unknown>[];
             deadRefs: Record<string, unknown>[];
-            ccrEntries: Record<string, unknown>[];
             sessionExt: Record<string, unknown>[];
             checkpoints: Record<string, unknown>[];
             orphanBlocks?: Record<string, unknown>[];
@@ -4275,11 +4181,6 @@ export class UnifiedStore {
                 addRef(b.summary_hash);
                 addRef(b.one_hash);
             }
-            for (const e of dump.ccrEntries) {
-                addRef(e.content_hash);
-                const eh = (e as { orig_hash?: unknown }).orig_hash;
-                if (typeof eh === "string") addRef(eh);
-            }
             for (const cp of dump.checkpoints) {
                 if (!this.getCheckpoint(cp.cp_id as string)) addRef(cp.state_hash);
             }
@@ -4308,8 +4209,6 @@ export class UnifiedStore {
             for (const r of dump.refs) insRef.run(sessionId, r.ord, r.raw_id, r.ref, r.ref_num ?? null);
             const insDead = this.db.prepare("INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?)");
             for (const d of dump.deadRefs) insDead.run(sessionId, d.ord, d.ref, d.ref_num, d.recorded_at);
-            const insCcr = this.db.prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)");
-            for (const e of dump.ccrEntries) insCcr.run(sessionId, e.ord, e.ccr_key, e.content_hash, typeof (e as { orig_hash?: unknown }).orig_hash === "string" ? (e as { orig_hash: string }).orig_hash : null);
             const insExt = this.db.prepare("INSERT INTO session_ext (session_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)");
             for (const x of dump.sessionExt) {
                 insExt.run(sessionId, x.key, x.value_json, typeof x.updated_at === "number" && Number.isFinite(x.updated_at) ? x.updated_at : Date.now());
@@ -4323,12 +4222,12 @@ export class UnifiedStore {
             for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
             this.db
                 .prepare(`UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
-                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
+                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
                 .run(
                     sess.parentSessionId ?? null, sess.forkPointSeq ?? null, sess.protocol ?? null, sess.label ?? null,
                     sess.title ?? null, sess.hostTitle ?? null, sess.namespace ?? "proxy", sess.origin ?? null,
                     sess.createdAt, sess.updatedAt, sess.nextBlockId, sess.nextRunId,
-                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson, sess.ccrJson ?? null,
+                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson,
                     sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 );
         });
@@ -4881,7 +4780,7 @@ export class UnifiedStore {
 
     counts(): Record<string, number> {
         const out: Record<string, number> = {};
-        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "ccr_entries", "content", "checkpoints"]) {
+        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "content", "checkpoints"]) {
             const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number };
             out[t] = row.n;
         }
@@ -5233,7 +5132,7 @@ export class UnifiedStore {
             .prepare(
                 `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin, status,
                         created_at, updated_at, next_block_id, next_run_id,
-                        meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json
+                        meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json
                  FROM sessions WHERE session_id = ?`,
             )
             .get(sessionId) as Record<string, unknown> | undefined;
@@ -5259,7 +5158,6 @@ export class UnifiedStore {
             metadataJson: row.metadata_json as string,
             kstateJson: row.kstate_json as string,
             tailJson: row.tail_json as string,
-            ccrJson: (row.ccr_json as string | null) ?? null,
             lastIngestedSeq: (row.last_ingested_seq as number | null | undefined) ?? null,
             orphansJson: (row.orphans_json as string | null | null | undefined) ?? null,
         };
@@ -5679,47 +5577,5 @@ export class UnifiedStore {
         }));
     }
 
-    getCcr(sessionId: string): MessageContentStore | null {
-        const row = this.db
-            .prepare("SELECT ccr_json FROM sessions WHERE session_id = ?")
-            .get(sessionId) as { ccr_json: string | null } | undefined;
-        if (!row || row.ccr_json === null) return null;
-        try {
-            const parsed = JSON.parse(row.ccr_json) as MessageContentStore & { ccrSlim?: number };
-            // #6785 step 6: slim envelope — the column keeps key→hash only;
-            // the bytes come back through the CAS via ccr_entries (same
-            // reconstruction as the view leg, one definition in slim.ts).
-            // A slim row with an empty ledger degrades to the file path.
-            if (parsed.ccrSlim === 1) {
-                const entries = this.getCcrEntries(sessionId);
-                return hydrateSlimCcrStore(parsed, entries);
-            }
-            if (parsed && typeof parsed === "object" && parsed.version === 1
-                && parsed.byHash && typeof parsed.byHash === "object"
-                && parsed.byRef && typeof parsed.byRef === "object") {
-                return parsed;
-            }
-        } catch {
-            // fall through: a corrupt mirror degrades to the file path
-        }
-        return null;
-    }
 
-    getCcrEntries(sessionId: string): CcrEntryRow[] {
-        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
-        const rows = this.db
-            .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord")
-            .all(sessionId) as Record<string, unknown>[];
-        return rows.map((r) => ({
-            ord: r.ord as number,
-            key: r.ccr_key as string,
-            content: this.getContent(r.content_hash as string) ?? "",
-            contentHash: r.content_hash as string,
-            // #6785 step 6: null (not "") marks pre-step-6 rows — callers
-            // degrade to the full envelope / file lane instead of
-            // reconstructing an empty original.
-            origContent: r.orig_hash === null || r.orig_hash === undefined ? null : this.getContent(r.orig_hash as string) ?? null,
-            origHash: r.orig_hash === null || r.orig_hash === undefined ? null : (r.orig_hash as string),
-        }));
-    }
 }

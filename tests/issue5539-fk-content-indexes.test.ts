@@ -22,7 +22,9 @@ import { UnifiedStore } from "../src/storage/store.ts";
  * 4–5 s after adding these keys.
  *
  * Fix: schema v11 creates the six indexes (fresh DDL + idempotent migration
- * block), mirrored in the MySQL backend's DDL and probe-first ALTERs. These
+ * block), mirrored in the MySQL backend's DDL and probe-first ALTERs.
+ * (ccr_entries.content_hash's index retired with the CCR deprecation,
+ * 2026-12-08 — five remain.) These
  * tests pin: fresh installs carry them, v10-era libraries gain them on
  * reopen, the DELETE plan actually uses them (both directions: scans before,
  * indexed searches after), and FK enforcement itself is unchanged.
@@ -39,12 +41,11 @@ const FK_CHILD_INDEXES = [
     "idx_messages_content_hash",
     "idx_blocks_one_hash",
     "idx_blocks_summary_hash",
-    "idx_ccr_entries_content_hash",
     "idx_message_media_media_hash",
     "idx_checkpoints_state_hash",
 ] as const;
 
-const CHILD_TABLES = ["messages", "blocks", "ccr_entries", "message_media", "checkpoints"] as const;
+const CHILD_TABLES = ["messages", "blocks", "message_media", "checkpoints"] as const;
 
 /** EXPLAIN QUERY PLAN for the exact parent-delete releaseContent issues.
  *  With foreign_keys=ON the plan carries one step per child table: a full

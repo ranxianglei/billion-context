@@ -205,8 +205,7 @@ describe("#2627 persisted-state heal (persist.ts hydration)", () => {
         const session: Session = {
             id: "issue2627-persist",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0, rangeRestores: 0 },
             metadata: {},
             state: res.state,
             createdAt: Date.now(),

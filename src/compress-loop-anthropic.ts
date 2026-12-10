@@ -45,7 +45,6 @@
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { isProxyToolFor } from "./absorb.js";
 import { withSessionLock } from "./session.js";
-import { drainPendingRetrievals } from "./store.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
@@ -128,13 +127,9 @@ export async function compressLoopAnthropicJson(
                 : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
             results.push(res.text);
         }
-        // #1097: retrieval injections ride the re-request after their ack
-        // (same channel as the streaming loop, core.ts:1467). Decompress/retrieve
-        // results already carry theirs inline (executeAnthropicProxyTool), so
-        // this sweep only picks up what the executor did not drain.
-        const injections = drainPendingRetrievals(session);
+        // #1097: retrieval injections rode the re-request after their ack; with
+        // CCR retired (#7755) the carrier is gone — tool results alone ride.
         const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));
-        for (const inj of injections) userTurn.push({ type: "text", text: inj.text });
         const messages = Array.isArray(requestBody.messages) ? [...(requestBody.messages as unknown[])] : [];
         requestBody.messages = [
             ...messages,

@@ -13,7 +13,7 @@ function fixture(requests = 1): IngestSessionInput {
         session: {
             sessionId: "snapshot", createdAt: 1, updatedAt: requests, nextBlockId: 4, nextRunId: 1,
             metaJson: "{}", statsJson: JSON.stringify({ requests }), metadataJson: JSON.stringify({ requests }),
-            kstateJson: "{}", tailJson: "{}", ccrJson: null,
+            kstateJson: "{}", tailJson: "{}",
             orphansJson: JSON.stringify({ orphan: { one: null, full: { text: "orphan", count: 1 } } }),
         },
         messages: [0, 1, 2].map((seq) => ({
@@ -34,7 +34,7 @@ function fixture(requests = 1): IngestSessionInput {
             { ord: 1, rawId: "b", ref: "m00001", refNum: 1 },
             { ord: 2, rawId: "c", ref: "BLOCKED", refNum: null },
         ],
-        deadRefs: [], ccrEntries: [],
+        deadRefs: [],
         orphansJson: JSON.stringify({ orphan: { one: null, full: { text: "orphan", count: 1 } } }),
     };
 }
@@ -62,7 +62,7 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
                 assert.equal(store.getBlocks("snapshot").length, 3);
 
                 // Invalid unrelated payloads must not be decoded by the lazy field readers.
-                db.prepare("UPDATE sessions SET tail_json = 'bad', kstate_json = 'bad', ccr_json = 'bad' WHERE session_id = ?").run("snapshot");
+                db.prepare("UPDATE sessions SET tail_json = 'bad', kstate_json = 'bad' WHERE session_id = ?").run("snapshot");
                 db.prepare("UPDATE blocks SET payload_json = 'bad' WHERE session_id = ?").run("snapshot");
                 assert.deepEqual(store.getLoadHeader("snapshot"), { requests: 1, nextBlockId: 4, activeBlockCount: 2, mappedRefCount: 1 });
                 db.prepare("UPDATE sessions SET stats_json = ? WHERE session_id = ?").run('{"requests":"2"}', "snapshot");

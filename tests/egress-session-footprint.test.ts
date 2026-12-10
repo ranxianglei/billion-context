@@ -15,7 +15,7 @@ delete process.env.BILI_TEST_FORCE_FULL_DDL;
 // accounting query. Retained evidence and the other session cancel in the delta.
 function footprint(db: SqliteDatabase) {
     const payloads = {
-        sessions: ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "ccr_json", "orphans_json"],
+        sessions: ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "orphans_json"],
         session_ext: ["value_json"],
         egress_state: ["bytes", "sys_in"], egress_flow: ["payload", "bytes"],
         egress_block_state: ["payload"], egress_block_flow: ["payload", "kstate_json"],

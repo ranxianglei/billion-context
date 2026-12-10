@@ -144,8 +144,7 @@ function makePreflightFixture() {
         meta: {},
         metadata: { lastModel: "gpt-x" },
         state: createInitialState(),
-        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-        pendingRetrievals: [],
+        stats: { requests: 1, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),
@@ -217,13 +216,12 @@ test("#5952: text-only provenance survives a reload round-trip", async () => {
             meta: {},
             metadata: {},
             state: createInitialState(),
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, rangeRestores: 0 },
             createdAt: Date.now(),
             lastSeen: Date.now(),
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
         };
         s.stats.calibratedEstimate = 0.5;
         s.stats.calibratedEstimateOrigin = ORIGIN;
