@@ -477,6 +477,22 @@ test("HTTP /__bili/plugin/prepare + /__bili/plugin/usage: end-to-end fold, cross
         });
         assert.equal(u1Dup.status, 200);
 
+        // Late out-of-order report with an older turnSeq (< watermark) is ignored without overwriting contextTokens
+        const uStale = await fetch(`${base}/__bili/plugin/usage`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "opencode" },
+            body: JSON.stringify({
+                conversationId: sid,
+                turnSeq: body2.meta.turnSeq - 1,
+                model: "gemini-4-hydrogen",
+                provider: "google-ai-plan",
+                usage: { inputTokens: 999999, cachedTokens: 0, outputTokens: 10 },
+            }),
+        });
+        assert.equal(uStale.status, 200);
+        const uStaleJson = (await uStale.json()) as PluginUsageResponse;
+        assert.equal(uStaleJson.contextTokens, 350000, "older out-of-order turnSeq must not overwrite settled contextTokens");
+
         const stRes = await fetch(`${base}/__bili/plugin/status?conversationId=${encodeURIComponent(sid)}`);
         assert.equal(stRes.status, 200);
         const stJson = (await stRes.json()) as { panel?: string };
@@ -809,6 +825,32 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         assert.equal(body5.meta.foldedCount, 9, "folded coverage must survive cold restart cleanly");
         assert.equal(body5.messages.some((m) => m.id.startsWith("acp_summary_")), false);
         assert.equal(body5.messages[body5.messages.length - 1]!.wireIndex, 23);
+
+        // Fault-injection (Finding 2): sending degraded idless (id: "") messages onto an already host-ID-pinned
+        // egress ledger triggers EgressIdentityFaultError inside recordEgressTurn — direct lane MUST fail open
+        // (return 200 so the host turn is never aborted) while leaving the host-ID egress ledger untouched.
+        const stBeforeFault = getStore().egressOpLogStore()!;
+        const ledgerCountBeforeFault = stBeforeFault.egressStateView(sid).length;
+        const ledgerHostIdsBeforeFault = stBeforeFault.egressStateView(sid).map((r) => r.msgid);
+        const rFault = await fetch(`${base}/__bili/plugin/prepare`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "opencode" },
+            body: JSON.stringify({
+                conversationId: sid,
+                model: "gemini-4-hydrogen",
+                provider: "google-ai-plan",
+                contextWindow: 1000000,
+                maxOutputTokens: 65536,
+                systemText: "You are OpenCode.",
+                messages: pluginMsgs5.map((m) => ({ ...m, id: "" })),
+            }),
+        });
+        assert.equal(rFault.status, 200, "direct prepare must fail open on EgressIdentityFaultError instead of 400/500");
+        const faultJson = (await rFault.json()) as PluginPrepareResponse;
+        assert.equal(faultJson.ok, true);
+        assert.ok(faultJson.messages.length > 0);
+        assert.equal(stBeforeFault.egressStateView(sid).length, ledgerCountBeforeFault, "faulted degraded turn must not corrupt or overwrite host-ID egress rows");
+        assert.deepEqual(stBeforeFault.egressStateView(sid).map((r) => r.msgid), ledgerHostIdsBeforeFault);
     } finally {
         if (proxy) await closeServer(proxy);
         await closeServer(upstream);

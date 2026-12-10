@@ -467,8 +467,13 @@ export async function handlePluginUsage(
     enterSessionContext(session.id);
     const targetSession = session;
     const resp = await withSessionLock(targetSession, (): PluginUsageResponse => {
+        // Monotonic per-process watermark: skips both exact duplicates and late
+        // out-of-order reports for earlier turns. When prepare ran fail-open and
+        // omitted turnSeq, reports settle best-effort without dedupe (each host
+        // step emits step.ended once). Not persisted across restarts, so a cold
+        // reload starts fresh.
         const lastTurnSeq = targetSession.metadata["lastDirectUsageTurnSeq"];
-        if (turnSeq !== undefined && typeof lastTurnSeq === "number" && lastTurnSeq === turnSeq) {
+        if (turnSeq !== undefined && typeof lastTurnSeq === "number" && turnSeq <= lastTurnSeq) {
             const hitPct = cachedTokens !== undefined && inputTokens > 0 ? Math.round((100 * cachedTokens) / inputTokens) : undefined;
             return {
                 ok: true,
