@@ -33,17 +33,39 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { closeServers } from "./server-close-guard.ts";
+import { rmrf } from "./tmp-rm.ts";
 
 // Hermetic state dirs BEFORE importing the server modules.
 const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bc-2791-crosswire-"));
-for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
+function setTestDirs(root: string): void {
+    for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
+    process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
+    fs.mkdirSync(process.env.BILI_SESSIONS_DIR);
+}
+setTestDirs(testRoot);
 
 const { startServer } = await import("../src/server.ts");
-const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+const { SessionStore, _setStoreForTest, _resetStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
-const { getSession } = await import("../src/session.ts");
+const { getSession, _resetSessionsForTest } = await import("../src/session.ts");
 const { prefixAffinity } = await import("../src/prefix-affinity.ts");
+const { flushPrefixAffinity } = await import("../src/affinity-persist.ts");
 const { defaultConfig } = await import("acp-kernel");
+
+test.beforeEach(() => {
+    // startServer hydrates prefix-affinity.json even with session persistence disabled.
+    setTestDirs(fs.mkdtempSync(path.join(testRoot, "case-")));
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+});
+
+test.afterEach(async () => {
+    await flushPrefixAffinity();
+    for (const id of prefixAffinity.trackedSessionIds()) prefixAffinity.forget(id);
+    _resetSessionsForTest();
+    _resetStoreForTest();
+});
 
 const THRESHOLD = 64 * 1024;
 const SUMMARY_TEXT = "Fold summary: the audit covered provinces one through six, ledger entries stable, no anomalies recorded in any region of the network.";
@@ -109,8 +131,6 @@ test("cross-wire switch keeps the anonymous session AND its fold attached end-to
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "probe-model": { context: 200_000 } } } },
@@ -181,8 +201,7 @@ test("cross-wire switch keeps the anonymous session AND its fold attached end-to
         assert.equal(foldDemands, foldsBeforeSwitch, "no spurious re-fold after the switch");
         assert.deepEqual(prefixAffinity.trackedSessionIds().filter((id) => id.startsWith("pfa-")), [sessionId]);
     } finally {
-        proxy.close();
-        upstream.close();
+        await closeServers([proxy, upstream], "anthropic cross-wire fold");
     }
 });
 
@@ -258,8 +277,6 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
         routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "probe-model": { context: 200_000 } } } },
@@ -305,7 +322,8 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
     try {
         // Phase A — openai lane establishes the anonymous session and folds.
         const openaiTurn = async (t: number): Promise<void> => {
-            hist.push({ role: "user", content: `Turn ${t}: audit province ${t}. ` + FILLER(t, 6) });
+            const prompt = t === 1 ? "Review the grain ledger for the first province. " : `Turn ${t}: audit province ${t}. `;
+            hist.push({ role: "user", content: prompt + FILLER(t, 6) });
             const resp = await fetch(openaiBase, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "probe-model", stream: true, messages: withParallel(hist, openaiRound) }) });
             assert.equal(resp.status, 200, `openai turn ${t}`);
             await resp.text();
@@ -360,9 +378,8 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
         assert.equal(foldDemands, foldsBeforeSwitch, "no re-fold demanded on the google switch");
         assert.deepEqual(getSession(sessionId)!.state.blocks.map((b) => b.blockId), blocksAfterFold, "fold blocks unchanged across the google switch");
     } finally {
-        proxy.close();
-        upstream.close();
+        await closeServers([proxy, upstream], "responses/google cross-wire fold");
     }
 });
 
-test.after(() => fs.rmSync(testRoot, { recursive: true, force: true }));
+test.after(() => rmrf(testRoot));
