@@ -59,6 +59,23 @@ test("large decoded admission: normal requests free, two large slots, third busy
     } finally { f.release(); g.release(); h.release(); }
 });
 
+test("#8396: the busy message carries a fixed retryable marker pi's text-pattern matcher recognizes", () => {
+    // pi's openai-codex-responses lane keeps ONLY error.message on a non-2xx
+    // (status code and error.type are dropped), and pi's isRetryableAssistantError
+    // decides by TEXT pattern (overloaded / server_busy / standalone 429|500|502|503|504 /
+    // service unavailable). The bare message matched none of them, so the 503
+    // failed the turn outright and retry-after was never honored. A FIXED
+    // "503 server_busy:" prefix makes both pi lanes retryable; because it is a
+    // literal, retryability can never hinge on a dynamic number that happens to
+    // land on a status-code-looking value.
+    const err = new DecodedRequestBusyError();
+    assert.ok(err.message.startsWith("503 server_busy:"), `message must start with the retryable marker, got: ${err.message}`);
+    assert.match(err.message, /server_busy/);
+    // Must not read as a context-overflow / token-limit error (pi treats that as
+    // fatal, not retryable).
+    assert.doesNotMatch(err.message, /context|overflow|token limit/i);
+});
+
 test("every stacked decode retains its hard cap and resource failures do not fall back to raw deflate", async () => {
     const raw = Buffer.alloc(8192, 65);
     for (const [encoding, input] of [["gzip", gzipSync(raw)], ["gzip, br", brotliCompressSync(gzipSync(raw))], ["deflate", deflateRawSync(raw)]] as const) {
