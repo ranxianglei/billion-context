@@ -7,6 +7,7 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { SessionStore } from "./persist.js";
+import { withTailGapSummary } from "./storage/shadow.js";
 import type { GcPlan } from "./storage/store.js";
 import { fileStorageArchiveAfterDays, resolveArchiveAfterDays } from "./knobs.js";
 import { scanForeignBlocks, applyForeignBlockSweep, type ForeignBlockPlan } from "./foreign-block-sweep.js";
@@ -315,18 +316,25 @@ export async function runSessionsCommand(opts: {
 }): Promise<StorageCommandResult> {
     const store = new SessionStore({ dir: opts.dir, enabled: true });
     try {
-        switch (opts.sub) {
-            case "ls":
-                return await runLs(store, !!opts.json);
-            case "rm":
-                return await runRm(store, opts.target, !!opts.json, !!opts.noVacuum);
-            case "archive":
-                return await runArchive(store, opts.target, !!opts.json);
-            case "restore":
-                return await runRestore(store, opts.target, !!opts.json);
-            case "foreign-blocks":
-                return await runForeignBlocks(store, !!opts.json, !!opts.apply, opts.restoreTarget);
-        }
+        const run = async (): Promise<StorageCommandResult> => {
+            switch (opts.sub) {
+                case "ls":
+                    return await runLs(store, !!opts.json);
+                case "rm":
+                    return await runRm(store, opts.target, !!opts.json, !!opts.noVacuum);
+                case "archive":
+                    return await runArchive(store, opts.target, !!opts.json);
+                case "restore":
+                    return await runRestore(store, opts.target, !!opts.json);
+                case "foreign-blocks":
+                    return await runForeignBlocks(store, !!opts.json, !!opts.apply, opts.restoreTarget);
+            }
+        };
+        // #8267: the `ls` subcommand walks every session (loadAll → viewFor per
+        // id); wrap the whole command so tail-gap warnings (#4390) from a bulk
+        // load collapse into ONE summary line instead of flooding the log (the
+        // running proxy keeps the per-session warn).
+        return await withTailGapSummary(run);
     } finally {
         store.closeQuietly();
     }
@@ -351,7 +359,10 @@ export async function runStorageGcCommand(opts: {
         throw err;
     }
     try {
-        return await runGc(store, opts.days, opts.vacuum, !!opts.dryRun, !!opts.json);
+        // #8267: same aggregate scope as the sessions command — if any sub-path
+        // loads sessions, the per-session tail-gap warnings (#4390) collapse to
+        // one summary line (no-op when nothing is collected).
+        return await withTailGapSummary(() => runGc(store, opts.days, opts.vacuum, !!opts.dryRun, !!opts.json));
     } finally {
         store.closeQuietly();
     }
