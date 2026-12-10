@@ -73,6 +73,7 @@ billion-context/
 │   ├── fetch-transport.ts        # AsyncLocalStorage fetch-transport override (withFetchTransport)
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
+│   ├── egress-plane-gate.ts      # The one "egressPlane on?" read (env > config boolean > default on); config-only so thin host bundles can import it
 │   ├── egress-transforms.ts      # User-registerable egress request-body rewrite pipeline (#6003)
 │   ├── wire-drop-warn.ts         # Warn when a wire codec drops non-text parts (#1205)
 │   ├── commandcode-wire.ts       # commandcode CLI envelope codec: nested openai-completions request unwrap + bare JSONL response handling (#1295)
@@ -229,6 +230,8 @@ billion-context/
 │   │   ├── media-bytes.ts        #   Shared inline-media byte accounting for native direct-send refusal gates
 │   │   ├── native-bootstrap.ts   #   dist/agent/<entry>.js → dist/index.js resolution
 │   │   ├── native-intercept.ts   #   Model-API fetch routing, attribution and proxy recovery
+│   │   ├── native-proxy-launch.ts #   Slim omp-native proxy discovery/launch (no cli/server import; dist/agent/omp-native.js stays self-contained)
+│   │   ├── client-config-lite.ts #   Dependency-free config + resign reads for thin host bundles (avoids src/config.ts)
 │   │   ├── prompt-mass.ts   #   Protocol-shaped prompt-mass pricing for the client-local doom gate (#7106)
 │   │   ├── fetch-chain/
 │   │   │   └── index.ts          #   Fetch guard, re-entry cutoff and pi-web-access coexistence

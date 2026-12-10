@@ -246,6 +246,14 @@ export async function prepareAnthropic(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let blocksLenBefore = session.state.blocks.length;
+    let activeBlocksBefore = session.state.blocks.filter((b) => b.active).length;
+    let refCountBefore = Object.keys(session.state.messageRefs?.byRef ?? {}).length;
+    let blockContentsSizeBefore = session.blockContents.size;
+    let lastMessagesBefore = session.lastMessages;
+    let postFlushMetaFp: string | undefined;
+    let postFlushStatsFp: string | undefined;
+    let postFlushMetadataFp: string | undefined;
     // #7064 §8 phase 2: pin-mode signal (set in the pin block below).
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
@@ -548,6 +556,16 @@ export async function prepareAnthropic(
         // synthetic acp_summary anchor is not a transcript message).
         snapshotMessages(session, originalMessages);
         snapFlush = await SessionStore.flushOrSkip(session);
+        blocksLenBefore = session.state.blocks.length;
+        activeBlocksBefore = session.state.blocks.filter((b) => b.active).length;
+        refCountBefore = Object.keys(session.state.messageRefs?.byRef ?? {}).length;
+        blockContentsSizeBefore = session.blockContents.size;
+        lastMessagesBefore = session.lastMessages;
+        if (snapFlush?.ok) {
+            postFlushMetaFp = JSON.stringify(session.meta);
+            postFlushStatsFp = JSON.stringify(session.stats);
+            postFlushMetadataFp = JSON.stringify(session.metadata);
+        }
         // #4528: split the kernel pass from its post-processing scan passes so
         // each is a bounded synchronous stretch rather than one long block.
         await yieldToEventLoop();
@@ -865,18 +883,6 @@ export async function prepareAnthropic(
     // SysPrompt row — the kernel breakdown classifies messages only, and on
     // this wire the system rides the top-level `system` field outside the fold.
     session.metadata.systemPromptTokens = countSystemAndToolsTokens(extractSystem(systemOut), toolsOut);
-    // #3397 durability-before-render: make this turn's ledger rows durable NOW
-    // (synchronous SQLite ingest, no JSON envelope) so the refs the model is
-    // about to see are on disk BEFORE the response is sent. Without this, a
-    // crash before the debounced save (#5155) leaves rendered refs unbacked —
-    // the #3397 orphaned-generation gap that makes a later turn cite refs the
-    // gate rejects as "above the highest allocated ref". markDirty below keeps
-    // the JSON envelope debounced; this only moves the small row ingest ahead.
-    getStore().ingestRowsNow(session);
-    // #5874 P2-final: the in-request snapshot flush above already persisted
-    // this revision; re-arm the debounce only if the session mutated since
-    // (stats probes land at the next flush) or the flush never landed.
-    if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
 
     // [#5604] a preflight fold of the tail (soft protection relaxed to 0, or a
     // tail tool pair in neverPreserveRecentTools) can leave the outbound array
@@ -938,6 +944,32 @@ export async function prepareAnthropic(
     // main-scale tiebreak sees this request's own upper bound.
     probeRequestMembership(session, collectRequestIds(incomingMsgIds, originalMessages), session.stats.localInputEstimate ?? 0);
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+    // #3397 durability-before-render: make this turn's ledger rows durable NOW
+    // (synchronous SQLite ingest, no JSON envelope) so the refs the model is
+    // about to see are on disk BEFORE the response is sent. Without this, a
+    // crash before the debounced save (#5155) leaves rendered refs unbacked —
+    // the #3397 orphaned-generation gap that makes a later turn cite refs the
+    // gate rejects as "above the highest allocated ref". markDirty below keeps
+    // the JSON envelope debounced; this only moves the small row ingest ahead.
+    // Skip redundant synchronous SQLite ingest + markDirty ONLY when the
+    // in-request snapshot flush at line 454 already persisted this exact
+    // state and nothing mutated post-flush (meta, stats, metadata/marks/
+    // effective config/systemPromptTokens, blocks, refs, contents, lastMessages).
+    const postFlushMutated = !snapFlush
+        || !snapFlush.ok
+        || (session.revisionEpoch ?? 0) !== snapFlush.epoch
+        || session.state.blocks.length !== blocksLenBefore
+        || session.state.blocks.filter((b) => b.active).length !== activeBlocksBefore
+        || Object.keys(session.state.messageRefs?.byRef ?? {}).length !== refCountBefore
+        || session.blockContents.size !== blockContentsSizeBefore
+        || session.lastMessages !== lastMessagesBefore
+        || JSON.stringify(session.meta) !== postFlushMetaFp
+        || JSON.stringify(session.stats) !== postFlushStatsFp
+        || JSON.stringify(session.metadata) !== postFlushMetadataFp;
+    if (postFlushMutated) {
+        getStore().ingestRowsNow(session);
+        markDirty(session);
+    }
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.

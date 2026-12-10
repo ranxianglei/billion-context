@@ -294,7 +294,25 @@ export async function handle(
                 }
                 return;
             }
-            if (incrementalTurnBodyShape(raw)) {
+            const scanVerdict = fastScanIncrementalEnvelope(raw);
+            let divertParsed: unknown;
+            let divertRawText: string | undefined;
+            let hasDivertParsed = false;
+            const isDivert = scanVerdict === "yes"
+                ? true
+                : scanVerdict === "no"
+                    ? false
+                    : (() => {
+                        try {
+                            divertRawText = raw.toString("utf8");
+                            divertParsed = JSON.parse(divertRawText);
+                            hasDivertParsed = true;
+                            return isIncrementalEnvelopeObj(divertParsed);
+                        } catch {
+                            return incrementalTurnBodyShape(raw);
+                        }
+                    })();
+            if (isDivert) {
                 // #3343: shaped turns are lane traffic — loopback-only, same
                 // trust class as the direct /__bili/plugin/turn entry. A
                 // non-loopback / tunnel / untrusted-origin caller gets 403
@@ -324,6 +342,7 @@ export async function handle(
             delete replayHeaders[INCREMENTAL_TURN_MARKER_HEADER];
             const replay = Readable.from([raw]) as unknown as http.IncomingMessage;
             Object.assign(replay, { method: req.method, url: req.url, headers: replayHeaders, socket: req.socket });
+            preBufferedRequests.set(replay, hasDivertParsed ? { bodyBuffer: raw, bodyText: divertRawText, parsed: divertParsed } : { bodyBuffer: raw });
             await handleRequest(replay, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal);
             return;
         }
@@ -358,6 +377,189 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
     if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
     return false;
 }
+const preBufferedRequests = new WeakMap<http.IncomingMessage, { bodyBuffer: Buffer; bodyText?: string; parsed?: unknown }>();
+
+export function fastScanIncrementalEnvelope(raw: Buffer): "yes" | "no" | "ambiguous" {
+    const len = raw.length;
+    if (len < 2) return "no";
+    if (!raw.includes('"conversationId"') || !raw.includes('"sinceSeq"') || !raw.includes('"messages"')) {
+        // Escaped keys such as "\u0063onversationId" lack literal key bytes;
+        // defer to full JSON parse when any \u escape appears.
+        return raw.includes("\\u") ? "ambiguous" : "no";
+    }
+    const skipWs = (i: number): number => {
+        while (i < len) {
+            const c = raw[i]!;
+            if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i++;
+            else break;
+        }
+        return i;
+    };
+    const scanStringEnd = (startQuote: number): number => {
+        let i = startQuote + 1;
+        while (i < len) {
+            const c = raw[i]!;
+            if (c === 0x22) return i;
+            if (c === 0x5c) {
+                i += 2;
+                continue;
+            }
+            if (c < 0x20) return -1;
+            i++;
+        }
+        return -1;
+    };
+    const skipValue = (start: number): number => {
+        const i = skipWs(start);
+        if (i >= len) return -1;
+        const c = raw[i]!;
+        if (c === 0x22) {
+            const end = scanStringEnd(i);
+            return end < 0 ? -1 : end + 1;
+        }
+        if (c === 0x7b || c === 0x5b) {
+            let depth = 0;
+            let j = i;
+            while (j < len) {
+                const ch = raw[j]!;
+                if (ch === 0x22) {
+                    const end = scanStringEnd(j);
+                    if (end < 0) return -1;
+                    j = end + 1;
+                    continue;
+                }
+                if (ch === 0x7b || ch === 0x5b) depth++;
+                else if (ch === 0x7d || ch === 0x5d) {
+                    depth--;
+                    if (depth === 0) return j + 1;
+                }
+                j++;
+            }
+            return -1;
+        }
+        let j = i;
+        while (j < len) {
+            const ch = raw[j]!;
+            if (ch === 0x2c || ch === 0x7d || ch === 0x5d || ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+                return j;
+            }
+            j++;
+        }
+        return -1;
+    };
+
+    let pos = skipWs(0);
+    if (pos >= len || raw[pos] !== 0x7b) return "no";
+    pos = skipWs(pos + 1);
+    if (pos < len && raw[pos] === 0x7d) return "no";
+
+    let hasConv = false;
+    let seenConv = false;
+    let hasSince = false;
+    let seenSince = false;
+    let hasMsgs = false;
+    let seenMsgs = false;
+    let hasAmbiguous = false;
+
+    while (pos < len) {
+        if (raw[pos] !== 0x22) return "ambiguous";
+        const keyEnd = scanStringEnd(pos);
+        if (keyEnd < 0) return "no";
+        const keySlice = raw.subarray(pos + 1, keyEnd);
+        if (keySlice.includes(0x5c)) return "ambiguous";
+        const key = keySlice.toString("utf8");
+        pos = skipWs(keyEnd + 1);
+        if (pos >= len || raw[pos] !== 0x3a) return "no";
+        const valStart = skipWs(pos + 1);
+        if (valStart >= len) return "no";
+
+        if (key === "model") return "no";
+        if (key === "conversationId") {
+            if (seenConv) return "ambiguous";
+            seenConv = true;
+            if (raw[valStart] !== 0x22) {
+                hasConv = false;
+                const end = skipValue(valStart);
+                if (end < 0) return "no";
+                pos = end;
+            } else {
+                const strEnd = scanStringEnd(valStart);
+                if (strEnd < 0) return "no";
+                if (strEnd === valStart + 1) {
+                    hasConv = false;
+                } else {
+                    if (raw.subarray(valStart + 1, strEnd).includes(0x5c)) hasAmbiguous = true;
+                    hasConv = true;
+                }
+                pos = strEnd + 1;
+            }
+        } else if (key === "sinceSeq") {
+            if (seenSince) return "ambiguous";
+            seenSince = true;
+            const first = raw[valStart]!;
+            if (first >= 0x30 && first <= 0x39) {
+                let k = valStart + 1;
+                while (k < len && raw[k]! >= 0x30 && raw[k]! <= 0x39) k++;
+                if (first === 0x30 && k > valStart + 1) return "no";
+                if (k < len && (raw[k] === 0x2e || raw[k] === 0x65 || raw[k] === 0x45)) {
+                    hasSince = true;
+                    hasAmbiguous = true;
+                    const end = skipValue(valStart);
+                    if (end < 0) return "no";
+                    pos = end;
+                } else {
+                    hasSince = true;
+                    pos = k;
+                }
+            } else if (first === 0x2d) {
+                hasSince = true;
+                hasAmbiguous = true;
+                const end = skipValue(valStart);
+                if (end < 0) return "no";
+                pos = end;
+            } else {
+                hasSince = false;
+                const end = skipValue(valStart);
+                if (end < 0) return "no";
+                pos = end;
+            }
+        } else if (key === "messages") {
+            if (seenMsgs) return "ambiguous";
+            seenMsgs = true;
+            hasMsgs = raw[valStart] === 0x5b;
+            const end = skipValue(valStart);
+            if (end < 0) return "no";
+            pos = end;
+        } else {
+            const end = skipValue(valStart);
+            if (end < 0) return "no";
+            pos = end;
+        }
+
+        pos = skipWs(pos);
+        if (pos >= len) return "no";
+        if (raw[pos] === 0x2c) {
+            pos = skipWs(pos + 1);
+            continue;
+        }
+        if (raw[pos] === 0x7d) {
+            if (skipWs(pos + 1) !== len || !hasConv || !hasSince || !hasMsgs) return "no";
+            return hasAmbiguous ? "ambiguous" : "yes";
+        }
+        return "no";
+    }
+    return "no";
+}
+
+function isIncrementalEnvelopeObj(parsed: unknown): boolean {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const body = parsed as Record<string, unknown>;
+    return typeof body.conversationId === "string" && body.conversationId.length > 0
+        && typeof body.sinceSeq === "number" && Number.isInteger(body.sinceSeq) && body.sinceSeq >= 0
+        && Array.isArray(body.messages)
+        && body.model === undefined;
+}
+
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -423,8 +625,10 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
+    const preBuf = preBufferedRequests.get(req);
+    if (preBuf !== undefined) preBufferedRequests.delete(req);
     try {
-        bodyBuffer = await readBody(req);
+        bodyBuffer = preBuf !== undefined ? preBuf.bodyBuffer : await readBody(req);
         inboundBytes = bodyBuffer.length;
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
@@ -575,7 +779,10 @@ async function handleRequest(
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
         if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
             try {
-                const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
+                const rawEnc = headerValue(req, "content-encoding");
+                const decoded = rawEnc !== undefined
+                    ? await decodeRequestBody(rawEnc, bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })
+                    : { body: bodyBuffer, decoded: false };
                 // #5794: identity (uncompressed) bodies never fire the onBytes
                 // hook above — it only runs inside the decompression path — so
                 // they were invisible to the large-body slot budget (a 51.2 MiB
@@ -768,6 +975,10 @@ async function handleRequest(
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
     if (protocol && bodyBuffer.length > 0) {
+        if (preBuf?.parsed !== undefined && !passthroughMark && bodyBuffer === preBuf.bodyBuffer) {
+            parsed = preBuf.parsed;
+            bodyText = preBuf.bodyText ?? bodyBuffer.toString("utf8");
+        } else {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -807,6 +1018,7 @@ async function handleRequest(
             } catch {
                 parsed = null;
             }
+        }
         }
     }
     // #7168/#7439: intercept DSH client extensions (default) — strip top-level

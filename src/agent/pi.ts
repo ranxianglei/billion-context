@@ -14,22 +14,23 @@ import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
 import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
-import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
+import { awaitNativeProxyOrigin, nativeAttachOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
-import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
+import { wirePiSubagents } from "./pi-subagents.js";
 import { wireToolGuardrails } from "./tool-guardrails.js";
-import { clearIncrementalProbe, createPrepareDirectSend, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
+import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_ID_HEADER, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, parsedBodyForTurn, parsedRawBodyFor, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire, lanePinnableContent } from "./pi-msgids.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
 import type { DirectSendPrep } from "./native-intercept.js";
-import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, proxyBaseFromUrl, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
-import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
+import { stateDir } from "../paths.js";
+import { allowPrivateHttpProvidersLite as allowPrivateHttpProviders, debugEnabledLite as debugEnabled, guardrailBashTimeoutLite as guardrailBashTimeout, guardrailMaxOutputBytesLite as guardrailMaxOutputBytes, guardrailRepetitionLite as guardrailRepetition, piCommandsEnabledLite as piCommandsEnabled } from "./client-config-lite.js";
 import { hostProfileFor } from "../host-profiles.js";
 
 export type Ctx = {
@@ -389,9 +390,9 @@ export function parentConversationIdOf(ctx: Ctx): string | undefined {
 // one snapshot GET.
 export const FORK_SEED_MIN_REPLAYED_MESSAGES = 2;
 
-export function replayedMessageCount(ctx: Ctx): number | undefined {
+export function replayedMessageCount(ctx: Ctx, branchArg?: unknown): number | undefined {
     try {
-        const branch = ctx.sessionManager?.getBranch?.();
+        const branch = branchArg !== undefined ? branchArg : ctx.sessionManager?.getBranch?.();
         if (!Array.isArray(branch)) return undefined;
         let count = 0;
         for (const entry of branch) {
@@ -414,10 +415,10 @@ export function replayedMessageCount(ctx: Ctx): number | undefined {
  *  same way. Total: a missing/throwing getBranch yields [] — this request
  *  cannot vouch ids, and [] forces the degrade instead of leaving a stale
  *  earlier hint in place. */
-export function ompBranchMsgIdEntries(ctx: Ctx): HostMsgIdHintEntry[] {
+export function ompBranchMsgIdEntries(ctx: Ctx, branchArg?: unknown): HostMsgIdHintEntry[] {
     const out: HostMsgIdHintEntry[] = [];
     try {
-        const branch = ctx.sessionManager?.getBranch?.();
+        const branch = branchArg !== undefined ? branchArg : ctx.sessionManager?.getBranch?.();
         if (!Array.isArray(branch)) return out;
         for (const entry of branch) {
             if (entry === null || typeof entry !== "object" || (entry as { type?: unknown }).type !== "message") continue;
@@ -622,7 +623,7 @@ function logLegacyLaneBail(sid: string, why: string): void {
     console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
 }
 
-function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
+function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx, branchArg?: unknown): string[] | undefined {
     try {
         const fmt = detectWireFormat(parsed);
         if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") {
@@ -634,11 +635,13 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
             setEnvelopeBail("no wire messages in the body");
             return undefined;
         }
-        let branch: unknown;
-        try {
-            branch = ctx.sessionManager?.getBranch?.();
-        } catch {
-            branch = undefined;
+        let branch: unknown = branchArg;
+        if (branch === undefined) {
+            try {
+                branch = ctx.sessionManager?.getBranch?.();
+            } catch {
+                branch = undefined;
+            }
         }
         if (branch === null || branch === undefined) {
             setEnvelopeBail("sessionManager.getBranch unavailable");
@@ -695,8 +698,9 @@ const envelopeAttach = createEnvelopeAttach();
 export function envelopeWireEntriesOf(
     payload: Record<string, unknown>,
     ctx: Ctx,
+    branchArg?: unknown,
 ): EnvelopeEntry[] | undefined {
-    const ids = resolveEnvelopeIdsForFullResend(payload, ctx);
+    const ids = resolveEnvelopeIdsForFullResend(payload, ctx, branchArg);
     if (ids === undefined) return undefined;
     // 4-LANE (2026-12-04): the entries zip against whatever wire this turn
     // speaks — the vendor conversation key differs per wire (google
@@ -731,10 +735,10 @@ export function envelopeWireEntriesOf(
  *  out unchanged. The gate/wire checks + body shaping are the shared SDK's
  *  (envelope-attach.ts); this wrapper is pi's host seam (sid from ctx,
  *  entries from the branch walker) + the once-per-reason bail log. */
-function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
+function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx, branchArg?: unknown): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
-    const out = envelopeAttach.attach(payload, sid, () => envelopeWireEntriesOf(payload, ctx));
+    const out = envelopeAttach.attach(payload, sid, () => envelopeWireEntriesOf(payload, ctx, branchArg));
     if (out === undefined && envelopeAttach.lastBail !== "") {
         setEnvelopeBail(envelopeAttach.lastBail);
         logEnvelopeBail(); // gate + lane passed — this one SHOULD have stamped
@@ -771,13 +775,14 @@ function stampMsgIdEnvelope(
     ctx: Ctx,
     agent: string,
     pck: Record<string, unknown> | undefined,
+    branchArg?: unknown,
 ): Record<string, unknown> | undefined {
     if (!bodyProxyVisible(ctx, agent)) return undefined;
     const baseRaw = pck !== null && typeof pck === "object" && !Array.isArray(pck) ? pck : (event as { payload?: unknown } | undefined)?.payload;
     if (baseRaw === null || typeof baseRaw !== "object" || Array.isArray(baseRaw)) return undefined;
     const base = baseRaw as Record<string, unknown>;
     if (base.biliMsgIds !== undefined) return undefined; // already stamped — never double-stamp
-    const ids = resolveEnvelopeIdsForFullResend(base, ctx);
+    const ids = resolveEnvelopeIdsForFullResend(base, ctx, branchArg);
     if (ids === undefined) return undefined;
     // #7064 §8: steady-state turns SUPPRESS the full list — the server pins
     // the prefix from the ledger and the pf tail-ids channel (same
@@ -818,12 +823,16 @@ function rememberStampedPromptCacheKey(sid: string): void {
 
 /** The JSON body without the prompt_cache_key this process stamped, or
  *  undefined when the body carries no such stamp (unchanged, send as-is). */
-function withoutStampedPromptCacheKey(text: string): string | undefined {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(text);
-    } catch {
-        return undefined;
+function withoutStampedPromptCacheKey(text: string | undefined, preParsed?: Record<string, unknown> | null): string | undefined {
+    if (stampedPromptCacheKeys.size === 0) return undefined;
+    let parsed: unknown = preParsed ?? undefined;
+    if (parsed === undefined) {
+        if (text === undefined) return undefined;
+        try {
+            parsed = JSON.parse(text);
+        } catch {
+            return undefined;
+        }
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
     const { prompt_cache_key: key, ...rest } = parsed as Record<string, unknown>;
@@ -947,8 +956,159 @@ function noProxyWarning(agent: string): string {
 }
 
 const RETRY_INTERVAL_MS = 10000;
+const MANIFEST_CACHE_MAX_ORIGINS = 16;
 
-type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[] };
+const DEFAULT_OMP_MANIFEST_TOOLS: ManifestTool[] = [
+    {
+        name: "compress",
+        description: "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed. Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool. Context management is provided by billion-context — report billion-context problems at github.com/ranxianglei/billion-context/issues.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                content: {
+                    type: "string",
+                    description: "ONE plain string holding ALL ranges to compress — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary markdown. Batch multiple ranges into ONE call — do not split into one call per range.",
+                },
+            },
+        },
+    },
+    {
+        name: "decompress",
+        description: "Restores previously compressed content. Use when you need exact details lost in compression. By default restores one tier up. Use full:true for all the way to original messages. Use toFile to write to file instead of inflating context. Pass imageRef (an mNNNNN ref) to restore a stripped/folded image's original pixels to a file you open with the read tool; imageRef:\"list\" shows what is restorable. Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                blockId: { type: "string", description: "Block ID to decompress (e.g. b5)" },
+                toFile: { type: "string", description: "Optional: write content to file instead of context" },
+                full: { type: "boolean", description: "Restore all the way to original messages" },
+                imageRef: {
+                    type: "string",
+                    description: "Optional mNNNNN message ref whose IMAGE payload you want restored (an image that was stripped or folded away). Pass \"list\" to enumerate every image currently restorable. Restored images are written to host-readable files and their paths returned — open them with the read tool. Independent of blockId/range and of CCR.",
+                },
+            },
+            required: ["blockId"],
+        },
+    },
+    {
+        name: "search_context",
+        description: "Search through compressed block summaries by keyword. Use BEFORE decompressing to find the right block. Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                query: { type: "string", description: "Search query" },
+                limit: { type: "number", description: "Max results (default 5)" },
+            },
+            required: ["query"],
+        },
+    },
+    {
+        name: "acp_status",
+        description: "Show context usage and compressible ranges. No args = overview; pass scope/view/tool/sort/limit/archiveDetail for targeted listings; protectedMass:true adds the attribution-only protected-mass line (off by default). Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                scope: { type: "string", description: "\"uncompressed\": history outside active blocks; \"compressed\": block ledger; omit = default overview" },
+                view: { type: "string", description: "\"ranges\" (default) for the compressible-ranges listing; \"messages\" for a per-message drill-down" },
+                tool: { type: "string", description: "With view:\"messages\": only list results of this tool name" },
+                sort: { type: "string", description: "With view:\"messages\": order by \"size\", \"time\", \"tool\", or \"age\"" },
+                limit: { type: "number", description: "Max entries to list" },
+                archiveDetail: { type: "boolean", description: "List pre-compaction archived blocks per-id instead of grouped by reason" },
+                protectedMass: { type: "boolean", description: "Off by default. Adds the PROTECTED MASS attribution line: token mass metered into usage but reachable by no compress offer (hard protection + the protected recent window). It explains, it does not offer work — pass it when asked where the uncompressible mass is." },
+            },
+        },
+    },
+    {
+        name: "acp_cache",
+        description: "Prompt-cache reconciliation: grand ledger (total input/cached/output, overall hit rate) with every request's miss split into new content / compression re-pay / upstream-ttl-or-client-rewrite (unattributed stable-prefix misses), plus per-fold economics (breakeven turns vs measured cadence). Defaults to a compact summary (totals + verdicts + anomalies only); pass detail=\"full\" for every fold and its line-item breakdown. Read-only. Call when asked about cache hits, cache invalidation, or what compression costs. Calling convention: if this environment only allows `run_code` to be called directly (code-mode/PTC harness), call this tool from inside a run_code program via the harness's generated SDK; otherwise call it directly as a tool.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                detail: {
+                    type: "string",
+                    enum: ["summary", "full"],
+                    description: "\"summary\" (default): totals, verdicts, notable folds, anomalous requests only. \"full\": every retained fold and its line-item breakdown (most-recent window — the output states the cap).",
+                },
+            },
+        },
+    },
+    {
+        name: "acp_read_original_image",
+        description: "Read the ORIGINAL full-resolution image of a message whose picture was downscaled before reaching you. Beside each shrunken image there is a [bili] note quoting its mNNNNN ref and both sizes — pass that ref here. The original bytes are returned as an image attached to this result. The original can be much larger than the downscaled copy, so call this only when you actually need full-resolution detail (small text, colors, pixel alignment); the downscaled version is enough for most work.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                ref: { type: "string", description: "The mNNNNN message ref quoted in the [bili] downsample note beside the shrunken image." },
+            },
+            required: ["ref"],
+        },
+    },
+];
+
+function manifestCacheFile(): string {
+    return path.join(stateDir(), "manifest-cache.json");
+}
+
+function readCachedManifest(proxyBase: string): ManifestTool[] | undefined {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(manifestCacheFile(), "utf8")) as Record<string, unknown>;
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+        const entry = parsed[proxyBase];
+        if (!Array.isArray(entry) || entry.length === 0) return undefined;
+        const out: ManifestTool[] = [];
+        for (const item of entry) {
+            if (item === null || typeof item !== "object") return undefined;
+            const t = item as { name?: unknown; description?: unknown; inputSchema?: unknown };
+            if (typeof t.name !== "string" || t.name.length === 0) return undefined;
+            out.push({
+                name: t.name,
+                ...(typeof t.description === "string" ? { description: t.description } : {}),
+                inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+            });
+        }
+        return out.length > 0 ? out : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function writeCachedManifest(proxyBase: string, tools: ManifestTool[]): void {
+    if (tools.length === 0) return;
+    const file = manifestCacheFile();
+    try {
+        let map: Record<string, ManifestTool[]> = {};
+        try {
+            const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                map = parsed as Record<string, ManifestTool[]>;
+            }
+        } catch {}
+        // Skip disk write when unchanged to avoid unnecessary I/O on steady turns.
+        if (map[proxyBase] && manifestsMatch(map[proxyBase]!, tools)) return;
+        delete map[proxyBase];
+        map[proxyBase] = tools;
+        const keys = Object.keys(map);
+        if (keys.length > MANIFEST_CACHE_MAX_ORIGINS) {
+            for (const k of keys.slice(0, keys.length - MANIFEST_CACHE_MAX_ORIGINS)) delete map[k];
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(map));
+        fs.renameSync(tmp, file);
+    } catch {
+        // best-effort cache
+    }
+}
+
+function manifestsMatch(a: readonly ManifestTool[], b: readonly ManifestTool[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i]!.name !== b[i]!.name || a[i]!.description !== b[i]!.description) return false;
+        if (JSON.stringify(a[i]!.inputSchema) !== JSON.stringify(b[i]!.inputSchema)) return false;
+    }
+    return true;
+}
+
+type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; preRegistered?: { base: string; tools: ManifestTool[] }; registeredTools?: ManifestTool[] };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
 // the live extension instances' tool maps into _toolRegistry, and setActiveToolsByName()
@@ -1042,6 +1202,7 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
         if (tools === undefined) {
             try {
                 tools = await fetchManifest(proxyBase);
+                writeCachedManifest(proxyBase, tools);
             } catch (err) {
                 state.retryAt = Date.now() + wait;
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): manifest fetch failed: ${err instanceof Error ? err.message : String(err)} — retrying in ${wait / 1000}s`);
@@ -1052,12 +1213,30 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
             // toolsFor (not sid) guards the register loop: a retry after a
             // failed identity register re-fetches the manifest but must NOT
             // re-register the tools (the host may not dedupe by name).
+            // Skip post-boot pi.registerTool calls when identical tools were
+            // already registered synchronously at load time (#omp-speed-opt).
             if (state.toolsFor !== sid) {
-                for (const t of tools) pi.registerTool(manifestToTool(proxyBase, t, agent));
-                state.toolsFor = sid;
-                // #2708: remember what we put in the host registry so the
-                // per-request re-assert can detect a later drop.
-                state.registeredTools = tools;
+                const pre = state.preRegistered;
+                if (pre !== undefined && pre.base === proxyBase && manifestsMatch(pre.tools, tools)) {
+                    state.toolsFor = sid;
+                    state.registeredTools = tools;
+                } else {
+                    const preByName = pre !== undefined && pre.base === proxyBase
+                        ? new Map(pre.tools.map((t) => [t.name, t]))
+                        : undefined;
+                    for (const t of tools) {
+                        const prev = preByName?.get(t.name);
+                        if (prev && prev.description === t.description && JSON.stringify(prev.inputSchema) === JSON.stringify(t.inputSchema)) {
+                            continue;
+                        }
+                        pi.registerTool(manifestToTool(proxyBase, t, agent));
+                    }
+                    state.preRegistered = { base: proxyBase, tools };
+                    state.toolsFor = sid;
+                    // #2708: remember what we put in the host registry so the
+                    // per-request re-assert can detect a later drop.
+                    state.registeredTools = tools;
+                }
             }
             state.toolsReady = true;
             state.retryAt = undefined;
@@ -1217,16 +1396,29 @@ export function createOmpDirectSendGuard(): (url: string, input: string | URL | 
     return async (url, input, init) => {
         const prep = await shared(url, input, init);
         if (prep.outcome === "unrestorable") return prep;
-        let text: string | undefined = prep.outcome === "restored" ? prep.body : undefined;
-        if (text === undefined) {
+        let preParsed: Record<string, unknown> | null = null;
+        if (prep.outcome === "restored") {
+            let turnId: string | null = null;
             try {
-                if (typeof init?.body === "string") text = init.body;
-                else if (input instanceof Request) text = await input.clone().text();
+                const src = (init?.headers ?? (input instanceof Request ? input.headers : undefined)) as ConstructorParameters<typeof Headers>[0] | undefined;
+                if (src !== undefined) turnId = new Headers(src).get(INCREMENTAL_TURN_ID_HEADER);
             } catch {
-                text = undefined; // unreadable body — send as the shared guard decided
+                turnId = null;
             }
+            if (turnId !== null) preParsed = parsedBodyForTurn(turnId);
+            const cleaned = withoutStampedPromptCacheKey(prep.body, preParsed);
+            return cleaned === undefined ? prep : { outcome: "restored", body: cleaned };
         }
-        const cleaned = text === undefined ? undefined : withoutStampedPromptCacheKey(text);
+        let text: string | undefined;
+        try {
+            if (typeof init?.body === "string") text = init.body;
+            else if (input instanceof Request) text = await input.clone().text();
+        } catch {
+            text = undefined; // unreadable body — send as the shared guard decided
+        }
+        if (text === undefined) return prep;
+        preParsed = parsedRawBodyFor(text);
+        const cleaned = withoutStampedPromptCacheKey(text, preParsed);
         return cleaned === undefined ? prep : { outcome: "restored", body: cleaned };
     };
 }
@@ -1279,15 +1471,34 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // — ahead of round 1. Native mode (#519) sets BILLION_CONTEXT_PROXY
         // only after async bootstrap, so no prime exists there and round 1
         // stays on wire mode (residual; the host would have to await us).
-        const primeBase = detectProxyBase(undefined);
+        const rewrites = parseProviderRewrites(process.env);
+        const rewriteProxyBase = rewrites !== undefined
+            ? Object.values(rewrites).map((u) => proxyBaseFromUrl(u)).find((b): b is string => b !== undefined)
+            : undefined;
+        const primeBase = process.env.BILLION_CONTEXT_PLUGIN === "0"
+            ? undefined
+            : detectProxyBase(undefined) ?? nativeAttachOrigin(process.env) ?? rewriteProxyBase;
         if (primeBase !== undefined) {
-            state.manifestPrime = { base: primeBase, tools: fetchManifest(primeBase).then((t) => t, () => undefined) };
+            state.manifestPrime = {
+                base: primeBase,
+                tools: fetchManifest(primeBase).then((t) => { writeCachedManifest(primeBase, t); return t; }, () => undefined),
+            };
+            void probeIncrementalTurns(primeBase).catch(() => undefined);
+            // Register tools synchronously at extension load ONLY when proxyBase
+            // is already known (eliminates OMP's post-boot 6x refreshToolRegistry()
+            // storm while keeping spawn / kill-switch / failed-bootstrap inert).
+            const cachedTools = readCachedManifest(primeBase)
+                ?? (agent === "omp" && process.env.NODE_TEST_CONTEXT === undefined ? DEFAULT_OMP_MANIFEST_TOOLS : undefined);
+            if (cachedTools !== undefined && cachedTools.length > 0) {
+                for (const t of cachedTools) pi.registerTool(manifestToTool(primeBase, t, agent));
+                state.preRegistered = { base: primeBase, tools: cachedTools };
+                state.registeredTools = cachedTools;
+            }
         }
         // #535: file-free routing — override provider baseUrls at load from
         // the launcher-passed manifest (see buildPiEnv). registerProvider is
         // queued during initial extension load and applied before any model
         // traffic, so every request (including round 1) rides the proxy.
-        const rewrites = parseProviderRewrites(process.env);
         if (rewrites !== undefined && typeof pi.registerProvider !== "function") {
             console.error(
                 "bili-plugin: BILI_PROVIDER_REWRITES is set but this pi build has no registerProvider API — " +
@@ -1415,6 +1626,11 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 if (typeof provider !== "string" || provider === "") return;
                 const rewritten = rewrites[provider];
                 if (rewritten === undefined || model.baseUrl === rewritten) return;
+                // Avoid redundant pi.setModel(...) when omp-native's globalThis.fetch
+                // already intercepts this provider's model URL.
+                const base = typeof model.baseUrl === "string" ? model.baseUrl : "";
+                const expanded = /\/v\d+\/?$/.test(base) ? `${base.replace(/\/+$/, "")}/chat/completions` : base;
+                if (nativeInterceptInstalled() && !ompCoworkTransportBypassesFetch(model, process.env) && (isModelApiUrl(base) || isModelApiUrl(expanded))) return;
                 try {
                     const switched = await pi.setModel?.({ ...model, baseUrl: rewritten });
                     if (switched === false) {
@@ -1931,7 +2147,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             }
             return body;
         }
-        async function maybeAdoptForkChild(event: unknown, ctx: Ctx): Promise<void> {
+        async function maybeAdoptForkChild(event: unknown, ctx: Ctx, branchArg?: unknown): Promise<void> {
             if (state.toolsReady !== true) return;
             const sid = sessionIdOf(ctx);
             if (sid === undefined || sid.length === 0) return;
@@ -1945,7 +2161,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // network call; their derivedFrom link (registerTools) stays
             // read-only.
             if (!forkSeedVerdicts.has(sid)) {
-                const count = replayedMessageCount(ctx);
+                const count = replayedMessageCount(ctx, branchArg);
                 const verdict = count === undefined ? "unknown" : count >= FORK_SEED_MIN_REPLAYED_MESSAGES ? "seeded" : "lineage-only";
                 forkSeedVerdicts.set(sid, verdict);
                 if (verdict === "lineage-only") {
@@ -1956,21 +2172,23 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             let proxyBase = proxyBaseForCtx(ctx);
             if (proxyBase === undefined) proxyBase = await awaitNativeProxyOrigin();
             if (proxyBase === undefined) return;
-            // #6262 → #6785 owner ruling (2026-11-17): the fork branch point is
-            // the host-msgid prefix, so the ids MUST be the same ones the
-            // ledger was pinned with — reuse the full-resend turn-stamp
-            // collector (openai/anthropic/responses; core-aligned via the
-            // kernel wireIndex proof). It bails to undefined when pairing is
-            // not provable → tryForkAdoption degrades to the hash verdict
-            // (#6785 review fix of a wrong comment: the hash track is KEPT
-            // as the floor — #6262; the id track only EXTENDS the
-            // hash-matched branch point, so an unresolvable lane degrades to
-            // the hash track, and a lane with no hash match does not fork).
             const payload = (event as { payload?: unknown } | undefined)?.payload;
-            const forkMsgIds = payload !== null && typeof payload === "object" ? resolveEnvelopeIdsForFullResend(payload as Record<string, unknown>, ctx) : undefined;
+            const forkMsgIds = payload !== null && typeof payload === "object" ? resolveEnvelopeIdsForFullResend(payload as Record<string, unknown>, ctx, branchArg) : undefined;
             await forkAdopter.maybeAdopt({ base: proxyBase, parent, child: sid, body: payload, msgIds: forkMsgIds });
         }
         pi.on("before_provider_request", async (event, ctx) => {
+            let branch: unknown;
+            let branchLoaded = false;
+            const getBranchOnce = (): unknown => {
+                if (branchLoaded) return branch;
+                branchLoaded = true;
+                try {
+                    branch = ctx.sessionManager?.getBranch?.();
+                } catch {
+                    branch = undefined;
+                }
+                return branch;
+            };
             // #5403/#5418 unified watermark channel: capture THIS request's
             // host msgids per family for the ONE chokepoint emitter. Runs on
             // EVERY model request — including the OpenAI-family turns the
@@ -1981,17 +2199,12 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 if (pfSid !== undefined && pfSid.length > 0) {
                     const payload = (event as { payload?: unknown } | undefined)?.payload;
                     const msgs = payload === null || typeof payload !== "object" ? undefined : (payload as { messages?: unknown }).messages;
-                    let branch: unknown;
-                    try {
-                        branch = ctx.sessionManager?.getBranch?.();
-                    } catch {
-                        branch = undefined;
-                    }
+                    const b = Array.isArray(msgs) && msgs.length > 0 ? getBranchOnce() : undefined;
                     const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
                     const ids = Array.isArray(msgs) && msgs.length > 0
                         ? laneIsAnthropic
-                            ? laneMsgIdsForWire(msgs, branch)
-                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                            ? laneMsgIdsForWire(msgs, b)
+                            : laneMsgIdsForOpenAiWire(msgs, b)
                         : undefined;
                     // #8098 (T1 review finding 5, legacy-lane analogue of the
                     // envelope bail log): a walker bail on a REAL conversation
@@ -2013,7 +2226,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // mismatch degrades to no field, never a misaligned array.
             if (agent === "omp") {
                 const hintSid = sessionIdOf(ctx);
-                if (hintSid !== undefined && hintSid.length > 0) noteHostMsgIdHint(hintSid, ompBranchMsgIdEntries(ctx));
+                if (hintSid !== undefined && hintSid.length > 0) noteHostMsgIdHint(hintSid, ompBranchMsgIdEntries(ctx, getBranchOnce()));
             }
             // omp emits this per model request (but never before_provider_headers);
             // it doubles as the retry driver when the session_start manifest
@@ -2048,7 +2261,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the window), so it rides the same awaited pre-send slot — after
             // registerTools (plugin claim) but before the payload returns.
             try {
-                await maybeAdoptForkChild(event, ctx);
+                await maybeAdoptForkChild(event, ctx, getBranchOnce());
             } catch (err) {
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): fork adoption failed (${err instanceof Error ? err.message : String(err)}) — starting the session fresh (#2399)`);
             }
@@ -2072,7 +2285,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // omp, original payload for pi) and returns undefined to leave
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
-            const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            const out = stampMsgIdEnvelope(event, ctx, agent, pck, getBranchOnce()) ?? pck;
             // Plugin envelope (discussions/7978): ride the same outgoing
             // body the msgid stamp chose — the server strips the field
             // unconditionally and acts on it only under its egress gate.
@@ -2082,7 +2295,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // URL-path driven, the ledger owns the conversation).
             if (out !== null && typeof out === "object" && !Array.isArray(out)) {
                 try {
-                    const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
+                    const replaced = attachEnvelope(out as Record<string, unknown>, ctx, getBranchOnce());
                     if (replaced !== undefined) return replaced;
                 } catch {
                     // envelope is best-effort — a throw keeps the legacy path

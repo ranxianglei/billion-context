@@ -53,10 +53,13 @@ export function newIncrementalTurnId(): string {
 // capped so a leak cannot grow the map.
 const ORIGINAL_TTL_MS = 5 * 60_000;
 const ORIGINAL_MAX_ENTRIES = 256;
-const originalBodies = new Map<string, { body: string; at: number }>();
+const originalBodies = new Map<string, { body: string; parsed?: Record<string, unknown>; at: number }>();
+const RAW_PARSED_MAX_ENTRIES = 8;
+const parsedRawBodies = new Map<string, Record<string, unknown>>();
 
-/** Stash the pre-swap body of one planned turn under its turn id. */
-export function rememberOriginalBody(turnId: string, body: string): void {
+/** Stash the pre-swap body of one planned turn under its turn id, optionally
+ *  carrying its already-parsed object so direct-send fallbacks avoid re-parsing. */
+export function rememberOriginalBody(turnId: string, body: string, parsed?: Record<string, unknown>): void {
     const now = Date.now();
     for (const [key, entry] of originalBodies) if (now - entry.at >= ORIGINAL_TTL_MS) originalBodies.delete(key);
     if (originalBodies.size >= ORIGINAL_MAX_ENTRIES) {
@@ -67,7 +70,7 @@ export function rememberOriginalBody(turnId: string, body: string): void {
         }
         if (oldestKey !== undefined) originalBodies.delete(oldestKey);
     }
-    originalBodies.set(turnId, { body, at: now });
+    originalBodies.set(turnId, { body, ...(parsed !== undefined ? { parsed } : {}), at: now });
 }
 
 /** Non-consuming lookup: a host-level retry re-dispatches the SAME request
@@ -77,6 +80,28 @@ export function originalBodyForTurn(turnId: string): string | null {
     const entry = originalBodies.get(turnId);
     if (entry === undefined || Date.now() - entry.at >= ORIGINAL_TTL_MS) return null;
     return entry.body;
+}
+
+/** Non-consuming lookup of the already-parsed original body for a turn id. */
+export function parsedBodyForTurn(turnId: string): Record<string, unknown> | null {
+    const entry = originalBodies.get(turnId);
+    if (entry === undefined || Date.now() - entry.at >= ORIGINAL_TTL_MS) return null;
+    return entry.parsed ?? null;
+}
+
+/** Bounded stash of recently-parsed unswapped raw request bodies (keyed by
+ *  exact string reference) so direct-send guards avoid a second JSON.parse. */
+export function rememberParsedRawBody(raw: string, parsed: Record<string, unknown>): void {
+    parsedRawBodies.delete(raw);
+    parsedRawBodies.set(raw, parsed);
+    if (parsedRawBodies.size > RAW_PARSED_MAX_ENTRIES) {
+        const oldest = parsedRawBodies.keys().next().value;
+        if (oldest !== undefined) parsedRawBodies.delete(oldest);
+    }
+}
+
+export function parsedRawBodyFor(raw: string): Record<string, unknown> | null {
+    return parsedRawBodies.get(raw) ?? null;
 }
 
 /** #3304: prepareDirectSend implementation for lanes that stamp the turn id
@@ -573,6 +598,7 @@ export function __resetIncrementalClientForTests(): void {
     droppedParamWarned.clear();
     droppedParamWarnPairs = 0;
     originalBodies.clear();
+    parsedRawBodies.clear();
     hostMsgIdHints.clear();
     msgidClaims.clear();
 }
