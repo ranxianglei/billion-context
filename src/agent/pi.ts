@@ -605,7 +605,10 @@ function logEnvelopeBail(): void {
     if (loggedEnvelopeBails.has(why)) return;
     loggedEnvelopeBails.add(why);
     if (loggedEnvelopeBails.size > 32) loggedEnvelopeBails.clear();
-    console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
+    // #8388 drive-by: same TUI-stderr mechanism as the legacy-lane bail below
+    // — route through logHostEvent (durable bili.log record, zero terminal
+    // traffic). Message content and the per-reason dedup are unchanged.
+    logHostEvent("warn", "[native-client]", `bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
 }
 
 // #8098 (T1 review finding 5, legacy-lane analogue): the watermark
@@ -619,7 +622,12 @@ function logLegacyLaneBail(sid: string, why: string): void {
     if (loggedLegacyBails.has(key)) return;
     if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
     loggedLegacyBails.add(key);
-    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
+    // #8388: this runs INSIDE the host agent process where stderr IS the
+    // interactive TUI — console.error lands on the physical screen (appended
+    // to the input-box draft) bypassing the host renderer. Route it through
+    // logHostEvent: same durable record in bili.log (masked), zero terminal
+    // traffic. Message content and the per-(sid,reason) dedup are unchanged.
+    logHostEvent("warn", "[native-client]", `bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
 }
 
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
@@ -762,7 +770,10 @@ function noteEnvelopeResponse(event: unknown, sid: string): void {
         if (loggedEnvelopeFaults.has(key)) return;
         loggedEnvelopeFaults.add(key);
         if (loggedEnvelopeFaults.size > 64) loggedEnvelopeFaults.clear();
-        console.error(`bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
+        // #8388 drive-by: same TUI-stderr mechanism as the bail logs above —
+        // route through logHostEvent (durable bili.log record, zero terminal
+        // traffic). Message content and the per-(sid,fault) dedup unchanged.
+        logHostEvent("error", "[native-client]", `bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
     }
 }
 
