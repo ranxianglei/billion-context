@@ -331,8 +331,11 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
                 // #3398: unrecognized part shapes ride rawOpenaiContentParts
                 // VERBATIM on user messages (kernel openai.ts allNonTextParts,
                 // #1205) — e.g. dsh read_image results {type:"image",attachment:{…}}.
-                // Other roles reduce to text-only in the codec, so gate on
-                // role==="user": charge exactly what is forwarded.
+                // #6875 also preserves DSH attachment parts on TOOL results
+                // (sidecar), but those carry a re-access handle (attachmentId),
+                // not an inline payload — there is nothing to price. User-message
+                // opaque parts do carry payloads, so the pricing gate stays on
+                // role==="user".
                 if (part.type === "text") continue;
                 if (m.role === "user") total += opaquePartCost(part, configuredCap);
                 continue;
