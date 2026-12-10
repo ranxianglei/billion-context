@@ -284,6 +284,7 @@ async function drainResp(
     first: string,
     retries: Array<string | (() => Response)>,
     id: string,
+    config?: Partial<Config>,
 ): Promise<{ out: string; fetchCalls: number; bodies: string[]; session: Session }> {
     let fetchCalls = 0;
     const bodies: string[] = [];
@@ -296,6 +297,7 @@ async function drainResp(
     }) as typeof fetch;
     const chunks: Buffer[] = [];
     const ctx = makeCtx(id);
+    Object.assign(ctx.config, config);
     try {
         for await (const chunk of runCompressLoop(
             new Response(first, { status: 200 }).body!,
@@ -332,6 +334,76 @@ test("#1862 A1: reasoning + custom_tool_call turn is NOT degenerate-retried (exe
     assert.ok(!out.includes("fc-proxy-"), "the custom tool call was not re-synthesized via the function_call emitter");
     assert.equal((out.match(/event: response\.output_item\.done/g) ?? []).length, 1, "exactly one output_item.done frame — no duplicated tool item");
 });
+
+function searchLifecycle(execution: "client" | "server") {
+    const added = {
+        type: "tool_search_call", id: "ts_1", execution, status: "in_progress",
+        call_id: execution === "client" ? "call_search" : null, arguments: {},
+    };
+    const rawArgs = String.raw`{ "query": "find a \u0063alendar tool", "limit": 1.0, "output_index": 1 }`;
+    const done = { ...added, status: "completed", arguments: JSON.parse(rawArgs) };
+    const frames = [
+        sse("response.output_item.added", { output_index: 1, item: added }),
+        "id: search-done\n" + sse("response.output_item.done", { item: done, output_index: 1 })
+            .replace(JSON.stringify(done.arguments), rawArgs),
+    ];
+    return { added, done, frames, rawArgs };
+}
+
+for (const round of [1, 2]) {
+    test(`#8538: client tool search reaches the caller in Responses round ${round}`, async (t) => {
+        const reasoning = { type: "reasoning", id: "rs_search", summary: [] };
+        const { added, done, frames, rawArgs } = searchLifecycle("client");
+        const searchRound = [
+            sse("response.created", { response: { id: "resp_search", status: "in_progress" } }),
+            sse("response.output_item.added", { output_index: 0, item: reasoning }),
+            sse("response.output_item.done", { output_index: 0, item: reasoning }),
+            ...frames,
+            sse("response.completed", { response: { id: "resp_search", status: "completed", output: [reasoning, done] } }),
+        ].join("");
+
+        const warnings: string[] = [];
+        setLogCapture((level, msg) => { if (level === "warn") warnings.push(msg); });
+        t.after(() => setLogCapture(null));
+        const { out, fetchCalls } = await drainResp(round === 1 ? searchRound : ROUND1_TOOL,
+            round === 1 ? [] : [searchRound], `search-r${round}`, {
+                absorb: { enabled: true, toolName: "tool_search", minToolTokens: 0, contextThresholdPct: 0, excludeTools: [] },
+            });
+        const events = out.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+        const lifecycle = events.filter(e => e.item?.type === "tool_search_call");
+        assert.deepEqual(lifecycle.map(e => [e.type, e.item]), [
+            ["response.output_item.added", added], ["response.output_item.done", done],
+        ]);
+        assert.equal(lifecycle[0].output_index, lifecycle[1].output_index);
+        assert.ok(out.split("\n\n").some(frame => frame.includes("id: search-done") && frame.includes(rawArgs)),
+            "remapping the index preserves the SSE envelope and the original argument bytes");
+        const indexes = events.filter(e => e.type === "response.output_item.added").map(e => e.output_index);
+        assert.equal(new Set(indexes).size, indexes.length, "the search has its own slot after any proxy marker");
+        assert.deepEqual(events.filter(e => e.type === "response.completed").map(e => e.response.output), [[reasoning, done]]);
+        assert.equal(fetchCalls, round - 1, "a client search needs no proxy execution or empty-turn retry");
+        assert.ok(!events.some(e => e.item?.type === "function_call"), "the native search is never emitted as a function");
+        assert.ok(!warnings.some(msg => msg.includes("[degenerate-turn]")), "the search counts as actionable output");
+    });
+}
+
+for (const execution of ["client", "server"] as const) {
+    test(`#8538: proxy status and ${execution}-executed tool search in one round`, async () => {
+        const status = { type: "function_call", id: "fc_status", call_id: "call_status", name: "acp_status", arguments: "{}" };
+        const { frames, done } = searchLifecycle(execution);
+        const searchOutput = { type: "tool_search_output", execution, call_id: null, status: "completed", tools: [] };
+        const hostedOutput = execution === "server" ? [searchOutput] : [];
+        const first = [
+            sse("response.created", { response: { id: "resp_mixed", status: "in_progress" } }),
+            sse("response.output_item.added", { output_index: 0, item: { ...status, arguments: "" } }),
+            sse("response.output_item.done", { output_index: 0, item: status }),
+            ...frames,
+            ...hostedOutput.flatMap(item => ["response.output_item.added", "response.output_item.done"].map(type => sse(type, { output_index: 2, item }))),
+            sse("response.completed", { response: { id: "resp_mixed", status: "completed", output: [status, done, ...hostedOutput] } }),
+        ].join("");
+        const { fetchCalls } = await drainResp(first, [ROUND_GOOD], `mixed-${execution}`);
+        assert.equal(fetchCalls, execution === "client" ? 0 : 1, "only a pending client action must end the internal loop");
+    });
+}
 
 const DEGENERATE_USAGE = [
     sse("response.created", { response: { id: "resp_du", status: "in_progress" } }),

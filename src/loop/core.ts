@@ -357,7 +357,7 @@ export type ParsedStreamEvent =
     // records it so a proxy-tool rebuild carries it back on the re-request —
     // dropped there, the rebuilt history loses the signature association.
     | { kind: "standalone_signature"; signature: string }
-    | { kind: "tool_call"; name: string; callId: string; arguments: string; passthrough?: boolean; signature?: string }
+    | ({ kind: "tool_call" } & ParsedToolCall)
     // #4072: cacheCreation carries the upstream's cache_creation breakdown
     // object (e.g. { ephemeral_5m_input_tokens }) verbatim — Anthropic puts it
     // in message_start, which the anthropic adapter forwards usage-neutral
@@ -398,6 +398,9 @@ export interface ToolCallEmit {
      *  so it rides the call through to the re-request and to emitToolCall. */
     signature?: string;
 }
+
+/** A provider-native client action has already been forwarded in its own wire format. */
+type ParsedToolCall = ToolCallEmit & { execution?: "client" };
 
 export interface ExtractedTextTriggers {
     clean: string;
@@ -859,7 +862,7 @@ export async function* runCompressLoop(
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
             let reasoningSealed = true;
-            const calls: ToolCallEmit[] = [];
+            const calls: ParsedToolCall[] = [];
             let usage: { inputTokens?: number; outputTokens?: number; cachedTokens?: number; creationTokens?: number; declaredInclusive?: boolean; cacheCreation?: Record<string, unknown>; contextTokens?: number } = {};
             let finishReason: string | undefined;
             let streamError: string | undefined;
@@ -996,7 +999,7 @@ export async function* runCompressLoop(
                     } else if (ev.kind === "standalone_signature") {
                         roundParts.push({ kind: "standalone_signature", signature: ev.signature });
                     } else if (ev.kind === "tool_call") {
-                        calls.push({ name: ev.name, callId: ev.callId, arguments: ev.arguments, passthrough: ev.passthrough, signature: ev.signature });
+                        calls.push(ev);
                         if (ev.passthrough) {
                             replyKind = undefined;
                             ctx.reply?.tool(`tool_${++replyPart}`, ev.name, ev.callId, ev.arguments);
@@ -1413,6 +1416,10 @@ export async function* runCompressLoop(
             const streamedMarkers: string[] = [];
 
             for (const call of allCalls) {
+                if (call.execution === "client") {
+                    realCalls++;
+                    continue;
+                }
                 if (call.name.length === 0) {
                     // #1484: upstream emitted a tool_call whose function.name never arrived. No
                     // conforming client can render or execute a nameless call, and forwarding a

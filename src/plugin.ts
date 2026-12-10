@@ -75,7 +75,7 @@ import { describeUpdateReady, getUpdateVisibility } from "./update-notes.js";
 import { warnCacheCollapse } from "./cache-warn.js";
 import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
 import { billOutputUsage } from "./billing.js";
-import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
+import { promptInputTotal, declaredInclusiveFromUsage, isClientToolSearchCall, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
@@ -5190,7 +5190,7 @@ export async function pipePluginResponsesWithStrip(
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
                             const item = ev["item"] as Record<string, unknown> | undefined;
                             const it = item?.["type"];
-                            if (it === "function_call" || it === "custom_tool_call") sawFunctionCall = true;
+                            if (it === "function_call" || it === "custom_tool_call" || isClientToolSearchCall(item)) sawFunctionCall = true;
                             if (it === "function_call") {
                                 const key = typeof item?.["id"] === "string" && item["id"] ? item["id"] as string : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
                                 const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false };
