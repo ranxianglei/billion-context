@@ -93,7 +93,7 @@ test("openai: host entry with a different byte stream → stamps positionally (#
     assert.deepStrictEqual(resolve(wire, host), ["u1", "u2"]);
 });
 
-test("duplicate host ids → bail (reject-class parity with hostMsgIdsOf / validateMsgIds)", () => {
+test("duplicate host ids → bail (format floor: the client's own responses-lane walkers fabricate duplicates — assistant text + N tool calls stamp the owner id N+1 times — and a duplicate entry id is a guaranteed server 400; bail so the turn rides full-resend and the SERVER assigns identity instead of bricking the session)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "user", content: "b" }]);
     const host = [user("dup", "a"), user("dup", "b")];
     assert.strictEqual(resolve(wire, host), undefined);
