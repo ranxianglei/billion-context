@@ -65,6 +65,7 @@ interface AdminCtx {
     /** #3544: last-heartbeat timestamps for hb-opted watchers (optional —
      *  absent on contexts built before #3544). */
     watcherLastSeen?: Map<number, number>;
+    rememberWatcherBirth?: (pid: number) => void;
     /** #3544: triggers the server's graceful shutdown (stale-proxy rotation);
      *  optional — absent on contexts built before #3544. */
     requestShutdown?: (reason: string) => void;
@@ -201,7 +202,7 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
-    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
+    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen, rememberWatcherBirth } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
     // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
@@ -580,7 +581,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "watchdog not armed (no parent pid) — this proxy does not take watchers" }));
             } else {
                 proxyWatchers.add(pid);
-                if (parsed.hb === true) watcherLastSeen?.set(pid, Date.now());
+                if (parsed.hb === true) { watcherLastSeen?.set(pid, Date.now()); rememberWatcherBirth?.(pid); }
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify({ ok: true, watchers: proxyWatchers.size }));
             }

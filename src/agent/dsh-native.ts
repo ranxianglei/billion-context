@@ -581,6 +581,8 @@ function normalizeModelTarget(provider: unknown, model: unknown): { provider: st
 // host's global default selection only as fallback. Any miss degrades to
 // pre-#2381 behavior; it never yields a wrong model.
 function sessionModelTargetOf(ctx: PluginContext): { provider: string; model: string } | undefined {
+    const target = dispatchScope.getStore()?.modelTarget;
+    if (target !== undefined) return target;
     try {
         const init = ctx.agents?.currentInitiator?.();
         const header = init?.session?.requestHeader?.();
@@ -1313,6 +1315,7 @@ type GateAttribution =
 // messages carry no ids (compaction/title shapes) captures none, and the
 // field simply stays off that turn — degradation, never a guess.
 interface LlmDispatchScope {
+    modelTarget?: { provider: string; model: string };
     sid: string;
     msgIds: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
@@ -2274,7 +2277,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
         const onEvent = ctx.on.bind(ctx);
         ctx.inject(["llm"], () => {
-            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown }, next: () => AsyncIterable<unknown>) => {
+            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; config?: { provider?: unknown; model?: unknown }; provider?: unknown; model?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
                 // #4491: capture the host message ids riding the same options
@@ -2284,7 +2287,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                const modelTarget = normalizeModelTarget(options?.config?.provider, options?.config?.model) ?? normalizeModelTarget(options?.provider, options?.model) ?? sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, modelTarget };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less

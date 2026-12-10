@@ -82,7 +82,7 @@ test("#1688 unit: connect-refused is replayed and the recovered response is retu
     assert.equal(retries.length, 1);
     assert.match(retries[0].detail, /connect-refused/);
     assert.equal(retries[0].attempt, 1);
-    assert.equal(retries[0].maxAttempts, 3);
+    assert.equal(retries[0].maxAttempts, 46, "bounded 90s local startup window with 2s probes");
 });
 
 test("#1688 unit: pre-response socket reset is replayed", async () => {
@@ -156,19 +156,18 @@ test("#1688 unit: any HTTP verdict passes through untouched — never replayed, 
     assert.equal(hits, 1, "a 4xx verdict goes straight back to the caller");
 });
 
-test("#1688 unit: BILI_REPLAY_RETRY_MAX=1 restores the legacy single-attempt behavior", async () => {
+test("#1688 unit: BILI_REPLAY_RETRY_MAX=1 keeps non-loopback failures single-attempt", async () => {
     process.env.BILI_REPLAY_RETRY_MAX = "1";
     try {
-        const port = await closedPort();
         let retries = 0;
         let thrown: unknown;
         try {
-            await fetchWithTransportRetry(`http://127.0.0.1:${port}/`, { method: "GET" }, undefined, undefined, () => retries++);
+            await fetchWithTransportRetry("http://bili-does-not-exist.invalid/x", { method: "GET" }, undefined, undefined, () => retries++);
         } catch (e) {
             thrown = e;
         }
         assert.ok(thrown);
-        assert.match(errorChainText(thrown), /ECONNREFUSED/);
+        assert.match(errorChainText(thrown), /ENOTFOUND|EAI_AGAIN/);
         assert.equal(retries, 0);
     } finally {
         process.env.BILI_REPLAY_RETRY_MAX = "3";
@@ -177,12 +176,11 @@ test("#1688 unit: BILI_REPLAY_RETRY_MAX=1 restores the legacy single-attempt beh
 
 test("#1688 unit: replays honor the exponential backoff budget", async () => {
     process.env.BILI_REPLAY_RETRY_BASE_MS = "50";
-    const port = await closedPort();
     const delays: number[] = [];
     const t0 = Date.now();
     let thrown: unknown;
     try {
-        await fetchWithTransportRetry(`http://127.0.0.1:${port}/`, { method: "GET" }, undefined, undefined, (i) => delays.push(i.delayMs));
+        await fetchWithTransportRetry("http://bili-does-not-exist.invalid/x", { method: "GET" }, undefined, undefined, (i) => delays.push(i.delayMs));
     } catch (e) {
         thrown = e;
     }

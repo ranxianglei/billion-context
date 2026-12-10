@@ -656,18 +656,71 @@ export async function fetchWithTransportRetry(
     externalSignal?: AbortSignal,
     onRetry?: (info: ReplayRetryInfo) => void,
 ): Promise<Awaited<ReturnType<typeof fetchWithTimeout>>> {
-    const maxAttempts = replayMaxAttempts();
-    for (let attempt = 1; ; attempt++) {
-        try {
-            return await fetchWithTimeout(url, opts, timeoutMs, externalSignal);
-        } catch (error) {
-            const kind = classifyUpstreamFailure(error, { viaProxy: opts.dispatcher !== undefined, externalAborted: externalSignal?.aborted === true });
-            if (!isFailFastUpstreamKind(kind)) throw error;
-            const lastAttempt = attempt >= maxAttempts;
-            if (lastAttempt) throw error;
-            const delayMs = replayBackoffMs(attempt);
-            onRetry?.({ attempt, status: 0, detail: `${kind} (pre-response network failure): ${error instanceof Error ? error.message : String(error)}`, delayMs, maxAttempts });
-            await sleep(delayMs, externalSignal);
-        }
+  const maxAttempts = replayMaxAttempts();
+  const waitBudgetMs = Math.min(
+    9e4,
+    timeoutMs ?? upstreamTimeoutMs(),
+    knobUpstreamFirstByteMs(),
+  );
+  let waitDeadline = 0;
+  let lastConnectFailure;
+  for (let attempt = 1; ; attempt++) {
+    externalSignal?.throwIfAborted();
+    if (waitDeadline > 0 && Date.now() >= waitDeadline)
+      throw lastConnectFailure;
+    try {
+      return await fetchWithTimeout(url, opts, timeoutMs, externalSignal);
+    } catch (error) {
+      externalSignal?.throwIfAborted();
+      const kind = classifyUpstreamFailure(error, {
+        viaProxy: opts.dispatcher !== void 0,
+        externalAborted: externalSignal?.aborted === true,
+      });
+      if (opts.dispatcher === void 0 && isLoopbackConnectFailure(url, kind)) {
+        if (waitDeadline === 0) waitDeadline = Date.now() + waitBudgetMs;
+        lastConnectFailure = error;
+        const delayMs2 = Math.min(2e3, waitDeadline - Date.now());
+        if (delayMs2 <= 0) throw error;
+        onRetry?.({
+          attempt,
+          status: 0,
+          detail: `${kind} (loopback-connect-wait-v1, budget ${waitBudgetMs}ms)`,
+          delayMs: delayMs2,
+          maxAttempts: Math.ceil(waitBudgetMs / 2e3) + 1,
+        });
+        await sleep(delayMs2, externalSignal);
+        continue;
+      }
+      if (!isFailFastUpstreamKind(kind)) throw error;
+      const lastAttempt = attempt >= maxAttempts;
+      if (lastAttempt) throw error;
+      const delayMs = replayBackoffMs(attempt);
+      onRetry?.({
+        attempt,
+        status: 0,
+        detail: `${kind} (pre-response network failure): ${error instanceof Error ? error.message : String(error)}`,
+        delayMs,
+        maxAttempts,
+      });
+      await sleep(delayMs, externalSignal);
     }
+  }
+}
+
+export function isLoopbackConnectFailure(url: string, kind: string): boolean {
+  if (
+    kind !== "connect-refused" &&
+    kind !== "connect-timeout" &&
+    kind !== "upstream-unreachable"
+  )
+    return false;
+  try {
+    const target = new URL(url);
+    return (
+      (target.protocol === "http:" || target.protocol === "https:") &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)
+    );
+  } catch {
+    return false;
+  }
 }
