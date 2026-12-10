@@ -9,7 +9,7 @@ import path from "node:path";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.js";
 import type { ProxyOptions } from "../src/config.js";
-import { SessionStore, _setStoreForTest, getStore } from "../src/persist.js";
+import { SessionStore, _resetStoreForTest, _setStoreForTest, getStore } from "../src/persist.js";
 import { _resetSessionsForTest } from "../src/session.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
 import type { PluginMessage } from "../src/server/prepare-core.js";
@@ -587,13 +587,14 @@ test("HTTP /__bili/plugin/prepare + /__bili/plugin/usage: end-to-end fold, cross
     } finally {
         if (proxy) await closeServer(proxy);
         await closeServer(upstream);
+        _resetStoreForTest();
         if (prevHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = prevHome;
         if (prevState === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevState;
         if (prevProxyEnv === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
-        await fs.rm(tmpDir, { recursive: true, force: true });
+        await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
 
@@ -603,12 +604,15 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
     const prevState = process.env.XDG_STATE_HOME;
     const prevProxyEnv = process.env.BILLION_CONTEXT_PROXY;
     const prevEgressEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    const prevStorageUnified = process.env.BILI_STORAGE_UNIFIED;
     delete process.env.BILLION_CONTEXT_PROXY;
     process.env.XDG_DATA_HOME = tmpDir;
     process.env.XDG_STATE_HOME = tmpDir;
+    process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     setRegistryForTest({ models: {} });
     _resetSessionsForTest();
+    _resetStoreForTest();
     _setStoreForTest(new SessionStore({ dir: path.join(tmpDir, "sessions"), enabled: true }));
 
     const upstreamPort = await freePort();
@@ -770,10 +774,11 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         assert.equal(body4.meta.foldedCount, 9);
         assert.equal(body4.messages[body4.messages.length - 1]!.wireIndex, 21);
 
-        // Simulate full cold restart: stop server, wipe in-memory sessions, reopen SQLite store on same dir
+        // Simulate full cold restart: stop server, wipe in-memory sessions, close & reopen SQLite store on same dir
         await closeServer(proxy);
         proxy = undefined;
         _resetSessionsForTest();
+        _resetStoreForTest();
         _setStoreForTest(new SessionStore({ dir: path.join(tmpDir, "sessions"), enabled: true }));
         proxyPort = await freePort();
         base = `http://127.0.0.1:${proxyPort}`;
@@ -807,6 +812,7 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
     } finally {
         if (proxy) await closeServer(proxy);
         await closeServer(upstream);
+        _resetStoreForTest();
         if (prevHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = prevHome;
         if (prevState === undefined) delete process.env.XDG_STATE_HOME;
@@ -815,7 +821,9 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
         if (prevEgressEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressEnv;
-        await fs.rm(tmpDir, { recursive: true, force: true });
+        if (prevStorageUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevStorageUnified;
+        await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
 
@@ -997,12 +1005,13 @@ test("opencode-v2 setup: google-ai-plan uses direct prepare + leaves URL unproxi
         notifyEvent?.();
         cleanup?.();
         if (proxy) await closeServer(proxy);
+        _resetStoreForTest();
         if (prevHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = prevHome;
         if (prevState === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevState;
         if (prevProxyEnv === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
-        await fs.rm(tmpDir, { recursive: true, force: true });
+        await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
