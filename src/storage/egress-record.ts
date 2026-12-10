@@ -1060,7 +1060,11 @@ export function recordEgressTurn(args: {
     // idless ledgers (a host ledger is skipped — the host re-sends its
     // conversation on restart), so an idless ledger has no host ids and the
     // guard below cannot fire for a reply.
-    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
+    // Server-issued ids are NOT client proof (see egressHasHostMsgid): the
+    // fold's acp_summary_<blockId> carrier must not arm this gate on a session
+    // that never carried a client id, or a pure idless session bricks after its
+    // first fold. Same exclusion as the sticky op-log query.
+    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"));
     const hasHashId = conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
     if (hasHashId) {
         // #8514 defense: two tiers fire the host-id guard, not just the

@@ -324,3 +324,73 @@ test("11: NEG — a tail mixing a tool-form h_ and a user-text h_ faults (condit
         "a mixed tail (tool h_ + user-text h_) is not entirely tool-form → fault",
     );
 });
+
+// ---------------------------------------------------------------------------
+// Server-issued summary carrier is NOT client proof (2026-12-10, reviewer #2
+// F1). A FOLD writes its summary carrier row with the SERVER-ISSUED id
+// `acp_summary_<blockId>` (the kernel's reserved anchor namespace). That id is
+// minted by the server, so it must NOT count as "the session ever held a real
+// CLIENT msgid" — otherwise the first fold of a pure #8514 idless session arms
+// the sticky identity gate, and every subsequent legitimate kernel-minted h_
+// (a new idless user message) 400s for the life of the session: a
+// session-level FALSE-POSITIVE brick. `egressHasHostMsgid` (op-log) and
+// `ledgerHasHostIds` (view fallback) both exclude the carrier. Pinned here:
+// the carrier does not arm the gate, and an idless session keeps recording
+// across a fold. The #8452 bottom line is unaffected — a REAL client msgid
+// still proves the session (tests 3/6), and a proven session's h_ still faults.
+// ---------------------------------------------------------------------------
+
+test("12: the fold's server-issued acp_summary carrier does NOT arm the gate — an idless session keeps recording across its first fold (no false-positive brick)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-12";
+    // Turn 1: a pure idless client (no ids, declares nothing) records under "".
+    turn(st, sid, [M(H(1), "hello")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "idless session is not proven before any fold");
+
+    // The fold lands its SERVER-ISSUED summary carrier row (msgid=acp_summary_b1)
+    // into the op log — the only non-empty, non-system msgid in the session.
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 2, "acp_summary_b1", JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), Date.now());
+
+    // The sticky op-log query must NOT count the server-issued carrier: the
+    // session is STILL idless (this is the fix — pre-fix it flipped to true).
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "the acp_summary carrier is server-issued, not client proof — the session stays idless");
+
+    // The recall turn: the client sends the reconciled echo + ONE NEW idless
+    // user message (the kernel legitimately mints h_ for it). The session is
+    // still idless → it records under ""+server-issued rid instead of 400.
+    // (Pre-fix: the carrier had armed the gate → this threw EgressIdentityFaultError.)
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "final recall")]);
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+    const emptyRows = view.filter((r) => r.msgid === "");
+    assert.ok(emptyRows.length >= 2, `the echo + the NEW idless message both record under "" (got ${emptyRows.length})`);
+    assert.ok(
+        emptyRows.every((r) => typeof r.rid === "number" && r.rid > 0),
+        "each carries a server-issued rid",
+    );
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "still not proven after the recall turn");
+});
+
+test("13: a REAL client msgid still proves the session and a fold cannot demote it (the #8514 sticky floor is intact alongside the carrier exclusion)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-13";
+    // A host/client-id turn proves the session.
+    turn(st, sid, [M("host-u1", "what is 2+2?", "user")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "a real client msgid proves the session");
+    // A fold lands its carrier too — but the session is ALREADY proven by the
+    // real client msgid, which the carrier exclusion does NOT touch.
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 5, "acp_summary_b1", JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), Date.now());
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "the real client msgid still proves the session with a carrier present");
+    // A degraded h_ turn still faults (the #8452 bottom line — the carrier
+    // exclusion does not weaken the guard for a genuinely proven session).
+    assert.throws(
+        () => turn(st, sid, [M("host-u1", "what is 2+2?", "user"), M(H(1), "degraded re-send")]),
+        EgressIdentityFaultError,
+        "a proven session's degraded h_ still faults (carrier exclusion does not weaken the floor)",
+    );
+});
