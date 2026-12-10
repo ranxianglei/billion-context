@@ -2,12 +2,29 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { mkdtempSync, mkdirSync } from "node:fs";
 import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter, createAnthropicAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import { REPLAY_MAX_ATTEMPTS } from "../src/fetch-util.ts";
+
+// Test isolation: every test in this file shares the session id
+// "loop-compress-test". Without a private sessions dir, the unified store
+// (index.db) accumulates rows for that id across runs; on the NEXT run the
+// debounced save's stale-snapshot guard sees the foreign (previous-process)
+// record as strictly newer and convergeToDisk swaps the test's fresh state
+// for it — the compress tool then no-ops on the already-covered range and
+// six assertions fail non-deterministically (fresh CI runners pass).
+const ISOLATE_ENV_KEYS = ["BILI_SESSIONS_DIR", "BILI_CONFIG_FILE", "XDG_CACHE_HOME", "XDG_STATE_HOME", "BILI_STORAGE_UNIFIED", "BILI_ENCRYPTION_KEY"] as const;
+const ISOLATE_BASE = mkdtempSync(join(tmpdir(), "loop-compress-test-"));
+for (const k of ISOLATE_ENV_KEYS) delete process.env[k];
+process.env.BILI_SESSIONS_DIR = join(ISOLATE_BASE, "sessions");
+mkdirSync(process.env.BILI_SESSIONS_DIR);
+process.env.BILI_CONFIG_FILE = join(ISOLATE_BASE, "absent-config.json");
+process.env.XDG_CACHE_HOME = join(ISOLATE_BASE, "cache");
+process.env.XDG_STATE_HOME = join(ISOLATE_BASE, "state");
 
 function makeCtx(messages: CoreMessage[] = []): {
     core: ReturnType<typeof createCore>;
