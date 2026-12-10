@@ -242,6 +242,15 @@ The OpenCode V2 adapter collects acknowledgements from `http.response`, using
 the outgoing request's turn-id header to correlate them. Its request hook can
 therefore send deltas when attached to a proxy without a fetch interceptor.
 
+### 9. Direct-plugin prepare and usage settlement (no HTTP proxying)
+
+When a provider's outbound HTTP traffic must stay inside the host process itself (for example, OAuth/DPoP-bound or harness-attested lanes such as OpenCode `google-ai-plan`), the plugin can skip `/bili/` URL proxying entirely and invoke bili as a local pure-data folding service over the same `/__bili/` admin gate:
+
+- `POST /__bili/plugin/prepare` (requires `x-bili-plugin: <agent>`): accepts `{ conversationId, model, provider?, upstreamOrigin?, contextWindow?, maxOutputTokens?, systemText?, messages: PluginMessage[], renderTags? }`. Each `PluginMessage` carries only the 15 vendor-agnostic core fields (`id`, `role`, `contentType`, `text`, `toolName`, `toolCallId`, `thinkingTokens`, `summaryOfBlockId`, `ledgerSeq`, `ts`, `wireIndex`, `imagePart`, `imageMediaType`, `imageBase64`, `toolIsError`; pass `id: ""` when the host has no native message ID). The server runs the shared compression core (`src/server/prepare-core.ts`), folds covered spans, persists to the same `index.db` / egress ledger, and returns `{ ok, passthrough, sessionId, messages, systemAppend?, nudge?, meta }`. The host splices surviving items back into its native message list by `wireIndex` and part ordinal, preserving opaque provider fields (such as thinking/tool-call signatures and media payloads) verbatim.
+- `POST /__bili/plugin/usage` (requires `x-bili-plugin: <agent>`): accepts `{ conversationId, turnSeq?, model, provider?, upstreamOrigin?, usage: { inputTokens, cachedTokens?, cacheWriteTokens?, outputTokens, reasoningTokens? }, at?, replyMessages? }`. Idempotent per `(sessionId, turnSeq)`; settles real token and cache accounting into the same session stats, cache ledger, `/__bili/plugin/status`, and Web GUI.
+
+中文要点（直连无代理折叠）：当模型请求必须由宿主进程自己直发上游（不能经过外部 `/bili/` HTTP 代理，如 OpenCode `google-ai-plan`）时，插件在出站前调 `POST /__bili/plugin/prepare` 提交 15 字段非厂商通用 `PluginMessage[]`（无宿主 ID 传 `id: ""`），服务端复用统一压缩核折叠并返回保留 `wireIndex` 的结果，宿主按 `wireIndex` 和 part 序号原位无损回拼（不改签名/多模态原始对象）；回合结束后通过 `POST /__bili/plugin/usage` 按 `(sessionId, turnSeq)` 幂等上报真实 token/缓存消耗，与代理车道共享同一 `index.db`、旧压缩块与状态面。
+
 ## Security
 
 - The tool endpoints sit behind the `/__bili/` admin gate: loopback-only + trusted-origin. A plugin on the same machine as the proxy can call them; nothing else can.

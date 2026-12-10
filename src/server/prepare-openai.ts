@@ -67,6 +67,7 @@ import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-se
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { buildAcpSystemAppend } from "./prepare-core.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -898,20 +899,23 @@ export async function prepareOpenai(
         // used to follow this line is computed FIRST (moved up) because the
         // op-log recording stores the outbound system text and the rebuild
         // replaces the conversation elements below.
-        const sysParts: string[] = [];
-        if (openaiSystemText) sysParts.push(openaiSystemText);
-        let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && !knobRenderNone()) {
-            // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-            const tagsOnly = buildAcpTagsOnlyPrompt("function", prompts, messageTimestampSections(surface?.promptSections));
-            if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
-        }
-        // #4305: standing generation-boundary note — rides the ACP standing block,
-        // byte-stable once detected; never on a view that carries no ACP surface.
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
-        if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
+        const sysParts: string[] = [
+            ...(openaiSystemText ? [openaiSystemText] : []),
+            ...buildAcpSystemAppend({
+                session,
+                config,
+                prompts,
+                surface,
+                laneDecisions,
+                processedMessages,
+                isTitleGen,
+                visibilityMarkers,
+                absorbActive,
+                absorbTool: absorbToolName(loopConfig),
+                blockOpsActive,
+                log,
+            }),
+        ];
         openaiOutboundSystem = sysParts.join("\n\n");
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();

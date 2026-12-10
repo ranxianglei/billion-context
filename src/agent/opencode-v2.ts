@@ -56,7 +56,8 @@ import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, postPluginPrepare, postPluginUsage, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { applyPrepareResultToOpencodeContext, extractOpencodeSystemText, opencodeMessagesToPluginMessages, shouldUseDirectPrepare, type OpencodeContextEvent, type OpencodeSystemItem } from "./opencode-direct.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
@@ -89,6 +90,7 @@ interface V2Headers {
 
 export interface V2HttpRequestEvent {
     messages?: Array<{ id?: string; role?: string; content?: unknown }>;
+    system?: OpencodeSystemItem[];
     sessionID?: unknown;
     agent?: unknown;
     model?: { providerID?: unknown; id?: unknown };
@@ -295,6 +297,9 @@ interface OpencodeV2SetupOptions {
      *  V2 attach/spawn modes install no fetch intercept, so without it no
      *  `x-bili-applied-seq` ack ever lands. Must never throw. */
     onResponse?: (e: V2HttpRequestEvent, state: V2State) => void | Promise<void>;
+    /** Optional proxy origin resolver for direct-prepare providers (e.g. google-ai-plan)
+     *  that run compression in the context hook without routing model traffic via /bili/. */
+    resolveProxyBase?: () => Promise<string | undefined>;
     /** #1362: cooldown between failed derived-session register attempts (tests inject). */
     derivedRetryMs?: number;
 }
@@ -504,8 +509,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
         };
 
+        const directTurns = new Map<string, { model: string; providerID: string; turnSeq: number }>();
+        const stepModels = new Map<string, { sessionID: string; model: string; providerID: string }>();
+
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
             if (pluginDisabled()) return;
+            const providerID = typeof e.model?.providerID === "string" ? e.model.providerID : undefined;
+            if (shouldUseDirectPrepare(providerID)) return;
             const url = e.request?.url;
             if (typeof url !== "string") return;
             if (options.route !== undefined) {
@@ -641,9 +651,19 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("warn", "[native-client]", "[bili-opencode] WebSocket handshake hook unavailable; Responses WebSocket traffic is not intercepted by this host");
         }
 
+        const resolveEffectiveProxyBase = async (): Promise<string | undefined> => {
+            if (state.proxyBase) return state.proxyBase;
+            const resolved = options.resolveProxyBase ? await options.resolveProxyBase() : undefined;
+            if (resolved) {
+                state.proxyBase = resolved;
+                return resolved;
+            }
+            return proxyBaseFromEnv();
+        };
+
         const makeToolExecutor = (toolName: string): ((input: Record<string, unknown>, c: V2ToolContext) => Promise<{ content: string }>) => async (args, tctx) => {
             if (pluginDisabled()) return { content: "bili: disabled (BILLION_CONTEXT_PLUGIN=0)" };
-            const base = state.proxyBase ?? proxyBaseFromEnv();
+            const base = await resolveEffectiveProxyBase();
             if (!base) return { content: "bili: no proxy detected (launch opencode through `bili opencode`, or point the provider baseURL at the bili proxy)" };
             try {
                 // Panel-first for acp_status: the proxy's status endpoint renders the same rich panel the /acp command shows; the forwarded kernel tool returns the legacy flat report. acp_status is read-only, so reading the panel changes no state. Fall back to the tool call when no panel comes back (older proxy, unknown conversation).
@@ -737,7 +757,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         try {
             if (ctx.session?.hook) {
                 for (const name of ["context", "compaction", "title", "generate"]) {
-                    const reg = await ctx.session.hook(name, (event) => {
+                    const reg = await ctx.session.hook(name, async (event) => {
                         const messages = event.messages;
                         if (!messages) return;
                         let kept = 0;
@@ -745,18 +765,45 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             if (message.role !== "user" || !BILI_REPORT_ID_RE.test(message.id ?? "")) messages[kept++] = message;
                         });
                         messages.length = kept;
-                        if (name === "context") {
-                            // (owner ruling 2026-12-09): the http.request seam
-                            // carries NO ids on real builds (event.messages is
-                            // undefined), so the host ids are harvested HERE —
-                            // the context hook fires right before request
-                            // assembly with the full {id,role,content}[] list.
-                            // The envelope seam then proves them onto the wire
-                            // (alignedMsgIdsForWireAuto); without this harvest
-                            // every eg turn degrades to a content-hash id and
-                            // the universal egress gate fails the whole request.
-                            harvestOpencodeMsgIds(typeof event.sessionID === "string" ? event.sessionID : undefined, messages);
+                        if (name !== "context") return;
+                        const sid = typeof event.sessionID === "string" ? event.sessionID : "";
+                        const providerID = typeof event.model?.providerID === "string" ? event.model.providerID : undefined;
+                        if (shouldUseDirectPrepare(providerID) && !pluginDisabled() && sid.length > 0) {
+                            const modelId = typeof event.model?.id === "string" ? event.model.id : "";
+                            if (modelId.length > 0) {
+                                try {
+                                    const base = await resolveEffectiveProxyBase();
+                                    if (base) {
+                                        refreshWindows(ctx, state);
+                                        ensureConditionalTools();
+                                        const key = `${providerID}/${modelId}`;
+                                        const contextWindow = state.windows?.get(key);
+                                        const maxOutputTokens = state.outputs?.get(key);
+                                        const systemText = extractOpencodeSystemText(event.system);
+                                        const pluginMsgs = opencodeMessagesToPluginMessages(messages as Array<{ id?: string; role: string; content?: unknown }>);
+                                        const prepared = await postPluginPrepare(base, "opencode", {
+                                            conversationId: sid,
+                                            model: modelId,
+                                            provider: providerID,
+                                            contextWindow,
+                                            maxOutputTokens,
+                                            systemText,
+                                            messages: pluginMsgs,
+                                        });
+                                        if (prepared) {
+                                            applyPrepareResultToOpencodeContext(event as OpencodeContextEvent, prepared);
+                                            directTurns.set(sid, { model: modelId, providerID: providerID!, turnSeq: prepared.meta.turnSeq });
+                                            reportDerived(sid);
+                                        }
+                                    }
+                                } catch (err) {
+                                    logHostEvent("warn", "[native-client]", `[bili-opencode] direct prepare failed (fail-open, sending unmodified): ${err instanceof Error ? err.message : String(err)}`);
+                                }
+                            }
+                            return;
                         }
+                        if (sid.length > 0) directTurns.delete(sid);
+                        harvestOpencodeMsgIds(sid || undefined, messages);
                     });
                     if (reg) registrations.push(reg);
                 }
@@ -794,7 +841,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                         if (pluginDisabled()) {
                             text = "bili: disabled (BILLION_CONTEXT_PLUGIN=0)";
                         } else {
-                            const base = state.proxyBase ?? proxyBaseFromEnv();
+                            const base = await resolveEffectiveProxyBase();
                             if (!base) {
                                 text = "bili: no proxy detected (set BILLION_CONTEXT_PROXY or point the provider at the proxy's /bili/ URL, then run /acp again)";
                             } else {
@@ -857,7 +904,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                         if (pluginDisabled()) {
                             text = "bili: disabled (BILLION_CONTEXT_PLUGIN=0)";
                         } else {
-                            const base = state.proxyBase ?? proxyBaseFromEnv();
+                            const base = await resolveEffectiveProxyBase();
                             const argsText = typeof input.arguments === "string" ? input.arguments : "";
                             const toolArgs = /(^|\s)(--)?full(\s|$)/.test(argsText) ? { detail: "full" as const } : {};
                             if (!base) {
@@ -913,6 +960,59 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const parent = data && typeof data.parentID === "string" ? data.parentID : "";
                             if (data !== undefined && sid && parent && parent !== sid) derivedParent.set(sid, { parent, boundary: normalizeForkBoundary(data.boundary) });
+                            continue;
+                        }
+                        if (evt?.type === "session.step.started") {
+                            const data = evt.data;
+                            const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
+                            const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
+                            const mObj = data?.model && typeof data.model === "object" ? data.model as { providerID?: unknown; id?: unknown } : undefined;
+                            const pid = typeof mObj?.providerID === "string" ? mObj.providerID : "";
+                            const modelId = typeof mObj?.id === "string" ? mObj.id : "";
+                            if (sid && mid && pid && modelId) {
+                                if (stepModels.size > 512) stepModels.clear();
+                                stepModels.set(mid, { sessionID: sid, model: modelId, providerID: pid });
+                            }
+                            continue;
+                        }
+                        if ((evt?.type === "session.step.ended" || evt?.type === "session.step.failed") && !pluginDisabled()) {
+                            const data = evt.data;
+                            const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
+                            const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
+                            const stepInfo = mid ? stepModels.get(mid) : undefined;
+                            if (mid) stepModels.delete(mid);
+                            const direct = sid ? directTurns.get(sid) : undefined;
+                            const isDirect = stepInfo !== undefined
+                                ? shouldUseDirectPrepare(stepInfo.providerID)
+                                : direct !== undefined;
+                            if (sid) directTurns.delete(sid);
+                            const base = isDirect ? await resolveEffectiveProxyBase() : undefined;
+                            const tokRaw = data?.tokens;
+                            if (isDirect && sid && base && tokRaw && typeof tokRaw === "object") {
+                                const tok = tokRaw as { input?: unknown; output?: unknown; reasoning?: unknown; cache?: { read?: unknown; write?: unknown } };
+                                const nonCached = typeof tok.input === "number" && Number.isFinite(tok.input) ? tok.input : 0;
+                                const hasCacheRead = typeof tok.cache?.read === "number" && Number.isFinite(tok.cache.read) && tok.cache.read >= 0;
+                                const cachedRead = hasCacheRead ? (tok.cache!.read as number) : 0;
+                                const cacheWrite = typeof tok.cache?.write === "number" && Number.isFinite(tok.cache.write) ? tok.cache.write : undefined;
+                                const output = typeof tok.output === "number" && Number.isFinite(tok.output) ? tok.output : 0;
+                                const reasoning = typeof tok.reasoning === "number" && Number.isFinite(tok.reasoning) ? tok.reasoning : undefined;
+                                const totalInput = nonCached + cachedRead;
+                                if (totalInput > 0 || output > 0) {
+                                    void postPluginUsage(base, "opencode", {
+                                        conversationId: sid,
+                                        turnSeq: direct?.turnSeq,
+                                        model: stepInfo?.model ?? direct?.model ?? "",
+                                        provider: stepInfo?.providerID ?? direct?.providerID,
+                                        usage: {
+                                            inputTokens: totalInput,
+                                            ...(hasCacheRead ? { cachedTokens: cachedRead } : {}),
+                                            ...(cacheWrite !== undefined && cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
+                                            outputTokens: output,
+                                            ...(reasoning !== undefined && reasoning > 0 ? { reasoningTokens: reasoning } : {}),
+                                        },
+                                    }).catch(() => {});
+                                }
+                            }
                             continue;
                         }
                         if (evt?.type !== "session.compaction.ended" || pluginDisabled()) continue;
