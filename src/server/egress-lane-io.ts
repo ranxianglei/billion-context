@@ -411,6 +411,10 @@ export function recordAuthorityTurn(
     // exists for. The identity-twin check still runs (it precedes the
     // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
+    // #8514 defense (capability tier): the caller's pluginMode — a client
+    // that declares msgid capability is held to real ids from its first turn
+    // (the host-id guard fires on an h_ turn even before any msgid row exists).
+    capabilityDeclared = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -425,6 +429,7 @@ export function recordAuthorityTurn(
             blockLedger,
             armed,
             reanchor,
+            capabilityDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -480,6 +485,9 @@ export function recordEgressTurnSafely(
           *  truth — forward it so the D gate's reanchor exemption applies (the
           *  openai lane passes the same; recordAuthorityTurn forwards it too). */
         reanchor?: boolean;
+        /** #8514 defense (capability tier): the caller's pluginMode — held to
+          *  real ids from the first turn (see recordEgressTurn capabilityDeclared). */
+        capabilityDeclared?: boolean;
     },
 ): EgressViewRow[] | null {
     try {
@@ -494,6 +502,7 @@ export function recordEgressTurnSafely(
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
+            capabilityDeclared: args.capabilityDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -682,7 +691,13 @@ export function recordEgressReply(
         // coordinates index rows positionally, so extra "" rows break both
         // (every turn's reply would shift lengths and re-light dropped tails).
         // A ledger holding any host-id row IS a host session; skip it.
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
+        // #8514 defense: sticky — a session that EVER held a real msgid is a
+        // host session even if a fold retired those rows from the view (the
+        // view-based check alone would wrongly record a "" reply onto such a
+        // session and collide with the idless sentinel — the exact corruption
+        // this skip exists to prevent).
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "")
+            || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
         // SEQUENCE identical to the ledger's current tail (same count, same role

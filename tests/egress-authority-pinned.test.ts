@@ -95,12 +95,20 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
             sessionId: string,
             messages: unknown[],
             ids?: string[],
+            opts?: { anonymous?: boolean },
         ): Promise<{ status: number; headers: Map<string, string>; body: string }> => {
             const body: Record<string, unknown> = { model: MODEL, stream: false, messages };
             if (ids) body.biliMsgIds = ids;
+            // anonymous: omit x-bili-plugin → the request is NOT pluginMode → no
+            // msgid capability declared → an idless turn records under the
+            // server-issued "" identity (#8514). A pluginMode request (x-bili-plugin)
+            // that sends no ids is a LOST-ID bug and is rejected (the identity
+            // floor) — see egress-identity-floor.test.ts.
+            const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": sessionId };
+            if (!opts?.anonymous) headers["x-bili-plugin"] = "opencode";
             const resp = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
-                headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-acp-session": sessionId },
+                headers,
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(30_000),
             });
@@ -186,12 +194,16 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
 
         // 3. Unpinned control (2026-12-10 amendment — server-issued
         //    identity): the seam never logs egress-authority (pinned-lane
-        //    only), and a plain NO-ID session now RECORDS. The 2026-12-09
-        //    ruling failed the whole request at the h_ write gate; the fix
-        //    maps the kernel's content-hash id to the server-issued ""
-        //    identity — the rid IS the message number. The turn succeeds,
-        //    the rows land under msgid "", and no host id is invented.
-        const r3 = await post("conv-plain", [msg("user", 0)], undefined);
+        //    only), and a plain ANONYMOUS no-id session now RECORDS. The
+        //    2026-12-09 ruling failed the whole request at the h_ write gate;
+        //    the fix maps the kernel's content-hash id to the server-issued ""
+        //    identity — the rid IS the message number. The turn succeeds, the
+        //    rows land under msgid "", and no host id is invented.
+        //    ANONYMOUS (no x-bili-plugin) is required: a pluginMode request
+        //    (x-bili-plugin) that sends no ids is a lost-id bug the identity
+        //    floor rejects (egress-identity-floor.test.ts case 1), so the
+        //    idless-records control must declare no capability.
+        const r3 = await post("conv-plain", [msg("user", 0)], undefined, { anonymous: true });
         assert.equal(r3.status, 200, `a plain no-id client under the egress plane must record under the server-issued identity (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.ok(r3.headers.get("x-bili-env-fault") !== "egress_identity", `no egress identity fault — the idless turn records now (got ${r3.headers.get("x-bili-env-fault")})`);
         assert.ok(

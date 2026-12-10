@@ -789,6 +789,13 @@ export interface EgressOpLogStore {
     egressStateViewAt(sessionId: string, opSeq: number): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
+    /** #8514 defense (sticky tier): did this session EVER hold a real,
+     *  client-issued msgid (any `egress_flow` row whose msgid is neither the
+     *  empty idless sentinel nor `egress-system`)? Append-only op log → once
+     *  proven, always proven (only an operator reset clears it). Used by the
+     *  host-id guard so a FOLD that retires the host-id rows cannot demote a
+     *  host session back to idless (the view-based check forgets them). */
+    egressHasHostMsgid?(sessionId: string): boolean;
     /** #8439: does the element (msgid) have a compress tool-call row in the
      *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
      *  residue exemption probes this to tell "head of an exchange the kernel
@@ -929,6 +936,12 @@ export function recordEgressTurn(args: {
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
     reanchor?: boolean;
+    /** #8514 defense (capability tier): the client DECLARES msgid capability
+     *  (pluginMode / x-bili-plugin) → it is held to real ids from its FIRST
+     *  turn; a self-generated content-hash on such a turn is a lost-id bug,
+     *  not a legitimate idless client, so the host-id guard fires even before
+     *  any msgid row exists (the sticky `everProven` tier alone would wait). */
+    capabilityDeclared?: boolean;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -954,10 +967,24 @@ export function recordEgressTurn(args: {
     // conversation on restart), so an idless ledger has no host ids and the
     // guard below cannot fire for a reply.
     const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
-    if (ledgerHasHostIds && conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element))) {
-        throw new EgressIdentityFaultError(
-            `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
-        );
+    const hasHashId = conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
+    if (hasHashId) {
+        // #8514 defense: two tiers fire the host-id guard, not just the
+        // view-based check (a fold retires host-id rows → the view looks
+        // idless and the old guard demoted the session) and not waiting for a
+        // msgid to exist (a capable client's first-turn h_ would slip through):
+        //   everProven — sticky: the session EVER held a real msgid (op-log
+        //                query survives a fold; only an operator reset clears).
+        //   capabilityDeclared — the client declares msgid capability from
+        //                turn 1 (pluginMode / x-bili-plugin).
+        // An idless client that declares nothing and never proved a msgid is
+        // the #8514 target and still records under "" (server-issued rid).
+        const everProven = store.egressHasHostMsgid?.(sessionId) ?? ledgerHasHostIds;
+        if (everProven || args.capabilityDeclared === true) {
+            throw new EgressIdentityFaultError(
+                `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
+            );
+        }
     }
     const next = buildEgressViewRows(conversation, systemText);
     // #8098: armed turns freeze accepted rows (ledger bytes win; an id
