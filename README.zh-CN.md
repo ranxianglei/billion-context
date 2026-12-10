@@ -503,7 +503,7 @@ bili --no-auto-update        # 本次启动禁用自动更新
 面板通过 HTTP(`POST /__bili/storage/gc`、`POST /__bili/storage/restore`)暴露的同一套存储维护操作,现在有一个薄的 CLI 层 —— 不需要代理进程,在持有会话目录的任何机器上都能直接跑:
 
 ```bash
-bili sessions ls                 # id、label、解码后大小、最后更新时间、存储状态(active/archived)
+bili sessions ls                 # id、label、index.db 占用、最后更新时间、存储状态(active/archived)
 bili sessions rm <id>            # 完整删除(释放内容引用计数,含媒体);随后收缩 index.db(--no-vacuum 跳过)
 bili sessions archive <id>       # 导出到 archive/archive.jsonl + 清行;tombstone 保留 label 与身份
 bili sessions restore <id>       # 从日志行恢复已归档的会话
