@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
+import { egressRecallEnabled, type RecallHit } from "./storage/egress-recall.js";
 import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
@@ -847,6 +848,7 @@ export function executeSearchContext(
     foreignSessionId?: string,
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
+    recall?: (query: string, limit: number) => RecallHit[],
 ): ProxyToolResult {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
@@ -916,11 +918,18 @@ export function executeSearchContext(
             // originals are best-effort; never fail the search
         }
     }
-    if (blocks.length === 0 && origHits.length === 0) {
+    // Egress-plane recall: the FTS index over the folded flow history + block
+    // originals. On egress-on sessions the host-side blockContents can be
+    // incomplete post-fold, so this index is the authoritative second corpus —
+    // it reaches message-level (rid/msgid) hits the summary substring search
+    // cannot. Strictly additive; best-effort (provider returns [] on failure).
+    const recallHits: RecallHit[] = recall ? recall(query, limit) : [];
+    if (blocks.length === 0 && origHits.length === 0 && recallHits.length === 0) {
         // #1875: an empty result is a valid answer to a query, not a failure.
         if (state.blocks.length === 0) return toolOk(`[No compressed blocks exist yet${scope} — nothing to search.]`);
         const origNote = originals ? " + the folded original text" : "";
-        return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
+        const recallNote = recall ? " + the folded-history recall index" : "";
+        return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote}${recallNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
     }
     const lines = blocks.map((b) => {
         const topic = b.topic ?? "(no topic)";
@@ -938,6 +947,21 @@ export function executeSearchContext(
     const origLines = origHits.map(({ r, spanText, count }) =>
         `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
     );
+    // Egress-plane recall lines — folded flow messages + block originals the
+    // summary corpus cannot reach. Block hits already shown via the original-text
+    // corpus are not repeated; message hits add rid/msgid-addressable retrieval.
+    const recallSeen = new Set(origHits.map((o) => o.r.blockId));
+    const recallLines: string[] = [];
+    for (const h of recallHits) {
+        if (h.source === "block") {
+            if (recallSeen.has(h.ref)) continue;
+            recallLines.push(`${h.ref} (folded block original · ${h.mtype})\n  ${h.preview}`);
+        } else {
+            const kind = h.mtype === "acp_summary" ? "fold summary" : h.mtype === "tool" ? "tool call" : "message";
+            recallLines.push(`${h.ref} (${kind}${h.role ? ` · ${h.role}` : ""})\n  ${h.preview}`);
+        }
+        if (recallLines.length >= limit) break;
+    }
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
         const returned = new Set(blocks);
@@ -951,13 +975,16 @@ export function executeSearchContext(
     const origSection = origLines.length > 0
         ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
         : "";
+    const recallSection = recallLines.length > 0
+        ? `\n\nFolded-history hit(s) — verbatim content from the egress op-log recall index (message-level, rid/msgid-addressable); decompress or acp_retrieve for the full record:\n${recallLines.join("\n")}`
+        : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
         : "";
     const header = blocks.length === 0
-        ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
+        ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length + recallLines.length} folded original(s)/history hit(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
-    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
+    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${recallSection}${note}`);
 }
 
 // #841: resolve a requested session id to its compression state without
@@ -986,10 +1013,17 @@ export function executeSearchContextTarget(
     // blockContents (resident or lazy-reloaded from the store) feeds the
     // folded-original-text corpus.
     const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
+    // Egress-plane recall provider: on egress-on sessions the folded history
+    // lives in the op-log; the FTS recall index is the authoritative second
+    // corpus (message-level rid/msgid hits). Non-egress sessions get no
+    // provider — their recall index is empty by construction.
+    const ownRecall = ctx && egressRecallEnabled(ctx.session)
+        ? (q: string, l: number) => getStore().recallSearch(ctx.session.id, q, l)
+        : undefined;
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {
-        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals);
+        const local = executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownRecall);
         // #1333: a derived session (pi RLM child) has no blocks of its own —
         // fall back to the recorded parent chain (read-only) instead of a
         // bare "nothing to search".
@@ -997,7 +1031,7 @@ export function executeSearchContextTarget(
             const self2 = peekSession(sessionId);
             if (self2) {
                 for (const anc of derivedAncestorSessions(self2)) {
-                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
+                    const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc), egressRecallEnabled(anc) ? (q, l) => getStore().recallSearch(anc.id, q, l) : undefined);
                     if (inherited.text.startsWith("Found ")) return inherited;
                 }
             }
@@ -1007,11 +1041,14 @@ export function executeSearchContextTarget(
     // A self-reference under an alias form (canonical pfa-* id) keeps plain
     // current-session semantics — no "historical session" framing.
     const self = peekSession(requested) ?? findSessionByCanonicalId(requested);
-    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals);
+    if (self?.id === sessionId) return executeSearchContext(args, core, state, undefined, plan, ownOriginals, ownRecall);
     const resident = self ?? undefined;
     const foreign = resolveForeignSessionState(requested);
     if (!foreign) return toolFail(`[search_context FAILED: unknown session "${requested}"]`);
     // Store-only sessions have no Session object in memory — their folded
     // originals are not reachable here; the search degrades to summaries.
-    return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined);
+    // Recall is still offered for any requested id: recallSearch returns [] for
+    // sessions without an egress recall index (non-egress or not yet indexed).
+    const foreignRecall = (q: string, l: number) => getStore().recallSearch(requested, q, l);
+    return executeSearchContext(args, core, foreign, requested, undefined, resident ? originalTextsOf(resident) : undefined, foreignRecall);
 }

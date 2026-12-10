@@ -54,6 +54,7 @@ import {
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "./egress-block.js";
+import { recallSearch, ensureRecallIndex, type RecallHit } from "./egress-recall.js";
 import {
     snapL1Record,
     snapR3LatchedRead,
@@ -3295,6 +3296,18 @@ export class UnifiedStore {
      *  callers degrade per the degrade ladder. */
     egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
+    }
+
+    /** Egress-plane lexical recall over the session's folded history (flow
+     *  messages + block originals). Best-effort: returns [] when the recall
+     *  index is unavailable. See src/storage/egress-recall.ts. */
+    egressRecallSearch(sessionId: string, query: string, limit: number): RecallHit[] {
+        try {
+            ensureRecallIndex(this.db, sessionId);
+            return recallSearch(this.db, sessionId, query, limit);
+        } catch {
+            return [];
+        }
     }
 
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
