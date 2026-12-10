@@ -295,6 +295,7 @@ billion-context/
 │   ├── duration.ts               # Duration string parsing (1d12h) for update-policy keys (#3619)
 │   ├── fold-decomposition-lookup.ts # Stored message decompositions for fold-anchor backfill (#3301)
 │   ├── host-profiles.ts          # Per-agent declared-defaults registry, import-free leaf (#3417)
+│   ├── identity-antigravity.ts   # Identity harvest source: antigravity brain transcript.jsonl, incremental-only (#5825)
 │   ├── identity-claude.ts        # Identity harvest source: claude-code transcript JSONL uuids (#5825)
 │   ├── identity-codebuddy.ts     # Identity harvest source: codebuddy local transcript jsonl (#5825)
 │   ├── identity-codex.ts         # Mode 2 wire-native identity: lift stable element ids off the responses wire (#8276)

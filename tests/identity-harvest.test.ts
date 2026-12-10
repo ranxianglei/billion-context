@@ -17,6 +17,7 @@ import { codebuddyVisibleRows, registerCodebuddyIdentitySource } from "../src/id
 import { registerGooseIdentitySource } from "../src/identity-goose.js";
 import { registerMcodeIdentitySource } from "../src/identity-mcode.js";
 import { registerQwenIdentitySource } from "../src/identity-qwen.js";
+import { agyVisibleRows, registerAntigravityIdentitySource } from "../src/identity-antigravity.js";
 import { conversationHeaderSource } from "../src/session-id.js";
 import { openSqliteDatabase } from "../src/storage/driver.js";
 
@@ -365,6 +366,63 @@ test("qwen adapter: chats/<sid>.jsonl harvest, opt-in join + exclusions", () => 
     registerQwenIdentitySource();
     withEnv({ QWEN_HOME: root, [ENV]: "qwen", [ROLLOUT_ENV]: "1" }, () => {
         assert.equal(harvestIdentity(ctx({ sessionId: SID, expectedLen: 3, headers: base })), null);
+    });
+});
+
+/* ---------------- antigravity adapter (INCREMENTAL-ONLY; brain transcript) ---------------- */
+
+const AGY_CONV = "a1b2c3d4-0000-4000-8000-0000000000aa";
+
+function writeAgyTranscript(appData: string, conv: string, lines: unknown[]): void {
+    const dir = path.join(appData, "brain", conv, ".system_generated", "logs");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "transcript.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+}
+
+test("antigravity projection: USER_INPUT→user, CHECKPOINT/SYSTEM_MESSAGE skipped, rest→model", () => {
+    const vis = agyVisibleRows([
+        JSON.stringify({ step_index: 0, type: "USER_INPUT" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE" }),
+        JSON.stringify({ step_index: 2, type: "CHECKPOINT" }),
+        JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE" }),
+        JSON.stringify({ step_index: 4, type: "USER_INPUT" }),
+        JSON.stringify({ no_step_index: true }),
+        "RAW:{\"torn\": true",
+    ]);
+    assert.deepEqual(vis, [
+        { id: "agy-step-0", role: "user" },
+        { id: "agy-step-1", role: "model" },
+        { id: "agy-step-4", role: "user" },
+    ]);
+});
+
+test("antigravity adapter: brain-transcript harvest, tail alignment + role/count degrade + UUID join gate", () => {
+    const appData = fs.mkdtempSync(path.join(os.tmpdir(), "ih-agy-"));
+    writeAgyTranscript(appData, AGY_CONV, [
+        { step_index: 0, type: "USER_INPUT", content: "hi" },
+        { step_index: 1, type: "PLANNER_RESPONSE", content: "hello" },
+        { step_index: 2, type: "CHECKPOINT" },
+        { step_index: 3, type: "USER_INPUT", content: "again" },
+        { step_index: 4, type: "TOOL_CALL", content: "..." },
+        { step_index: 5, type: "USER_INPUT", content: "thanks" },
+    ]);
+    resetIdentityHarvestForTest();
+    registerAntigravityIdentitySource();
+    withEnv({ ANTIGRAVITY_APP_DATA_DIR: appData, [ENV]: "antigravity", [ROLLOUT_ENV]: "1" }, () => {
+        // full-tail match: 5 visible rows (CHECKPOINT skipped), roles agree
+        const ok = harvestIdentity(ctx({ sessionId: AGY_CONV, expectedLen: 5, messageRoles: ["user", "model", "user", "model", "user"] }));
+        assert.deepEqual(ok?.ids, ["agy-step-0", "agy-step-1", "agy-step-3", "agy-step-4", "agy-step-5"]);
+        // partial tail (last 3) aligns too
+        const tail = harvestIdentity(ctx({ sessionId: AGY_CONV, expectedLen: 3, messageRoles: ["user", "model", "user"] }));
+        assert.deepEqual(tail?.ids, ["agy-step-3", "agy-step-4", "agy-step-5"]);
+        // role mismatch at a boundary position → whole-turn null
+        assert.equal(harvestIdentity(ctx({ sessionId: AGY_CONV, expectedLen: 3, messageRoles: ["model", "model", "model"] })), null);
+        // fewer visible rows than requested → null
+        assert.equal(harvestIdentity(ctx({ sessionId: AGY_CONV, expectedLen: 99 })), null);
+        // non-UUID sessionId → source never matched (no disk probe)
+        assert.equal(harvestIdentity(ctx({ sessionId: "abc", expectedLen: 3 })), null);
+        // UUID but no transcript under that brain dir → null
+        assert.equal(harvestIdentity(ctx({ sessionId: "ffffffff-0000-4000-8000-000000000000", expectedLen: 3 })), null);
     });
 });
 
