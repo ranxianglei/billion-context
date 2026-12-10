@@ -166,6 +166,30 @@ export class EgressIdentityFaultError extends Error {
     }
 }
 
+/** 2026-12-10 (owner ruling — previous_response_id as identity anchor): 400-class
+ *  fault — the responses lane declared a chain turn (non-empty
+ *  previous_response_id) whose record diff would REWRITE or RETIRE existing
+ *  ledger rows. No response-id registry exists server-side (upstream resp
+ *  ids are never persisted), so the declared anchor is unverifiable — and
+ *  materializing from an opaque chain id is exactly the B3 failure (#6181,
+ *  removed on the eg-flip-green line by #8469): a delta frontier trusted
+ *  without proof. The permissive (record-only) diff cannot tell "append a
+ *  tail" from "my history is now only this tail", so a tail-only record
+ *  against a full ledger corrupts it (U over old rows + D of the rest) —
+ *  silently since the "" server-issued identity (#8514) removed the h_
+ *  hard-fail that used to catch it. Refuse the turn BEFORE any write — the
+ *  lane catch maps it to a hard 400 + x-bili-env-fault:chain_anchor_unresolved;
+ *  recovery = resend the full input without previous_response_id (the WS
+ *  lane's existing contract). A clean full resend (I-only diff) is
+ *  unaffected. Defined HERE (the low layer) because recordEgressTurn throws
+ *  it; re-exported by egress-record.ts for the lane importers. */
+export class EgressChainAnchorError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressChainAnchorError";
+    }
+}
+
 /** One row of the current view. The rid IS the message number (2026-11-28
  * owner ruling — see module header): the model-visible tag is "m" + rid,
  * derived at render time and never stored. `bytes` is the message's FINAL

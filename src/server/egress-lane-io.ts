@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -502,6 +502,12 @@ export function recordEgressTurnSafely(
         /** #8514 defense (capability tier): the caller's pluginMode — held to
           *  real ids from the first turn (see recordEgressTurn capabilityDeclared). */
         capabilityDeclared?: boolean;
+        /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
+          *  caller's chain declaration (the responses lane passes it when the body
+          *  carries a non-empty previous_response_id) — see recordEgressTurn
+          *  chainDeclared. An unverifiable chain declaration whose record would
+          *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
+        chainDeclared?: boolean;
     },
 ): EgressViewRow[] | null {
     try {
@@ -517,6 +523,7 @@ export function recordEgressTurnSafely(
             armed: args.armed,
             reanchor: args.reanchor,
             capabilityDeclared: args.capabilityDeclared,
+            chainDeclared: args.chainDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -525,6 +532,14 @@ export function recordEgressTurnSafely(
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
+        }
+        // 2026-12-10 (owner ruling — previous_response_id as anchor): the chain
+        // declaration the server cannot verify + a ledger-rewriting diff → 400 +
+        // x-bili-env-fault:chain_anchor_unresolved (recovery = resend the full
+        // input without the id — the WS lane's existing contract). Nothing is
+        // recorded; the fault is the client's to recover, never a silent skip.
+        if (err instanceof EgressChainAnchorError) {
+            throw new EnvelopeRejectError(sessionId, "chain_anchor_unresolved", err.message);
         }
         if (err instanceof EgressInvariantFaultError) {
             throw err;
