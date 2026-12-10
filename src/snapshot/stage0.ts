@@ -774,6 +774,19 @@ function tryEgressPin(
         // ledger already grew z1) fell through to the list slot and mis-stamped
         // the view's z1 element with u2.
         const viewElem = elementOfCore(msgs[el.cores[0]!]!.id).element;
+        // #8402 identity-at-rank, hoisted out of the `anchored` gate: a view element
+        // whose own id EQUALS ledgerEls[k] IS that ledger message (ids are never
+        // reused), so it takes the canonical ledger id regardless of whether this turn
+        // anchored. After a fold the client's incremental tail carries a retired anchor
+        // (folded into a summary) + new messages → zero overlap → matched=0 → d=0 →
+        // REANCHOR_NOW; without this guard the client's short tail list is stamped from
+        // view index 0, clobbering the healthy post-fold ledger prefix (seq1..N) with the
+        // tail ids → the egress-authority probe then fails and the session bricks. The
+        // MINTED_ROW_RE guard keeps a genuinely h_-poisoned ledger (viewElem is h_) on the
+        // re-anchor path so the client's real ids still heal it.
+        if (k < ledgerEls.length && viewElem === ledgerEls[k] && !MINTED_ROW_RE.test(viewElem)) {
+            return elHostId.get(ledgerEls[k]!) ?? undefined;
+        }
         if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
