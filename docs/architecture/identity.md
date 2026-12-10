@@ -21,6 +21,8 @@ Decide which session a request belongs to, which of its messages are new versus 
 
 **Message identity.** Plugin lanes carry per-element host msgids in bili's envelope (`msgIds` on `POST /__bili/plugin/turn`) — stripped at ingest, never on the model wire (#4491/#4834/#5842). The ledger key is the triple `(session_id, msg_id, content_hash)`: msgid decides, hash is the safety belt against mis-binding. Legacy full-resend sessions run the order-centric reconcile ladder: positional claims with per-cell fingerprint gates, id/content as auxiliary evidence, each rung failing soft, resync at runs of same-index agreements (MIN_RESYNC_RUN); escalation to "substrate destroyed" only after every pass, or the total-unfold doom loop (#2821).
 
+**Message provenance sidecar.** `x-bili-msg-provenance` keys raw `source.kind` declarations by those same host ids. It does not create identity: only exact `user` remains anchor-eligible, while `null` and unknown kinds are foldable non-anchor injections. The parsed entries classify the current request and live beside the accepted `pluginMessages` snapshot, so tool calls use the same view; forks clone the parent's live entries. They are transient, are not persisted or stored in `effectiveConfig`, and disappear on restart or eviction until the next accepted request.
+
 **Server-side render (D-lane, #3756).** For sessions bound to a readable unified store, the outbound PREFIX is rendered from the server transcript — row `seq` IS the message identity, signatures/hash are chain back-trace only; the tail stays client-verbatim for prefix-cache stability. Observing (`reconcileFoldCoverage`) and rendering are deliberately separate.
 
 ## Key entries

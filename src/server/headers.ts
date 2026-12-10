@@ -48,6 +48,10 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // host↔bili bookkeeping like the pf-* handshake above; the real upstream
     // must never see it.
     "x-bili-msg-ids",
+    // The host declares each message's raw source kind here as percent-encoded
+    // `<id>:<kind>` pairs (empty kind = no source), comma-joined. Pure
+    // host↔bili bookkeeping; a model endpoint must never see it.
+    "x-bili-msg-provenance",
     // zed cloud lane marker: stamped by the /completions envelope classifier in
     // handle() so the prepare* layers can tell the zed wire apart (its response
     // is NDJSON byte-passthrough, so the model-side compress surface is off).

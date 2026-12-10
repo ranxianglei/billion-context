@@ -1289,7 +1289,9 @@ type GateAttribution =
     // dsh contract: set ONLY on auxiliary calls — ordinary conversation leaves
     // it unset). Stamped as x-bili-plugin-purpose so the server classifies the
     // request BY DECLARATION instead of content-guessing (#6880).
-    | { state: "ok"; sid: string; purpose?: string }
+    // `provenance` is the same declaration for per-message source kinds: the
+    // llm/stream options carry them, the wire body cannot.
+    | { state: "ok"; sid: string; purpose?: string; provenance?: string }
     | { state: "none"; initiatorPresent: boolean }
     | { state: "threw"; message: string };
 
@@ -1320,6 +1322,11 @@ interface LlmDispatchScope {
     // by lockstep fingerprint walk, not from the id array alone (pairing
     // must be PROVEN, never assumed positional — pi-msgids.ts discipline).
     messages: unknown;
+    // The anchor-provenance digest built from those same messages (see
+    // msgProvenanceHeaderOf). Undefined = the host could not declare a
+    // reliable map, so the request carries no provenance header and the
+    // server keeps its text-marker fallbacks.
+    provenance?: string;
     // #6880: the dispatch's declared purpose (dsh auxiliary calls; absent
     // for conversation turns).
     purpose?: string;
@@ -1349,15 +1356,71 @@ function hostMsgIdsOf(messages: unknown): string[] | undefined {
     const seen = new Set<string>();
     for (const m of messages) {
         if (m === null || typeof m !== "object") return undefined;
-        const id = (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
-        if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
-        if (/[\s\p{C}]/u.test(id)) return undefined;
-        if (seen.has(id)) return undefined;
+        const id = usableHostMsgId((m as { id?: unknown }).id);
+        if (id === undefined || seen.has(id)) return undefined;
         seen.add(id);
         ids.push(id);
     }
     return ids;
+}
+
+/** Per-message validity gate shared by hostMsgIdsOf and the provenance
+ *  builder: an id that cannot be a biliMsgIds entry cannot be a provenance
+ *  key either, so the two headers stay mutually consistent (same #4491
+ *  conditions — non-empty, ≤512, not the kernel anchor namespace, no
+ *  space/control char). */
+function usableHostMsgId(id: unknown): string | undefined {
+    if (typeof id !== "string" || id.length === 0 || id.length > 512) return undefined;
+    if (id.startsWith("acp_summary_")) return undefined; // kernel anchor namespace
+    if (id.startsWith("x")) return undefined; // reserved sibling-mark namespace
+    if (/[\s\p{C}]/u.test(id)) return undefined;
+    return id;
+}
+
+/** Pairs per header, ASCII chars per value. lastUserAnchor walks back from the
+ *  NEWEST message, so a long history only needs the tail; the head is dropped
+ *  first and the char budget is re-checked after every drop. */
+const PROVENANCE_MAX_PAIRS = 64;
+const PROVENANCE_MAX_CHARS = 4096;
+const PROVENANCE_MAX_KIND_CHARS = 256;
+
+/** Build `x-bili-msg-provenance` from raw source kinds. Both components use
+ *  encodeURIComponent, so delimiters, percent signs and Unicode round-trip
+ *  without ambiguity; an empty encoded kind means no source. Undefined means
+ *  "send nothing, keep the pre-header behavior". A repeated id or an
+ *  unencodable string refuses the whole map rather than guessing. */
+function msgProvenanceHeaderOf(messages: unknown): string | undefined {
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    const pairs: string[] = [];
+    const seen = new Set<string>();
+    try {
+        for (const m of messages) {
+            if (m === null || typeof m !== "object") return undefined;
+            const id = usableHostMsgId((m as { id?: unknown }).id);
+            if (id === undefined) continue;
+            if (seen.has(id)) return undefined;
+            seen.add(id);
+            const kind = provenanceOf(m);
+            const encodedId = encodeURIComponent(id);
+            let pair = `${encodedId}:${kind === null ? "" : encodeURIComponent(kind)}`;
+            if (pair.length > PROVENANCE_MAX_CHARS) pair = `${encodedId}:`;
+            if (pair.length <= PROVENANCE_MAX_CHARS) pairs.push(pair);
+        }
+    } catch {
+        return undefined;
+    }
+    const tail = pairs.slice(-PROVENANCE_MAX_PAIRS);
+    while (tail.length > 0 && tail.join(",").length > PROVENANCE_MAX_CHARS) tail.shift();
+    const value = tail.join(",");
+    return value.length === 0 ? undefined : value;
+}
+
+/** The raw source kind for one host message. A user-role message without a
+ *  source is a derived wrapper, never a human turn. */
+function provenanceOf(m: object): string | null {
+    const source = (m as { source?: unknown }).source;
+    const kind = source === null || typeof source !== "object" ? undefined : (source as { kind?: unknown }).kind;
+    return typeof kind === "string" && kind.length > 0 && kind.length <= PROVENANCE_MAX_KIND_CHARS ? kind : null;
 }
 
 /** #5418 v3 watermark-capture variant of hostMsgIdsOf: per-slot instead of
@@ -1369,10 +1432,7 @@ function pfSlotIdsOf(messages: unknown): string[] | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const out: string[] = [];
     for (const m of messages) {
-        let id: unknown = m === null || typeof m !== "object" ? undefined : (m as { id?: unknown }).id;
-        if (typeof id !== "string" || id.length === 0 || id.length > 512 || id.startsWith("acp_summary_") || /[\s\p{C}]/u.test(id)) {
-            id = undefined;
-        }
+        const id = m !== null && typeof m === "object" ? usableHostMsgId((m as { id?: unknown }).id) : undefined;
         out.push(typeof id === "string" ? id : pfChannel.PF_SLOT_UNKNOWN);
     }
     return out;
@@ -1529,7 +1589,7 @@ function attributionOf(ctx: PluginContext): GateAttribution {
             noticedScopedAttribution = true;
             persistClientEvent("bili-native-dsh: llm/stream attribution active — session id rides the request object (#4082)");
         }
-        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose };
+        return { state: "ok", sid: scoped.sid, purpose: scoped.purpose, provenance: scoped.provenance };
     }
     try {
         const init = ctx.agents?.currentInitiator?.();
@@ -2284,7 +2344,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose };
+                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, provenance: msgProvenanceHeaderOf(options?.messages), purpose };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
@@ -2829,6 +2889,15 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const declaredPurpose = attr.purpose ?? "conversation";
         const purposeHeader = asciiHeaderValue(declaredPurpose);
         if (purposeHeader !== undefined) headers["x-bili-plugin-purpose"] = purposeHeader;
+        // The anchor-provenance digest: the one place the host's real
+        // user-vs-injection distinction survives to the server (serialize.ts
+        // drops source before the body leaves). Only a fully printable ASCII
+        // value under the byte budget is stamped — anything else means the
+        // server sees no header and falls back to the marker classifiers.
+        const provenance = attr.provenance;
+        if (provenance !== undefined && provenance.length <= PROVENANCE_MAX_CHARS && /^[\x21-\x7e]+$/.test(provenance)) {
+            headers["x-bili-msg-provenance"] = provenance;
+        }
         // #3370: the incremental-turn marker (and, since #3329, the turn id)
         // is no longer stamped here — a closure-level armed flag shared by
         // every session raced concurrent requests across the awaited

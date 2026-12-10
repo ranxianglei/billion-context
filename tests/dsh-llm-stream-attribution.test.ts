@@ -575,3 +575,71 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
         });
     });
 });
+
+// The host declares raw source kinds beside the ids the body is pinned to.
+// Withholding an ambiguous map keeps the server's legacy marker fallback.
+test("anchor provenance: raw source kinds ride x-bili-msg-provenance", async () => {
+    await withSetup(async (handle) => {
+        const headersFor = _stateHeadersForTest();
+        assert.ok(headersFor, "the header builder is installed after apply()");
+        handle.setInitiator(undefined);
+        const hostMsg = (id: string, kind?: string) => ({
+            id,
+            role: "user",
+            content: [{ type: "text", text: "x" }],
+            ...(kind === undefined ? {} : { source: { kind } }),
+        });
+        const stamp = async (messages: unknown): Promise<Record<string, string> | undefined> => {
+            let headers: Record<string, string> | undefined;
+            const base = async function* (): AsyncIterable<number> {
+                headers = headersFor(MODEL_URL);
+                yield 1;
+            };
+            const it = runWaterfall(handle.events, { sessionId: "sess-prov", messages }, base)[Symbol.asyncIterator]();
+            await it.next();
+            return headers;
+        };
+
+        const declared = await stamp([
+            hostMsg("u-1", "user"),
+            hostMsg("u-2", "user"),
+            hostMsg("p-1", "plugin:memory"),
+            hostMsg("d-1"),
+        ]);
+        assert.equal(declared?.["x-bili-msg-provenance"], "u-1:user,u-2:user,p-1:plugin%3Amemory,d-1:");
+        assert.equal(
+            (await stamp([hostMsg("a,b:c%", "user"), hostMsg("宿主:1", "工具,记忆")]))?.["x-bili-msg-provenance"],
+            "a%2Cb%3Ac%25:user,%E5%AE%BF%E4%B8%BB%3A1:%E5%B7%A5%E5%85%B7%2C%E8%AE%B0%E5%BF%86",
+        );
+
+        assert.equal((await stamp(undefined))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([{ role: "user", content: [] }]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("dup", "user"), hostMsg("dup", "plugin:memory")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("bad id", "user"), hostMsg("u-1", "user")]))?.["x-bili-msg-provenance"], "u-1:user");
+        assert.equal((await stamp([hostMsg("bad\ud800", "user"), hostMsg("u-1", "user")]))?.["x-bili-msg-provenance"], "u-1:user");
+        assert.equal((await stamp([hostMsg("u-1", "bad\ud800")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("xreserved", "user")]))?.["x-bili-msg-provenance"], undefined);
+        assert.equal((await stamp([hostMsg("u-1", "k".repeat(257))]))?.["x-bili-msg-provenance"], "u-1:");
+        assert.equal(
+            (await stamp([hostMsg("old", "k".repeat(4096)), hostMsg("u-2", "user")]))?.["x-bili-msg-provenance"],
+            "old:,u-2:user",
+        );
+
+        const maxId = "i".repeat(512);
+        assert.equal((await stamp([hostMsg(maxId, "user")]))?.["x-bili-msg-provenance"], `${maxId}:user`);
+
+        const ids = Array.from({ length: 100 }, (_, i) => `m${String(i).padStart(3, "0")}`);
+        const tail = (await stamp(ids.map((id, i) => hostMsg(id, i === 99 ? "user" : "plugin:memory"))))?.["x-bili-msg-provenance"] ?? "";
+        assert.equal(tail.split(",").length, 64);
+        assert.ok(tail.startsWith(`${ids[36]}:plugin%3Amemory,`));
+        assert.ok(tail.endsWith(`${ids[99]}:user`));
+        assert.ok(/^[\x21-\x7e]+$/.test(tail));
+
+        const longIds = ids.map((id) => `${id}${"y".repeat(90)}`);
+        const truncated = (await stamp(longIds.map((id, i) => hostMsg(id, i === 99 ? "user" : "plugin:memory"))))?.["x-bili-msg-provenance"] ?? "";
+        assert.ok(truncated.length > 0 && truncated.length <= 4096);
+        assert.ok(truncated.split(",").length < 64, "the char budget trims below the pair cap");
+        assert.ok(truncated.endsWith(`${longIds[99]}:user`));
+        assert.ok(!truncated.includes(longIds[0]!));
+    });
+});

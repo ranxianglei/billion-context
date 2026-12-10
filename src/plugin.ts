@@ -82,6 +82,7 @@ import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
+import type { MessageProvenanceEntries } from "./durable-message-guards.js";
 
 // The proxy's own version, read from package.json at runtime (works in both dev
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
@@ -640,7 +641,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
  *  sees the exact refs the model was shown (mirrors the wire-mode loop, which
  *  runs executeProxyTool against prepared.processedMessages). */
-export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata): void {
+export function rememberPluginMessages(sessionId: string, processed: CoreMessage[], original: CoreMessage[], nudge?: NudgeDecision, rawWire?: Buffer | PluginWireMetadata, provenance?: MessageProvenanceEntries): void {
     // #1307: auxiliary requests (auto-review / classifier prompts) bound to the
     // same session key can carry a normal output budget and any message count,
     // so both the ≤200 heuristic and size-based guards are proxies that a new
@@ -666,7 +667,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             if (!incoming.some((m) => knownIds.has(m.id))) return;
         }
     }
-    transient.pluginMessages = { processed, original, nudge };
+    transient.pluginMessages = { processed, original, nudge, provenance };
     if (typeof session.metadata.pluginAgent === "string" && original.length > 0) {
         // #2077: copy-on-write snapshot maintenance. A raw id is a SHA-256 of
         // the message identity plus a deterministic within-conversation
@@ -2060,7 +2061,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // re-bind plugin mode on the child's next request, which the map
             // binding already does without dragging the derived-parent path in.
             registeredIds.delete(request.childConversationId);
-            (child.transient ??= {}).pluginMessages = { processed: structuredClone(child.pluginSnapshot), original: structuredClone(child.pluginSnapshot) };
+            const provenance = parent.transient?.pluginMessages?.provenance;
+            (child.transient ??= {}).pluginMessages = {
+                processed: structuredClone(child.pluginSnapshot),
+                original: structuredClone(child.pluginSnapshot),
+                ...(provenance ? { provenance: provenance.map(([id, kind]) => [id, kind] as const) } : {}),
+            };
             // #2077: the parent snapshot is now an external contract — this child
             // was cut from it, and later forks/replays depend on its continuity.
             // The receipt lives on the CHILD only, so without this sticky flag a
