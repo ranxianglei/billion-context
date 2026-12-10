@@ -874,14 +874,23 @@ export function coreToResponses(
           (message as BiliMessage).text === CANONICAL_IMAGE_TEXT) &&
         rawMessage &&
         Array.isArray(rawMessage.content)
-      )
+      ) {
+        // #8037: a lone surviving image core re-emits ONLY its bound source
+        // part — the old filter re-emitted EVERY image part of the raw
+        // message, resurrecting folded siblings (the single-core twin of
+        // #7824's multi-core cursor fix). Legacy cores (no binding) keep the
+        // conservative "emit all" fallback.
+        const bound = (message as BiliMessage).rawResponseImagePart;
         out.push({
           type: "message",
           role: "user",
-          content: rawMessage.content.filter(
-            (part) => part.type === "input_image",
-          ),
+          content: bound
+            ? [bound]
+            : rawMessage.content.filter(
+                (part) => part.type === "input_image",
+              ),
         });
+      }
       else if (
         ((message as BiliMessage).imagePart ||
           (message as BiliMessage).text === CANONICAL_IMAGE_TEXT) &&
