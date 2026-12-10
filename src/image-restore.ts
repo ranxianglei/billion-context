@@ -300,15 +300,15 @@ export function buildIncomingImageIndex(
 
 /** Index a CORE message array (already converted) by mNNNNN ref, spilling each
  *  carried image to <stateDir>/retrieve/img/<sessionId>/ (#1995). This is the
- *  per-message half of buildIncomingImageIndex, exported so callers holding the
- *  SAME core projection the kernel saw can index without re-converting the wire
- *  body. Id space matters: the ref lookup is `byRaw[m.id]`, and byRaw is keyed
- *  by the ids the kernel assigned THIS session — when a pin applied (host ids
- *  via applyMsgIdPin, plugin lane OR wireNative lift), a fresh wire→core
- *  conversion derives content-hash ids instead and every lookup misses. Passing
- *  prepare's own `originalMessages` (the pinned array) keeps the two in one
- *  projection. */
-export function indexCoreImages(
+ *  per-message half of buildIncomingImageIndex. refreshIncomingImageIndexFromCores
+ *  calls it so the post-prepare refresh can index the SAME core projection the
+ *  kernel saw without re-converting the wire body. Id space matters: the ref
+ *  lookup is `byRaw[m.id]`, and byRaw is keyed by the ids the kernel assigned
+ *  THIS session — when a pin applied (host ids via applyMsgIdPin, plugin lane OR
+ *  wireNative lift), a fresh wire→core conversion derives content-hash ids
+ *  instead and every lookup misses. Passing prepare's own `originalMessages` (the
+ *  pinned array) keeps the two in one projection. */
+function indexCoreImages(
     msgs: CoreMessage[],
     state: CompressionState,
     sessionId: string,
