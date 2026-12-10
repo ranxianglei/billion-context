@@ -51,6 +51,13 @@ interface Candidate {
     cls: CandidateCls;
     calls?: number;
     hasSig?: boolean;
+    /** #8452-restart orphaned-toolCall mirror (flushSyntheticToolResults).
+     *  Derived, not a journal entry: the openai chat wire carries inline
+     *  tool_calls with no separate tool element, so these go unconsumed
+     *  there and must NOT trigger the walk's leftover bail. The pi/responses/
+     *  anthropic wires DO carry the synthesized tool element, so the candidate
+     *  is consumed positionally exactly as before. */
+    synthetic?: boolean;
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -127,7 +134,7 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
             // id passes validateIdEntries. Deterministic across resumes; unique
             // per (assistant entry, call ordinal).
             if (pendingOwner === null) continue; // no owner id → cannot stamp → let the walk bail
-            out.push({ id: `${pendingOwner}-sr${tc.ordinal}`, cls: "toolres" });
+            out.push({ id: `${pendingOwner}-sr${tc.ordinal}`, cls: "toolres", synthetic: true });
         }
         pendingToolCalls = [];
         pendingOwner = null;
@@ -360,7 +367,14 @@ function walkSlots(
     // A candidate the wire cannot explain is a journal entry that produced
     // no wire element — structural drift, refuse (the old all-or-nothing
     // contract; a residual misalignment must be loud, never re-aligned).
-    if (p < cands.length) return undefined;
+    // Synthetic toolres candidates (the #8452-restart orphaned-toolCall
+    // mirror) are DERIVED, not journal entries: the openai chat wire carries
+    // inline tool_calls with no separate tool element, so they go unconsumed
+    // there by design and must not trigger the bail. The pi/responses/
+    // anthropic wires DO carry the synthesized tool element, so the candidate
+    // is consumed positionally and never reaches this check. Only a REAL
+    // (non-synthetic) leftover candidate is structural drift.
+    if (p < cands.length && cands.slice(p).some((c) => !c.synthetic)) return undefined;
     return slots as string[];
 }
 
