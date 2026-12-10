@@ -73,7 +73,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
-import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, dshCompactionGateTelemetry } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -1333,6 +1333,12 @@ let noticedScopedAttribution = false;
 // coverage reading had no reachable exit. Emit it once per process on the
 // first routed request instead.
 let compactionCoverageNoted = false;
+// #8358: the first-request reading above is an EARLY read — preset configs
+// resolve lazily, so a healthy process reads zero there and the rewrite that
+// lands later was reported nowhere. One follow-up line fires when the
+// telemetry first shows a real rewrite, so the ABSENCE of that line is itself
+// the evidence that the overlay never covered.
+let compactionCoverageUpdateNoted = false;
 
 /** #4491: extract the host message ids from llm/stream `options.messages`,
  *  all-or-nothing. Mirrors validateMsgIds in src/msgid-pin.ts (the 400-class
@@ -1522,6 +1528,13 @@ function attributionOf(ctx: PluginContext): GateAttribution {
     if (!compactionCoverageNoted) {
         compactionCoverageNoted = true;
         persistClientEvent(`bili-native-dsh: compaction overlay coverage — ${compactionCoverageText()} (#6770)`);
+    }
+    if (compactionCoverageNoted && !compactionCoverageUpdateNoted) {
+        const telemetry = dshCompactionGateTelemetry();
+        if (telemetry !== null && (telemetry.covered.length > 0 || (telemetry.runtime?.length ?? 0) > 0)) {
+            compactionCoverageUpdateNoted = true;
+            persistClientEvent(`bili-native-dsh: compaction overlay coverage updated — ${compactionCoverageText()} (#8358)`);
+        }
     }
     const scoped = dispatchScope.getStore();
     if (scoped !== undefined && scoped.sid.length > 0) {
@@ -3510,6 +3523,7 @@ export function _resetDshNewerBuildNoteForTest(): void {
  *  flag so a test can pin the emit wiring, not just the formatter. */
 export function _resetCompactionCoverageNoteForTest(): void {
     compactionCoverageNoted = false;
+    compactionCoverageUpdateNoted = false;
 }
 
 /** #2924 direction 2: a `threw` attribution (host agent scope disposed
