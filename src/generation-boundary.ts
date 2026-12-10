@@ -142,7 +142,9 @@ export function detectGenerationBoundary(
     // actually minting. Without this the note only warns the model away from refs
     // that compress would otherwise reject for the rest of the session (nudge and
     // tool disagreeing about "highest allocated ref" is the same defect).
-    markNativeCompactionBoundary(session);
+    // A verified DSH child already owns its ref ledger. Warn about historical
+    // citations without erasing the newly authored folds on the next turn.
+    if (!session.metadata.dshGenerationParent) markNativeCompactionBoundary(session);
     log?.("info", `[${session.id}] [acp-gen-boundary] ${stale.size} distinct ref citation(s) above this session's frontier (${record.frontier || "no mapped refs yet"}) found in visible history — previous-generation residue confirmed; standing generation-boundary note active (highest stale ${record.maxStaleRef}) (#4305)`);
     return true;
 }

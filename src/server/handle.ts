@@ -49,6 +49,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
 import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
+import { generationScope, visitGeneration } from "../dsh-generation-reuse.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
@@ -190,6 +191,7 @@ function persistLineageLinkNow(session: Session): void {
  *  lookup miss read as "compression chose not to", and a line per request would
  *  be noise on a stream that re-sends the same id every turn. */
 const vertexModelNormalised = new Set<string>();
+const generationAwaitingSave = new WeakSet<Session>();
 const VERTEX_MODEL_LOG_CAP = 64;
 
 export async function handle(
@@ -374,6 +376,8 @@ async function handleRequest(
     admission: DecodedRequestAdmission,
     decodingSignal: AbortSignal,
 ): Promise<void> {
+    const generationOwner = req.headers["x-bili-dsh-generation-owner"];
+    delete req.headers["x-bili-dsh-generation-owner"]; // host-to-proxy evidence, never forward
     // #1073/#3245: an absolute-form request addressed to THIS instance's own
     // endpoint is a fetch of us, not a tunnel — strip the authority so every
     // downstream stage (admin gate, /bili/ tunnel admission, protocol detection)
@@ -2090,6 +2094,10 @@ async function handleRequest(
             }
         }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
+        const isolatedGeneration = pluginAgent === "dsh" && pluginConversation?.includes("|dsh-generation:");
+        const dshScope = generationOwner !== undefined && pluginAgent === "dsh" && pluginConversation === sessionId &&
+            rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION && !designNamespaced && !sideRequestLike && !countTokens && !responsesCompact &&
+            !adminGateDenial(req, opts.host) ? generationScope(generationOwner, sessionId) : undefined;
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -2364,7 +2372,7 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        if (!isolatedGeneration && clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2580,7 +2588,7 @@ async function handleRequest(
         // the gate is idempotence, not first-request. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
-        if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
+        if (!isolatedGeneration && derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
             try {
                 // #7421: resolveConversation is memory-only (conversations map +
                 // peekSession), so after a proxy restart even a corrected parent
@@ -3973,7 +3981,23 @@ async function handleRequest(
             // stamp; mode relearned as "full" via the header.
             let pendingForward;
             try {
-                pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
+                pendingForward = await withSessionLock(session, () => {
+                    if (dshScope && !subagentFallback.present && opts.resumeInheritance !== false && !egressPlaneGateOn() &&
+                        req.headers["x-bili-pf-delta"] === undefined && (protocol === "openai" || protocol === "anthropic")) {
+                        const result = visitGeneration(session, dshScope, protocol, JSON.parse(bodyBuffer.toString("utf8")), reqConfig,
+                            id => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined);
+                        if (result?.adopted.length && getStore().enabled) generationAwaitingSave.add(session);
+                        if (result && (result.adopted.length || Object.keys(result.rejected).length)) log("info", "[dsh-generation] " + JSON.stringify(result));
+                    } else if (session.metadata.dshGenerationWitness) {
+                        delete session.metadata.dshGenerationWitness;
+                        markDirty(session);
+                    }
+                    if (generationAwaitingSave.has(session)) {
+                        if (!getStore().flushSync(session)) throw new Error("DSH generation inheritance could not be persisted; retry before forwarding");
+                        generationAwaitingSave.delete(session);
+                    }
+                    return runPreparedPipeline!(true);
+                });
             } catch (err) {
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
