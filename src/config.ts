@@ -306,8 +306,9 @@ export type CompressSettings = {
      *  window (the text report shows at most 512; `linesOmitted` still counts
      *  the truncated prefix, so the report stays truthful). Left unbounded, a
      *  marathon session reached 39,448 lines / 16.7 MiB and every save wrote a
-     *  ~29 MiB row. Default 0 (unlimited); a positive value enables the cap. Env tier
-     *  BILI_CACHE_LEDGER_LINES_MAX (read at import — restart to change). */
+     *  ~29 MiB row. Default 500 (#8347); 0 disables the cap (explicit
+     *  unlimited). Env tier BILI_CACHE_LEDGER_LINES_MAX (read at import —
+     *  restart to change). */
     cacheLedgerLinesMax?: number;
     /** Cap on the persisted fold alignment backbone (`foldAnchorOrder` /
      *  `foldPositions` / `foldAnchors`): the full-pass id order kept for
