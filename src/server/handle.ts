@@ -17,7 +17,7 @@ import { recordClientUa } from "../client-ua-registry.js";
 import { codexAlignedWindow, codexWindowNetsOutputHeadroom } from "../codex-models.js";
 import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-body-budget.js";
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
-import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, type IndexedImage } from "../image-restore.js";
+import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
@@ -3682,7 +3682,20 @@ async function handleRequest(
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
                 if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
-                    session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
+                    // #8512: index prepare's OWN core projection. The ref
+                    // lookup is byRaw[m.id]; once a pin applied (plugin lane
+                    // or wireNative lift), byRaw is keyed by host ids and a
+                    // re-conversion of the wire body derives content-hash ids
+                    // — every lookup misses, images never spill, and a fold
+                    // destroys them unrecoverably (fold-images-archive
+                    // regression). prepared.originalMessages IS the pinned
+                    // array, so id space and pixels share one projection.
+                    // Bypass/degraded lanes return empty originalMessages:
+                    // they keep the wire-conversion path.
+                    const coreImages = prepared.originalMessages ?? [];
+                    session.incomingImageIndex = coreImages.length > 0
+                        ? refreshIncomingImageIndexFromCores(coreImages, session.state, session.id, session.incomingImageIndex)
+                        : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
                 // #2155 self-heal round: one evaluation per request, whenever
                 // prepare produced a nudge decision — every main round (the
