@@ -872,13 +872,73 @@ function outcomeDetailsOf(output: ForwardedToolResult): Record<string, unknown> 
     return details;
 }
 
+const PARALLEL_COMPRESS_GUARD_PREFIX = "[Compression refused";
+const COMPRESS_SOLO_TURN_NOTE =
+    " NEVER call compress in parallel with any other tool call in the same assistant turn — always invoke compress alone in its own dedicated turn.";
+
+function withPiCompressSoloTurnNote(description: string | undefined): string {
+    const base = description ?? "";
+    if (base.includes("NEVER call compress in parallel")) return base;
+    if (base.length === 0) return COMPRESS_SOLO_TURN_NOTE.trimStart();
+    const attributionAnchor = " Context management is provided by billion-context";
+    const idx = base.indexOf(attributionAnchor);
+    if (idx >= 0) {
+        return base.slice(0, idx) + COMPRESS_SOLO_TURN_NOTE + base.slice(idx);
+    }
+    return base + COMPRESS_SOLO_TURN_NOTE;
+}
+
+function findSiblingToolCallsInTurn(branchEntries: unknown, toolCallId: string): string[] {
+    if (!Array.isArray(branchEntries) || toolCallId.length === 0) return [];
+    for (let i = branchEntries.length - 1; i >= 0; i--) {
+        const entry = branchEntries[i];
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        if (rec["type"] !== "message") continue;
+        const msg = rec["message"];
+        if (!msg || typeof msg !== "object") continue;
+        const msgRec = msg as Record<string, unknown>;
+        if (msgRec["role"] !== "assistant" || !Array.isArray(msgRec["content"])) continue;
+        const calls = (msgRec["content"] as unknown[]).filter((part): part is Record<string, unknown> => {
+            if (!part || typeof part !== "object") return false;
+            return (part as Record<string, unknown>)["type"] === "toolCall";
+        });
+        if (!calls.some((c) => c["id"] === toolCallId)) return [];
+        return calls
+            .filter((c) => c["id"] !== toolCallId)
+            .map((c) => (typeof c["name"] === "string" && c["name"].length > 0 ? c["name"] : "tool"));
+    }
+    return [];
+}
+
 function manifestToTool(proxyBase: string, tool: ManifestTool, agent: string): ToolDefinition {
     return {
         name: tool.name,
-        description: tool.description,
+        description: tool.name === "compress" ? withPiCompressSoloTurnNote(tool.description) : tool.description,
         parameters: tool.inputSchema,
         loadMode: "essential",
         execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+            if (tool.name === "compress") {
+                // A throwing getBranch cannot vouch siblings — degrade to no
+                // refusal (fail toward capability), matching the other
+                // getBranch readers in this file.
+                let siblings: string[] = [];
+                try {
+                    siblings = findSiblingToolCallsInTurn(ctx.sessionManager?.getBranch?.(), toolCallId);
+                } catch {
+                    siblings = [];
+                }
+                if (siblings.length > 0) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: `${PARALLEL_COMPRESS_GUARD_PREFIX}: compress cannot run in parallel with ${siblings.length} other tool call(s) (${siblings.join(", ")}) in the same assistant turn. Other tools ran normally and nothing was folded; retry compress alone in its own dedicated turn with no sibling tool calls.]`,
+                        }],
+                        isError: true,
+                        details: { outcome: "refused" },
+                    };
+                }
+            }
             const conversationId = sessionIdOf(ctx) ?? "unknown";
             try {
                 // #2416: read the LIVE base — a native respawn after a proxy
