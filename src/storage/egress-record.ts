@@ -754,6 +754,10 @@ export interface EgressSourceMsg {
     role: string;
     contentType?: unknown;
     text?: unknown;
+    /** The wire message's tool-call array when it declared one. The
+     *  tool-continuation exemption reads it to recognize a tool-form row whose
+     *  contentType is not already "tool-call"/"tool-result" (role=tool). */
+    tool_calls?: unknown;
     /** #7439 follow-up (C6): per-turn flow stamp (never recorded). */
     ledgerSeq?: number;
     /** Server-generated response recorded BEFORE the client echoes it back
@@ -1056,7 +1060,11 @@ export function recordEgressTurn(args: {
     // idless ledgers (a host ledger is skipped — the host re-sends its
     // conversation on restart), so an idless ledger has no host ids and the
     // guard below cannot fire for a reply.
-    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
+    // Server-issued ids are NOT client proof (see egressHasHostMsgid): the
+    // fold's acp_summary_<blockId> carrier must not arm this gate on a session
+    // that never carried a client id, or a pure idless session bricks after its
+    // first fold. Same exclusion as the sticky op-log query.
+    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"));
     const hasHashId = conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
     if (hasHashId) {
         // #8514 defense: two tiers fire the host-id guard, not just the
@@ -1089,11 +1097,49 @@ export function recordEgressTurn(args: {
                     if (bid !== undefined) orphanBases.add(egressHBase(bid));
                 }
             }
-            const hasUnreconciledHash = conversation.some((m) => {
+            const isUnreconciledHash = (m: EgressSourceMsg): boolean => {
                 const el = elementOfCore(m.id).element;
                 return EGRESS_H_ROOT_RE.test(el) && !orphanBases.has(egressHBase(el));
-            });
-            if (hasUnreconciledHash) {
+            };
+            const unreconciledHashMsgs = conversation.filter(isUnreconciledHash);
+            const hasUnreconciledHash = unreconciledHashMsgs.length > 0;
+            // Tool-continuation exemption (2026-12-10, owner ruling "use the
+            // server-issued rid instead of h_"): on a fold / continuation turn
+            // the NEW tool-call / tool-result messages legitimately arrive with
+            // no client msgid (the host's per-turn id harvest is stale —
+            // opencode V1 messages.transform does not re-fire on a tool
+            // continuation; the pi walker is all-or-nothing), so the kernel
+            // mints content-hash h_ for them. These are NEW messages (structurally
+            // unmatched in the op-log — resolveEgressAuthority already restored
+            // every matched prefix row to its recorded id), NOT a degraded re-send
+            // of existing rows. Demote them to the server-issued identity
+            // (buildEgressViewRows maps h_ → "" msgid; diffEgressView allocates a
+            // fresh rid) — the same treatment #8514 gives an idless session —
+            // instead of faulting. Gated tightly so the #8452 bottom line holds:
+            //   (a) EVERY unreconciled h_ is tool-form (tool-call / tool-result /
+            //       role=tool / carries tool_calls) — a degraded re-send is a
+            //       user/assistant TEXT row, and those still fault;
+            //   (b) they form the contiguous TAIL of the conversation (no recorded
+            //       msgid row sits after the first one) — continuations append at
+            //       the tail, a lost mid-history id does not.
+            // Everything else (#8098-7/-8 shape: a proven session's h_ with no
+            // reconcilable counterpart that is not a tail tool continuation) still
+            // faults atomically — nothing recorded.
+            const isToolForm = (m: EgressSourceMsg): boolean => {
+                const ct = m.contentType;
+                if (ct === "tool-call" || ct === "tool-result") return true;
+                if (m.role === "tool") return true;
+                const tc = m.tool_calls;
+                return Array.isArray(tc) && tc.length > 0;
+            };
+            let toolContinuation = false;
+            if (hasUnreconciledHash && unreconciledHashMsgs.every(isToolForm)) {
+                const firstIdx = conversation.findIndex(isUnreconciledHash);
+                toolContinuation = conversation
+                    .slice(firstIdx)
+                    .every((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
+            }
+            if (hasUnreconciledHash && !toolContinuation) {
                 throw new EgressIdentityFaultError(
                     `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
                 );

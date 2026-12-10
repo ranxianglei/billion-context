@@ -3160,12 +3160,23 @@ export class UnifiedStore {
      *  host session back to idless, which is exactly the view-based
      *  `ledgerHasHostIds` check's blind spot. Only an operator reset (which
      *  deletes the rows) clears the proof. Bounded: an index scan that stops
-     *  at the first match (LIMIT 1); an idless session scans its own rows once. */
+     *  at the first match (LIMIT 1); an idless session scans its own rows once.
+     *
+     *  SERVER-ISSUED ids are NOT client proof and are excluded: `egress-system`
+     *  (the system row), `''` (the #8514 demoted-h_ identity), and the fold's
+     *  `acp_summary_<blockId>` summary carrier. The carrier is minted by the
+     *  SERVER at fold time, so counting it would arm this sticky gate on a
+     *  session that NEVER carried a client id — the first fold of a pure
+     *  #8514 idless session would then 400 every subsequent legitimate
+     *  kernel-minted message (a session-level false-positive brick). The
+     *  `acp_summary_` prefix is the kernel's reserved anchor namespace (see
+     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. */
     egressHasHostMsgid(sessionId: string): boolean {
         const row = this.db.prepare(
             `SELECT 1 AS hit FROM egress_flow
               WHERE session_id = ? AND row_type = 'I'
                 AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
+                AND msgid NOT GLOB 'acp_summary_*'
               LIMIT 1`,
         ).get(sessionId);
         return row !== undefined;
