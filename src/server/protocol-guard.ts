@@ -92,6 +92,12 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "openai-project", // OpenAI project id (src/codex-catalog-cache.ts cache key)
     "chatgpt-account-id", // ChatGPT account id (src/codex-catalog-cache.ts cache key)
     "x-client-request-id", // client-generated request id (tracing / idempotency)
+    // --- vendor client SDK auth header ---
+    // The anthropic SDK authenticates with `x-api-key` (NOT `authorization`).
+    // The dsh-anthropic native lane stamps it on every request; rejecting it
+    // 400s every real anthropic request (#8551 allowlist baseline missed it;
+    // the local gate dsh-anthropic lane proved it: x-api-key rejected).
+    "x-api-key",
 ]);
 
 /**
@@ -105,10 +111,20 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
  * rejecting them would 400 legitimate plugin traffic (the #8551 allowlist
  * baseline missed them; egress bench / gate-stub-cells dsh cell proved it). So
  * they are tolerated as PREFIXES; everything still fails loudly by default.
+ *
+ * The same reasoning covers vendor client SDK header FAMILIES. The anthropic and
+ * google SDKs stamp their own `-`-prefixed headers on every request they make
+ * (anthropic-version, anthropic-dangerous-direct-browser-access, x-goog-api-key,
+ * x-goog-api-client, ...). The dsh-anthropic / dsh-google native lanes ride those
+ * SDKs, so the guard must tolerate the families or it 400s every real request
+ * (#8551 allowlist baseline missed them; the local gate dsh-anthropic / dsh-google
+ * lanes proved it — anthropic-version / x-goog-api-key / ... rejected).
  */
 export const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "sec-fetch-", // sec-fetch-mode / -site / -dest / -user / -port (fetch, undici, browsers)
     "x-stainless-", // OpenAI (stainless) SDK telemetry
+    "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta
+    "x-goog-", // google SDK headers: x-goog-api-key, x-goog-api-client
 ];
 
 /**

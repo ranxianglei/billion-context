@@ -226,3 +226,55 @@ test("allowlist keeps the codex / OpenAI client wire headers", () => {
         assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
     }
 });
+
+test("inspectProtocolHeaders tolerates the anthropic + google client SDK headers", () => {
+    // Positive direction of #3617: the dsh-anthropic / dsh-google native lanes ride
+    // the anthropic / google SDKs, which stamp their own auth + version headers on
+    // every request. They are legitimate SDK surface, not state-smuggling carriers,
+    // so they MUST pass — the #8551 baseline missed them and 400'd every real
+    // anthropic / google request (the local gate dsh-anthropic / dsh-google lanes
+    // proved it: x-api-key / anthropic-version / x-goog-api-key / ... rejected).
+    const vendorHeaders: Record<string, string> = {
+        "x-api-key": "sk-ant-xxx", // anthropic auth (exact-match allowlist)
+        "anthropic-version": "2023-06-01", // anthropic- prefix
+        "anthropic-dangerous-direct-browser-access": "true", // anthropic- prefix
+        "x-goog-api-key": "goog-xxx", // x-goog- prefix
+        "x-goog-api-client": "gl-node/18.17.0", // x-goog- prefix
+    };
+    assert.deepEqual(inspectProtocolHeaders(vendorHeaders), []);
+});
+
+test("allowlist keeps the anthropic + google client SDK headers", () => {
+    // Regression guard: if any of these is dropped, real anthropic / google traffic
+    // 400s under egress-on. Checked via tolerance (not exact membership) because
+    // the vendor families are tolerated as PREFIXES, not exact entries.
+    const mustKeep = [
+        "x-api-key",
+        "anthropic-version",
+        "anthropic-dangerous-direct-browser-access",
+        "x-goog-api-key",
+        "x-goog-api-client",
+    ];
+    for (const h of mustKeep) {
+        assert.deepEqual(
+            inspectProtocolHeaders({ [h]: "v" }),
+            [],
+            `${h} must stay tolerated (allowlist or prefix)`,
+        );
+    }
+});
+
+test("inspectProtocolHeaders vendor prefix tolerance does not over-widen", () => {
+    // Negative direction of #3617 for the new vendor prefixes: a header that
+    // merely CONTAINS the family name but does not START with it is still
+    // rejected (the prefixes are exact `-`-terminated family roots).
+    assert.deepEqual(
+        inspectProtocolHeaders({
+            "anthropic-version": "2023-06-01", // tolerated (prefix)
+            "x-goog-api-key": "goog-xxx", // tolerated (prefix)
+            "anthropically-metadata": "x", // rejected (contains, not prefix)
+            "x-googly-thing": "y", // rejected (contains, not prefix)
+        }),
+        ["anthropically-metadata", "x-googly-thing"],
+    );
+});
