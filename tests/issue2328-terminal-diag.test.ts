@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ServerResponse } from "node:http";
 import { pipePluginChatWithStrip, pipePluginResponsesWithStrip } from "../src/plugin.ts";
+import { absorbAbortedTurnGrowth, createSession } from "../src/session.ts";
 
 function makeRes(writes: string[]): ServerResponse {
     return {
@@ -158,3 +159,62 @@ test("Anthropic truncation keeps provider error shape without client diagnostics
     assert.equal(diag["protocol"], "anthropic");
     assert.equal(diag["cause"], "eof");
 });
+
+const sseEvent = (type: string, data: Record<string, unknown> = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+
+for (const wire of ["anthropic", "responses"] as const) {
+    const partial = wire === "anthropic"
+        ? sseEvent("message_start", { message: { id: "msg_test", model: "test-model", role: "assistant", content: [], usage: { input_tokens: 42_000 } } })
+            + sseEvent("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_test", name: "local_tool", input: {} } })
+            + sseEvent("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: "{}" } })
+        : sseEvent("response.output_text.delta", { output_index: 0, delta: "hello" });
+    const terminalType = wire === "anthropic" ? "message_stop" : "response.completed";
+    const terminal = wire === "anthropic"
+        ? sseEvent("content_block_stop", { index: 0 })
+            + sseEvent("message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } }) + sseEvent(terminalType)
+        : sseEvent(terminalType, { response: { id: "resp_test", status: "completed" } });
+
+    for (const disconnect of ["before terminal", "on terminal write", "after terminal"] as const) {
+        test(`#8202 ${wire}: client disconnect ${disconnect} only re-anchors growth if the reply is partial`, async () => {
+            const writes: string[] = [];
+            const logs: string[] = [];
+            const res = makeRes(writes);
+            const failedRead = new Error("transport aborted");
+            const write = res.write.bind(res);
+            res.write = (chunk: Buffer | string) => {
+                if (disconnect === "on terminal write" && chunk.toString().includes(`event: ${terminalType}\n`)) {
+                    res.destroyed = true;
+                    throw failedRead;
+                }
+                return write(chunk);
+            };
+            const firstChunk = Buffer.from(partial + (disconnect === "before terminal" ? "" : terminal));
+            let sent = false;
+            const stream = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                    if (!sent) {
+                        sent = true;
+                        controller.enqueue(firstChunk);
+                    } else {
+                        res.destroyed = true;
+                        controller.error(failedRead);
+                    }
+                },
+            }, { highWaterMark: 0 });
+            const session = createSession(`${wire}-${disconnect}`);
+            session.stats.lastInputTokens = 42_000;
+            session.state.nudge.lastPerMessageNudgeTokens = 40_000;
+            const log = (line: string) => logs.push(line);
+
+            if (wire === "anthropic") await pipePluginChatWithStrip(stream, res, wire, session, log);
+            else await pipePluginResponsesWithStrip(stream, res, session, log);
+
+            const partialReply = disconnect !== "after terminal";
+            assert.equal(writes.join("").includes(`event: ${terminalType}\n`), !partialReply);
+            assert.equal(session.transient?.abortReanchor?.anchor, partialReply ? 42_000 : undefined);
+            assert.equal(logs.includes("client aborted mid-stream"), partialReply);
+            absorbAbortedTurnGrowth(session, 45_000);
+            assert.equal(session.state.nudge.lastPerMessageNudgeTokens, partialReply ? 45_000 : 40_000);
+        });
+    }
+}
