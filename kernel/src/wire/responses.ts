@@ -347,7 +347,18 @@ export function responsesToCore(
                 part !== null &&
                 (part.type === "input_text" ||
                   part.type === "output_text" ||
-                  part.type === "input_image"),
+                  // #8025: only an input_image we can actually RENDER may
+                  // enter the split path. A part carrying `file_id` instead
+                  // of `image_url` (an upload reference) matched the old
+                  // type-only check, then fell through every branch in the
+                  // split loop — and the loop's `break` skips the merged
+                  // fallback that keeps `rawResponsesItem`. The part
+                  // vanished: no core, no media ref, no egress bytes.
+                  // Requiring image_url keeps such messages on the merged
+                  // path, which round-trips the part verbatim.
+                  (part.type === "input_image" &&
+                    typeof (part as { image_url?: unknown }).image_url ===
+                      "string")),
             );
           if (splittable) {
             for (const rawPart of message.content) {
