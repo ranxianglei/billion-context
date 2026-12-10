@@ -30,6 +30,11 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // The D-lane renders from the unified store's tail view — its sidecar must be
 // open (see tests/snapshot-render.test.ts for the #3771 note on ambient env).
 process.env.BILI_STORAGE_UNIFIED = "shadow";
+// Egress plane defaults ON since #8452, which creates only the 7-table schema
+// (no legacy `messages`) and fails any self-generated h_ id at the egress_flow
+// write. This render test exercises the legacy storage tail, not the egress
+// plane (which has its own suites, tests/eg-*.test.ts), so pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-d55-hermetic-")), "no-config.json");
 
 import { defaultConfig } from "acp-kernel";

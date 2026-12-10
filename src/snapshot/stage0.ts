@@ -76,6 +76,16 @@ export interface Stage0Input {
      *  last measured T, openai wire). */
     incomingTailIds?: string[] | null;
     pluginMode: boolean;
+    /** #8276 mode-2 provenance: the declared ids were lifted off the
+     *  responses WIRE (input[].id) by the lane's wire-native harvester, not
+     *  pushed on a plugin channel. Proxy-mode codex never stamps headers —
+     *  the lift IS its identity channel, so the pin consumes these ids
+     *  exactly like the plugin-mode declared array (without this, the lifted
+     *  ids died here and the egress recorder wrote content-hash h_ rows →
+     *  the #8452 identity hard gate 400'd every proxy-mode codex turn).
+     *  The R3 fault path stays plugin-gated (armed0 below): a broken lift
+     *  degrades to content-derived ids, never a 400. */
+    wireNative?: boolean;
     /** Identity consolidation (discussions/7591): the lane's IN-MEMORY
      *  conversation-bound verdict for an egress-on session
      *  (metadata.pluginAgent set → bound). When provided it REPLACES the
@@ -116,7 +126,7 @@ export interface Stage0Result {
 }
 
 export function runStage0(opts: Stage0Input): Stage0Result {
-    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wpHit, log } = opts;
+    const { sessionId, lane, msgs, incomingMsgIds, incomingSeqs, incomingTailIds, pluginMode, wireNative, wpHit, log } = opts;
     // Identity consolidation (discussions/7591): the lane-supplied
     // conversation-bound verdict (egress-on sessions — no conversations row
     // exists or will ever exist for them) wins; otherwise the legacy store
@@ -194,8 +204,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // array is captured pre-watermark (prepare-openai:83) and aligns to the
     // FULL view length on hit exactly as on miss, so validation and the pin
     // are unchanged; only the R3 consequences stay behind the `armed` gate.
-    if (pluginMode && declaredIds !== null) {
-        if (rollout) {
+    if ((pluginMode || wireNative) && declaredIds !== null) {
+        // wireNative rides the LIFT's own gate (responsesWireIds), not the
+        // plugin-lane rollout: proxy-mode codex has no other identity channel,
+        // and stripping its wire ids here would send every egress-on turn
+        // back to h_ → 400. R3 stays plugin-gated (armed0 below).
+        if (rollout || wireNative) {
             if (fullForm) {
             // Wire form when the declared length is the GROUP count (a split
             // group guarantees group count < core count, so the two modes
@@ -734,14 +748,37 @@ function tryEgressPin(
     //    h_-poisoned) ids; the #7851 occurrence-aware diff then rebuilds the
     //    ledger under the host ids. L > view surplus trailing ids are simply
     //    unused — the diff prunes them.
+    // The list slots the client's own ids matched to a ledger element.
+    const matchedJ = new Set(matched.map((m) => m.j));
     const idFor = (k: number): string | undefined => {
         const el = viewEls[k]!;
         if (el.summary) return undefined; // fold summary keeps its content-derived id
-        if (anchored && k < ledgerEls.length) {
+        const j = k + d;
+        // #8402: take the ledger's canonical id ONLY where the client's own list
+        // anchors this element to the ledger — a slot before the anchor (j<0, the
+        // prefix the server already knows) or a matched slot (the client re-sent
+        // that exact id). A slot carrying a NEW (unmatched) id is a fresh
+        // increment and must keep the client's id: the old `k < ledgerEls.length`
+        // bound assumed the view and the ledger share one element sequence, but
+        // after a restart the ledger can sit AHEAD of the client's anchor, so a
+        // tail view element with k < ledgerEls.length was stamped with a
+        // PAST-anchor ledger id belonging to a different message (a tool row's id
+        // onto an assistant text) — the identity gate then 400'd every retry and
+        // bricked the session.
+        // Third clause (stale-list guard, c6 test D): a view element that ITSELF
+        // carries the ledger element's identity at rank k takes the canonical
+        // ledger id even when its list slot is stale (carries a fresh id) — ids
+        // are never reused, so a view element whose own id equals ledgerEls[k]
+        // IS that message; the ledger cannot be a different one. Without this, a
+        // stale list that skips a ledger element (anchor a1 + new u2 while the
+        // ledger already grew z1) fell through to the list slot and mis-stamped
+        // the view's z1 element with u2.
+        const viewElem = elementOfCore(msgs[el.cores[0]!]!.id).element;
+        if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
         // REANCHOR_NOW (no overlap) or a fresh increment past the ledger.
-        const t = tailIds[k + d];
+        const t = tailIds[j];
         return t !== undefined && valid(t) ? elementOfCore(t).element : undefined;
     };
 

@@ -2,6 +2,7 @@ import type { SqliteEngineName } from "./driver.ts";
 import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
+import { rebuildCoreForExport, type EgressExportMessage } from "./egress-serve.ts";
 
 /** #3931 / #3388 step 1 — the storage backend contract.
  *
@@ -79,6 +80,14 @@ export interface StorageBackend {
      *  by default; historian callers (export/diagnostics) opt in via
      *  `includeRetired`. Every row carries `retiredAt` (null = live). */
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
+    /** #8453: egress-only sessions keep their conversation in the op log
+     *  (egress_flow), not the legacy `messages` table — KDD #25 leaves the
+     *  table absent, so getMessages returns [] for them. This materializes the
+     *  core messages from the op log (the same rebuild the wire lanes serve)
+     *  for historian readers (export). null when the session has no egress log
+     *  or it cannot rebuild. sqlite-only — mysql never carries egress tables,
+     *  so it leaves this unset and callers fall through to empty. */
+    getEgressExportMessages?(sessionId: string): Promise<EgressExportMessage[] | null>;
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]>;
     getDeadRefs(sessionId: string): Promise<{ ord: number; ref: string; refNum: number; recordedAt: number }[]>;
     getRefs(sessionId: string): Promise<RefRow[]>;
@@ -206,6 +215,17 @@ export class SqliteBackend implements StorageBackend {
     }
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         return Promise.resolve(this.store.getMessages(sessionId, opts));
+    }
+    getEgressExportMessages(sessionId: string): Promise<EgressExportMessage[] | null> {
+        try {
+            const view = this.store.egressStateView(sessionId);
+            if (view.length === 0) return Promise.resolve(null);
+            return Promise.resolve(rebuildCoreForExport(view));
+        } catch {
+            // Corrupt op log (EgressStateCorruptError) — degrade to no export
+            // rows rather than fail the whole dump.
+            return Promise.resolve(null);
+        }
     }
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]> {
         return Promise.resolve(this.store.getBlocks(sessionId, opts));

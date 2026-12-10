@@ -16,6 +16,14 @@
 #   W wire switch (mid-session) | C compressed cache (daemon steady state)
 #
 # See config.example.json for the full key list.
+#
+# Caller env knobs honored from the host (default off/empty = unchanged):
+#   GATE_CONCURRENT / GATE_P_CONC / GATE_R_CONC — lane concurrency.
+#   GATE_TURN_ALIGNED=1 — run Lane P with compress.turnAligned on and assert
+#   the turn-aligned nudge note + fold-anchor visibility on the recorded
+#   wire (scripts/gate/plugin-lanes.mjs), AND turn the mode on for the
+#   container's fast A/B/U lanes (forwarded as --turn-aligned to
+#   scripts/release-gate-local.mjs via entrypoint.sh). Opt-in per run.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -137,6 +145,10 @@ if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
 # Defaults ON whenever GATE_SNAPBASE is set (the egressplane gate exercises
 # the envelope); set "0" for the pre-envelope contrast run.
 if [ -n "$ENVELOPE" ]; then RUN+=(-e GATE_ENVELOPE="$ENVELOPE"); fi
+# GATE_MARATHON_CHUNKS: bounded P-lane fold-marathon subset for fast validation.
+# The full default remains 36 files / 3 restart cycles; an explicit small value
+# still runs every cycle, only with fewer fresh-read files per cycle.
+if [ -n "${GATE_MARATHON_CHUNKS:-}" ]; then RUN+=(-e GATE_MARATHON_CHUNKS="$GATE_MARATHON_CHUNKS"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else
@@ -153,6 +165,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_CC_STEADY_TURNS="$CC_TURNS" -e GATE_CC_CACHE_RATIO="$CC_CACHE" \
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
+  -e GATE_TURN_ALIGNED="${GATE_TURN_ALIGNED:-}" \
   -v bili-gate-npm-cache:/root/.npm \
   -v "$OUT_DIR:/work" \
   -e GATE_REV="$REV" -e GATE_SKIP="$SKIP" -e GATE_KEEP="$KEEP" \
@@ -170,7 +183,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

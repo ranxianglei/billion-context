@@ -235,9 +235,21 @@ test("anthropic: merged tool_result with a non-toolres candidate in the merged s
     assert.strictEqual(resolve(wire, host), undefined);
 });
 
-test("non-openai/anthropic payload → undefined (google/responses stay content-derived, #6525 v1)", () => {
-    const wire = { model: "fake-model", input: [{ role: "user", content: "hi" }] };
+test("google payload → undefined (google stays content-derived, #6525 v1)", () => {
+    // Gemini native carries the conversation in `contents`; resolveEnvelopeMsgIds
+    // excludes google (dsh-native.ts:1445), so it always stays content-derived.
+    const wire = { model: "fake-model", contents: [{ role: "user", parts: [{ text: "hi" }] }] };
     assert.strictEqual(resolve(wire, [user("u1", "hi")]), undefined);
+});
+
+test("responses: shorthand message item {role,content} (no type) → stamped (#8453)", () => {
+    // dsh drives the OpenAI SDK, which serializes Responses-API message items as
+    // shorthand `{role, content}` with no `type`. laneMsgIdsForResponsesWire must
+    // treat a role-bearing, type-less item as a message — or the whole turn
+    // degrades to content-hash h_ and the #8452 egress gate rejects it (IR cells).
+    // Only message items ever bear `role` (function_call/reasoning are type-tagged).
+    const wire = { model: "fake-model", input: [{ role: "user", content: "hi" }] };
+    assert.deepStrictEqual(resolve(wire, [user("u1", "hi")]), ["u1"]);
 });
 
 test("degenerate inputs → undefined (never throws)", () => {

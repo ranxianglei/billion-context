@@ -30,11 +30,13 @@ type HookCb = (e: unknown) => unknown;
 function makeCtx() {
     let requestCb: HookCb | undefined;
     let responseCb: HookCb | undefined;
+    let contextCb: HookCb | undefined;
     const ctx = {
         session: {
             hook: async (name: string, cb: HookCb) => {
                 if (name === "http.request") requestCb = cb;
                 else if (name === "http.response") responseCb = cb;
+                else if (name === "context") contextCb = cb;
                 return { dispose: () => {} };
             },
         },
@@ -47,7 +49,14 @@ function makeCtx() {
         if (responseCb === undefined) throw new Error("http.response hook not registered");
         await responseCb(e);
     };
-    return { ctx, fire, respond };
+    // The context hook is where REAL opencode V2 builds carry the host ids
+    // (the http.request seam sees only the wire body — event.messages is
+    // undefined on real builds). Fire it to harvest ids the way a live turn does.
+    const fireContext = async (e: Record<string, unknown>): Promise<void> => {
+        if (contextCb === undefined) throw new Error("context hook not registered");
+        await contextCb(e);
+    };
+    return { ctx, fire, respond, fireContext };
 }
 
 const XDG_KEYS: readonly string[] = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
@@ -73,7 +82,13 @@ const withEnv = async (vars: Record<string, string | undefined>, fn: () => Promi
 };
 
 const GATE_ON = { BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" };
-const GATE_OFF = { BILI_ROLLOUT_EGRESS_PLANE: undefined, BILI_ROLLOUT_PLUGIN_ENVELOPE: undefined };
+// #8452: a DEFAULT install now resolves both gates ON (egress plane defaults
+// on, pluginEnvelope is {percent:100}), so "gates off" can no longer be
+// expressed by leaving the rollout env unset — that would arm the envelope.
+// Force both gates explicitly off so this lane still proves the pre-envelope
+// safety property: with the bili gates disarmed, the vendor body goes out
+// byte-identical (no x_bili_env, messages array intact).
+const GATE_OFF = { BILI_ROLLOUT_EGRESS_PLANE: "0", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" };
 
 function req(url: string, body: unknown, headers: Record<string, string> = {}): Request {
     return new Request(url, {
@@ -277,7 +292,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 
-    it("gates off (default install): the vendor body goes out untouched", async () => {
+    it("gates off (explicit): the vendor body goes out untouched", async () => {
         await withEnv(GATE_OFF, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
@@ -306,6 +321,46 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             const body = await readSwapped(e);
             assert.ok(Array.isArray(body.messages), "vendor body untouched");
             assert.ok(!("x_bili_env" in body));
+        });
+    });
+
+    // REAL-BUILD SHAPE (the #5825 correction): on opencode >=2.0 the
+    // http.request seam carries NO ids (event.messages is undefined) — the host
+    // ids live on the `context` hook, which fires right before request assembly.
+    // This test fires the context hook (harvest) then http.request with NO
+    // e.messages, and asserts the envelope is STILL stamped from the harvest —
+    // i.e. opencode rides x_bili_env exactly like pi, proving alignment with the
+    // pi envelope path rather than the dead e.messages fallback.
+    it("real-build shape: no e.messages on http.request — ids harvested from the context hook stamp the envelope (pi-aligned)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_harvest`;
+            // 1. the context hook fires first with the full {id,role,content}[] list
+            //    (V2 context content is an array of AI-SDK parts, not a string —
+            //     hook-message.ts types it ReadonlyArray<object>)
+            await h.fireContext({
+                sessionID: sid,
+                messages: [
+                    { id: "msg_v2h00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2h00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                ],
+            });
+            // 2. http.request fires with NO e.messages (real-build shape) — the
+            //    envelope must be stamped from the harvest, not the dead fallback.
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> } | undefined;
+            assert.ok(env !== undefined, "envelope stamped from the context-hook harvest (no e.messages on the request event)");
+            assert.equal(env.cmd, "create");
+            assert.deepEqual(env.entries.map((x) => x.id), ["msg_v2h00000000001", "msg_v2h00000000002"]);
         });
     });
 

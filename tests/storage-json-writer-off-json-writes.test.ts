@@ -45,6 +45,10 @@ import { SessionStore, contentStoreRelPathFor, relPathFor, storageStatusLabel } 
 // Same hermeticity pin as the sibling storage suites: pin BOTH tiers so each
 // leg controls its own mode explicitly (absent now defaults to full, #3818).
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the legacy/unified storage tiers, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jwgate-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";

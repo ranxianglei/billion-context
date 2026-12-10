@@ -6,6 +6,10 @@ import * as path from "node:path";
 import { SessionStore, relPathFor } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import type { Session } from "../src/session.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// legacy unified-index identity registry (#2960 R2/R2.1), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * #2960 identity registry (R2 v1): the unified index keys sessions by the
@@ -31,6 +35,11 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// #8452 flipped the egress plane default ON; an egress-on store no longer
+// creates the legacy `messages`/`content` projection (KDD #25). This suite
+// asserts the LEGACY identity baseline, so it runs with the plane explicitly
+// OFF — the same explicit pin #8465 applies to the other #8452-collateral suites.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 const CORPUS_ID = "corpus-folded";

@@ -37,6 +37,10 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere resolves to the shadow DEFAULT (#2815 rollout flip); pin
 // the explicit legacy baseline — legs flip per test.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// web overview cold-scan row adoption (#3199), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 interface Stats {
     requests: number;

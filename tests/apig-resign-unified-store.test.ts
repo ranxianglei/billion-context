@@ -10,12 +10,20 @@ import path from "node:path";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-resign-"));
 process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`/kv resign tables); this suite exercises the legacy resign-pending
+// kv path, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");
 
 const { getStore, unifiedKvActive } = await import("../src/persist.js");
 const { hydrateResignPending, recordSignedRefusal, clearSignedRefusal, readPendingRefusals, flushResignPending, _resetResignPendingForTest } = await import("../src/apig-resign.js");
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// apig-resign pending-refusal kv migration (#5753), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const stateBili = path.join(root, "state", "billion-context");
 const legacyFile = path.join(stateBili, "resign-pending.json");

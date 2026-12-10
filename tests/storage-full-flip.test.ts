@@ -7,6 +7,10 @@ import { SessionStore, effectiveFileStorageMode, _setStoreForTest } from "../src
 import type { Session } from "../src/session.ts";
 import { resolveStorageMode } from "../src/knobs.ts";
 import { storageStatusWire, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// storage full-flip drift arbitration + reap journal (#3818/#4323/#4242), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * Storage full-flip wrap-up (#3818, absorbs #3135).

@@ -14,6 +14,10 @@ process.env.XDG_CONFIG_HOME = path.join(XDG, "config");
 process.env.BILI_PERSIST = "1";
 process.env.BILI_STORAGE_UNIFIED = "sqlite";
 process.env.NODE_ENV = "test";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This legacy-fork-adopt
+// suite exercises the legacy storage tier, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const { createInitialState, defaultConfig } = await import("../kernel/src/index.ts");
 const { anthropicToCore } = await import("../kernel/src/wire/index.ts");

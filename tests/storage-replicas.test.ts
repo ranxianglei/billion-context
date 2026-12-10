@@ -22,6 +22,10 @@ import { canonicalize, sha256 } from "./golden-canonical.ts";
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the legacy/shadow storage tiers, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // #2671 hermeticity (same pin as tests/storage-unified.test.ts): a developer
 // machine may set storage.unified in the real config or export the env; pin
 // BOTH tiers so every test below controls its own mode explicitly.

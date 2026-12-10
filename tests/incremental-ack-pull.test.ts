@@ -26,6 +26,10 @@ import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { __resetIncrementalLaneForTests } from "../src/incremental-lane.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 import { createBiliPlugin } from "../src/agent/pi.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #4352 incremental ack/pull receipt lane, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS = "1";

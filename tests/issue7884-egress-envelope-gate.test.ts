@@ -80,8 +80,12 @@ test("issue 7884 client: x_bili_env attaches only under the server's two-gate", 
         ],
     });
 
-    // Both gates off (fresh install, no rollout config): no stamp — the
-    // vendor body stays intact.
+    // Both gates explicitly off: no stamp — the vendor body stays intact.
+    // (#8452: egress plane + pluginEnvelope now default ON, so "fresh install,
+    // no rollout config" no longer means off — the gates must be set off
+    // explicitly, exactly as the field-state case below sets them.)
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
     assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
     // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope OFF — the client
@@ -120,8 +124,16 @@ test("issue 7884 server: x_bili_env with the gate off → 400, then legacy conve
     });
     for (const k of XDG_KEYS) process.env[k] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
-    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // the 7884 field state:
-    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0"; // …egress on, pluginEnvelope explicitly OFF (#8279 GA: percent 100, so "absent"/deleted ≠ off — it must be set to "0")
+    // #8452 made the egress plane default ON, and its identity gate (h_ reject)
+    // now 400s the plain legacy-convergence body below (it carries no host
+    // msgid). This test isolates the ENVELOPE gate (#7884), so pin egress OFF:
+    // the envelope gate stays OFF (envelopeGateOn = AND(egress, feature)) —
+    // r1's envelope-only body still 400s envelope_malformed (the reject keys on
+    // envelopeGateOn, not which arm is off), and r2's full body converges on the
+    // legacy lane exactly as the #7884 flow describes. The #8452 identity gate
+    // is exercised by the dedicated egress tests, not weakened here.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0"; // pluginEnvelope explicitly OFF (#8279 GA: percent 100, so "absent"/deleted ≠ off — it must be set to "0")
 
     setLogCapture(() => undefined);
     setRegistryForTest({});

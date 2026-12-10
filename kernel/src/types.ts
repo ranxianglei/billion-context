@@ -624,6 +624,16 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
+  /** #8432: turn-aligned folding — fold boundaries align to user turns.
+   *  Every turn-anchor user message joins the soft-protected zone (ranges
+   *  never span it; the #3953 truncation is the apply-side backstop), and
+   *  mid-turn user appends ("steers" — messages the host injects while the
+   *  model is still working) are carved like protected exchanges: span-safe,
+   *  never folded, never a fold boundary. A user message over
+   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
+   *  must not pin un-reclaimable context). Unset = byte-identical to the
+   *  pre-#8432 behavior. See turn-anchors.ts. */
+  turnAligned?: boolean;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
    *  `modelContextLimit` may carry the output-headroom-reserved judging
@@ -767,6 +777,10 @@ export interface NudgeDecision {
   tier: CompressionTier | null;
   breakdown: NudgeBreakdown;
   contextBreakdown?: ContextBreakdown;
+  /** #8432: true when turn-aligned folding is active — the nudge renderer
+   *  appends the turn-boundary rule note. Absent/false = the note is not
+   *  rendered (byte-identical nudge text to before). */
+  turnAligned?: boolean;
 }
 
 /** Numeric debug/reason fields exposed alongside a nudge decision. Keeping

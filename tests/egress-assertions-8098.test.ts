@@ -12,11 +12,19 @@
  *  2. h_ content-hash ids (the disconnect remint: upstream cut → the client
  *     loses its msgids → the kernel content-hashes every message → the diff
  *     retires ALL host-id rows and re-bases the session under hash ids =
- *     permanent, unrecoverable identity loss) are refused in a host-id
- *     session WHEN they re-mint an existing row (identical content, new
- *     hash id → 400-class). h_ rows with no content twin are the legitimate
- *     fold re-derivations ("h_ rows appear ONLY where the fold compressed"
- *     — the #7983 gate contract) and are allowed.
+ *     permanent, unrecoverable identity loss). Since the 2026-12-09 owner
+ *     ruling the gate is UNIVERSAL: ANY h_ msgid reaching an egress_flow
+ *     write is a 400-class fault and the WHOLE request fails. AMENDED
+ *     2026-12-10 (owner task — server-issued identity): the record path no
+ *     longer MINTS h_ ops at all — buildEgressViewRows maps kernel
+ *     content-hash ids to the server-issued "" identity (the rid IS the
+ *     message number), so idless clients (pure proxy / MCP / no-envelope
+ *     lanes) record instead of 400-ing. A host-id ledger still refuses h_
+ *     turns (the recordEgressTurn pre-check, not armed-gated — a degraded
+ *     request must never re-base it), and the writeFlowOps gate stays as
+ *     the defense layer for any future writer. (The old #8098 shape only
+ *     refused h_ ids that re-minted an existing row; the twin-less fold
+ *     shape and the non-armed sessions are closed.)
  *  3. a ledger row may VANISH from the view only under a fold (its wire id
  *     is covered by the in-memory block set) or a reanchor (create). Any
  *     other disappearance = a client deleting history → 500-class
@@ -146,23 +154,30 @@ test("#8098-3: h_ remint incident — identical content under hash ids in a host
     // the SAME messages — same bytes (modulo the id), new h_ ids
     assert.throws(
         () => turn(st, sid, [M(H(1), "alpha"), M(H(2), "bravo")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /re-minted over ledger row/.test(err.message),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /host-id ledger/.test(err.message),
     );
     assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded — the session is NOT re-based under hash ids");
     assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
-test("#8098-4: fold re-derivation — h_ rows WITHOUT a content twin (the fold changed the content) are the legitimate shape", { timeout: 60_000 }, () => {
+test("#8098-4 (2026-12-09 hardening): fold re-derivation h_ rows are ALSO a fault — ANY self-generated h_ id at the flow write fails the whole request", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-fold";
     turn(st, sid, [M("a1", "alpha"), M("b1", "bravo"), M("c1", "charlie"), M("d1", "delta")]);
+    const before = flowCount(dbOf(st), sid);
     // the fold compresses a1..c1 into a summary; the c1 content is RE-DERIVED
-    // (the kernel re-renders it) → an h_ row whose content has no prev twin
+    // (the kernel re-renders it) → an h_ row. The old ruling (#8098-4) allowed
+    // h_ rows WITHOUT a content twin; the 2026-12-09 owner ruling closed the
+    // loophole: with the egress plane ON the ledger records host/client ids
+    // ONLY — an h_ id reaching the flow write is the request failing, no
+    // matter what shape it has.
     const hC = H(99);
-    const view = turn(st, sid, [M("acp_summary_x1", "fold summary of a1 b1 c1"), M(hC, "c1 re-rendered by the fold"), M("d1", "delta")], { blockLedger: fold("blk1", ["a1", "b1", "c1"]) });
-    assert.ok(view.some((r) => r.msgid === hC), "the fold's re-derived h_ row recorded (no content twin → not the incident)");
-    assert.ok(view.some((r) => r.msgid === "d1"), "the surviving tail kept its client id");
-    assert.ok(!view.some((r) => r.msgid === "a1" || r.msgid === "b1" || r.msgid === "c1"), "the folded host rows retired (covered by the block set)");
+    assert.throws(
+        () => turn(st, sid, [M("acp_summary_x1", "fold summary of a1 b1 c1"), M(hC, "c1 re-rendered by the fold"), M("d1", "delta")], { blockLedger: fold("blk1", ["a1", "b1", "c1"]) }),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
+    );
+    assert.equal(flowCount(dbOf(st), sid), before, "the fault is atomic: the fold turn recorded NOTHING");
+    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
 test("#8098-5: a ledger row vanishing without a fold or reanchor → 500-class invariant fault", { timeout: 60_000 }, () => {
@@ -256,26 +271,40 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     );
 });
 
-test("#8098-7: degraded-turn h_ rows retire freely when the host-id truth converges back", { timeout: 60_000 }, () => {
+test("#8098-7 (2026-12-10 amendment — server-issued identity): an IDLESS ledger takes h_ sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-degrade";
-    // a record-only (non-armed) turn — the sanctioned degraded write: the pin
-    // failed, the kernel content-hashed the row
-    turn(st, sid, [M(H(7), "degraded row")], { armed: false });
-    // the envelope recovers: the host id returns and the h_ row retires
-    const view = turn(st, sid, [M("a1", "degraded row")] , { reanchor: true });
-    assert.ok(view.some((r) => r.msgid === "a1"), "the host id converged back");
-    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "the degraded h_ row retired (the D gate's h_ exemption — without it one bail turn would 500 forever)");
+    // the 2026-12-09 ruling refused every h_ at the flow write. The
+    // 2026-12-10 owner task supersedes it for the case the plane exists
+    // for: a client WITHOUT stable ids (pure proxy / MCP / idless lanes).
+    // An EMPTY ledger has no host ids to protect — the kernel's content-hash
+    // id is a fingerprint, buildEgressViewRows maps it to the server-issued
+    // "" identity, and the rid diffEgressView allocates is the message's
+    // number (the ACP tag). The turn records; nothing is lost on restart.
+    const view = turn(st, sid, [M(H(7), "idless first row")], { armed: false });
+    assert.ok(flowCount(dbOf(st), sid) > 0, "the idless turn recorded");
+    const row = view.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    assert.ok(row, "the row is in the view");
+    assert.equal(row!.msgid, "", "the msgid column carries the server-issued \"\" identity");
+    assert.equal(row!.rid, 1, "the rid (message number) is the server-issued identity");
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id ever entered the ledger");
 });
 
-test("#8098-8: non-armed turns stay permissive (a generic legacy client may edit its own history)", { timeout: 60_000 }, () => {
+test("#8098-8 (2026-12-10 amendment — server-issued identity): a HOST-id ledger still refuses h_ turns (the pre-check is not armed-gated)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-permissive";
-    turn(st, sid, [M(H(1), "alpha")], { armed: false });
-    // the SAME h_ remint shape that is a 400-class fault on an armed session:
-    // on a non-armed (record-only) session it records as a plain diff
-    const view = turn(st, sid, [M(H(1), "alpha edited by the client")], { armed: false });
-    assert.ok(view.some((r) => r.msgid === H(1)), "the non-armed session recorded the edit (no hard gate — the rollout must not brick generic clients)");
+    // the record-only (generic legacy client) permissiveness stays CLOSED
+    // for a ledger that carries host/client ids: an h_ turn against it is
+    // the disconnect remint / degraded request — the recordEgressTurn
+    // pre-check fails it BEFORE the diff (400-class, atomic), armed or not.
+    turn(st, sid, [M("a1", "alpha")]);
+    const before = flowCount(dbOf(st), sid);
+    assert.throws(
+        () => turn(st, sid, [M("a1", "alpha"), M(H(1), "alpha re-minted")], { armed: false }),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
+    );
+    assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded");
+    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
 test("#8098-9: the system row is the one designed U (cache-anchor refresh — owner-confirmed)", { timeout: 60_000 }, () => {

@@ -52,6 +52,11 @@ async function harness(): Promise<H> {
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // Legacy rolling-cache-mark test drives raw proxy turns without host msg
+    // ids; with the egress plane DEFAULT-ON those turns carry content-hash ids
+    // and the universal h_ write gate fails them (400). This suite exercises
+    // cache-mark bookkeeping, not the egress plane — force the legacy mode.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();

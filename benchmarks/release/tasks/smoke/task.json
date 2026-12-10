@@ -1,0 +1,10 @@
+{
+  "id": "smoke",
+  "description": "管线验证:模型应回一个词 PONG。判分=输出含 PONG。",
+  "prompt": "Reply with exactly one word: PONG",
+  "timeoutMs": 120000,
+  "grader": {
+    "type": "transcript-contains",
+    "expect": "PONG"
+  }
+}

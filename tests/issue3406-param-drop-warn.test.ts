@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the issue 3406 param-drop warning (#3406), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
