@@ -126,6 +126,22 @@ export function adminRelayActiveInDraft(text: string): boolean {
     return (sec as Record<string, unknown>).adminRelay === true;
 }
 
+// #8545: does this config draft carry an ENABLED admin-remote knob? Same
+// strict-on-value discipline as adminRelayActiveInDraft above: "true", 1 and
+// other truthy typos do not count; malformed drafts report false.
+export function adminRemoteActiveInDraft(text: string): boolean {
+    let draft: unknown;
+    try {
+        draft = parseConfigDraft(text);
+    } catch {
+        return false;
+    }
+    if (draft === null || typeof draft !== "object" || Array.isArray(draft)) return false;
+    const sec = (draft as Record<string, unknown>).security;
+    if (sec === null || sec === undefined || typeof sec !== "object" || Array.isArray(sec)) return false;
+    return (sec as Record<string, unknown>).adminRemote === true;
+}
+
 // #4906 P3: i18n bl.sub promises the feed turns over "约 1 小时一次", but the
 // panel kept its ONE fetch for the whole tab lifetime — pure staleness gate
 // for loadBlog's cache, inlined into the browser IIFE below via toString()
@@ -141,6 +157,7 @@ export const WEB_CLIENT = `(function () {
     const stripJsoncTrailingCommas = ${stripJsoncTrailingCommas.toString()};
     const parseConfigDraft = ${parseConfigDraft.toString()};
     const adminRelayActiveInDraft = ${adminRelayActiveInDraft.toString()};
+    const adminRemoteActiveInDraft = ${adminRemoteActiveInDraft.toString()};
     const blogCacheStale = ${blogCacheStale.toString()};
     // Markdown + syntax-highlight core — the same single implementation the
     // server uses (web/mdrender.ts), inlined like the JSONC helpers above.
@@ -705,6 +722,7 @@ export const WEB_CLIENT = `(function () {
         ["card-quick", "card-file", "summary-settings"].forEach((id) => { const c = $(id); if (c) c.style.borderColor = dirty ? "#bf8700" : ""; });
         document.querySelectorAll(".cfg-dirty-note").forEach((n) => { n.hidden = !dirty; });
         refreshRelayWarn();
+        refreshRemoteWarn();
     }
     // #3816: the admin-relay warning rides every editor change and the initial
     // load, so it shows WHILE the user is setting security.adminRelay — before
@@ -717,6 +735,23 @@ export const WEB_CLIENT = `(function () {
             el.hidden = false;
             el.classList.add("show");
             el.textContent = t("cfg.relay_warn");
+        } else {
+            el.hidden = true;
+            el.classList.remove("show");
+            el.textContent = "";
+        }
+    }
+    // #8545: same discipline as the relay warning — the admin-remote warning
+    // rides every editor change and the initial load, so it shows WHILE the
+    // user is setting security.adminRemote, before the save lands.
+    function refreshRemoteWarn() {
+        const el = $("cfg-remote-warn");
+        const fe = $("cfg-file-edit");
+        if (!el || !fe) return;
+        if (adminRemoteActiveInDraft(fe.value)) {
+            el.hidden = false;
+            el.classList.add("show");
+            el.textContent = t("cfg.remote_warn");
         } else {
             el.hidden = true;
             el.classList.remove("show");

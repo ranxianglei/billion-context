@@ -1,11 +1,12 @@
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { CompressionCore, Config } from "acp-kernel";
 import { APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, readPendingRefusals, unresolvedRefusals } from "../apig-resign.js";
 import { handleAcpCache, readKeySwitchStats, readModelSwitchStats, readProjSwitchStats, readPromptSwitchStats } from "../cache-ledger.js";
 import type { ProxyOptions } from "../config.js";
-import { loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
+import { adminRemoteEnabled, loadConfigFile, loadNamedProviders, loadOptions, loadRoutes, resolveResignSettings } from "../config.js";
 import { resetEgressModuleCache } from "../egress-transforms.js";
 import { applyCompressSettings, listResolvedPacks, resolveCompressSurfaceDetailed } from "../compress-settings.js";
 import { clearConflictEvents, summarizeConflicts } from "../conflict-watch.js";
@@ -148,10 +149,20 @@ function isTrustedAdminOrigin(origin: string | undefined, host: string | undefin
  *  Exported for handle.ts; returns an error string, or undefined when the
  *  request may proceed. */
 export function adminGateDenial(req: http.IncomingMessage, bindHost: string): string | undefined {
+    // #409: never reachable THROUGH the bili tunnel, not even from a loopback
+    // client — the tunnel's inner connection originates from the proxy itself,
+    // so the source-address check alone is satisfied and a `--host 0.0.0.0`
+    // peer could otherwise PUT /__bili/config over the tunnel. Clients have no
+    // legitimate reason to send the marker, and a spoofed value only locks the
+    // spoofer out of admin paths.
     if (headerValue(req, BILI_TUNNEL_HEADER) !== undefined) {
         return "management endpoints are not reachable through the bili tunnel";
     }
-    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    // #8545: security.adminRemote (default off, fail-closed) opens this
+    // source-address gate for a standalone LAN box with no embedding host;
+    // the Host/Origin pin widens to our own interface names instead, so DNS
+    // rebinding stays defeated.
+    if (!adminRemoteEnabled() && !isLoopbackAddress(req.socket.remoteAddress)) {
         return `management endpoints are loopback-only; access denied for ${req.socket.remoteAddress ?? "unknown"}`;
     }
     if (!isTrustedAdminOrigin(req.headers.origin, req.headers.host, adminTrustedHostnames(bindHost))) {
@@ -165,6 +176,20 @@ function adminTrustedHostnames(bindHost: string): Set<string> {
     const bound = normalizeAdminHostname(bindHost);
     if (bound && bound !== "0.0.0.0" && bound !== "::" && !names.includes(bound)) {
         names.push(bound);
+    }
+    // #8545: with security.adminRemote a remote operator opens the panel by
+    // the machine's OWN address, so our interface addresses (and hostname)
+    // join the trusted set. The rebinding property of #115/#1537 survives:
+    // an attacker's domain can never equal one of the machine's own names.
+    if (adminRemoteEnabled()) {
+        for (const addrs of Object.values(os.networkInterfaces())) {
+            for (const addr of addrs ?? []) {
+                const hn = normalizeAdminHostname(addr.address.split("%", 1)[0]);
+                if (hn && !names.includes(hn)) names.push(hn);
+            }
+        }
+        const hostname = normalizeAdminHostname(os.hostname());
+        if (hostname && !names.includes(hostname)) names.push(hostname);
     }
     return new Set(names);
 }
@@ -204,39 +229,24 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
-    // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
-    // to loopback connections. The proxy default host is 127.0.0.1 (loopback
-    // only), but a user can set --host 0.0.0.0 to share the proxy on a LAN —
-    // in that case we still must NOT expose management to the LAN. Only the
-    // proxy /bili/ and CONNECT (model traffic) endpoints remain open to all.
+    // rewrite upstream routing to exfiltrate API keys (MITM). They are
+    // loopback-only by default: --host 0.0.0.0 on a LAN shares only the /bili/
+    // and CONNECT (model traffic) endpoints; opening management to the network
+    // is the explicit opt-in security.adminRemote (#8545). The gate itself is
+    // adminGateDenial — one implementation shared with the handle.ts
+    // re-entries (#3248): anti-tunnel (#409), source-address, Host/Origin pin
+    // (#115/#1537/#3513).
     // #1073/#3245: self-addressed absolute-form requests arrive already
     // rewritten to origin form by handle() (selfAddressedLocalPath), so the
-    // gates below always judge a path, never a full URL.
+    // gate always judges a path, never a full URL.
     const isAdminPath = isManagementPath(req.url);
-    // #409: management must never be reachable THROUGH the bili tunnel, not
-    // even from a loopback client: the tunnel's inner connection originates
-    // from the proxy itself, so the remoteAddress gate alone is satisfied and
-    // a `--host 0.0.0.0` peer could otherwise PUT /__bili/config over the
-    // tunnel. forward() stamps this marker on every /bili/ absolute-URL
-    // forward; clients have no legitimate reason to send it, and a spoofed
-    // value only locks the spoofer out of admin paths.
-    if (isAdminPath && headerValue(req, BILI_TUNNEL_HEADER) !== undefined) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "management endpoints are not reachable through the bili tunnel" }));
-        return;
-    }
-    if (isAdminPath && !isLoopbackAddress(req.socket.remoteAddress)) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "management endpoints are loopback-only; access denied for " + (req.socket.remoteAddress ?? "unknown") }));
-        return;
-    }
-    // localPort, not opts.port: when listening on port 0 (dynamic assignment,
-    // programmatic embedding, tests) the real port differs from opts.port and
-    // pinning to the configured value would 403 every admin request.
-    if (isAdminPath && !isTrustedAdminOrigin(req.headers.origin, req.headers.host, adminTrustedHostnames(opts.host))) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "management request origin does not match the local bili UI" }));
-        return;
+    if (isAdminPath) {
+        const denial = adminGateDenial(req, opts.host);
+        if (denial !== undefined) {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: denial }));
+            return;
+        }
     }
     if (req.method === "GET" && req.url === "/__bili/stats") return sendStats(res);
     if (req.method === "GET" && req.url?.startsWith("/__bili/cache-report")) return sendCacheReport(res, req.url);
