@@ -17,7 +17,9 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { constants as bufferConstants } from "node:buffer";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, readSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -117,21 +119,140 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
-export function rewriteArchiveLog(file: string, text: string): void {
+/** #8338: V8's hard cap on a single JS string. `readFileSync(file, "utf8")`
+ *  THROWS past it, so the archive restore path must never slurp the whole
+ *  append-only log into one string — a >512 MiB archive.jsonl used to make
+ *  EVERY restore fail, and the bare catch mislabeled the size limit as
+ *  "export-corrupt". */
+const MAX_STRING_LENGTH = bufferConstants.MAX_STRING_LENGTH;
+
+/** #8338: bytes pulled per read while streaming the archive log. A 1 GiB
+ *  log is ~1024 reads; memory stays O(chunk + longest line) regardless of
+ *  the log's total size. */
+const ARCHIVE_LOG_READ_CHUNK = 1024 * 1024;
+
+/** #8338: stream one archive JSONL as complete lines without materializing
+ *  the file. Chunk boundaries go through StringDecoder so a multibyte
+ *  character split across two reads is assembled instead of corrupted (the
+ *  same discipline as src/log-file-lines.ts). A trailing fragment without a
+ *  newline is yielded as the final line.
+ *
+ *  A line longer than `maxLineLength` can never become a JS string, so it
+ *  is reported as `null` — the caller skips it (an unparseable line is
+ *  already the restore path's documented skip case) — instead of throwing
+ *  and killing the whole scan. `maxLineLength` is injectable for tests;
+ *  the default is V8's hard cap. */
+export function* readArchiveLogLines(
+    file: string,
+    maxLineLength: number = MAX_STRING_LENGTH,
+    chunkBytes: number = ARCHIVE_LOG_READ_CHUNK,
+): Generator<string | null> {
+    const decoder = new StringDecoder("utf8");
+    const buf = Buffer.allocUnsafe(chunkBytes);
+    const fd = openSync(file, "r");
+    try {
+        let pieces: string[] = [];
+        let pieceLen = 0;
+        let oversized = false;
+        function* feed(text: string): Generator<string | null> {
+            let start = 0;
+            while (start < text.length) {
+                const nl = text.indexOf("\n", start);
+                const end = nl === -1 ? text.length : nl;
+                const complete = nl !== -1;
+                const piece = text.slice(start, end);
+                start = complete ? nl + 1 : text.length;
+                if (oversized) {
+                    // Consume the rest of the oversized line, then resume.
+                    if (complete) oversized = false;
+                    continue;
+                }
+                pieces.push(piece);
+                pieceLen += piece.length;
+                if (pieceLen > maxLineLength) {
+                    pieces = [];
+                    pieceLen = 0;
+                    // The line ended with this piece → the next piece starts
+                    // a fresh line; otherwise keep consuming until its end.
+                    oversized = !complete;
+                    yield null;
+                    continue;
+                }
+                if (complete) {
+                    yield pieces.length === 1 ? pieces[0]! : pieces.join("");
+                    pieces = [];
+                    pieceLen = 0;
+                }
+            }
+        }
+        for (;;) {
+            const n = readSync(fd, buf, 0, buf.length, null);
+            if (n === 0) break;
+            yield* feed(decoder.write(buf.subarray(0, n)));
+        }
+        yield* feed(decoder.end());
+        if (pieces.length > 0 && !oversized) yield pieces.join("");
+    } finally {
+        closeSync(fd);
+    }
+}
+
+export interface ArchiveLogScan {
+    /** The NEWEST matching line, parsed (null when no line matched). */
+    matched: unknown;
+    /** Total matching lines — >1 means stale duplicates (#6317). */
+    matchCount: number;
+    /** Lines skipped because they exceed the string cap (unparseable). */
+    oversizedSkipped: number;
+}
+
+/** #8338: forward scan for the newest line whose parsed head satisfies
+ *  `isMatch` — the streaming replacement for the old reverse scan over a
+ *  fully slurped array. Same "newest match wins" semantics (#6317) and the
+ *  same skip-malformed behavior, but memory stays O(longest line). Read-
+ *  level failures (open/read errors) propagate to the caller, which owns
+ *  the honest labeling. */
+export function scanArchiveLogLines(file: string, isMatch: (head: Record<string, unknown>) => boolean): ArchiveLogScan {
+    let matched: unknown = null;
+    let matchCount = 0;
+    let oversizedSkipped = 0;
+    for (const line of readArchiveLogLines(file)) {
+        if (line === null) { oversizedSkipped += 1; continue; }
+        if (!line.trim()) continue;
+        let head: unknown;
+        try { head = JSON.parse(line) as unknown; } catch { continue; }
+        if (head !== null && typeof head === "object" && isMatch(head as Record<string, unknown>)) {
+            matched = head;
+            matchCount += 1;
+        }
+    }
+    return { matched, matchCount, oversizedSkipped };
+}
+
+/** #8338: streaming twin of the old slurp-and-join rewrite — copies the
+ *  archive log to a temp file minus every line `drop` rejects, then
+ *  atomically renames over the original (same temp+fsync+rename
+ *  atomicity; tests/atomic-archive-rewrite.test.ts pins it). Memory stays
+ *  O(longest kept line) instead of O(whole file). Errors propagate — the
+ *  atomicity test asserts a failed write leaves the original untouched. */
+export function rewriteArchiveLogStreaming(file: string, drop: (line: string) => boolean): void {
     const target = realpathSync(file);
     const tmp = `${target}.${randomUUID()}.tmp`;
-    let fd: number | undefined;
+    let outFd: number | undefined;
     try {
         const mode = statSync(target).mode & 0o777;
-        fd = openSync(tmp, "wx", mode);
-        fchmodSync(fd, mode);
-        writeFileSync(fd, text);
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = undefined;
+        outFd = openSync(tmp, "wx", mode);
+        fchmodSync(outFd, mode);
+        for (const line of readArchiveLogLines(target)) {
+            if (line === null || drop(line)) continue;
+            writeFileSync(outFd, line + "\n");
+        }
+        fsyncSync(outFd);
+        closeSync(outFd);
+        outFd = undefined;
         renameSync(tmp, target);
     } finally {
-        if (fd !== undefined) closeSync(fd);
+        if (outFd !== undefined) closeSync(outFd);
         try { unlinkSync(tmp); } catch { /* rename already consumed the temporary file */ }
     }
 }
@@ -4259,37 +4380,26 @@ export class UnifiedStore {
         // block restoring OTHER sessions). Newest first: when the log holds
         // more than one line for this session (an archive whose sweep never
         // committed, then a later successful one), the last line appended is
-        // the state the session was actually archived in.
-        let lineNo = -1;
-        let matchCount = 0;
-        let rawLines: string[] = [];
+        // the state the session was actually archived in. #8338: streamed
+        // line-by-line — the old readFileSync slurp threw past V8's string
+        // cap on a >512 MiB log, and the bare catch mislabeled that size
+        // limit as "export-corrupt". Read-level failures now get their own
+        // reason and the real error is logged instead of swallowed.
+        let scan: ArchiveLogScan;
         try {
-            rawLines = readFileSync(exportPath, "utf8").split("\n");
-            for (let i = rawLines.length - 1; i >= 0; i--) {
-                if (!rawLines[i].trim()) continue;
-                let candidate: unknown;
-                try {
-                    candidate = JSON.parse(rawLines[i]) as unknown;
-                } catch {
-                    continue;
-                }
-                // #6317: count ALL entries for this session. The reverse scan
-                // meets the NEWEST line first — keep that; a plain
-                // `lineNo = i` without break would end on the OLDEST.
-                if (candidate && typeof candidate === "object" && "sessionId" in candidate && candidate.sessionId === sessionId) { if (lineNo === -1) lineNo = i; matchCount += 1; }
-            }
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
+            scan = scanArchiveLogLines(exportPath, (head) => "sessionId" in head && head.sessionId === sessionId);
+        } catch (err) {
+            loggerLog("error", `[storage] archive log unreadable (${exportPath}): ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, reason: "export-unreadable" };
         }
-        if (lineNo === -1) return { ok: false, reason: "export-missing" };
-        try {
-            dump = JSON.parse(rawLines[lineNo]) as typeof dump;
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
+        if (scan.oversizedSkipped > 0) {
+            loggerLog("warn", `[storage] archive log ${exportPath}: skipped ${scan.oversizedSkipped} line(s) exceeding the ${MAX_STRING_LENGTH}-char string cap (unparseable)`);
         }
+        if (scan.matched === null) return { ok: false, reason: "export-missing" };
+        dump = scan.matched as typeof dump;
         if (!dump.session || dump.session.sessionId !== sessionId) return { ok: false, reason: "export-mismatch" };
-        if (matchCount > 1) {
-            loggerLog("warn", `[#6317] archive log contained ${matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
+        if (scan.matchCount > 1) {
+            loggerLog("warn", `[#6317] archive log contained ${scan.matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
         }
         const sess: NonNullable<typeof dump.session> = dump.session;
         this.db.transaction(() => {
@@ -4365,20 +4475,20 @@ export class UnifiedStore {
         // pre-fix failed archive can leave more than one line; restore now
         // already used the newest match and removes all matches, warning when
         // stale lines were present so the loss pattern is diagnosable.
-        const kept: string[] = [];
+        // #8338: streamed rewrite — the old slurp-and-join held the whole
+        // log in memory a second time.
         let ownLines = 0;
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
+        rewriteArchiveLogStreaming(exportPath, (line) => {
+            if (!line.trim()) return true;
             try {
-                const head = JSON.parse(l) as { sessionId?: string };
+                const head = JSON.parse(line) as { sessionId?: string };
                 if (head.sessionId === sessionId) {
                     if (++ownLines === 2) loggerLog("warn", `[storage] archive log holds more than one line for session ${sessionId}: the newest was restored, older ones are dropped`);
-                    continue;
+                    return true;
                 }
-            } catch { continue; }
-            kept.push(l);
-        }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+            } catch { return true; }
+            return false;
+        });
         loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
     }
@@ -4443,18 +4553,22 @@ export class UnifiedStore {
     restoreBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
-        let rawLines: string[];
-        try { rawLines = readFileSync(exportPath, "utf8").split("\n"); } catch { return { ok: false, reason: "export-corrupt" }; }
-        let lineNo = -1;
-        for (let i = rawLines.length - 1; i >= 0; i--) {
-            if (!rawLines[i].trim()) continue;
-            let head: unknown;
-            try { head = JSON.parse(rawLines[i]) as unknown; } catch { continue; }
-            if (head && typeof head === "object" && "sessionId" in head && "blockId" in head && head.sessionId === sessionId && head.blockId === blockId) { lineNo = i; break; }
+        // #8338: streamed scan — the old readFileSync slurp threw past V8's
+        // string cap on a >512 MiB log, and the bare catch mislabeled that
+        // size limit as "export-corrupt". Read-level failures now get their
+        // own reason and the real error is logged.
+        let scan: ArchiveLogScan;
+        try {
+            scan = scanArchiveLogLines(exportPath, (head) => "sessionId" in head && "blockId" in head && head.sessionId === sessionId && head.blockId === blockId);
+        } catch (err) {
+            loggerLog("error", `[storage] block archive log unreadable (${exportPath}): ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, reason: "export-unreadable" };
         }
-        if (lineNo === -1) return { ok: false, reason: "not-found" };
-        let dump: { block: Record<string, unknown>; content: Record<string, string> };
-        try { dump = JSON.parse(rawLines[lineNo]) as typeof dump; } catch { return { ok: false, reason: "export-corrupt" }; }
+        if (scan.oversizedSkipped > 0) {
+            loggerLog("warn", `[storage] block archive log ${exportPath}: skipped ${scan.oversizedSkipped} line(s) exceeding the ${MAX_STRING_LENGTH}-char string cap (unparseable)`);
+        }
+        if (scan.matched === null) return { ok: false, reason: "not-found" };
+        const dump = scan.matched as { block: Record<string, unknown>; content: Record<string, string> };
         this.db.transaction(() => {
             // Twin probe FIRST: a pre-existing live block keeps authority and we
             // must not touch content refcounts (the reviewed leak path). The FK
@@ -4480,16 +4594,14 @@ export class UnifiedStore {
                 dump.block.active as number, dump.block.created_at as number, dump.block.covered_hash as string, dump.block.payload_json as string,
             );
         });
-        const kept: string[] = [];
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
+        rewriteArchiveLogStreaming(exportPath, (line) => {
+            if (!line.trim()) return true;
             try {
-                const head = JSON.parse(l) as { sessionId?: string; blockId?: string };
-                if (head.sessionId === sessionId && head.blockId === blockId) continue;
-            } catch { continue; }
-            kept.push(l);
-        }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+                const head = JSON.parse(line) as { sessionId?: string; blockId?: string };
+                if (head.sessionId === sessionId && head.blockId === blockId) return true;
+            } catch { return true; }
+            return false;
+        });
         loggerLog("info", `[#5312] restored block ${blockId} into ${sessionId} from ${exportPath}`);
         return { ok: true };
     }
