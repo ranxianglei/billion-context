@@ -395,6 +395,7 @@ export function integrityCheckRunsForTests(): number {
 export function resetIntegrityCheckStateForTests(): void {
     checkRuns = 0;
     inflight.clear();
+    recheckIntervalOverride = null;
 }
 
 let syncThresholdOverride: number | null = null;
@@ -408,4 +409,52 @@ export function setIntegritySyncThresholdForTests(bytes: number | null): void {
 /** The sync/async threshold in force — the constant unless a test overrode it. */
 function effectiveSyncThreshold(): number {
     return syncThresholdOverride ?? INTEGRITY_SYNC_THRESHOLD_BYTES;
+}
+
+// --- periodic runtime recheck (#8168) ---------------------------------------
+
+/** A store that booted healthy must re-verify during its lifetime: corruption
+ * that lands AFTER open (a second writer, a single-write bug, a hardware bit
+ * flip) is invisible to the boot-time scan and, without a runtime recheck,
+ * stays undetected until the next boot — the #8168 incident (9 h of silent
+ * propagation, the bad page's referrer drifting tree 38 → tree 43, found only
+ * by a THIRD process's boot scan, not the process owning the data). The check
+ * machinery (worker / read-only connection / ALARM-only / foreign-writer
+ * detection) is exactly the open-time background check; this only re-schedules
+ * it. 15 min is the issue's own first suggestion; a 252 MiB quick_check is
+ * ~0.07 s read-only, so a full day costs < 1 min of CPU and takes no write
+ * lock (WAL allows concurrent readers). */
+const INTEGRITY_RECHECK_INTERVAL_MS = 15 * 60 * 1000;
+
+let recheckIntervalOverride: number | null = null;
+
+/** Test seam: shrink the runtime recheck cadence so a test need not wait 15 min. */
+export function setIntegrityRecheckIntervalForTests(ms: number | null): void {
+    recheckIntervalOverride = ms;
+}
+
+function effectiveRecheckInterval(): number {
+    return recheckIntervalOverride ?? INTEGRITY_RECHECK_INTERVAL_MS;
+}
+
+/** Start the periodic runtime recheck for `dbPath`. Returns a stop function
+ * the store's close() calls. `BILI_STORAGE_QUICK_CHECK=0` returns a no-op stop
+ * (the opt-out means no check at all, including runtime rechecks). A firing
+ * whose check is already in flight is skipped — the open-time, close-time and
+ * runtime checks share the same `inflight` guard, so a slow scan never stacks
+ * a second worker on top of itself. The timer is unref'd so it never holds the
+ * process open. */
+export function startPeriodicIntegrityRecheck(
+    dbPath: string,
+    onVerdict?: (ok: boolean) => void,
+    foreignWriter?: () => number | null,
+    onForeignSeen?: (pid: number) => void,
+): () => void {
+    if (process.env.BILI_STORAGE_QUICK_CHECK === "0") return () => {};
+    const timer = setInterval(() => {
+        if (inflight.has(dbPath)) return; // a check is already running
+        scheduleBackgroundIntegrityCheck(dbPath, onVerdict, foreignWriter, onForeignSeen);
+    }, effectiveRecheckInterval());
+    timer.unref();
+    return () => clearInterval(timer);
 }
