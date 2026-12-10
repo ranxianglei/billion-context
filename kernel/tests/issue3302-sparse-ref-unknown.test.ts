@@ -163,7 +163,7 @@ test("tombstoned dead ref with no visible neighbor classifies DEAD, not unknown 
   assert.deepEqual(result.state.deadRefs, ["m00006"]);
 });
 
-test("all-unknown gate names the failing endpoint per range (billion-context#3302 Ask 2)", () => {
+test("when no range resolves, the gate names the failing endpoint per range (billion-context#3302 Ask 2)", () => {
   const { core, state, messages } = sessionWith(10);
   const droppedRaw = hostPrune(state, "m00007");
   const view = messages.filter((m) => m.id !== droppedRaw);
@@ -177,9 +177,44 @@ test("all-unknown gate names the failing endpoint per range (billion-context#330
 
   assert.equal(result.result.blocksCreated, 0);
   assert.equal(result.result.errors.length, 2);
-  assert.match(result.result.errors[0]!, /None of the 1 requested range\(s\) resolved — every ref is unknown to this session/);
+  assert.match(result.result.errors[0]!, /None of the 1 requested range\(s\) resolved — at least one endpoint is unknown to this session/);
   assert.match(result.result.errors[0]!, /failing endpoints: endId=m00007/);
   assert.match(result.result.errors[0]!, /Do not probe for valid numbers/);
   assert.doesNotMatch(result.result.errors[0]!, /cannot come from an earlier compress in this session/);
   assert.match(result.result.errors[1]!, /endId="m00007" was never allocated in this session or was pruned after allocation/);
+});
+
+test("#7918: a known block can be reused when only the other endpoint was unknown", () => {
+  const { core, state, messages } = sessionWith(8);
+  const seeded = core.applyCompression({
+    ranges: [
+      { startRef: "m00001", endRef: "m00002", summary: "copper cover" },
+      { startRef: "m00003", endRef: "m00004", summary: "linen binding" },
+    ],
+    messages, state, config: config(),
+  });
+  assert.deepEqual(seeded.state.blocks.map(b => b.blockId), ["b1", "b2"]);
+  const cfg = config({ compress: { minCompressRange: 5000, maxSummaryLength: 0, minSummaryLength: 0 } });
+  const rejected = core.applyCompression({
+    ranges: [{ startRef: "b1", endRef: "b94", summary: "both covers" }],
+    messages, state: seeded.state, config: cfg,
+  });
+  assert.equal(rejected.result.blocksCreated, 0);
+  assert.deepEqual(rejected.state.blocks, seeded.state.blocks);
+  const [gate, detail] = rejected.result.errors;
+  assert.match(gate!, /None of the 1 requested range\(s\) resolved — at least one endpoint is unknown to this session, failing endpoints: endId=b94\./);
+  assert.match(gate!, /unknown ranges in request=1\/1/);
+  assert.doesNotMatch(gate!, /every ref is unknown|startId=b1/);
+  assert.match(detail!, /^range b1\.\.b94: endId="b94" does not exist in this session/);
+
+  const retried = core.applyCompression({
+    ranges: [{ startRef: "b1", endRef: "b2", summary: "both covers" }],
+    messages, state: rejected.state, config: cfg,
+  });
+  assert.deepEqual(retried.result.errors, []);
+  assert.equal(retried.result.blocksCreated, 1);
+  const block = retried.state.blocks.at(-1)!;
+  assert.equal(block.blockId, "b3");
+  assert.equal(block.tier, 2);
+  assert.deepEqual(block.directBlockIds, ["b1", "b2"]);
 });
