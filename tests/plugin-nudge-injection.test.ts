@@ -16,9 +16,9 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 // plugins (pi/omp) are pure protocol clients with NO nudge channel of their
 // own, so suppressing the proxy-side nudge left plugin-mode sessions with no
 // proactive trigger — only preflight at the hard limit. The nudge is an
-// ephemeral trailing USER message (not persisted, never enters the agent's
+// ephemeral trailing developer message (not persisted, never enters the agent's
 // re-sent history), so injecting it in plugin mode is safe. Observable: the
-// forwarded payload carries the nudge as a final user message when armed.
+// forwarded payload carries the nudge as a final developer message when armed.
 
 function okJson(promptTokens: number): string {
     return JSON.stringify({
@@ -128,7 +128,7 @@ async function forwardedTurn2(sessionId: string, extraHeaders: Record<string, st
 
 test("#451 control: nudge injected in PROXY mode when armed", async () => {
     const { count } = await forwardedTurn2("nudge-ctrl", {});
-    assert.equal(count, 31, "proxy mode appends the nudge as a trailing user message at 78% of 64k");
+    assert.equal(count, 31, "proxy mode appends the nudge as a trailing developer message at 78% of 64k");
 });
 
 test("#451: nudge ALSO injected in PLUGIN mode when armed (regression)", async () => {
@@ -147,7 +147,7 @@ test("#3177: DSH plugin session drops the compress nudge (regression)", async ()
     const { count, messages } = await forwardedTurn2("dsh-nudge", { "x-bili-plugin": "dsh" });
     assert.equal(count, 30, "DSH drops the nudge — an omp plugin session is 31, pre-fix DSH was 31 too");
     const last = messages[messages.length - 1];
-    assert.ok(String(last?.["content"]).includes("now summarize"), "the client's own final turn is last — no nudge user message appended after it");
+    assert.ok(String(last?.["content"]).includes("now summarize"), "the client's own final turn is last — no nudge appended after it");
 });
 
 test("#3177: DSH plugin session also drops the standing compress system prompt (regression)", async () => {
