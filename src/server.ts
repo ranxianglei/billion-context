@@ -2156,17 +2156,19 @@ export type Prepared = {
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
-     /** #8100: the count of the CLIENT's original body msgid field
-      *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
-      *  the egress_debug ids plane. The field is stripped from the outbound
-      *  body during prepare (never forwarded upstream), so the relay cannot
-      *  regex it out of the wire; handle.ts hands the inbound count over here
-      *  (the value BEFORE any header/harvest stamping — a header-only client
-      *  leaves this undefined and is observed on its header channel instead).
-      *  Count only, no message payloads. */
-     inboundBodyMsgIdsCount?: number;
-     responsesTextProtocol?: boolean;
+    envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+    /** #8100: the count of the CLIENT's original body msgid field
+     *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
+     *  the egress_debug ids plane. The field is stripped from the outbound
+     *  body during prepare (never forwarded upstream), so the relay cannot
+     *  regex it out of the wire; handle.ts hands the inbound count over here
+     *  (the value BEFORE any header/harvest stamping — a header-only client
+     *  leaves this undefined and is observed on its header channel instead).
+     *  Count only, no message payloads. */
+    inboundBodyMsgIdsCount?: number;
+    responsesTextProtocol?: boolean;
+    /** OMP supplied the provider cache key independently of its ledger owner. */
+    preserveProviderCacheKey?: boolean;
     resetAfterSuccess?: boolean;
     responsesProjection?: ResponsesProjection;
     anthropicSystem?: AnthropicRequestBody["system"];
@@ -3250,10 +3252,13 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     const p = parsed as Record<string, unknown>;
     const hasIds = Object.prototype.hasOwnProperty.call(p, MSG_IDS_BODY_FIELD);
     const hasSeqs = Object.prototype.hasOwnProperty.call(p, MSG_SEQS_BODY_FIELD);
-    if (!hasIds && !hasSeqs) return bodyBuffer;
+    if (!hasIds && !hasSeqs && !("biliOmpSessionId" in p) && !("biliOmpSyntheticPck" in p)) return bodyBuffer;
+    if (p.biliOmpSyntheticPck === true && p.prompt_cache_key === p.biliOmpSessionId) delete p.prompt_cache_key;
+    delete p.biliOmpSessionId;
+    delete p.biliOmpSyntheticPck;
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
-    log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
+    log("debug", "stripped private plugin fields from verbatim forward");
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
