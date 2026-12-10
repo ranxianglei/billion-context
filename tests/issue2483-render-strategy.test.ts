@@ -52,6 +52,15 @@ function upstreamServer(onBody: (path: string, body: unknown) => void): Promise<
                 }));
                 return;
             }
+            if (url.includes("/v1/messages")) {
+                res.end(JSON.stringify({
+                    id: "msg_test", type: "message", role: "assistant",
+                    content: [{ type: "text", text: "ok" }],
+                    model: "test", stop_reason: "end_turn",
+                    usage: { input_tokens: 10, output_tokens: 5 },
+                }));
+                return;
+            }
             res.end(JSON.stringify({
                 id: "chatcmpl-test", object: "chat.completion", created: 0, model: "test",
                 choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
@@ -137,6 +146,19 @@ const GOOGLE_BODY = JSON.stringify({
     ],
 });
 
+// #8523: an anthropic /v1/messages body carrying a plain-text tool_result (the
+// wire-safe case the anthropic lane now tags). The tool_use/tool_result pair is
+// matched by id so the proxy accepts the turn.
+const ANTHROPIC_BODY = JSON.stringify({
+    model: "test",
+    max_tokens: 1000,
+    messages: [
+        { role: "user", content: "what's the weather in SF?" },
+        { role: "assistant", content: [{ type: "tool_use", id: "tu_1", name: "get_weather", input: { loc: "SF" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: "sunny and 20C" }] },
+    ],
+});
+
 type Msg = { role?: string; content?: unknown };
 
 function chatAssistantText(fwd: Record<string, unknown>): string {
@@ -173,6 +195,21 @@ function googleSystemText(fwd: Record<string, unknown>): string {
     const parts = (si as { parts?: GPart[] })?.parts;
     assert.ok(Array.isArray(parts), "object-form systemInstruction carries parts");
     return parts.map((p) => p.text ?? "").join("\n\n");
+}
+
+// #8523: pull the plain-text tool_result content out of a forwarded anthropic body.
+function anthropicToolResultText(fwd: Record<string, unknown>): string {
+    const msgs = fwd.messages as Array<{ role?: string; content?: unknown }> | undefined;
+    assert.ok(Array.isArray(msgs), "forwarded body carries messages");
+    for (const m of msgs ?? []) {
+        if (!Array.isArray(m.content)) continue;
+        for (const block of m.content as Array<{ type?: string; content?: unknown }>) {
+            if (block?.type === "tool_result") {
+                return typeof block.content === "string" ? block.content : JSON.stringify(block.content);
+            }
+        }
+    }
+    return "";
 }
 
 test("#2483 openai lane default: assistant text is tagged (behavior unchanged)", async () => {
@@ -259,6 +296,53 @@ test("#2483 google lane renderNone: knob honored (was dead config), model text b
         assert.equal(seen.length, 1);
         assert.equal(googleModelText(seen[0]!), "hi there", "renderNone forwards the model text untouched");
         assert.ok(!googleSystemText(seen[0]!).includes("NEVER echo"), "tags-only prompt follows the rendered tags");
+    } finally {
+        delete process.env.ACP_RENDER_NONE;
+        await harness.stop();
+        harness.cleanup();
+        await close(upstream);
+    }
+});
+
+// #8523: the anthropic lane now tags plain-text tool_result refs (text-plus-tool-result),
+// matching the openai lane. Structured / image tool results ride a raw sidecar block and are
+// never tagged (kernel/src/wire/anthropic.ts:672-674), so tagging is wire-safe here.
+test("#8523 anthropic lane default: plain-text tool_result is tagged", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const upstream = await upstreamServer((_path, body) => seen.push(body as Record<string, unknown>));
+    const harness = await startProxy(upstream, false);
+    try {
+        const res = await fetch(`http://127.0.0.1:${harness.port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-session-id": "issue8523-anthropic-default" },
+            body: ANTHROPIC_BODY,
+        });
+        assert.equal(res.status, 200);
+        assert.equal(seen.length, 1);
+        const tr = anthropicToolResultText(seen[0]!);
+        assert.ok(tr.startsWith("<acp tokens="), `default strategy tags tool_result, got: ${JSON.stringify(tr.slice(0, 40))}`);
+        assert.ok(tr.includes("sunny and 20C"), "original tool_result text survives after the tag");
+    } finally {
+        await harness.stop();
+        harness.cleanup();
+        await close(upstream);
+    }
+});
+
+test("#8523 anthropic lane renderNone: knob honored, tool_result byte-identical", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const upstream = await upstreamServer((_path, body) => seen.push(body as Record<string, unknown>));
+    const harness = await startProxy(upstream, false);
+    process.env.ACP_RENDER_NONE = "1";
+    try {
+        const res = await fetch(`http://127.0.0.1:${harness.port}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-session-id": "issue8523-anthropic-none" },
+            body: ANTHROPIC_BODY,
+        });
+        assert.equal(res.status, 200);
+        assert.equal(seen.length, 1);
+        assert.equal(anthropicToolResultText(seen[0]!), "sunny and 20C", "renderNone forwards the tool_result untouched");
     } finally {
         delete process.env.ACP_RENDER_NONE;
         await harness.stop();
