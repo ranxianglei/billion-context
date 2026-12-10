@@ -25,6 +25,7 @@ const WRITE_METHODS = new Set([
     "deleteKv",
     "deleteSession",
     "deleteSessionExt",
+    "egressAppendFold",
     "egressAppendTurn",
     "egressBlockAppendOps",
     "egDebugInsert",
