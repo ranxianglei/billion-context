@@ -731,6 +731,20 @@ function tryEgressPin(
         } else {
             log("info", `[${sessionId}] [2x2:${lane}] egress pin: inconsistent client/ledger offset (matched=${matched.length}) — reanchor now`);
         }
+    } else {
+        // Zero overlap (matched=0): the client's incremental tail carries a
+        // RETIRED anchor (folded into a summary, gone from the live ledger)
+        // plus fresh increments — e.g. dsh-IR-CB: a fold retires the anchor,
+        // then the next incremental append anchors on it. matched-based d is
+        // unavailable, and d=0 is only correct for the FULL form (L==V). For a
+        // short tail (L<V) the fresh increments past the ledger would read
+        // tailIds[k] with k>=L → undefined → rows record with empty msgids →
+        // the next turn anchors on an empty id → envelope_reanchor 400 bricks
+        // the session. Align the list to the END of the view instead: the last
+        // list id is the client's newest message, which is also the last view
+        // element, so d = L - V (full form L==V keeps d=0, anchored cases are
+        // untouched).
+        d = tailIds.length - viewEls.length;
     }
     if (!anchored) {
         log("debug", `[${sessionId}] [2x2:${lane}] egress pin: no consistent overlap (list=${tailIds.length}, view=${viewEls.length}, ledger=${ledgerEls.length}) — reanchor now (append-all)`);
