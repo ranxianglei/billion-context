@@ -95,12 +95,12 @@
  "foldAt": 9,
  "editedAt": 12,
  "summaryFrom": 9,
- "stateDigest": "ed6db59e43d8941aa3d147d142fbd0bae5d9a1afeab9d516eb2315dd8d5f62d8",
- "stateDigestAligned": "6b556bd8113e4f39eeb9ec56bc891bd216af3d33c10051f0591f666176a9798c",
+ "stateDigest": "1729794ade278812c76dc76be688f8e9789cc14d398e6cb1c868c992236adaa2",
+ "stateDigestAligned": "cc701d937a8c027cc52c3c652cc702887558a089fdb3911b4f4e1b19c431b3d4",
  "sectionDigests": {
   "state": "cd2208f99dc88683",
   "blockContents": "473264d9df8ba338",
-  "stats": "ed487b247ba97408",
+  "stats": "681979e49fb79249",
   "metadata": "d217d2f971a59995"
  },
  "stateKeyDigests": {
