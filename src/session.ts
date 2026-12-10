@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { baseIdOf, createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -12,7 +12,7 @@ import type { AnonymousProvenance } from "./anon-provenance.js";
 import type { WireProtocol } from "./util.js";
 import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
-import type { FoldReconcileResult } from "./fold-reconcile.js";
+import type { FoldAnchor, FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
 export type BlockView = { text: string; count: number };
@@ -1997,6 +1997,38 @@ export function reserveRefsThrough(session: Session, index: number): boolean {
     return true;
 }
 
+// Mirrors METADATA_ANCHORS ("foldAnchors") in src/fold-reconcile.ts. Kept as a
+// local literal because fold-reconcile.ts imports VALUES from this module — a
+// value import back would create a runtime circular dependency.
+const FOLD_ANCHORS_KEY = "foldAnchors";
+
+/** #8366: a block whose covered history is now a strict majority absent from
+ *  `liveRawIds` is stale — the client replaced it. Mirrors the #2695 zombie
+ *  test (`2 * present < hardIds.length`) with the #2732 reasoning-id filter
+ *  (reasoning cores are legitimately dropped on model switches and must not
+ *  inflate the denominator; a span with no non-reasoning ids never reads as
+ *  gone). Presence uses the same base-id semantics as syncBlocks (baseIdOf
+ *  strips the "#suffix" sub-id), so a re-derived boilerplate id counts as
+ *  present exactly when syncBlocks would keep the block alive. */
+function blockCoverageMajorityAbsent(
+    session: Session,
+    blockId: string,
+    liveRawIds: Set<string>,
+): boolean {
+    const block = session.state.blocks.find((b) => b.blockId === blockId);
+    if (block === undefined) return false;
+    const anchors = (session.metadata[FOLD_ANCHORS_KEY] as Record<string, FoldAnchor> | undefined) ?? {};
+    const hardIds = (block.effectiveMessageIds ?? []).filter((id) => anchors[id]?.c !== "reasoning");
+    if (hardIds.length === 0) return false;
+    const presentBases = new Set<string>();
+    for (const id of liveRawIds) presentBases.add(baseIdOf(id));
+    let present = 0;
+    for (const id of hardIds) {
+        if (presentBases.has(baseIdOf(id))) present++;
+    }
+    return 2 * present < hardIds.length;
+}
+
 export function applyCompactionArchive(
     session: Session,
     activeBefore: Set<string>,
@@ -2009,10 +2041,26 @@ export function applyCompactionArchive(
     }
     const activeAfter = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     const deactivated = [...activeBefore].filter((id) => !activeAfter.has(id));
-    if (deactivated.length > 0) {
+    // #8366: blocks that were active before the boundary but are STILL active
+    // because a re-derived content-hash id keeps one covered id present. omp
+    // re-sends byte-identical boilerplate parts (a <system-reminder> with date +
+    // working-dir) after /compact, so the same id as the pre-compaction copy
+    // holds a large fold alive; syncBlocks re-activates on ANY present id
+    // (kernel/src/sync.ts sets active=true before the stillPresent check), so
+    // deactivation alone does not stick and the carrier keeps rendering every
+    // later request. Archive them too: a block whose covered history is now a
+    // strict majority absent is stale — the client replaced it. REMOVAL, not
+    // deactivation, so syncBlocks cannot re-activate it next turn (same
+    // stickiness rationale as reapDestroyedSubstrate / #2695). blockContents
+    // are kept for the derived-decompress fallback.
+    const staleStillActive = new Set(
+        [...activeBefore].filter((id) => activeAfter.has(id) && blockCoverageMajorityAbsent(session, id, liveRawIds)),
+    );
+    const archived = [...deactivated, ...staleStillActive];
+    if (archived.length > 0) {
         const archive = readPreCompactionArchive(session);
         const at = Date.now();
-        for (const id of deactivated) {
+        for (const id of archived) {
             archive[id] = { at, reason: "content replaced by client native compaction summary" };
         }
         session.metadata.preCompactionArchive = archive;
@@ -2027,16 +2075,22 @@ export function applyCompactionArchive(
         const affectedBlocks = session.state.blocks.filter((b) => (b.effectiveMessageIds ?? []).some((id) => droppedIds.has(id))).map((b) => b.blockId);
         coverageNote = `; ${droppedIds.size} ref(s) dropped${affectedBlocks.length > 0 ? `, covering block(s) ${affectedBlocks.join(", ")}` : ""}`;
     }
+    // #8366: remove the stale blocks AFTER the coverage note above has named
+    // them — the note must report what the prune costs, including blocks that
+    // are being archived in this very call.
+    if (staleStillActive.size > 0) {
+        session.state.blocks = session.state.blocks.filter((b) => !staleStillActive.has(b.blockId));
+    }
     pruneRefsToLiveIds(session, liveRawIds, byRaw, byRef);
 
     session.metadata.compactionBoundary = {
         ...(boundary as Record<string, unknown>),
         pending: false,
         archivedAt: Date.now(),
-        archivedBlocks: deactivated,
+        archivedBlocks: archived,
     };
     markDirty(session);
-    log("info", `[${session.id}] native compaction boundary: archived ${deactivated.length} pre-compaction block(s)${deactivated.length > 0 ? ` (${deactivated.join(", ")})` : ""}; pruned ref maps to ${liveRawIds.size} live raw id(s)${coverageNote}`);
+    log("info", `[${session.id}] native compaction boundary: archived ${archived.length} pre-compaction block(s)${archived.length > 0 ? ` (${archived.join(", ")})` : ""}; pruned ref maps to ${liveRawIds.size} live raw id(s)${coverageNote}`);
 }
 
 /** Prune the ref maps to `liveRawIds` in place (same maps, not new objects:
