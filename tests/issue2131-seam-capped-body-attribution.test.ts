@@ -8,7 +8,7 @@
 // from byte evidence + exact counts. Purely diagnostic — no wire change.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { noteForwardedBody, settleUsageReport, getCacheLedger, buildSessionCacheReport } from "../src/cache-ledger.ts";
+import { noteForwardedBody, settleUsageReport, getCacheLedger, buildSessionCacheReport, handleAcpCache } from "../src/cache-ledger.ts";
 import type { Session } from "../src/session.ts";
 
 let seq = 0;
@@ -114,19 +114,71 @@ test("visible break inside the recorded region stays a suspect, with EXACT count
     assert.equal(report.seam.events.length, 1);
 });
 
-test("identical recorded head with equal counts (edit beyond the cap): proven stable within recorded evidence", () => {
+for (const withAppend of [false, true]) {
+    test(`a rewrite beyond the head cap stays a seam suspect (append=${withAppend})`, () => {
+        const s = makeSession();
+        noteForwardedBody(s, bigA, 32);
+        settle(s, T0, 100_000, 99_000);
+        const msgs = BIG.map((content) => ({ role: "user", content }));
+        msgs[31] = { role: "user", content: `EDITED${"v".repeat(17_977)}` };
+        if (withAppend) msgs.push({ role: "user", content: "new tail" });
+        const edited = JSON.stringify({ model: "m", messages: msgs });
+        assert.equal(edited.slice(0, CAP), bigA.slice(0, CAP));
+        noteForwardedBody(s, edited, msgs.length);
+        settle(s, T0 + 1000, 100_000, 20_000);
+        const report = buildSessionCacheReport(s);
+        assert.equal(report.seam.providerSide.count, 0);
+        assert.equal(report.seam.providerTtl.count, 0);
+        assert.equal(report.seam.suspects, 1);
+        assert.ok(report.seam.events[0]!.lcpBytes > CAP);
+        assert.equal(report.seam.events[0]!.msgIndex, null);
+        assert.equal(report.totals.balanced, true);
+        assert.equal(report.totals.ttlRepay, 80_000);
+    });
+}
+
+test("above the full-body cap, only the unchanged full digest proves equality", () => {
+    const huge = "x".repeat(8 * 1024 * 1024);
+    const original = JSON.stringify({ model: "m", messages: [{ role: "user", content: huge }] });
+    const grown = JSON.stringify({ model: "m", messages: [{ role: "user", content: huge }, { role: "user", content: "tail" }] });
+    for (const [next, count, identical] of [[original, 1, true], [grown, 2, false]] as const) {
+        const s = makeSession();
+        noteForwardedBody(s, original, 1);
+        settle(s, T0, 100_000, 99_000);
+        noteForwardedBody(s, next, count);
+        settle(s, T0 + 1000, 100_000, 20_000);
+        const report = buildSessionCacheReport(s);
+        assert.equal(report.lines.at(-1)?.bodyEqual, identical ? 1 : 0);
+        assert.equal(report.lines.at(-1)?.evidence, identical ? undefined : "clipped-head");
+        assert.equal(report.seam.providerSide.count, identical ? 1 : 0);
+        assert.equal(report.seam.providerTtl.count, 0);
+        assert.equal(report.seam.suspects, 0);
+        assert.equal(report.totals.balanced, true);
+        const text = handleAcpCache(s).text;
+        if (identical) {
+            assert.match(text, /PROVIDER-SIDE MISS/);
+            assert.doesNotMatch(text, /CLIPPED BODY EVIDENCE/);
+        } else {
+            assert.match(text, /CLIPPED BODY EVIDENCE/);
+            assert.doesNotMatch(text, /PROVIDER-SIDE MISS|UPSTREAM TTL EXPIRY/);
+        }
+    }
+});
+
+test("crossing the head cap with an edit at the end of the prior message is not an append", () => {
     const s = makeSession();
-    noteForwardedBody(s, bigA, 32);
+    const prior = JSON.stringify({ model: "m", messages: [{ role: "user", content: "last A" }], tail: "A" });
+    const rewritten = JSON.stringify({ model: "m", messages: [{ role: "user", content: "last B" },
+        { role: "user", content: "tail".repeat(140_000) },
+    ], tail: "A" });
+    assert.equal(prior.slice(0, prior.indexOf("A")), rewritten.slice(0, rewritten.indexOf("B")));
+    assert.ok(rewritten.length > CAP);
+    noteForwardedBody(s, prior, 1);
     settle(s, T0, 100_000, 99_000);
-    const msgs = BIG.map((c) => ({ role: "user", content: c }));
-    msgs[31] = { role: "user", content: `EDITED${"v".repeat(17_977)}` };
-    const edited = JSON.stringify({ model: "m", messages: msgs });
-    noteForwardedBody(s, edited, 32);
+    noteForwardedBody(s, rewritten, 2);
     settle(s, T0 + 1000, 100_000, 20_000);
-    const led = getCacheLedger(s);
-    // Message 32 starts past the cap, so every recorded byte survived: the
-    // ledger can only prove stability up to the evidence limit — provider-side.
-    assert.equal(led.agg.providerSideMisses, 1);
-    assert.equal(led.agg.seamSuspects, 0);
-    assert.equal(led.agg.rewinds, 0);
+    const report = buildSessionCacheReport(s);
+    assert.equal(report.seam.providerSide.count, 0);
+    assert.equal(report.seam.suspects, 1);
+    assert.equal(report.totals.balanced, true);
 });
