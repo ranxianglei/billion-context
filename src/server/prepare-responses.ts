@@ -1,5 +1,5 @@
 import http from "node:http";
-import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
@@ -220,7 +220,13 @@ export async function prepareResponses(
     // first-wins and would silently ignore the new relay's route settings).
     const responsesTextProtocol = FORCE_TEXT_PROTOCOL ||
         resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
-    const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
+    // #8523: responses tool results are plain string content on this wire too,
+    // so a leading <acp> line is wire-safe (aligned with the anthropic/openai
+    // lanes). Structured (image) tool results must NEVER carry a tag — the host
+    // rebuild (responses-tool-output.ts) keeps them byte-identical to the client
+    // original; their position rides the turn-level anchors + ref continuity
+    // documented in the acpTags prompt.
+    const renderTags: RenderStrategy = knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result";
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
