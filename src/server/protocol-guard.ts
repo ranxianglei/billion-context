@@ -40,6 +40,8 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "content-type",
     "content-length",
     "connection",
+    "cache-control", // request cache directive (codex / many HTTP clients stamp it)
+    "pragma", // legacy HTTP/1.0 cache directive (Pragma: no-cache)
     // --- bili plugin-lane stamps (src/plugin.ts) ---
     "x-bili-plugin",
     "x-bili-plugin-conversation",
@@ -76,6 +78,20 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-openai-internal-codex-responses-lite",
     "thread-id",
     "x-bili-ws-lane",
+    // --- codex / OpenAI-compatible client wire headers ---
+    // The real codex CLI stamps these on every request it makes to an
+    // OpenAI-compatible endpoint (the bili proxy rides that wire on the pi
+    // codex-responses WS lane). They are API conventions / client metadata,
+    // NOT state-smuggling carriers, so the guard must tolerate them or it 400s
+    // every real codex request (#8551 allowlist baseline missed them;
+    // e2e-pi-codex-ws proved it: cache-control, chatgpt-account-id, openai-beta,
+    // originator, pragma, x-client-request-id all rejected).
+    "originator", // codex thread originator (src/codex-compact.ts)
+    "openai-beta", // OpenAI API beta flags, e.g. responses_websockets (src/responses-ws.ts)
+    "openai-organization", // OpenAI org id (src/codex-catalog-cache.ts cache key)
+    "openai-project", // OpenAI project id (src/codex-catalog-cache.ts cache key)
+    "chatgpt-account-id", // ChatGPT account id (src/codex-catalog-cache.ts cache key)
+    "x-client-request-id", // client-generated request id (tracing / idempotency)
 ]);
 
 /**

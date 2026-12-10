@@ -188,3 +188,41 @@ test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () 
         ["b3", "x-bili-pf-count", "x-opencode-client", "xsec-fetch-mode"],
     );
 });
+
+test("inspectProtocolHeaders tolerates the codex / OpenAI-compatible client wire headers", () => {
+    // Positive direction of #3617: the real codex CLI stamps these on every
+    // request to an OpenAI-compatible endpoint (the pi codex-responses WS lane).
+    // They are API conventions / client metadata, not state-smuggling carriers,
+    // so they MUST pass — the #8551 baseline missed them and 400'd every real
+    // codex request (e2e-pi-codex-ws proved it). This is the EXACT rejected set
+    // from that CI failure, plus the two sibling openai-* headers the codebase
+    // already reads (src/codex-catalog-cache.ts).
+    const codexHeaders: Record<string, string> = {
+        "cache-control": "no-cache",
+        "chatgpt-account-id": "acct-123",
+        "openai-beta": "responses_websockets=2024-09-30",
+        originator: "codex_cli_rs",
+        pragma: "no-cache",
+        "x-client-request-id": "req-abc",
+        "openai-organization": "org-123",
+        "openai-project": "proj-123",
+    };
+    assert.deepEqual(inspectProtocolHeaders(codexHeaders), []);
+});
+
+test("allowlist keeps the codex / OpenAI client wire headers", () => {
+    // Regression guard: if any of these is dropped, real codex traffic 400s.
+    const mustKeep = [
+        "cache-control",
+        "pragma",
+        "originator",
+        "openai-beta",
+        "openai-organization",
+        "openai-project",
+        "chatgpt-account-id",
+        "x-client-request-id",
+    ];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
+});
