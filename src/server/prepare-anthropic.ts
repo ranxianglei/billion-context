@@ -204,7 +204,9 @@ export async function prepareAnthropic(
     // #2483: single source for the effective render strategy — processTurn, the
     // diag log and Prepared must all report what was actually rendered (the
     // log label used to hardcode "text-only" and lie under renderNone).
-    const renderStrategy = knobRenderNone() ? "none" : "text-only";
+    // #8523: aligned with the openai lane (#8260) — tool results are plain
+    // string content on this wire too, so a leading <acp> line is wire-safe.
+    const renderStrategy = knobRenderNone() ? "none" : "text-plus-tool-result";
 
     // #1085: sticky head-system anchor — freeze the client's own `system` text
     // at first sight and forward it byte-stable; detected changes ride as
