@@ -1614,12 +1614,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 } Restrict access with a firewall on untrusted networks. Remote agents: point baseURL at http://<this-host>:${actualPort}/bili/`,
             );
         }
-        // #8545: announce the knob's exposure even on a loopback bind — the
-        // log never hides that the operator opened the management surface.
+        // #8545: announce the knob's exposure — but honestly: with a
+        // loopback-only bind no remote client can arrive at all, so the
+        // "accepts non-loopback clients" claim would misdescribe the run.
         if (adminRemoteEnabled()) {
             log(
-                "warn",
-                "[security] security.adminRemote is ON — the /__bili/ management surface accepts non-loopback clients (Host/Origin pinned to this machine's own addresses; the tunnel stays blocked). Anyone who can reach the port can edit config and write credentials.",
+                nonLoopbackBind ? "warn" : "info",
+                nonLoopbackBind
+                    ? "[security] security.adminRemote is ON — the /__bili/ management surface accepts non-loopback clients (Host/Origin pinned to this machine's own addresses; the tunnel stays blocked). Anyone who can reach the port can edit config and write credentials."
+                    : `[security] security.adminRemote is ON, but this bind is loopback-only — no remote client can reach the management surface; the knob has no effect until the bind includes a network address.`,
             );
         }
         if (opts.debug) {
