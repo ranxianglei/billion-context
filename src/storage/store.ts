@@ -17,7 +17,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, readSync, writeSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -117,7 +118,61 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
 
-export function rewriteArchiveLog(file: string, text: string): void {
+/** #8339: read chunk size for the streamed archive-log scan. 1 MiB keeps the
+ *  per-read buffer small while staying far above any single JSONL record's
+ *  typical size; a record larger than this is still handled (the carry buffer
+ *  grows), it just takes more readSync calls. */
+const ARCHIVE_READ_CHUNK_BYTES = 1 << 20;
+
+/** #8339: stream a JSONL archive log line-by-line WITHOUT slurping the whole
+ *  file into one JS string. `readFileSync(path,"utf8")` throws
+ *  "Cannot create a string longer than 0x1fffffe8 characters" once the file
+ *  exceeds the V8 string cap (512 MiB), which is what made every restore of a
+ *  large archive fail with a misleading `export-corrupt` verdict. This reads
+ *  in fixed-size chunks and decodes incrementally with a StringDecoder, so a
+ *  multi-byte UTF-8 sequence split across a chunk boundary is reassembled
+ *  correctly and memory stays bounded by the largest single line (not the file
+ *  size). Read errors (I/O, or a single line beyond the V8 cap) THROW to the
+ *  caller — the caller decides how to classify them. Yields each line WITHOUT
+ *  its trailing newline; a final line without a trailing newline is still
+ *  yielded; blank interior lines are yielded as empty strings (consumers skip
+ *  them). Equivalent to `readFileSync(path,"utf8").split("\n")` minus a
+ *  trailing empty element, but safe for arbitrarily large files. */
+export function* readJsonlLinesSync(file: string, chunkBytes: number = ARCHIVE_READ_CHUNK_BYTES): Generator<string> {
+    const fd = openSync(file, "r");
+    try {
+        const decoder = new StringDecoder("utf8");
+        const buf = Buffer.allocUnsafe(chunkBytes);
+        let carry = "";
+        let scanned = 0;
+        for (;;) {
+            const n = readSync(fd, buf, 0, chunkBytes, null);
+            if (n === 0) break;
+            carry += decoder.write(buf.subarray(0, n));
+            let nl = carry.indexOf("\n", scanned);
+            while (nl !== -1) {
+                yield carry.slice(0, nl);
+                carry = carry.slice(nl + 1);
+                scanned = 0;
+                nl = carry.indexOf("\n", scanned);
+            }
+            scanned = carry.length;
+        }
+        carry += decoder.end();
+        if (carry.length > 0) yield carry;
+    } finally {
+        closeSync(fd);
+    }
+}
+
+/** #8339: streaming counterpart of the old whole-text archive rewrite. Copies
+ *  every line for which `drop(line)` is false into a fresh temp file, then
+ *  atomically renames it over the target — the same tmp + fsync + rename +
+ *  mode-preservation discipline as the previous whole-text writer, but the
+ *  payload is streamed so a multi-hundred-MiB log never has to live in one
+ *  string. Output is byte-identical to the old `kept.join("\n") + "\n"`
+ *  (an all-dropped log yields an empty file). */
+export function rewriteArchiveLogSkipping(file: string, drop: (line: string) => boolean): void {
     const target = realpathSync(file);
     const tmp = `${target}.${randomUUID()}.tmp`;
     let fd: number | undefined;
@@ -125,7 +180,10 @@ export function rewriteArchiveLog(file: string, text: string): void {
         const mode = statSync(target).mode & 0o777;
         fd = openSync(tmp, "wx", mode);
         fchmodSync(fd, mode);
-        writeFileSync(fd, text);
+        for (const line of readJsonlLinesSync(target)) {
+            if (drop(line)) continue;
+            writeSync(fd, `${line}\n`);
+        }
         fsyncSync(fd);
         closeSync(fd);
         fd = undefined;
@@ -4256,37 +4314,35 @@ export class UnifiedStore {
         // failed archive can leave stale lines behind; a later successful
         // archive appends the newest dump). Skip malformed/truncated
         // trailing lines — an archive append interrupted by a crash must not
-        // block restoring OTHER sessions). Newest first: when the log holds
-        // more than one line for this session (an archive whose sweep never
-        // committed, then a later successful one), the last line appended is
-        // the state the session was actually archived in.
-        let lineNo = -1;
+        // block restoring OTHER sessions). #8339: streamed line-by-line so a
+        // log past the V8 string cap (512 MiB) no longer fails the whole read;
+        // the forward scan keeps overwriting `newest` so it ends on the LAST
+        // match (the newest dump). A read error (I/O, or a single line beyond
+        // the cap) is reported honestly as `export-unreadable` with the real
+        // cause logged — never relabelled `export-corrupt`.
         let matchCount = 0;
-        let rawLines: string[] = [];
+        let newest: unknown = null;
         try {
-            rawLines = readFileSync(exportPath, "utf8").split("\n");
-            for (let i = rawLines.length - 1; i >= 0; i--) {
-                if (!rawLines[i].trim()) continue;
+            for (const line of readJsonlLinesSync(exportPath)) {
+                if (!line.trim()) continue;
                 let candidate: unknown;
                 try {
-                    candidate = JSON.parse(rawLines[i]) as unknown;
+                    candidate = JSON.parse(line) as unknown;
                 } catch {
                     continue;
                 }
-                // #6317: count ALL entries for this session. The reverse scan
-                // meets the NEWEST line first — keep that; a plain
-                // `lineNo = i` without break would end on the OLDEST.
-                if (candidate && typeof candidate === "object" && "sessionId" in candidate && candidate.sessionId === sessionId) { if (lineNo === -1) lineNo = i; matchCount += 1; }
+                // #6317: count ALL entries for this session; the forward scan
+                // ends on the newest match by overwriting `newest`.
+                if (candidate && typeof candidate === "object" && "sessionId" in candidate && candidate.sessionId === sessionId) { newest = candidate; matchCount += 1; }
             }
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
+        } catch (err) {
+            let size = -1;
+            try { size = statSync(exportPath).size; } catch { /* best effort */ }
+            loggerLog("warn", `[#8339] archive log ${exportPath} (${size} bytes) could not be read: ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, reason: "export-unreadable" };
         }
-        if (lineNo === -1) return { ok: false, reason: "export-missing" };
-        try {
-            dump = JSON.parse(rawLines[lineNo]) as typeof dump;
-        } catch {
-            return { ok: false, reason: "export-corrupt" };
-        }
+        if (newest === null) return { ok: false, reason: "export-missing" };
+        dump = newest as typeof dump;
         if (!dump.session || dump.session.sessionId !== sessionId) return { ok: false, reason: "export-mismatch" };
         if (matchCount > 1) {
             loggerLog("warn", `[#6317] archive log contained ${matchCount} entries for session ${sessionId}; restoring the newest entry and removing all entries`);
@@ -4364,21 +4420,21 @@ export class UnifiedStore {
         // Drop the restored session's line(s) from the JSONL. #6317: a
         // pre-fix failed archive can leave more than one line; restore now
         // already used the newest match and removes all matches, warning when
-        // stale lines were present so the loss pattern is diagnosable.
-        const kept: string[] = [];
+        // stale lines were present so the loss pattern is diagnosable. #8339:
+        // streamed rewrite (tmp + fsync + rename) so the drop pass never holds
+        // the whole log in memory either.
         let ownLines = 0;
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
+        rewriteArchiveLogSkipping(exportPath, (line) => {
+            if (!line.trim()) return true;
             try {
-                const head = JSON.parse(l) as { sessionId?: string };
+                const head = JSON.parse(line) as { sessionId?: string };
                 if (head.sessionId === sessionId) {
                     if (++ownLines === 2) loggerLog("warn", `[storage] archive log holds more than one line for session ${sessionId}: the newest was restored, older ones are dropped`);
-                    continue;
+                    return true;
                 }
-            } catch { continue; }
-            kept.push(l);
-        }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+                return false;
+            } catch { return true; }
+        });
         loggerLog("info", `[#3901] restored archived session ${sessionId} from ${exportPath} (line removed from the archive log)`);
         return { ok: true };
     }
@@ -4443,18 +4499,26 @@ export class UnifiedStore {
     restoreBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
-        let rawLines: string[];
-        try { rawLines = readFileSync(exportPath, "utf8").split("\n"); } catch { return { ok: false, reason: "export-corrupt" }; }
-        let lineNo = -1;
-        for (let i = rawLines.length - 1; i >= 0; i--) {
-            if (!rawLines[i].trim()) continue;
-            let head: unknown;
-            try { head = JSON.parse(rawLines[i]) as unknown; } catch { continue; }
-            if (head && typeof head === "object" && "sessionId" in head && "blockId" in head && head.sessionId === sessionId && head.blockId === blockId) { lineNo = i; break; }
+        // #8339: streamed scan (the block log can outgrow the V8 string cap
+        // too). Forward scan keeps the LAST match = newest (the old reverse
+        // scan broke on the first from the end — same result). A read error is
+        // reported honestly as `export-unreadable`, never `export-corrupt`.
+        let newest: unknown = null;
+        try {
+            for (const line of readJsonlLinesSync(exportPath)) {
+                if (!line.trim()) continue;
+                let head: unknown;
+                try { head = JSON.parse(line) as unknown; } catch { continue; }
+                if (head && typeof head === "object" && "sessionId" in head && "blockId" in head && head.sessionId === sessionId && head.blockId === blockId) { newest = head; }
+            }
+        } catch (err) {
+            let size = -1;
+            try { size = statSync(exportPath).size; } catch { /* best effort */ }
+            loggerLog("warn", `[#8339] block archive log ${exportPath} (${size} bytes) could not be read: ${err instanceof Error ? err.message : String(err)}`);
+            return { ok: false, reason: "export-unreadable" };
         }
-        if (lineNo === -1) return { ok: false, reason: "not-found" };
-        let dump: { block: Record<string, unknown>; content: Record<string, string> };
-        try { dump = JSON.parse(rawLines[lineNo]) as typeof dump; } catch { return { ok: false, reason: "export-corrupt" }; }
+        if (newest === null) return { ok: false, reason: "not-found" };
+        const dump = newest as { block: Record<string, unknown>; content: Record<string, string> };
         this.db.transaction(() => {
             // Twin probe FIRST: a pre-existing live block keeps authority and we
             // must not touch content refcounts (the reviewed leak path). The FK
@@ -4480,16 +4544,15 @@ export class UnifiedStore {
                 dump.block.active as number, dump.block.created_at as number, dump.block.covered_hash as string, dump.block.payload_json as string,
             );
         });
-        const kept: string[] = [];
-        for (const l of rawLines) {
-            if (!l.trim()) continue;
+        // #8339: streamed rewrite (same tmp + fsync + rename discipline).
+        rewriteArchiveLogSkipping(exportPath, (line) => {
+            if (!line.trim()) return true;
             try {
-                const head = JSON.parse(l) as { sessionId?: string; blockId?: string };
-                if (head.sessionId === sessionId && head.blockId === blockId) continue;
-            } catch { continue; }
-            kept.push(l);
-        }
-        rewriteArchiveLog(exportPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+                const head = JSON.parse(line) as { sessionId?: string; blockId?: string };
+                if (head.sessionId === sessionId && head.blockId === blockId) return true;
+                return false;
+            } catch { return true; }
+        });
         loggerLog("info", `[#5312] restored block ${blockId} into ${sessionId} from ${exportPath}`);
         return { ok: true };
     }
