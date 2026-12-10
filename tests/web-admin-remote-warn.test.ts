@@ -17,6 +17,7 @@ test("#8545: adminRemoteActiveInDraft — strict === true only", () => {
     assert.equal(adminRemoteActiveInDraft('{"security":{"adminRemote":1}}'), false);
     assert.equal(adminRemoteActiveInDraft('{"security":{}}'), false);
     assert.equal(adminRemoteActiveInDraft('{"security":{"adminRelay":true}}'), false);
+    assert.equal(adminRemoteActiveInDraft('{"security":true}'), false);
     assert.equal(adminRemoteActiveInDraft("{}"), false);
     assert.equal(adminRemoteActiveInDraft("[]"), false);
     assert.equal(adminRemoteActiveInDraft('"str"'), false);
