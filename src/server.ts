@@ -13,7 +13,7 @@ export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { adminRemoteEnabled, effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
@@ -1607,7 +1607,22 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         if (nonLoopbackBind) {
             log(
                 "warn",
-                `[security] bound to ${opts.host} — proxy endpoints (/bili/, CONNECT for whitelisted model hosts) are reachable from the network with NO authentication; /__bili/ management endpoints stay loopback-only. Restrict access with a firewall on untrusted networks. Remote agents: point baseURL at http://<this-host>:${actualPort}/bili/`,
+                `[security] bound to ${opts.host} — proxy endpoints (/bili/, CONNECT for whitelisted model hosts) are reachable from the network with NO authentication; ${
+                    adminRemoteEnabled()
+                        ? "/__bili/ management endpoints are ALSO network-reachable (security.adminRemote is ON) — whoever can reach this port gets the full admin surface (config edits, credential writes). Firewall the network or put auth in front of the proxy."
+                        : "/__bili/ management endpoints stay loopback-only."
+                } Restrict access with a firewall on untrusted networks. Remote agents: point baseURL at http://<this-host>:${actualPort}/bili/`,
+            );
+        }
+        // #8545: announce the knob's exposure — but honestly: with a
+        // loopback-only bind no remote client can arrive at all, so the
+        // "accepts non-loopback clients" claim would misdescribe the run.
+        if (adminRemoteEnabled()) {
+            log(
+                nonLoopbackBind ? "warn" : "info",
+                nonLoopbackBind
+                    ? "[security] security.adminRemote is ON — the /__bili/ management surface accepts non-loopback clients (Host/Origin pinned to this machine's own addresses; the tunnel stays blocked). Anyone who can reach the port can edit config and write credentials."
+                    : `[security] security.adminRemote is ON, but this bind is loopback-only — no remote client can reach the management surface; the knob has no effect until the bind includes a network address.`,
             );
         }
         if (opts.debug) {
