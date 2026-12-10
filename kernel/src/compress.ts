@@ -1510,8 +1510,28 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       contextRanges.compressible,
       ctx.config.compress.minCompressRange,
     );
+    // #8418: mergeRangesToThreshold emits only batches that ALONE clear the
+    // floor (#847 invariant) and drops sub-threshold remnants — correct when
+    // the grand total is below the floor, but wrong when many hard-gapped
+    // islands TOGETHER clear it: the apply-side minCompressRange gate is
+    // per-CALL (it sums chars over every range in the request), so a
+    // multi-range batch of those islands is legal. When no merged unit clears
+    // the floor but the raw compressible total does, advertise the screened
+    // raw segments so the model can batch them into one legal call. Normal
+    // case is byte-identical: mergedUnits non-empty → screen those, as before.
+    const minCompressRange = ctx.config.compress.minCompressRange;
+    const rawTotalChars = contextRanges.compressible.reduce(
+      (s, r) => s + (r.chars ?? r.tokens * 4),
+      0,
+    );
+    const unitsToScreen =
+      mergedUnits.length > 0 ||
+      minCompressRange <= 0 ||
+      rawTotalChars < minCompressRange
+        ? mergedUnits
+        : contextRanges.compressible;
     const recommendedRanges = screenRecommendedUnits(
-      mergedUnits,
+      unitsToScreen,
       screenArray,
       io.state,
       ctx.config,
@@ -2269,12 +2289,12 @@ function resolveMinPressureBenefit(
 }
 
 /** Compressible amount for each tier. T1 = EFFECTIVE merged-range tokens —
- *  only ranges whose real char count >= minCompressRange count (avoids
- *  inflation from fragmentation; matches the apply-side gate, which counts
- *  raw `msg.text.length`, so a nudge never offers a range the kernel would
- *  atomically reject — see CompressibleRange.chars); T2 = total summary
- *  tokens of all active tier-1 blocks; T3 = total summary tokens of all
- *  active tier-2 blocks. */
+ *  the recommended ranges count when their COMBINED char total clears
+ *  minCompressRange, because the apply-side gate is per-CALL: it sums chars
+ *  over every range in the request, so a batch of individually sub-threshold
+ *  ranges is accepted together (see CompressibleRange.chars); T2 = total
+ *  summary tokens of all active tier-1 blocks; T3 = total summary tokens of
+ *  all active tier-2 blocks. */
 function pendingByTier(
   state: CompressionState,
   recommendation: Recommendation | undefined,
@@ -2286,10 +2306,18 @@ function pendingByTier(
     { pending: number; targetBlocks: CompressionBlock[] }
   > = {};
   const merged = recommendation?.recommendedRanges ?? [];
+  // #8418: the apply-side minCompressRange gate is per-CALL — it sums chars
+  // over every range in the request, so a batch of individually sub-threshold
+  // ranges is accepted when their TOTAL clears the floor. The per-range filter
+  // here contradicted that gate (and this function's own "matches the apply-
+  // side gate" claim): on a fragmented session it zeroed T1 while hundreds of
+  // K tokens sat compressible. Account per-call instead — the recommended
+  // ranges are effective when their combined chars clear the floor (the model
+  // batches them into one legal call). Byte-identical in the normal case,
+  // where every merged batch already clears the floor alone.
+  const mergedChars = merged.reduce((s, r) => s + (r.chars ?? r.tokens * 4), 0);
   const effective =
-    minCompressRange > 0
-      ? merged.filter((r) => (r.chars ?? r.tokens * 4) >= minCompressRange)
-      : merged;
+    minCompressRange > 0 && mergedChars < minCompressRange ? [] : merged;
   out[1] = {
     pending: effective.reduce((s, r) => s + r.tokens, 0),
     targetBlocks: [],
