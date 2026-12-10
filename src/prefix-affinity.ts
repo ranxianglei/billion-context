@@ -1195,6 +1195,11 @@ export class PrefixAffinityResolver {
         return [...this.trackedChains.keys()];
     }
 
+    /** Test-only: drop every tracked chain (test isolation between cases). */
+    _resetForTest(): void {
+        this.trackedChains.clear();
+    }
+
     /** Serializable copy of the tracked chains (for #499 P1a persistence). */
     exportSnapshot(): AffinitySnapshotEntry[] {
         return [...this.trackedChains.values()].map((e) => ({
