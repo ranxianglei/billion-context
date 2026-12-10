@@ -418,6 +418,7 @@
 | `BILI_ZCODE_ROUTE` | string | unset | — | zcode レーン用のルート選択。 |
 | `BILI_ZCODE_PORT` | number | unset | — | zcode レーン用のポート固定。 |
 | `BILI_ZCODE_SIGNING_FIXED` | boolean-ish | off | — | zcode 認証情報レーン用の固定署名モード。 |
+| `BILI_ZCODE_ALLOW_LOOPBACK` | boolean-ish | off | — | #809 のオプトイン：zcode ストアのループバックアップストリーム（ローカルゲートウェイ/リレー）もラップする。 |
 | `BILI_CLAUDE_UPSTREAM` | string | unset | — | claude レーン用のアップストリーム固定。 |
 | `BILI_WORKBUDDY_PROXY` | string | unset | — | workbuddy レーン用の origin 固定（既定：レジデント http://127.0.0.1:8787）。 |
 | `BILI_WORKBUDDY_UPSTREAM` | string | unset | — | workbuddy レーン用のアップストリーム固定（既定：https://www.workbuddy.ai）。 |
