@@ -425,15 +425,22 @@ function fetchMethodOf(input: string | URL | Request, init?: RequestInit): strin
  *  rebuilding a Request-object input with the merged headers (its body
  *  stream passes through explicitly — undici refuses to copy a body-bearing
  *  Request without duplex). Returns the original pair unchanged when there
- *  is nothing to merge. */
+ *  is nothing to merge.
+ *
+ *  #8189: when input is a Request object, init.headers (if set) wins over
+ *  input.headers under Fetch semantics — fetch(request, init) replaces the
+ *  Request's headers with init.headers. So the effective header set is
+ *  `init.headers ?? input.headers`, the trusted stamps are applied to that
+ *  effective set, and the result is returned in BOTH the rebuilt Request and
+ *  init.headers so the stamps survive the fetch(rebuilt, init) call. */
 function withHeaders(input: string | URL | Request, init: RequestInit | undefined, extra: Record<string, string> | undefined): { input: string | URL | Request; init: RequestInit | undefined } {
     if (extra === undefined || Object.keys(extra).length === 0) return { input, init };
     if (input instanceof Request) {
         try {
-            const headers = new Headers(input.headers);
-            for (const [k, v] of Object.entries(extra)) headers.set(k, v);
-            const rebuilt = new Request(input.url, { method: input.method, headers, body: input.body, signal: input.signal, duplex: "half" });
-            return { input: rebuilt, init };
+            const effective = new Headers(init?.headers ?? input.headers);
+            for (const [k, v] of Object.entries(extra)) effective.set(k, v);
+            const rebuilt = new Request(input.url, { method: input.method, headers: effective, body: input.body, signal: input.signal, duplex: "half" });
+            return { input: rebuilt, init: init === undefined ? undefined : { ...init, headers: effective } };
         } catch {
             return { input, init };
         }
