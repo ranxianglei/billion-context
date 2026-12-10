@@ -1,0 +1,8 @@
+# reports/ 只收提炼后的小报告产物(report.md / report.html / summary.json / meta.json / LATEST.md / findings/)。
+# 原始跑批数据(transcript / oc-home 会话存储 / call-log,数百 MB)留在跑批工作区的 results/runs/,永不入库。
+# 下面几条是防御性的:万一本目录被误塞进原始数据,也不会提交。
+runs/**/oc-home/
+runs/**/workspace/
+runs/**/*.log
+runs/**/call-log.json
+runs/**/metrics.json

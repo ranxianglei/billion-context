@@ -1,0 +1,11 @@
+{
+  "label": "0.1.219-20261209",
+  "timestamp": "2026-12-10T03:45:25Z",
+  "bili_version": "0.1.219",
+  "image_id": "4edf329b14577503f078",
+  "model": "qwen4-35b-a3b",
+  "endpoint": "http://127.0.0.1:8399",
+  "n": 500,
+  "shards": 4,
+  "datasets": "lme,mab"
+}
