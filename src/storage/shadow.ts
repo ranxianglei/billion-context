@@ -663,7 +663,7 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore, origin?: string): void {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
@@ -725,7 +725,22 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            // #8403 observability: capture WHY the delta fast path did not
+            // apply (and how many rows it would have appended) so the
+            // slow-ingest warn line can name the fallback reason instead of
+            // the operator guessing from path=full alone.
+            let deltaFallback: string | undefined;
+            let deltaAppended: number | undefined;
+            let deltaApplied: boolean;
+            if (this.driftedSessions.has(legacy.id)) {
+                deltaApplied = false;
+                deltaFallback = "drift-latched";
+            } else {
+                const deltaResult = this.ingestDelta(legacy, hasRawTail);
+                deltaApplied = deltaResult.applied;
+                deltaFallback = deltaResult.fallback;
+                deltaAppended = deltaResult.appended;
+            }
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
@@ -751,7 +766,20 @@ export class UnifiedShadow {
                 // to a checkpoint burst (multi-second tick inside the window)
                 // instead of per-row statement cost — read-only, warn path only.
                 const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
-                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
+                // #8403: name the call site, the record size H, the delta
+                // increment K and the exact delta-fallback reason so a spike is
+                // attributable without a profiler — the reporter's ask was
+                // "which of the per-turn ingests is expensive and why did the
+                // delta fast path refuse". H = messages in THIS record (the
+                // full path re-ingests all of them); K = new rows appended (the
+                // delta path's only work). Log-only; no decision reads these.
+                const historyLen = legacy.lastMessages?.length ?? 0;
+                const detailParts: string[] = [`H=${historyLen}`];
+                if (ingestPath === "delta" && deltaAppended !== undefined) detailParts.push(`K=${deltaAppended}`);
+                if (ingestPath === "full" && deltaFallback) detailParts.push(`fallback=${deltaFallback}`);
+                if (origin) detailParts.push(`origin=${origin}`);
+                const detailSuffix = ` ${detailParts.join(" ")}`;
+                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${detailSuffix}${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (see fallback= for the exact reason)`);
             }
             // #3133 sampled verification: ingest integrity is already guarded
             // by the SQLite write path; the read-back digest is a migration
@@ -888,12 +916,14 @@ export class UnifiedShadow {
     }
 
     /** #3133 delta ingest attempt for one record's legacy view — returns
-     *  true when the O(new-messages) fast path committed. Every doubt
-     *  routes to `false` (→ the caller's full ingest); failures here must
-     *  never throw into record(), whose catch counts toward disabling the
-     *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
-        if (this.sync === null) return false;
+     *  `{applied:true}` when the O(new-messages) fast path committed. Every
+     *  doubt routes to `{applied:false, fallback:<reason>}` (→ the caller's
+     *  full ingest); failures here must never throw into record(), whose catch
+     *  counts toward disabling the shadow — a watermark hiccup is not a storage
+     *  health problem. #8403: `fallback`/`appended` are observability-only
+     *  (they feed the slow-ingest warn line; no decision depends on them). */
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): { applied: boolean; fallback?: string; appended?: number } {
+        if (this.sync === null) return { applied: false, fallback: "no-sync-backend" };
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
             // before reading the watermark — a foreign-set watermark
@@ -901,12 +931,12 @@ export class UnifiedShadow {
             // stay trusted (idempotent, no second write).
             this.sync.primeIngestTrust(legacy.id);
             const mark = this.sync.ingestWatermark(legacy.id);
-            if (!mark) return false;
+            if (!mark) return { applied: false, fallback: "no-watermark" };
             // The pre-transaction probe is an optimization (skip building a
             // doomed plan); ingestSession re-verifies the boundary inside
             // BEGIN IMMEDIATE, which is the authoritative check.
             const boundary = this.sync.probeIngestBoundary(legacy.id, mark.seq);
-            if (!boundary) return false;
+            if (!boundary) return { applied: false, fallback: "boundary-probe-failed" };
             // #3919: the head slot of the trusted prefix rides the same
             // positional assumption as every slot below the boundary — probe
             // its stored identity too so prefix rewrites fail the delta NOW
@@ -916,10 +946,11 @@ export class UnifiedShadow {
             let head: { msgId: string } | undefined;
             if (mark.tailSeqs.length > 1) {
                 const headMsgId = this.sync.headRowMsgId(legacy.id, mark.tailSeqs[0]);
-                if (headMsgId === null) return false;
+                if (headMsgId === null) return { applied: false, fallback: "head-row-missing" };
                 head = { msgId: headMsgId };
             }
-            const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
+            const refusal: { reason?: string } = {};
+            const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head, refusal);
             if (plan) {
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
@@ -927,8 +958,12 @@ export class UnifiedShadow {
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
                 });
-                if (applied) this.stats.deltaIngests++;
-                return applied;
+                if (applied) {
+                    this.stats.deltaIngests++;
+                    const tailLen = legacy.lastMessages?.length ?? 0;
+                    return { applied: true, appended: Math.max(0, tailLen - mark.tailSeqs.length) };
+                }
+                return { applied: false, fallback: "delta-commit-refused" };
             }
             // #7474 window re-anchor: envelope (folded-render) shapes that
             // violate strict-append — the pf-window lane's sliding tail
@@ -940,13 +975,16 @@ export class UnifiedShadow {
                 const rp = planIngestReanchor(legacy);
                 if (rp) {
                     const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
-                    if (applied) this.stats.deltaIngests++;
-                    return applied;
+                    if (applied) {
+                        this.stats.deltaIngests++;
+                        return { applied: true };
+                    }
+                    return { applied: false, fallback: "reanchor-commit-refused" };
                 }
             }
-            return false;
+            return { applied: false, fallback: refusal.reason || "plan-null" };
         } catch {
-            return false;
+            return { applied: false, fallback: "exception" };
         }
     }
 

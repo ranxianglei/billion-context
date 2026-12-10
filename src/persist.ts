@@ -3112,7 +3112,7 @@ export class SessionStore {
         record.meta = { ...record.meta, restoredFrom: cp.session_id, restoredCheckpoint: cp.cp_id } as PersistedSession["meta"];
         await this.withPreoomSnapshot(newId, record.meta, () => this.store.writeNow(newId, () => record));
         this.noteMetaFp(newId, record.metadata ?? {}); // #5506: replica restore landed
-        shadow.record(record);
+        shadow.record(record, undefined, undefined, "restore-replica");
         // #3049: the replica record was ingested from the checkpoint payload
         // — the ownership token must mirror exactly those counters.
         this.ownCommit.set(newId, {
@@ -3386,7 +3386,7 @@ export class SessionStore {
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
+                            : undefined, session.contentStore ?? undefined, "save");
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3407,7 +3407,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk, undefined, undefined, "save");
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3552,7 +3552,7 @@ export class SessionStore {
      *  row ingest moves ahead of it. Mirrors the debounced path's ingest legs
      *  (stale-disk guard + rawTail + live CCR + noteOwnCommit), minus the
      *  envelope write and its landing stamp. */
-    ingestRowsNow(session: Session): void {
+    ingestRowsNow(session: Session, origin?: string): void {
         if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
         if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
         try {
@@ -3575,7 +3575,7 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                this.shadow.record(disk, undefined, undefined, origin);
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
@@ -3586,7 +3586,7 @@ export class SessionStore {
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined, session.contentStore ?? undefined);
+                    : undefined, session.contentStore ?? undefined, origin);
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
