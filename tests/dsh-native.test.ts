@@ -605,7 +605,7 @@ type RegisteredTool = {
     description?: string;
     parameters: unknown;
     output: { schema: unknown; render: (args: unknown, value: unknown) => Array<{ type: string; text: string }> };
-    execute: (args: Record<string, unknown>, exec: { agent?: { session?: { id?: unknown } }; signal?: AbortSignal; callId?: string }) => Promise<unknown>;
+    execute: (args: Record<string, unknown>, exec: { agent?: { session?: { id?: unknown } }; signal?: AbortSignal; callId?: string; rootCallId?: string }) => Promise<unknown>;
 };
 
 // #1785: poll budget raised 5s→15s so a loaded dev host clears a loopback round-trip (fast CI is sub-second).
@@ -796,6 +796,31 @@ test("#7505: dsh forwards exec.callId as the toolCallId when the host supplies i
         assert.equal(calls[0]?.conversationId, "session-cid");
         // direction 2: no id in exec → no toolCallId key in the body (no empty-string noise)
         assert.equal("toolCallId" in (calls[1] ?? {}), false);
+    } finally {
+        cap.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#8320: dsh forwards rootCallId for PTC sub-calls so the ring lookup hits the parent id", async () => {
+    const calls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }> = [];
+    const cap = await startMockProxy(calls);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-ptc-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: cap.origin }, async () => {
+            _resetRegisterForTest(cap.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (ptc)");
+            const tool = ctx.registeredTools[0];
+            await tool.execute({ summary: "s" }, { agent: { session: { id: "session-ptc" } }, callId: "call_parent:ptc:2", rootCallId: "call_parent" });
+            await tool.execute({ summary: "s" }, { agent: { session: { id: "session-ptc" } }, callId: "call_plain" });
+        });
+        // PTC sub-call: the parent id the stream recorded goes on the wire
+        assert.equal(calls[0]?.toolCallId, "call_parent");
+        // no rootCallId (older hosts): the call's own id still forwards
+        assert.equal(calls[1]?.toolCallId, "call_plain");
     } finally {
         cap.close();
         rmrf(home);
