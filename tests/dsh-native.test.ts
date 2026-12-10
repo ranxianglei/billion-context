@@ -14,6 +14,65 @@ import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
 
+test("beforeSend dispatch-target: warms and stamps the current dispatch model instead of the session header", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-dispatch-model-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            const inject = ctx.inject;
+            ctx.inject = (deps, callback) => {
+                if (deps.length === 1 && deps[0] === "llm") callback(ctx as unknown as PluginContext);
+                else inject(deps, callback);
+            };
+            type Dispatch = (options: Record<string, unknown>, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>;
+            let dispatch: Dispatch | undefined;
+            const on = ctx.on;
+            ctx.on = (event, listener, options) => {
+                if (event === "llm/stream") dispatch = listener as Dispatch;
+                return on(event, listener, options);
+            };
+            ctx.setModelServices({
+                resolveModelInfo: async (_provider, model) => ({
+                    context: { contextWindow: model === "request-a" ? 16000 : model === "request-b" ? 32000 : 64000 },
+                }),
+            }, { currentSelection: () => ({ provider: "global", model: "default" }) });
+            ctx.setInitiator({ session: { id: "dispatch-target", requestHeader: () => ({ config: { provider: "session", model: "header-model" } }) } });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "dispatch-target manifest registration");
+            await _stateToolsReadyForTest();
+            assert.ok(dispatch);
+            const beforeSend = _stateBeforeSendForTest()!;
+            const headersFor = _stateHeadersForTest()!;
+            const url = "http://example.test/v1/chat/completions";
+            const readHeaders = async function* () {
+                await beforeSend(url, { method: "POST", body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }) });
+                yield headersFor(url);
+            };
+            const collect = async (options: Record<string, unknown>) => {
+                const result: unknown[] = [];
+                for await (const value of dispatch!(options, readHeaders)) result.push(value);
+                return result[0] as Record<string, string>;
+            };
+            const [a, b] = await Promise.all([
+                collect({ sessionId: "dispatch-target", config: { provider: "dispatch", model: "request-a" }, provider: "ignored", model: "ignored" }),
+                collect({ sessionId: "dispatch-target", provider: "dispatch", model: "request-b" }),
+            ]);
+            assert.equal(a["x-bili-plugin-model"], "request-a");
+            assert.equal(a["x-bili-plugin-context-window"], "16000");
+            assert.equal(b["x-bili-plugin-model"], "request-b");
+            assert.equal(b["x-bili-plugin-context-window"], "32000");
+            const fallback = await collect({ sessionId: "dispatch-target" });
+            assert.equal(fallback["x-bili-plugin-model"], "header-model");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
 // consume-in-headersFor split raced concurrent sessions across the awaited

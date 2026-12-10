@@ -1,3 +1,4 @@
+import { processBirthStamp } from "./launcher.js";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -507,6 +508,7 @@ export interface EngineContext {
     proxyWatchers: Set<number>;
     /** #3544: heartbeat opt-in liveness proof per watched pid (see watcherIsDead). */
     watcherLastSeen: Map<number, number>;
+    watcherBirths: Map<number, Promise<string | undefined>>;
     initialWatcherPid: number | null;
     /** #3544: shutdown seam wired by startServer (admin POST /__bili/shutdown → rotation). */
     lifecycleHooks: { requestShutdown?: (reason: string) => void };
@@ -587,6 +589,8 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // liveness proof that closes the hole; pids without a heartbeat on record
     // keep legacy kill-0-only semantics (old hosts stay compatible both ways).
     const watcherLastSeen = new Map<number, number>();
+    const watcherBirths = new Map<number, Promise<string | undefined>>();
+    const rememberWatcherBirth = (pid: number) => { if (process.platform === "win32" && !watcherBirths.has(pid)) watcherBirths.set(pid, processBirthStamp(pid)); };
     // #3544: wired to startServer's graceful shutdown after context creation,
     // so the admin route can trigger a supervised exit (stale-proxy rotation).
     const lifecycleHooks: { requestShutdown?: (reason: string) => void } = {};
@@ -672,6 +676,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         proxyWatchers,
         initialWatcherPid,
         watcherLastSeen,
+        rememberWatcherBirth,
         // #3544: indirect so the route can be built before startServer wires
         // the real shutdown (which lives in its closure).
         requestShutdown: (reason: string) => { lifecycleHooks.requestShutdown?.(reason); },
@@ -686,6 +691,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         instanceStartedAt,
         proxyWatchers,
         watcherLastSeen,
+        watcherBirths,
         initialWatcherPid,
         lifecycleHooks,
         markBootReady: () => { bootReady = true; },
@@ -800,7 +806,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     }
 
     const engine = await createEngineContext(opts);
-    const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
+    const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, watcherBirths, initialWatcherPid, adminCtx } = engine;
 
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
         armRequestWatchdog(req, res, log);
@@ -2010,6 +2016,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         };
         // #4994: consecutive stale-while-alive readings per pid (see WATCHER_HEARTBEAT_CONFIRM_TICKS).
         const hbStreaks = new Map<number, number>();
+        const identityChecks = new Map<number, { registration: Promise<string | undefined>; deadline: number; same?: boolean }>();
         const watcher = setInterval(() => {
             const dead: number[] = [];
             const staleByHeartbeat: number[] = [];
@@ -2030,9 +2037,31 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 // snapshot from a busy turn used to commit suicide mid-turn
                 // while the parent lived on.
                 const decision = tickWatchedPid(probe, lastSeenAt, tickNow, deadStreak.get(pid), hbStreaks.get(pid), { heartbeatGraceMs, confirmTicks: WATCHER_DEAD_CONFIRM_TICKS, heartbeatConfirmTicks: WATCHER_HEARTBEAT_CONFIRM_TICKS });
+                const registration = watcherBirths.get(pid);
+                if (process.platform === "win32" && probe.alive && decision.staleHeartbeat && registration !== undefined) {
+                    let check = identityChecks.get(pid);
+                    if (check === undefined || check.registration !== registration) {
+                        check = { registration, deadline: tickNow + WATCHER_IDENTITY_TIMEOUT_MS };
+                        identityChecks.set(pid, check);
+                        const pending = check;
+                        void confirmWatcherIdentity(pid, watcherBirths, watcherLastSeen, processBirthStamp, check.deadline)
+                            .then(same => { pending.same = same; }, () => { pending.same = false; });
+                    }
+                    // A stale streak cannot outrun the bounded Windows identity query.
+                    if (check.same === undefined && tickNow < check.deadline) {
+                        deadStreak.delete(pid);
+                        hbStreaks.delete(pid);
+                        continue;
+                    }
+                    decision.removed = check.same !== true || tickNow >= check.deadline;
+                } else {
+                    identityChecks.delete(pid);
+                }
                 if (decision.removed) {
                     proxyWatchers.delete(pid);
                     watcherLastSeen.delete(pid);
+                    watcherBirths.delete(pid);
+                    identityChecks.delete(pid);
                     deadStreak.delete(pid);
                     hbStreaks.delete(pid);
                     dead.push(pid);
@@ -2041,7 +2070,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                         // #4994: attribute the killing branch here — the [stale-heartbeat]
                         // suffix below survives to shutdown only when this very tick also
                         // empties the set, so most heart-death episodes were invisible.
-                        log("warn", `[watchdog] pid ${pid} stale-heartbeat confirmed after ${WATCHER_HEARTBEAT_CONFIRM_TICKS} consecutive ticks (last beat ${Math.max(0, tickNow - (lastSeenAt ?? tickNow))}ms ago, pid still reads alive) — removing (#3544/#4994)`);
+                        log("warn", `[watchdog] pid ${pid} stale-heartbeat owner expired (last beat ${Math.max(0, tickNow - (lastSeenAt ?? tickNow))}ms ago, pid still reads alive) — removing (#3544/#4994)`);
                     } else {
                         log("warn", `[watchdog] pid ${pid} dead confirmed after ${WATCHER_DEAD_CONFIRM_TICKS} consecutive failed kill-0 probes (last code=${probe.errCode ?? "?"}) — removing (#3890)`);
                     }
@@ -2439,6 +2468,7 @@ const WATCHER_IDLE_GRACE_MS = 5_000;
 // could not run — that excess is the proxy's own blindness, not evidence about
 // the owner.
 const WATCHER_TICK_MS = 2_000;
+const WATCHER_IDENTITY_TIMEOUT_MS = 30_000;
 
 // #3544: how long a heartbeat-opted owner may go silent before the watchdog
 // counts it dead even though its pid still exists (recycled). 3 missed beats
@@ -5347,3 +5377,13 @@ export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from ".
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+
+export async function confirmWatcherIdentity(pid: number, births: Map<number, Promise<string | undefined>>, lastSeen: Map<number, number>, lookup: (pid: number) => Promise<string | undefined>, deadline = Infinity): Promise<boolean> {
+    const recorded = births.get(pid);
+    const observedHeartbeat = lastSeen.get(pid);
+    if (recorded === undefined) return false;
+    const expected = await recorded;
+    if (expected === undefined || await lookup(pid) !== expected || births.get(pid) !== recorded || lastSeen.get(pid) !== observedHeartbeat || Date.now() >= deadline) return false;
+    lastSeen.set(pid, Date.now());
+    return true;
+}

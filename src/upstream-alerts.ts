@@ -1,3 +1,4 @@
+import { isLoopbackConnectFailure } from "./fetch-util.js";
 /** Upstream connection alert table (#1682).
  *
  *  A transport failure on the model-request path was previously observable
@@ -177,6 +178,7 @@ export function _resetUpstreamAlertsForTest(): void {
 // disarm) — deliberately NO config surface yet; knobs are owner-gated (#3148).
 
 interface UpstreamCircuitFailure {
+    viaProxy?: boolean;
     kind: string;
     detail: string;
     at: number;
@@ -242,6 +244,7 @@ export function upstreamCircuitBlockReason(url: string, now: number = Date.now()
     const entry = circuits.get(hostOf(url));
     if (!entry || entry.state.openedAt === null) return undefined;
     const c = entry.state;
+    if (c.lastFailure && !c.lastFailure.viaProxy && isLoopbackConnectFailure(url, c.lastFailure.kind)) return undefined;
     if (now < (c.nextProbeAt ?? 0)) return blockReasonText(c, now);
     // Lease, not lock (see CircuitEntry.probeInFlight).
     if (entry.probeInFlight && now - entry.probeAt < circuitProbeCooldownMs) return blockReasonText(c, now);
@@ -363,14 +366,16 @@ export function recordUpstreamCircuitFailure(url: string, error: unknown, viaPro
     if (c.openedAt !== null) {
         // Open: the half-open probe just finished without a response — release
         // the slot and re-arm the cooldown regardless of kind (see above).
-        c.lastFailure = { kind, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };
+        c.lastFailure = {
+        kind, viaProxy, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };
         entry.probeInFlight = false;
         c.nextProbeAt = now + circuitProbeCooldownMs;
         loggerLog("warn", `[acp-proxy] upstream circuit probe FAILED for ${host} (${kind}) — re-armed until ${new Date(c.nextProbeAt).toISOString()} (#3148)`);
         return;
     }
     if (!ALERT_KINDS.has(kind)) return;
-    c.lastFailure = { kind, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };
+    c.lastFailure = {
+        kind, viaProxy, detail: shortDetail, at: now, ...(code !== undefined ? { code } : {}) };
     c.consecutiveFailures += 1;
     if (c.consecutiveFailures >= CIRCUIT_OPEN_AFTER) {
         c.openedAt = now;
