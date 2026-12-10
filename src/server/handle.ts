@@ -2318,6 +2318,38 @@ async function handleRequest(
             const parent = peekSession(parentId) ?? getStore().loadSync(parentId, { protocol, upstreamOrigin });
             if (parent) maybeAdoptDerivedFork({ session, parent, protocol, parsed, upstreamOrigin, enabled: opts.resumeInheritance !== false, log });
         }
+        // #8416: a fork child's FIRST request is often a short side request —
+        // a title-gen sidecar, an auto-review blob, a leaked-bili-tools utility
+        // call (1 message, small budget). Running the inheritance machinery
+        // below on it matches nothing (the 1-msg body overlaps no tracked
+        // chain), yet still sets derivedFromSessionId — and the first REAL
+        // turn is then skipped (#4264 lockout): the child starts at zero
+        // blocks and replays its whole raw history upstream ("prompt is too
+        // long"). Side requests ride the #388 passthrough (stats.requests
+        // stays 0), so the gate would re-fire on the next real turn IF it is
+        // not run on the side request at all. The legacy fork gate above
+        // already carries !sideRequestLike for exactly this reason; the three
+        // gates below get the same treatment. sideRequestForInheritance
+        // mirrors what the #388 lane (sideIntent / demotedSide, further
+        // below) decides for this request, expressed with the signals
+        // available HERE: sideRequestLike plus the two sticky/bound plugin
+        // legs those later gates catch — the sticky dsh binding (#4438/#5656
+        // incident topology: an unstamped extension client on a dsh-bound
+        // session) and the bound-plugin leaked-bili-tools shape (#1897,
+        // sticky pluginAgent instead of the live header). Register lookups
+        // are non-destructive (LRU refresh), so a link deferred past a side
+        // request lands on the first real turn. count_tokens and
+        // /responses/compact stay non-side, same as sideRequestLike.
+        const stickyDshSidecar = sideAgent !== "main"
+            && typeof session.metadata.pluginAgent === "string" && session.metadata.pluginAgent === "dsh"
+            && (isDshAutoReviewRequest(protocol, parsed)
+                || (hasSingleShotBudget(parsed) && isDshSingleShotSidecar(protocol, parsed)));
+        const boundPluginLeakedTools = pluginAgent !== undefined && sideAgent !== "main"
+            && req.headers["x-bili-ws-lane"] === undefined
+            && hasLeakedBiliToolsOnly(parsed)
+            && detectAcpArtifacts(bodyBuffer, parsed) === null;
+        const sideRequestForInheritance = (!countTokens && !responsesCompact && protocol !== null)
+            && (sideRequestLike || stickyDshSidecar || boundPluginLeakedTools);
         // #1486: resume-fork inheritance for identified clients. Clients such
         // as Claude Code fork a FRESH client-provided session id on --resume
         // while replaying the full transcript; verbatim identity keying would
@@ -2342,7 +2374,7 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false && !sideRequestForInheritance) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2531,14 +2563,17 @@ async function handleRequest(
                     log("info", `[${sessionId}] [resume-inheritance] matched tracked chain ${resume.sessionId} but the parent session is not loadable — starting fresh (#1486)`);
                 }
             }
-        } else if (clientProvided && session.stats.requests === 0) {
+        } else if (clientProvided && session.stats.requests === 0 && !sideRequestForInheritance) {
             // #4264: a SKIPPED gate must not be silent either — without this
             // line, zero [resume-inheritance] output stays ambiguous between
             // "gate skipped" and "pre-#4265 build / silent miss". First
             // request only: stats.requests increments later in the prepare
             // lanes, so this fires at most once per session. anonAffinity is
             // structurally null here (only the anonymous lane sets it),
-            // leaving exactly three skip reasons.
+            // leaving exactly three skip reasons. #8416: side requests are
+            // silent — the gate deferring past them is the intended path, not
+            // a skip worth a line (and "resumeInheritance=false" would be a
+            // misleading reason there).
             const skipReason = session.metadata.derivedFromSessionId !== undefined ? "derivedFromSessionId"
                 : session.metadata.publicForkReceipt !== undefined ? "publicForkReceipt"
                 : "resumeInheritance=false";
@@ -2557,8 +2592,11 @@ async function handleRequest(
         // Late binding is harmless (the link copies nothing at link time), so
         // the gate is idempotence, not first-request. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
-        // derivedFromSessionId set and skips this link.
-        if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
+        // derivedFromSessionId set and skips this link. #8416: side requests
+        // defer the link too — the register is non-destructive (LRU refresh),
+        // so it lands on the first real turn instead of burning the link on a
+        // 1-msg body that inherits nothing.
+        if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && !sideRequestForInheritance) {
             try {
                 // #7421: resolveConversation is memory-only (conversations map +
                 // peekSession), so after a proxy restart even a corrected parent
