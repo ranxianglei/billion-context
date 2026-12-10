@@ -390,6 +390,7 @@ export const WEB_CLIENT = `(function () {
             case "codex": return t("conflict.hint.codex");
             case "pi": return t("conflict.hint.pi");
             case "omp": return t("conflict.hint.omp");
+            case "hermes": return t("conflict.hint.hermes");
             default: return t("conflict.hint.generic");
         }
     }
