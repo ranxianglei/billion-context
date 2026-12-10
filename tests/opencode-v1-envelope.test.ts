@@ -72,8 +72,9 @@ describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/
         assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), "msg_b000000000001");
     });
 
-    it("degrades (no header) when a harvested message carries a non-text part", async () => {
-        // tool part → shape:null → poisons alignment for the whole turn.
+    it("rides the harvested ids even when a harvested message carries a non-text part (JUST SEND)", async () => {
+        // tool part → shape:null — the id STILL rides (no content proof; the
+        // server judges). Owner principle 2026-12-11: client never guesses.
         harvestOpencodeMsgIds(SID, [
             hostMsg("msg_c000000000001", "user", ["call the tool"]),
             { info: { id: "msg_c000000000002", role: "assistant", sessionID: SID }, parts: [{ type: "text", text: "" }, { type: "tool", tool: "bash" }] },
@@ -83,17 +84,19 @@ describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/
             { "x-bili-plugin-conversation": SID },
         );
         await opencodeV1EnvelopeBeforeSend("https://up/v1/messages", init);
-        assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+        assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), "msg_c000000000001,msg_c000000000002");
     });
 
-    it("degrades when the wire count diverges from the harvest (race / drift)", async () => {
+    it("rides the harvested ids when the wire count diverges (JUST SEND — the server reconciles)", async () => {
+        // 1 harvested, 2 wire: the anthropic prover's count misses, the openai
+        // prover rides the one id it has. No degrade-to-null (no proof).
         harvestOpencodeMsgIds(SID, [hostMsg("msg_d000000000001", "user", ["one"])]);
         const init = initFor(
             { model: "claude-x", messages: [wireMsg("user", "one"), wireMsg("assistant", "two")] }, // 2 wire, 1 harvested
             { "x-bili-plugin-conversation": SID },
         );
         await opencodeV1EnvelopeBeforeSend("https://up/v1/messages", init);
-        assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), null);
+        assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), "msg_d000000000001");
     });
 
     it("degrades when no harvest exists for the conversation", async () => {
@@ -132,15 +135,16 @@ describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/
         assert.equal(new Headers(init.headers).get("x-bili-msg-ids"), "msg_preexisting0000");
     });
 
-    it("leaves non-anthropic-wire / non-object bodies untouched", async () => {
+    it("stamps harvested ids on ANY messages wire (JUST SEND — wire format is the server's concern, not the client's to gate on)", async () => {
         harvestOpencodeMsgIds(SID, [hostMsg("msg_h000000000001", "user", ["hello"])]);
-        // openai-shape (role tool present) fails wireMessagesLookAnthropic
+        // openai-shape wire (role tool present): the client no longer gates on
+        // wire format — it stamps the ids it harvested and lets the server decide.
         const openai = initFor(
             { model: "gpt-x", messages: [{ role: "tool", tool_call_id: "call_1", content: "x" }] },
             { "x-bili-plugin-conversation": SID },
         );
         await opencodeV1EnvelopeBeforeSend("https://up/v1/chat/completions", openai);
-        assert.equal(new Headers(openai.headers).get("x-bili-msg-ids"), null);
+        assert.equal(new Headers(openai.headers).get("x-bili-msg-ids"), "msg_h000000000001");
     });
 });
 

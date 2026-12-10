@@ -75,8 +75,12 @@ export function opencodeV2MsgIdList(messages: readonly OpencodeV2MessageLike[] |
     for (let i = start; i < messages.length; i++) {
         const m = messages[i];
         const id = m !== null && typeof m === "object" ? (m as { id?: unknown }).id : undefined;
-        if (typeof id !== "string" || !HOST_MSG_ID.test(id)) return undefined; // poison → no stamp
-        ids.push(id);
+        // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): no
+        // host-id proof, no whole-turn degrade. Every post-hoist message rides
+        // positionally; one without a usable host id rides as "" and the
+        // SERVER assigns its identity. The list stays count-aligned with the
+        // post-hoist core, so the server's positional pin still lines up.
+        ids.push(typeof id === "string" ? id : "");
     }
     if (ids.length === 0) return undefined; // only a leading system run → nothing to pin
     return ids;

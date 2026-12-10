@@ -244,13 +244,18 @@ export function zipWireEntries(
     }
     const wire_ = (messages as Record<string, unknown>[]).slice(lead);
     if (wire_.length === 0 || ids.length !== wire_.length) return undefined;
-    const roles = LANE_ENTRY_ROLES[wire];
-    for (let i = 0; i < wire_.length; i++) {
-        const m = wire_[i];
-        const role = m !== null && typeof m === "object" && !Array.isArray(m) ? (m as Record<string, unknown>)["role"] : undefined;
-        // responses items carry `role` too; google contents `role` user|model.
-        if (role !== undefined && !roles.includes(role as string)) return undefined;
-    }
+    // JUST SEND: no role proof — the entries pair positionally with the wire
+    // and go out verbatim; whether the wire can carry a role is the SERVER's
+    // call (owner principle 2026-12-11: the client never guesses, never
+    // proves, never falls back).
+    // An EMPTY id cannot ride the envelope: the server rejects "" entries
+    // (envelope.ts assertLaneWireEntry — "entry has no id", a 400). A message
+    // the host never gave an id to means the envelope cannot represent this
+    // turn faithfully, so the whole turn bails and the SERVER assigns identity
+    // on the full-resend path. This is the envelope format's own floor, not a
+    // client fallback — the client is not guessing whether an id is correct,
+    // it is refusing to ship an entry the protocol says is invalid.
+    if (ids.some((id) => id === "")) return undefined;
     return wire_.map((msg, i) => ({ id: ids[i] as string, msg }));
 }
 

@@ -641,6 +641,9 @@ export function coreAlignEnvelopeIds(
     }
     const elementAligned = wireAligned.slice(lead);
     if (elementAligned.length === 0) return undefined;
-    if (new Set(elementAligned).size !== elementAligned.length) return undefined;
+    // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): no
+    // duplicate refusal — duplicates ride verbatim and the SERVER decides
+    // (validateMsgIds rejects them server-side anyway). The client never
+    // guesses, never proves, never falls back.
     return elementAligned;
 }
