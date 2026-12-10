@@ -152,7 +152,14 @@ export function extractMediaRefs(message: CoreMessage): string[] {
           if (o?.type === "input_image") parts.push(o);
         }
     }
-    for (const p of parts) pushRef(refs, p.image_url);
+    for (const p of parts) {
+      pushRef(refs, p.image_url);
+      // #8025 Plan B: an input_image may reference an upload by file_id
+      // instead of (or without) an image_url — that id is a durable
+      // re-access handle, so it counts toward the #5620 fold-recoverable
+      // split exactly like a URL does.
+      pushRef(refs, p.file_id);
+    }
   }
 
   if (Array.isArray(m.rawGoogleParts)) {
