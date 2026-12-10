@@ -24,6 +24,7 @@ import { isToolMessage } from "./message-kind.js";
 import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
+  collectAgedCompressCallIds,
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
@@ -327,6 +328,20 @@ export function buildCompressibleRanges(
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
   const protectedCallIds = collectProtectedToolCallIds(messages, config);
+  // #8084: aged compress exchanges (older than the newest
+  // COMPRESS_EXCHANGE_KEEP_RECENT) are foldable like ordinary tool exchanges —
+  // matching the projection side's isExemptFold (buildProjectionShared /
+  // filterProtectedToolMessages). Without this exemption the BLOCKED compress
+  // call of a parallel turn (compress + work tool in the same assistant turn)
+  // is in callIds but not in remaining/covered, so computeIntegrityWithdrawals
+  // strands the turn's reasoning + sibling work tool output permanently. The
+  // lift overrides host protection patterns for recognized compress dialects
+  // too — required, since the MCP lane's hard-protection hook would otherwise
+  // pin mcp__bili__compress forever; host patterns for all other tools are
+  // unaffected.
+  const agedCompressCallIds = collectAgedCompressCallIds(messages, config);
+  const isExemptFold = (msg: CoreMessage): boolean =>
+    !!msg.toolCallId && agedCompressCallIds.has(msg.toolCallId);
   // #4289: failed compress exchanges (zero ranges applied) must be advertised
   // as compressible like ordinary messages — without this set their call half
   // stays "protected" here while assignRefs already gave it a foldable ref.
@@ -418,12 +433,12 @@ export function buildCompressibleRanges(
     }
 
     if (
-      isMessageProtectedWithPairing(
+      (isMessageProtectedWithPairing(
         msg,
         config,
         protectedCallIds,
         failedCompressCallIds,
-      ) ||
+      ) && !isExemptFold(msg)) ||
       isMessageLatestProtected(msg, latest)
     ) {
       protectedMsgs.push({
