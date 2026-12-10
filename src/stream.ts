@@ -4,7 +4,7 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
-import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
+import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
@@ -19,7 +19,7 @@ import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-res
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
-import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { executeProxyToolAsync } from "./loop/core.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 
@@ -2124,10 +2124,18 @@ export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
     return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
 }
 
+export async function executeAnthropicProxyToolAsync(name: string, args: Record<string, unknown>, ctx: RewriteCtx, id?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
+    if (name === READ_ORIGINAL_IMAGE_TOOL_NAME) signal?.throwIfAborted();
+    if (name === COMPRESS_TOOL_NAME || name === READ_ORIGINAL_IMAGE_TOOL_NAME) {
+        return executeProxyToolAsync(name, args, ctx, id, undefined, signal);
+    }
+    // Anthropic embeds retrieved text in the calling tool's receipt (#1097).
+    return executeAnthropicProxyTool(name, args, ctx);
+}
+
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) =>
+        (await executeAnthropicProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, signal)).text);
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

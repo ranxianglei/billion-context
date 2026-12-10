@@ -20,10 +20,8 @@
 //                                   NOT re-request (mirrors the realCalls === 0
 //                                   gate).
 //   proxy tool_use only          -> execute through the SAME executors the
-//                                   one-shot rewriter uses (raw result text, so
-//                                   the model-facing carrier matches the stream
-//                                   lane), append the original assistant content
-//                                   plus a tool_result user turn to the forwarded
+//                                   one-shot rewriter uses, append the assistant
+//                                   content and its tool_result user turn to the forwarded
 //                                   body, and re-request so the model sees the
 //                                   result.
 // Bounded by MAX_LOOP_ROUNDS; at the limit the last response falls through to
@@ -42,15 +40,14 @@
 // marker lines from any text block, so a prepended marker would surface as an
 // empty text block. The model-facing carrier is the tool_result itself.
 
+import type { AnthropicToolResult } from "acp-kernel/wire";
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { isProxyToolFor } from "./absorb.js";
 import { withSessionLock } from "./session.js";
 import { drainPendingRetrievals } from "./store.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
-import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
-import { applyConfiguredCompression } from "./external-summary-compress.js";
-import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
+import { executeAnthropicProxyToolAsync, type RewriteCtx } from "./stream.js";
 
 interface Block {
     type?: string;
@@ -117,29 +114,29 @@ export async function compressLoopAnthropicJson(
         // exact replay of this response's assistant turn (thinking blocks
         // verbatim, KDD #10).
         const original = structuredClone(content);
-        // Same executors the one-shot rewriter uses (rewriteJsonResponseAsync):
-        // compress routes through applyConfiguredCompression, everything else
-        // through executeAnthropicProxyTool. Raw result text rides the
-        // tool_result below — the model-facing carrier matches the stream lane.
-        const results: string[] = [];
+        const results: AnthropicToolResult[] = [];
         for (const call of proxyCalls) {
-            const res = await withSessionLock(session, () => call.name === COMPRESS_TOOL_NAME
-                ? applyConfiguredCompression(call.input, ctx, call.id, options.signal)
-                : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
-            results.push(res.text);
+            const result = await withSessionLock(session, () => executeAnthropicProxyToolAsync(call.name, call.input, ctx, call.id, options.signal));
+            // Keep the full-resolution image beside its digest in the result of this call.
+            results.push({
+                type: "tool_result",
+                tool_use_id: call.id ?? "",
+                content: result.image ? [
+                    { type: "text", text: result.text },
+                    { type: "image", source: { type: "base64", media_type: result.image.mediaType, data: result.image.base64 } },
+                ] : result.text,
+            });
         }
         // #1097: retrieval injections ride the re-request after their ack
         // (same channel as the streaming loop, core.ts:1467). Decompress/retrieve
         // results already carry theirs inline (executeAnthropicProxyTool), so
         // this sweep only picks up what the executor did not drain.
         const injections = drainPendingRetrievals(session);
-        const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));
-        for (const inj of injections) userTurn.push({ type: "text", text: inj.text });
         const messages = Array.isArray(requestBody.messages) ? [...(requestBody.messages as unknown[])] : [];
         requestBody.messages = [
             ...messages,
             { role: "assistant", content: original },
-            { role: "user", content: userTurn },
+            { role: "user", content: [...results, ...injections.map(inj => ({ type: "text", text: inj.text }))] },
         ];
         let roundBody: string | Buffer = JSON.stringify(requestOptions.wireTransform ? requestOptions.wireTransform(requestBody) : requestBody);
         // #6003 phase 2: user egress-transform pipeline before the re-sign so the
