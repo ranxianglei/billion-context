@@ -14,10 +14,17 @@
  *     retires ALL host-id rows and re-bases the session under hash ids =
  *     permanent, unrecoverable identity loss). Since the 2026-12-09 owner
  *     ruling the gate is UNIVERSAL: ANY h_ msgid reaching an egress_flow
- *     write — re-mint, fold re-derivation, degraded turn, record-only
- *     session — is a 400-class fault and the WHOLE request fails. (The old
- *     #8098 shape only refused h_ ids that re-minted an existing row; the
- *     twin-less fold shape and the non-armed sessions are closed.)
+ *     write is a 400-class fault and the WHOLE request fails. AMENDED
+ *     2026-12-10 (owner task — server-issued identity): the record path no
+ *     longer MINTS h_ ops at all — buildEgressViewRows maps kernel
+ *     content-hash ids to the server-issued "" identity (the rid IS the
+ *     message number), so idless clients (pure proxy / MCP / no-envelope
+ *     lanes) record instead of 400-ing. A host-id ledger still refuses h_
+ *     turns (the recordEgressTurn pre-check, not armed-gated — a degraded
+ *     request must never re-base it), and the writeFlowOps gate stays as
+ *     the defense layer for any future writer. (The old #8098 shape only
+ *     refused h_ ids that re-minted an existing row; the twin-less fold
+ *     shape and the non-armed sessions are closed.)
  *  3. a ledger row may VANISH from the view only under a fold (its wire id
  *     is covered by the in-memory block set) or a reanchor (create). Any
  *     other disappearance = a client deleting history → 500-class
@@ -147,7 +154,7 @@ test("#8098-3: h_ remint incident — identical content under hash ids in a host
     // the SAME messages — same bytes (modulo the id), new h_ ids
     assert.throws(
         () => turn(st, sid, [M(H(1), "alpha"), M(H(2), "bravo")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /re-minted over ledger row/.test(err.message),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /host-id ledger/.test(err.message),
     );
     assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded — the session is NOT re-based under hash ids");
     assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
@@ -264,33 +271,40 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     );
 });
 
-test("#8098-7 (2026-12-09 hardening): degraded-turn h_ rows never land — the write fault is the same hard 400", { timeout: 60_000 }, () => {
+test("#8098-7 (2026-12-10 amendment — server-issued identity): an IDLESS ledger takes h_ sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-degrade";
-    // the old sanctioned degraded write: the pin failed, the kernel
-    // content-hashed the row, armed:false. The 2026-12-09 owner ruling: an
-    // h_ id at the flow write fails the request — degraded or not. The
-    // session's recovery is the client re-sending host ids (the kernel's
-    // own host-id path), NOT the kernel minting hash ids into the ledger.
-    assert.throws(
-        () => turn(st, sid, [M(H(7), "degraded row")], { armed: false }),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
-    );
-    assert.equal(flowCount(dbOf(st), sid), 0, "nothing recorded — the degraded h_ row never landed");
+    // the 2026-12-09 ruling refused every h_ at the flow write. The
+    // 2026-12-10 owner task supersedes it for the case the plane exists
+    // for: a client WITHOUT stable ids (pure proxy / MCP / idless lanes).
+    // An EMPTY ledger has no host ids to protect — the kernel's content-hash
+    // id is a fingerprint, buildEgressViewRows maps it to the server-issued
+    // "" identity, and the rid diffEgressView allocates is the message's
+    // number (the ACP tag). The turn records; nothing is lost on restart.
+    const view = turn(st, sid, [M(H(7), "idless first row")], { armed: false });
+    assert.ok(flowCount(dbOf(st), sid) > 0, "the idless turn recorded");
+    const row = view.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    assert.ok(row, "the row is in the view");
+    assert.equal(row!.msgid, "", "the msgid column carries the server-issued \"\" identity");
+    assert.equal(row!.rid, 1, "the rid (message number) is the server-issued identity");
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id ever entered the ledger");
 });
 
-test("#8098-8 (2026-12-09 hardening): non-armed turns are NO LONGER permissive for h_ ids — the gate is universal", { timeout: 60_000 }, () => {
+test("#8098-8 (2026-12-10 amendment — server-issued identity): a HOST-id ledger still refuses h_ turns (the pre-check is not armed-gated)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-permissive";
-    // the old permissive shape: a record-only (generic legacy client) session
-    // recording h_ ids freely. Closed by the 2026-12-09 owner ruling: with
-    // the egress plane ON the h_ check at the flow write is NOT armed-gated,
-    // NOT exempt for record-only sessions — the write fails, period.
+    // the record-only (generic legacy client) permissiveness stays CLOSED
+    // for a ledger that carries host/client ids: an h_ turn against it is
+    // the disconnect remint / degraded request — the recordEgressTurn
+    // pre-check fails it BEFORE the diff (400-class, atomic), armed or not.
+    turn(st, sid, [M("a1", "alpha")]);
+    const before = flowCount(dbOf(st), sid);
     assert.throws(
-        () => turn(st, sid, [M(H(1), "alpha")], { armed: false }),
+        () => turn(st, sid, [M("a1", "alpha"), M(H(1), "alpha re-minted")], { armed: false }),
         (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
     );
-    assert.equal(flowCount(dbOf(st), sid), 0, "nothing recorded");
+    assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded");
+    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
 test("#8098-9: the system row is the one designed U (cache-anchor refresh — owner-confirmed)", { timeout: 60_000 }, () => {

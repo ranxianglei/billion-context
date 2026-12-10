@@ -18,6 +18,12 @@ process.env.BILI_CONFIG_FILE = join(root, "no-config.json");
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_STORAGE_JSON_WRITER = "1";
+// #8452 flipped the egress plane default ON; an egress-on store no longer
+// creates the legacy `messages`/`content` projection (KDD #25: the op log is
+// the authority). This suite exercises the LEGACY messages-table removal path,
+// so it runs with the plane explicitly OFF — the same explicit pin #8465
+// applies to the other #8452-collateral suites.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function session(id: string, protocol?: Session["meta"]["protocol"], origin?: string): Session {
     return {

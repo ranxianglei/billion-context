@@ -43,6 +43,10 @@ process.env.BILI_CONFIG_FILE = path.join(
     "no-config.json",
 );
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this resident-minimal routing suite exercises the legacy path,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 process.env.BILI_PERSIST_TAIL_TOKENS = "600";
 // Tiny cap so the D1-A warn path triggers in milliseconds. The cap only
 // gates the CALL-OUT (warn + forced discharge identity): safe drops already

@@ -750,8 +750,21 @@ export function buildEgressViewRows(
         // element and the part id, or a part-suffixed message re-mints its
         // number on every restart (every restart became a byte-changing U).
         const { element: elementId, ordinal } = elementOfCore(m.id);
+        // 2026-12-10 (owner task — server-issued identity): the kernel
+        // content-hash id is a FINGERPRINT, not an identity. A conversation
+        // without stable client ids (pure proxy / MCP / idless lanes) records
+        // with msgid "" — "no client identity": the row's identity is the
+        // SERVER-ISSUED rid diffEgressView allocates (the number in the ACP
+        // tag). msgid is demoted to a second, optional identity: present when
+        // the client has one, never load-bearing for a server-issued row —
+        // matching falls back to the structural key + occurrence order, and
+        // the rid is the number that survives every restart. Host/client ids
+        // pass through unchanged; a host-id ledger stays protected from
+        // re-basing under hash ids by the recordEgressTurn pre-check (a
+        // degraded turn there is a 400, not a re-base).
+        const msgid = EGRESS_H_ROOT_RE.test(elementId) ? "" : elementId;
         rows.push({
-            msgid: elementId,
+            msgid,
             ...(ordinal > 0 ? { partNum: ordinal } : {}),
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
@@ -776,6 +789,13 @@ export interface EgressOpLogStore {
     egressStateViewAt(sessionId: string, opSeq: number): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
+    /** #8514 defense (sticky tier): did this session EVER hold a real,
+     *  client-issued msgid (any `egress_flow` row whose msgid is neither the
+     *  empty idless sentinel nor `egress-system`)? Append-only op log → once
+     *  proven, always proven (only an operator reset clears it). Used by the
+     *  host-id guard so a FOLD that retires the host-id rows cannot demote a
+     *  host session back to idless (the view-based check forgets them). */
+    egressHasHostMsgid?(sessionId: string): boolean;
     /** #8439: does the element (msgid) have a compress tool-call row in the
      *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
      *  residue exemption probes this to tell "head of an exchange the kernel
@@ -916,6 +936,12 @@ export function recordEgressTurn(args: {
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
     reanchor?: boolean;
+    /** #8514 defense (capability tier): the client DECLARES msgid capability
+     *  (pluginMode / x-bili-plugin) → it is held to real ids from its FIRST
+     *  turn; a self-generated content-hash on such a turn is a lost-id bug,
+     *  not a legitimate idless client, so the host-id guard fires even before
+     *  any msgid row exists (the sticky `everProven` tier alone would wait). */
+    capabilityDeclared?: boolean;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -925,6 +951,40 @@ export function recordEgressTurn(args: {
         // guard refuse this turn instead of stacking ops on a moved log.
         baseSeq = store.egressStateMaxSeq(sessionId);
         prev = store.egressStateView(sessionId);
+    }
+    // 2026-12-10 (owner task — server-issued identity): the re-base guard.
+    // buildEgressViewRows now maps kernel content-hash ids to the
+    // server-issued "" identity — correct for an IDLESS ledger (the proxy /
+    // MCP lanes this task exists for), but a ledger that already carries
+    // host/client ids must NEVER be re-based under hash ids: that turn is a
+    // degraded request (the client lost its envelope) and the permanent
+    // identity loss it would cause is exactly what the 2026-12-09 flow-write
+    // gate existed to prevent. Fail it here — before the diff, atomically,
+    // nothing recorded — with the same 400-class fault the gate threw
+    // (recovery: the client re-anchors with a fresh create). Server-issued
+    // REPLIES never reach this guard: recordEgressReply records only on
+    // idless ledgers (a host ledger is skipped — the host re-sends its
+    // conversation on restart), so an idless ledger has no host ids and the
+    // guard below cannot fire for a reply.
+    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "");
+    const hasHashId = conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
+    if (hasHashId) {
+        // #8514 defense: two tiers fire the host-id guard, not just the
+        // view-based check (a fold retires host-id rows → the view looks
+        // idless and the old guard demoted the session) and not waiting for a
+        // msgid to exist (a capable client's first-turn h_ would slip through):
+        //   everProven — sticky: the session EVER held a real msgid (op-log
+        //                query survives a fold; only an operator reset clears).
+        //   capabilityDeclared — the client declares msgid capability from
+        //                turn 1 (pluginMode / x-bili-plugin).
+        // An idless client that declares nothing and never proved a msgid is
+        // the #8514 target and still records under "" (server-issued rid).
+        const everProven = store.egressHasHostMsgid?.(sessionId) ?? ledgerHasHostIds;
+        if (everProven || args.capabilityDeclared === true) {
+            throw new EgressIdentityFaultError(
+                `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
+            );
+        }
     }
     const next = buildEgressViewRows(conversation, systemText);
     // #8098: armed turns freeze accepted rows (ledger bytes win; an id

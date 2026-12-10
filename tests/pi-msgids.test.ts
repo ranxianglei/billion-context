@@ -230,7 +230,17 @@ test("pi msgids: a resync turn carries msgIds over the full diverged history", a
 
 test("pi msgids: a multi-block delta message omits msgIds (flatten contract, no 400)", async () => {
     const hello = "hello".repeat(50);
-    await withHarness([entry("e1", userMsg(hello))], async (h) => {
+    // #8452: this suite pins the LEGACY (egress-off) flatten contract — the
+    // withheld-msgIds degraded turn applies via the messages ledger. With the
+    // egress plane ON (the #8452 default), a degraded turn that withholds ids
+    // on a host-id ledger is exactly the identity swap #8098 refuses loudly
+    // (400 → reanchor): a content hash is a fingerprint, not an identity the
+    // server can re-match without the client id. The egress-on server-issued
+    // path (idless turns record under "" with a server-minted rid) is covered
+    // by tests/server-issued-identity.test.ts.
+    const prevPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try { await withHarness([entry("e1", userMsg(hello))], async (h) => {
         const t1 = await h.turn(PAYLOAD([{ role: "user", content: hello }]));
         assert.equal(t1.status, 200);
 
@@ -251,7 +261,10 @@ test("pi msgids: a multi-block delta message omits msgIds (flatten contract, no 
         assert.ok(!("msgIds" in t2.body), "multi-block delta message → no msgIds (degrade, never a 400)");
         assert.equal(t2.status, 200, "the turn still applies via content-derived ids");
         assert.equal(t2.seq, 4, "2-block assistant + user flatten to 3 core messages past the seed");
-    });
+    }); } finally {
+        if (prevPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevPlane;
+    }
 });
 
 test("pi msgids: tool turns pin tool_use and tool_result entry ids by call id", async () => {

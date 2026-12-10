@@ -80,11 +80,13 @@ test("issue 7884 client: x_bili_env attaches only under the server's two-gate", 
         ],
     });
 
-    // #8452 flipped the egress plane to default-ON, so a fresh install (no
-    // rollout config) now has the gate ON. "Gate off" needs an EXPLICIT "0":
-    // with the plane explicitly off the client must NOT stamp, vendor body intact.
+    // Both gates explicitly off: no stamp — the vendor body stays intact.
+    // (#8452: egress plane + pluginEnvelope now default ON, so "fresh install,
+    // no rollout config" no longer means off — the gates must be set off
+    // explicitly, exactly as the field-state case below sets them.)
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined, "plane off (explicit) → no stamp");
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+    assert.equal(_attachEnvelopeForTest(payload(), ctx), undefined);
 
     // THE 7884 FIELD STATE: egress plane ON, pluginEnvelope OFF — the client
     // must NOT stamp (pre-fix it did, producing the 502). (#8279 GA:

@@ -16,6 +16,11 @@ import { UnifiedStore } from "../src/storage/store.ts";
 // export --jsonl CCR original-bytes rendering (#2671), not the egress plane — pin it OFF.
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this CCR-originals export suite renders from the legacy unified
+// tables, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const REF = "m00002";
 const PLACEHOLDER = buildStoredPlaceholder({ ref: REF, kind: "file read", tokens: 7, head: "original head", retrieveToolName: "acp_retrieve" });
 

@@ -28,32 +28,25 @@ function initFor(body: unknown, headers: Record<string, string> = {}): RequestIn
 }
 
 describe("opencodeV1EnvelopeBeforeSend (opencode V1 full-resend envelope, #6525/#6539)", () => {
-    // The legacy x-bili-msg-ids header lane is the FALLBACK for a turn the
-    // envelope (x_bili_env) does NOT take over. Both rollout gates default ON
-    // now — pluginEnvelope is percent:100 (src/rollout.ts) and the egress plane
-    // is default-on (#8452) — so a proven turn swaps to the envelope and this
-    // suite's header expectations would all read null. Pin BOTH gates off for
-    // this suite to exercise the header lane in isolation, the same shape the
-    // x_bili_env suite pins for its PLUGIN_ENVELOPE:0 degrade case. The XDG
-    // tier is emptied so env > file > default resolves to the pin (issue7884
-    // pattern). These tests are the V1 header-lane contract; the envelope lane
-    // has its own suite below.
-    const HEADER_LANE_KEYS = ["BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_ENVELOPE"];
-    const HEADER_LANE_XDG = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
-    let headerLaneXdg = "";
-    let headerLaneSaved: Record<string, string | undefined> = {};
-    before(async () => {
-        headerLaneXdg = await fs.mkdtemp(path.join(os.tmpdir(), "bili-oc1-headerlane-"));
-        for (const k of [...HEADER_LANE_XDG, ...HEADER_LANE_KEYS]) headerLaneSaved[k] = process.env[k];
-        for (const k of HEADER_LANE_XDG) process.env[k] = headerLaneXdg;
-        for (const k of HEADER_LANE_KEYS) process.env[k] = "0";
+    // #8452: the envelope gate (egress plane AND pluginEnvelope) now defaults
+    // ON, which swaps a proven turn to the x_bili_env body and SKIPS the legacy
+    // x-bili-msg-ids stamp (opencode-native.ts: v1Envelope.attach returns the
+    // envelope, the legacy header lane below it never runs). This whole suite
+    // pins the LEGACY header lane (#6525/#6539), so it forces the envelope
+    // gate OFF for the describe — the same explicit-gate discipline the
+    // x_bili_env lane suite below uses. featureEnabled() resolves per call, so
+    // the env override is picked up without a restart; XDG is already hermetic
+    // (tests/preload-test-env.mjs), so no real rollout config can leak in.
+    const savedGateEnv: Record<string, string | undefined> = {};
+    before(() => {
+        for (const k of ["BILI_ROLLOUT_PLUGIN_ENVELOPE", "BILI_ROLLOUT_EGRESS_PLANE"]) savedGateEnv[k] = process.env[k];
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
     });
-    after(async () => {
-        for (const [k, v] of Object.entries(headerLaneSaved)) {
+    after(() => {
+        for (const [k, v] of Object.entries(savedGateEnv)) {
             if (v === undefined) delete process.env[k];
             else process.env[k] = v;
         }
-        await fs.rm(headerLaneXdg, { recursive: true, force: true });
     });
     beforeEach(() => {
         __resetOpencodeMsgIdsForTests();

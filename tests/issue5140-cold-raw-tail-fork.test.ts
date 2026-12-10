@@ -32,6 +32,10 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this cold-raw-tail-fork suite exercises the legacy storage tail,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-issue5140-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = join(testRoot, key);

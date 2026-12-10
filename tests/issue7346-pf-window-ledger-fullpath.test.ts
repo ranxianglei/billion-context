@@ -42,6 +42,13 @@ import { closeServers } from "./server-close-guard.ts";
 // the pf full-resend watermark prefix/ledger (#7346), not the egress plane — pin it OFF.
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
+// This is a legacy watermark full-path test: it asserts against the `messages`
+// ledger (UnifiedStore.getMessages) under shadow storage. The egress plane
+// (default ON since #8452) makes the op log the authority and leaves the legacy
+// ledger unpopulated — driving the real proxy under it hangs the watermark path.
+// Verified: completes in ~1.5s with the plane OFF, hangs (100s+) with it ON.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const ROLLOUT_ENV = "BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK";
 const UNIFIED_ENV = "BILI_STORAGE_UNIFIED";
 

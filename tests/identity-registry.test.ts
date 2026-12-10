@@ -35,6 +35,11 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// #8452 flipped the egress plane default ON; an egress-on store no longer
+// creates the legacy `messages`/`content` projection (KDD #25). This suite
+// asserts the LEGACY identity baseline, so it runs with the plane explicitly
+// OFF — the same explicit pin #8465 applies to the other #8452-collateral suites.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 const CORPUS_ID = "corpus-folded";
