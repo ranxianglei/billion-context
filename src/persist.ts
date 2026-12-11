@@ -562,7 +562,7 @@ export class SessionStore {
      *  several times per request and the writerOff branch used to build
      *  synchronously on EVERY call; a microtask-batched run per turn keeps
      *  the immediate-ish semantics while coalescing same-tick calls. */
-    private readonly writerOffPending = new Map<string, () => void>();
+    private readonly writerOffPending = new Map<string, () => Promise<void>>();
     /** #6780 P0: armed proof that a pre-forward durability ingest (#6326,
      *  ingestRowsNow) already made THIS session's current state durable in
      *  this tick. The writer-off coalesced build (armed by prepare's
@@ -3581,6 +3581,7 @@ export class SessionStore {
                 this.convergeToDisk(session, disk);
                 void this.shadow.recordAsync(disk);
                 this.noteOwnCommit(session.id, disk);
+                this.shadow.flushSync();
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
@@ -3592,6 +3593,7 @@ export class SessionStore {
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
                     : undefined, session.contentStore ?? undefined);
             this.noteOwnCommit(session.id, record);
+            this.shadow.flushSync();
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
             this.log("warn", `[persist] ingestRowsNow failed for ${session.id}: ${String(err)} — the debounced save retries the full path`);
@@ -3641,7 +3643,7 @@ export class SessionStore {
             // persists the freshest view (nothing between now and the
             // microtask can be lost: it re-arms through this same path).
             if (this.writerOffPending.has(session.id)) return;
-            const run = (): void => {
+            const run = async (): Promise<void> => {
                 this.writerOffPending.delete(session.id);
                 // #4788 D2: prove what THIS build covers BEFORE it starts —
                 // the closure reads live state at run time; newer mutations
@@ -3680,6 +3682,8 @@ export class SessionStore {
                     const recMeta = durabilitySkip && armed
                         ? armed.metadata
                         : this.guardedBuild(session)().metadata ?? {};
+                    const projectionFrozen = this.egressProjectionFrozen(session);
+                    if (!projectionFrozen) await this.shadow?.flushAsync();
                     this.maybeCutForkBase(session);
                     this.noteMetaFp(session.id, recMeta); // #5506: index-only build landed
                     // #4788 D2: the index-only build landed synchronously —
@@ -3690,7 +3694,7 @@ export class SessionStore {
                     // removed together with the 3-strike breaker itself
                     // (2026-10-30 owner policy: index writes are never
                     // abandoned, jsonWriter=off accepts index-only persistence).
-                    if (this.egressProjectionFrozen(session)) {
+                    if (projectionFrozen) {
                         // #7474 P2 (ruling 7439): the build above did NOT land
                         // in the unified store (op-log authority) — do not
                         // stamp it as durable: the durableRevision gate is what
@@ -3721,7 +3725,7 @@ export class SessionStore {
             };
             this.writerOffPending.set(session.id, run);
             queueMicrotask(() => {
-                if (this.writerOffPending.get(session.id) === run) run();
+                if (this.writerOffPending.get(session.id) === run) void run();
             });
             return;
         }
@@ -3941,9 +3945,11 @@ export class SessionStore {
             this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             const rec = this.guardedBuild(session)();
+            const projectionFrozen = this.egressProjectionFrozen(session);
+            if (!projectionFrozen) await this.shadow?.flushAsync();
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
-            if (!this.egressProjectionFrozen(session)) {
+            if (!projectionFrozen) {
                 this.noteDurable(session.id, proofRevision); // #4788 D2: index-only build landed
                 this.lastSaveLanded.set(session.id, true);
                 this.foldResidentTail(session);
@@ -4303,6 +4309,7 @@ export class SessionStore {
         const syncRec: { v: PersistedSession | null } = { v: null };
         const ok = this.withPreoomSnapshot<boolean>(session.id, session.meta, () => this.store.flushSync(session.id, () => { const r = this.guardedBuild(session)(); syncRec.v = r; return r; }));
         if (ok) {
+            this.shadow?.flushSync();
             this.stampOwnWrite(session.id); // #3406: the write LANDED — prove our bytes are on disk
             if (syncRec.v) this.noteMetaFp(session.id, syncRec.v.metadata ?? {}); // #5506: sync commit landed
             this.noteDurable(session.id, proofRevision);
@@ -4370,11 +4377,11 @@ export class SessionStore {
         // #3133: run armed writerOff builds BEFORE the sidecar closes below —
         // a stray microtask would build against a closed store and burn a
         // 3-strike disable for no reason.
-        this.drainWriterOffPending();
+        await this.drainWriterOffPending();
         for (const session of sessions) this.saveContentStore(session);
         await this.flushScheduledSaves();
         await this.store.flushAll();
-        this.shadow?.close();
+        await this.shadow?.closeAsync();
     }
 
     /** #3406: drain the host-owned debounced saves before the kernel store's
@@ -4465,11 +4472,11 @@ export class SessionStore {
     }
 
     /** #3133: run and clear armed writerOff builds now (shutdown path). */
-    private drainWriterOffPending(): void {
+    private async drainWriterOffPending(): Promise<void> {
         if (this.writerOffPending.size === 0) return;
         const runs = [...this.writerOffPending.values()];
         this.writerOffPending.clear();
-        for (const run of runs) run();
+        await Promise.all(runs.map((run) => run()));
     }
 }
 

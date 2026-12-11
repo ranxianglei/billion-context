@@ -1377,8 +1377,11 @@ export class UnifiedShadow {
     }
 
     recordEgressTurnAsync(input: EgressRecordTurnInput): Promise<EgressViewRow[]> {
+        if (this.backend instanceof SqliteBackend && this.backend.offloaded) {
+            const request = this.backend.recordEgressTurnAsync(input);
+            return this.enqueue(() => request);
+        }
         return this.enqueue(async () => {
-            if (this.backend instanceof SqliteBackend && this.backend.offloaded) return this.backend.recordEgressTurnAsync(input);
             const store = this.egressOpLogSync();
             if (!store) throw new Error("egress op log is unavailable without the SQLite store");
             const { recordEgressTurn } = await import("./egress-record.js");
@@ -1618,9 +1621,10 @@ export class UnifiedShadow {
                 if (rawTail && rawTail.lastMessages.length > 0) legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
                 phase = "worker-record";
+                const request = backend.recordLegacy(legacy, this.mode);
                 return this.enqueue(async () => {
                     try {
-                        const result = await backend.recordLegacy(legacy, this.mode);
+                        const result = await request;
                         Object.assign(this.stats, result.stats);
                         this.consecutiveFailures = result.ingestFailures;
                     } catch (err) {
@@ -2025,6 +2029,18 @@ export class UnifiedShadow {
 
     deleteKvAsync(namespace: string, key?: string): Promise<number> {
         return this.viaAsync(0, () => this.deleteKv(namespace, key), () => this.backend!.deleteKv(namespace, key));
+    }
+
+    async flushAsync(): Promise<void> {
+        try {
+            await this.queueTail;
+        } catch {
+            // queue work reports its own failures
+        }
+    }
+
+    flushSync(): void {
+        if (this.backend instanceof SqliteBackend && this.backend.offloaded) this.backend.barrierSync();
     }
 
     /** Drains the async record queue, then closes the backend pool. */

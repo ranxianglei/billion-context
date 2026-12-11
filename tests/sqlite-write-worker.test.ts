@@ -88,6 +88,29 @@ test("UnifiedShadow record building, planning and ingest run off the host event 
     assert.equal(shadow.viewFor("worker-shadow")?.id, "worker-shadow");
 });
 
+test("synchronous close drains an already scheduled shadow record", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-sqlite-worker-sync-close-"));
+    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "sqlite" }, (record) => record as LegacySessionLike);
+    assert.ok(shadow);
+    let closed = false;
+    t.after(async () => {
+        if (!closed) await shadow.closeAsync();
+        rmSync(dir, { recursive: true, force: true });
+    });
+    const record: LegacySessionLike = {
+        id: "worker-sync-close", createdAt: 1, lastSeen: 2,
+        meta: { protocol: "openai" }, stats: { requests: 1 }, metadata: {},
+        state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, nextBlockId: 1, nextRunId: 1 },
+        blockContents: new Map(), lastMessages: [], lastMessagesFolded: false,
+    };
+    const save = shadow.recordAsync(record);
+    shadow.close();
+    closed = true;
+    await save;
+    assert.equal(shadow.stats.ingests, 1);
+    assert.equal(shadow.ingestFailures, 0);
+});
+
 test("egress recovery, diff and append run in the worker", async (t) => {
     const dir = mkdtempSync(path.join(tmpdir(), "bili-sqlite-worker-egress-"));
     const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "sqlite" }, (record) => record as LegacySessionLike, undefined, undefined, undefined, undefined, { testIngestDelayMs: 150 });

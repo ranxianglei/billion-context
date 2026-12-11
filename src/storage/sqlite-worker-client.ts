@@ -157,6 +157,12 @@ export class SqliteWorkerClient {
         try {
             this.callSync("close");
         } finally {
+            while (this.pending.size > 0) {
+                const received = receiveMessageOnPort(this.port);
+                if (!received) break;
+                this.settle(received.message as Response);
+            }
+            if (this.pending.size > 0) this.failAll(new Error(`SQLite worker closed with ${this.pending.size} unsettled request(s)`));
             this.port.close();
             this.syncPort.close();
             void this.worker.terminate();

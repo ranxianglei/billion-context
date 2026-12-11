@@ -198,6 +198,9 @@ export class SqliteBackend implements StorageBackend {
         if (!this.worker) throw new Error("recordLegacy requires the SQLite write worker");
         return this.worker.call("recordLegacy", [legacy, mode]) as Promise<{ stats: ShadowStats; ingestFailures: number }>;
     }
+    barrierSync(): void {
+        this.worker?.callSync("barrier");
+    }
     recordEgressTurnAsync(input: EgressRecordTurnInput): Promise<EgressViewRow[]> {
         if (!this.worker) throw new Error("recordEgressTurnAsync requires the SQLite write worker");
         return this.worker.call("recordEgressTurn", [input]) as Promise<EgressViewRow[]>;
