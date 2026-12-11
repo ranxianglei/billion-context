@@ -49,12 +49,16 @@ test("dumpsDir: respects XDG_STATE_HOME", () => {
     }
 });
 
-test("dumpsDir: default is under ~/.local/state/billion-context/dumps (no raw $HOME, no /tmp)", () => {
+test("dumpsDir: default is under ~/.local (never raw $HOME, never /tmp)", () => {
     const prev = saveEnv();
     try {
         delete process.env.ACP_DUMP_DIR;
         delete process.env.XDG_STATE_HOME;
-        assert.equal(dumpsDir(), path.join(homedir(), ".local", "state", "billion-context", "dumps"));
+        // #8574: the default state root is repaired to the data dir when the
+        // host made it unwritable, so pin the co-location contract rather
+        // than one of the two ~/.local paths.
+        assert.equal(dumpsDir(), path.join(stateDir(), "dumps"), "co-located with the resolved state dir");
+        assert.ok(path.isAbsolute(dumpsDir()), "XDG-based, never a raw $HOME string");
         assert.ok(!dumpsDir().startsWith("/tmp"), "must not fall back to /tmp");
     } finally {
         restoreEnv(prev);
