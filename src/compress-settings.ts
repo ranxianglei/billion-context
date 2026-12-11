@@ -88,6 +88,7 @@ export function mergeCompress(
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
         turnAligned: pick("turnAligned"),
+        preserveFirstUser: pick("preserveFirstUser"),
         minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
         maxSummaryLength: pick("maxSummaryLength"),
         minSummaryLength: pick("minSummaryLength"),
@@ -428,6 +429,11 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // #8432: turn-aligned folding — top-level kernel Config field (opt-in,
         // off unless explicitly set; an explicit false at a deeper level disables).
         turnAligned: s.turnAligned ?? base.turnAligned,
+        ...(s.preserveFirstUser !== undefined
+            ? { preserveFirstUser: s.preserveFirstUser }
+            : (base as ResolvedKernelConfig).preserveFirstUser !== undefined
+              ? { preserveFirstUser: (base as ResolvedKernelConfig).preserveFirstUser }
+              : {}),
         compress: {
             ...base.compress,
             minCompressRange: s.minCompressRangeChars ?? s.minCompressRange ?? base.compress.minCompressRange,

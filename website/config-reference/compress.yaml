@@ -280,6 +280,13 @@ entries:
     desc_ja: "ターン整列フォールド（オプション、issue #8432）：フォールド境界をユーザーターンに整列。ターンの先頭ユーザーメッセージはソフト保護圏に入り原文のまま残る。ターン中に追加されたユーザーメッセージ（steer）は保護ツールと同様にフォールドから除外され、境界にもならない。カーネル上限（推定約 8000 トークン）を超えるユーザーメッセージはフォールド可能なまま。未設定は従来動作とバイト単位で同一。"
     site_en: "Align fold boundaries to user turns (opt-in): anchors stay verbatim, mid-turn appends are carved, oversized user messages stay foldable."
     site_zh: "折叠边界对齐用户轮次（可选）：锚点保持原文、轮中追加被挖除、超大 user 消息仍可折叠。"
+  - key: compress.preserveFirstUser
+    type: boolean
+    default: "true"
+    group: compress
+    desc_en: "Pin the opening user message unconditionally as the prefix-cache head anchor; set false to allow dynamic pruning once covered while another uncovered user turn survives (opt-in trade-off: dropping the opening user message shifts the head anchor and invalidates the upstream KV prefix cache on that fold boundary)."
+    desc_zh: "默认无条件固定首条 user 消息作为前缀缓存头锚点；设为 false 时，只要后续仍有未覆盖 user 轮次，即可随折叠动态裁剪首条 user 消息（opt-in 代价：裁掉首条 user 会移动头锚点并在该折叠边界失效上游 KV 前缀缓存）。"
+    desc_ja: "最初の user メッセージをプレフィックスキャッシュ先頭アンカーとして無条件に固定する（デフォルト true）。false にすると、他の未カバー user ターンが残る限りフォールド済み先頭 user を動的にプルーニングできる（オプトインのトレードオフ：先頭 user の削除により先頭アンカーが移動し、そのフォールド境界で上流 KV プレフィックスキャッシュが無効化される）。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"

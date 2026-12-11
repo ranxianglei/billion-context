@@ -623,6 +623,10 @@ export interface Config {
   preserveRecentTools?: string[];
   preserveRecentMessages: number;
   preserveRecentTokens: number;
+  /** Pin the very first user message unconditionally as the prefix-cache head
+   *  anchor (`true`, default) or dynamically allow pruning it once covered as
+   *  long as another uncovered user message survives (`false`). */
+  preserveFirstUser?: boolean;
   modelContextLimit: number;
   /** #8432: turn-aligned folding — fold boundaries align to user turns.
    *  Every turn-anchor user message joins the soft-protected zone (ranges
