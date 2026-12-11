@@ -1,5 +1,5 @@
 import http from "node:http";
-import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
@@ -129,6 +129,15 @@ export async function prepareResponses(
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
     let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    // envelope append hands the short [anchor,…tail] id list via
+    // handoff.incomingTailIds (NOT incomingMsgIds). Keep it in a separate
+    // variable so the shared stage-0 incremental-pin branch
+    // (pluginMode && incomingTailIds) fires exactly as in the openai lane —
+    // collapsing it into incomingMsgIds (the old `??`) left BOTH stage-0 pin
+    // branches unreachable for append, so the tail ids were recorded empty and
+    // the next turn's anchor (a previous tail id) never resolved →
+    // envelope_reanchor 400.
+    let incomingTailIds: string[] | undefined;
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
@@ -220,7 +229,13 @@ export async function prepareResponses(
     // first-wins and would silently ignore the new relay's route settings).
     const responsesTextProtocol = FORCE_TEXT_PROTOCOL ||
         resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker";
-    const renderTags: "text-only" | "none" = knobRenderNone() || isCompactionTrigger ? "none" : "text-only";
+    // #8523: responses tool results are plain string content on this wire too,
+    // so a leading <acp> line is wire-safe (aligned with the anthropic/openai
+    // lanes). Structured (image) tool results must NEVER carry a tag — the host
+    // rebuild (responses-tool-output.ts) keeps them byte-identical to the client
+    // original; their position rides the turn-level anchors + ref continuity
+    // documented in the acpTags prompt.
+    const renderTags: RenderStrategy = knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result";
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -348,7 +363,8 @@ export async function prepareResponses(
             // a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            incomingMsgIds = handoff.incomingMsgIds;
+            incomingTailIds = handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
         }
         // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
@@ -361,7 +377,7 @@ export async function prepareResponses(
         // pluginMode — a proxy codex turn has no other identity channel, and
         // dropping the lift would send every egress-on turn to h_ → 400.
         let wireNative = false;
-        if (incomingMsgIds === undefined && featureEnabled("responsesWireIds")) {
+        if (incomingMsgIds === undefined && incomingTailIds === undefined && featureEnabled("responsesWireIds")) {
             const wireIds = extractResponsesWireIds(parsed.input, msgs);
             if (wireIds !== undefined) {
                 incomingMsgIds = wireIds;
@@ -390,6 +406,7 @@ export async function prepareResponses(
             lane: "responses",
             msgs,
             incomingMsgIds,
+            incomingTailIds,
             incomingSeqs,
             pluginMode,
             wireNative,

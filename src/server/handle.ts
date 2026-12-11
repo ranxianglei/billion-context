@@ -96,6 +96,7 @@ import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js"
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { handlePluginPrepare, handlePluginUsage, PLUGIN_PREPARE_PATH, PLUGIN_USAGE_PATH } from "../plugin-prepare.js";
+import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
@@ -408,6 +409,27 @@ async function handleRequest(
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
     if (res.writableEnded) return;
+
+    // Egress-plane protocol guard: when the egress plane is on, a plugin-lane
+    // request must speak the x-bili-env envelope protocol and nothing else. Any
+    // request header outside the allowlist is a legacy transport carrier the
+    // envelope supersedes or injected noise with no consumer in the request
+    // path; reject with a 400 naming the offending headers so they get retired
+    // instead of silently tolerated. (#8530 follow-up)
+    if (protocolGuardApplies(req.headers)) {
+        const rejected = inspectProtocolHeaders(req.headers);
+        if (rejected.length > 0) {
+            log("warn", `protocol-guard: rejecting plugin-lane request, non-protocol header(s): ${rejected.join(", ")}`);
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                error: {
+                    type: "invalid_request_error",
+                    message: `egress plane is on: plugin-lane requests must use the x-bili-env envelope protocol. Non-protocol header(s) rejected: ${rejected.join(", ")}.`,
+                },
+            }));
+            return;
+        }
+    }
 
     // NOTE: WebSocket upgrades are answered by the dedicated 'upgrade' listener
     // in startServer() (above), which is the only reliable path — Node routes

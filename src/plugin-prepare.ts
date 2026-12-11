@@ -467,11 +467,12 @@ export async function handlePluginUsage(
     enterSessionContext(session.id);
     const targetSession = session;
     const resp = await withSessionLock(targetSession, (): PluginUsageResponse => {
-        // Monotonic per-process watermark: skips both exact duplicates and late
-        // out-of-order reports for earlier turns. When prepare ran fail-open and
-        // omitted turnSeq, reports settle best-effort without dedupe (each host
-        // step emits step.ended once). Not persisted across restarts, so a cold
-        // reload starts fresh.
+        // Monotonic watermark: skips both exact duplicates and late out-of-order
+        // reports for earlier turns. When prepare ran fail-open and omitted
+        // turnSeq, reports settle best-effort without dedupe (each host step
+        // emits step.ended once). On legacy sessions stats.requests and metadata
+        // persist together in lockstep; on egress sessions KDD #25 drops the
+        // watermark on reload so post-restart reports still settle cleanly.
         const lastTurnSeq = targetSession.metadata["lastDirectUsageTurnSeq"];
         if (turnSeq !== undefined && typeof lastTurnSeq === "number" && turnSeq <= lastTurnSeq) {
             const hitPct = cachedTokens !== undefined && inputTokens > 0 ? Math.round((100 * cachedTokens) / inputTokens) : undefined;

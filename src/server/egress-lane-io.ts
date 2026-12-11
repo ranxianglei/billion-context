@@ -725,7 +725,7 @@ export function recordEgressReply(
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "")
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply

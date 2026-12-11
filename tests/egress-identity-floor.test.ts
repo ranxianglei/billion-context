@@ -214,3 +214,183 @@ test("6: smooth upgrade — \"\" and a real msgid COEXIST, and once proven a lat
         "once proven, an h_ turn is a 400-class fault (no silent identity loss)",
     );
 });
+
+// ---------------------------------------------------------------------------
+// Tool-continuation exemption (2026-12-10, owner ruling "use the server-issued
+// rid instead of h_"). The #8514 floor above still faults a PROVEN/CAPABLE
+// session's h_ — but a fold / tool-continuation turn legitimately carries NEW
+// tool-call / tool-result messages with no client msgid (the host's per-turn id
+// harvest is stale: opencode V1 messages.transform does not re-fire on a tool
+// continuation; the pi walker is all-or-nothing), so the kernel mints content-
+// hash h_ for them. The exemption demotes exactly those to the server-issued
+// ""+rid identity instead of 400. Gated so the #8452 bottom line holds:
+//   (a) EVERY unreconciled h_ is tool-form (tool-call / tool-result / role=tool
+//       / non-empty tool_calls) — a degraded re-send is a user/assistant TEXT
+//       row, and those STILL fault;
+//   (b) they form the contiguous TAIL (no recorded row after the first) —
+//       continuations append at the tail, a lost mid-history id does not.
+// Paired positive/negative per §3617. The h_ bottom line is pinned in tests 3/6
+// (user-text h_ faults) and re-pinned negative here (8-11).
+// ---------------------------------------------------------------------------
+
+test("7: tool-continuation exemption — a proven session's NEW tool-call/tool-result rows arrive with kernel h_ (stale client harvest) and record under \"\"+rid instead of 400", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-7";
+    // A host/client-id turn proves the session (egressHasHostMsgid=true).
+    turn(st, sid, [M("host-u1", "read the file", "user")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "the session is proven");
+    // The fold/continuation turn: the host's per-turn id harvest is stale, so
+    // the NEW tool-call + tool-result messages carry kernel content-hash h_
+    // (no client msgid). They are tool-form and form the contiguous tail →
+    // the exemption demotes them to ""+server-issued rid instead of faulting.
+    const view = turn(st, sid, [
+        M("host-u1", "read the file", "user"),
+        M(H(1), "call", "assistant", "tool-call"),
+        M(H(2), "result", "tool", "tool-result"),
+    ]);
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+    assert.deepEqual(
+        view.map((r) => r.msgid),
+        [EGRESS_SYSTEM_MSGID, "host-u1", "", ""],
+        "the proved row keeps its id; the two tool-continuation rows demote to \"\"",
+    );
+    const demoted = view.filter((r) => r.msgid === "");
+    assert.equal(demoted.length, 2, "both tool-continuation rows demoted");
+    assert.ok(
+        demoted.every((r) => typeof r.rid === "number" && r.rid > 0),
+        "each demoted row carries a server-issued rid (the identity is the rid, not the h_)",
+    );
+});
+
+test("8: NEG — a proven session's degraded user-text h_ still faults (#8452 bottom line; the exemption is tool-only)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-8";
+    turn(st, sid, [M("host-u1", "what is 2+2?", "user")]);
+    // H(1) here is role=user / contentType=text (M default) — NOT tool-form.
+    // A degraded re-send is a text row → the exemption does NOT apply → fault.
+    assert.throws(
+        () => turn(st, sid, [M("host-u1", "what is 2+2?", "user"), M(H(1), "degraded re-send")]),
+        EgressIdentityFaultError,
+        "a user-text h_ on a proven session is a lost-id fault, not a tool continuation",
+    );
+});
+
+test("9: NEG — a tool-form h_ that is NOT the contiguous tail (a recorded row sits after it) still faults", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-9";
+    turn(st, sid, [M("host-u1", "q", "user")]);
+    // The tool h_ is mid-history: a host-id row (host-u2) follows it → not a
+    // tail continuation → condition (b) fails → fault. (A lost mid-history id
+    // is a degraded request; continuations only ever append at the tail.)
+    assert.throws(
+        () =>
+            turn(st, sid, [
+                M("host-u1", "q", "user"),
+                M(H(1), "call", "assistant", "tool-call"),
+                M("host-u2", "a later recorded turn", "user"),
+            ]),
+        EgressIdentityFaultError,
+        "a mid-history h_ (recorded row after it) is a lost id, not a tail continuation",
+    );
+});
+
+test("10: NEG — an assistant h_ with an EMPTY tool_calls array is not tool-form (isToolForm requires non-empty) and faults", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-10";
+    turn(st, sid, [M("host-u1", "q", "user")]);
+    // contentType=text, role=assistant, tool_calls:[] → no tool signal →
+    // isToolForm=false → not a tool continuation → fault.
+    const emptyTc = { id: H(1), role: "assistant", contentType: "text", text: "x", tool_calls: [] } as unknown as EgressSourceMsg;
+    assert.throws(
+        () => turn(st, sid, [M("host-u1", "q", "user"), emptyTc]),
+        EgressIdentityFaultError,
+        "empty tool_calls is not a tool signal → not tool-form → fault",
+    );
+});
+
+test("11: NEG — a tail mixing a tool-form h_ and a user-text h_ faults (condition (a): EVERY h_ must be tool-form)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-11";
+    turn(st, sid, [M("host-u1", "q", "user")]);
+    // H(1) is tool-form, H(2) is user-text → every(isToolForm)=false → fault.
+    assert.throws(
+        () =>
+            turn(st, sid, [
+                M("host-u1", "q", "user"),
+                M(H(1), "call", "assistant", "tool-call"),
+                M(H(2), "degraded text", "user"),
+            ]),
+        EgressIdentityFaultError,
+        "a mixed tail (tool h_ + user-text h_) is not entirely tool-form → fault",
+    );
+});
+
+// ---------------------------------------------------------------------------
+// Server-issued summary carrier is NOT client proof (2026-12-10, reviewer #2
+// F1). A FOLD writes its summary carrier row with the SERVER-ISSUED id
+// `acp_summary_<blockId>` (the kernel's reserved anchor namespace). That id is
+// minted by the server, so it must NOT count as "the session ever held a real
+// CLIENT msgid" — otherwise the first fold of a pure #8514 idless session arms
+// the sticky identity gate, and every subsequent legitimate kernel-minted h_
+// (a new idless user message) 400s for the life of the session: a
+// session-level FALSE-POSITIVE brick. `egressHasHostMsgid` (op-log) and
+// `ledgerHasHostIds` (view fallback) both exclude the carrier. Pinned here:
+// the carrier does not arm the gate, and an idless session keeps recording
+// across a fold. The #8452 bottom line is unaffected — a REAL client msgid
+// still proves the session (tests 3/6), and a proven session's h_ still faults.
+// ---------------------------------------------------------------------------
+
+test("12: the fold's server-issued acp_summary carrier does NOT arm the gate — an idless session keeps recording across its first fold (no false-positive brick)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-12";
+    // Turn 1: a pure idless client (no ids, declares nothing) records under "".
+    turn(st, sid, [M(H(1), "hello")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "idless session is not proven before any fold");
+
+    // The fold lands its SERVER-ISSUED summary carrier row (msgid=acp_summary_b1)
+    // into the op log — the only non-empty, non-system msgid in the session.
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 2, "acp_summary_b1", JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), Date.now());
+
+    // The sticky op-log query must NOT count the server-issued carrier: the
+    // session is STILL idless (this is the fix — pre-fix it flipped to true).
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "the acp_summary carrier is server-issued, not client proof — the session stays idless");
+
+    // The recall turn: the client sends the reconciled echo + ONE NEW idless
+    // user message (the kernel legitimately mints h_ for it). The session is
+    // still idless → it records under ""+server-issued rid instead of 400.
+    // (Pre-fix: the carrier had armed the gate → this threw EgressIdentityFaultError.)
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "final recall")]);
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+    const emptyRows = view.filter((r) => r.msgid === "");
+    assert.ok(emptyRows.length >= 2, `the echo + the NEW idless message both record under "" (got ${emptyRows.length})`);
+    assert.ok(
+        emptyRows.every((r) => typeof r.rid === "number" && r.rid > 0),
+        "each carries a server-issued rid",
+    );
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "still not proven after the recall turn");
+});
+
+test("13: a REAL client msgid still proves the session and a fold cannot demote it (the #8514 sticky floor is intact alongside the carrier exclusion)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-13";
+    // A host/client-id turn proves the session.
+    turn(st, sid, [M("host-u1", "what is 2+2?", "user")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "a real client msgid proves the session");
+    // A fold lands its carrier too — but the session is ALREADY proven by the
+    // real client msgid, which the carrier exclusion does NOT touch.
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 5, "acp_summary_b1", JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), JSON.stringify({ id: "acp_summary_b1", role: "system", text: "[Compressed …]" }), Date.now());
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "the real client msgid still proves the session with a carrier present");
+    // A degraded h_ turn still faults (the #8452 bottom line — the carrier
+    // exclusion does not weaken the guard for a genuinely proven session).
+    assert.throws(
+        () => turn(st, sid, [M("host-u1", "what is 2+2?", "user"), M(H(1), "degraded re-send")]),
+        EgressIdentityFaultError,
+        "a proven session's degraded h_ still faults (carrier exclusion does not weaken the floor)",
+    );
+});

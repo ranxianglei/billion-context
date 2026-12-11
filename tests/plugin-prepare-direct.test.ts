@@ -307,6 +307,12 @@ test("HTTP /__bili/plugin/prepare + /__bili/plugin/usage: end-to-end fold, cross
     const prevHome = process.env.XDG_DATA_HOME;
     const prevState = process.env.XDG_STATE_HOME;
     const prevProxyEnv = process.env.BILLION_CONTEXT_PROXY;
+    const prevEgressEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    // Hermetic against the egress-plane protocol guard (#8551): egressPlane is
+    // default-ON and Node's undici fetch always sends sec-fetch-mode, which
+    // causes proxy-lane plugin requests here to 400 until the allowlist covers
+    // fetch plumbing (#8555). Egress-ON paths are covered by the next test.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     delete process.env.BILLION_CONTEXT_PROXY;
     process.env.XDG_DATA_HOME = tmpDir;
     process.env.XDG_STATE_HOME = tmpDir;
@@ -610,6 +616,8 @@ test("HTTP /__bili/plugin/prepare + /__bili/plugin/usage: end-to-end fold, cross
         else process.env.XDG_STATE_HOME = prevState;
         if (prevProxyEnv === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
+        if (prevEgressEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressEnv;
         await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });

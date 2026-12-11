@@ -147,6 +147,12 @@ export async function prepareGoogle(
     const laneDecisions = resolveLaneDecisions({ protocol: "google", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
     // #2483: this lane used to ignore renderNone entirely (hardcoded "text-only"
     // in processTurn, Prepared and countTokens) — the knob was dead config on /v1beta.
+    // #8523: stays "text-only" — client-sent functionResponse parts ride out
+    // verbatim via rawGoogleParts (toolResultParts raw-first), so a flipped
+    // strategy would be a wire no-op on the main flow while the rebuild path's
+    // jsonValue fallback would reshape structured responses. Enabling tool-result
+    // tags here needs the contentParts-style "changed text re-renders parts"
+    // treatment for functionResponse first — separate wire decision (#8260).
     const renderStrategy = knobRenderNone() ? "none" : "text-only";
 
     // #2798: google previously only stripped chain carriers — panels, status

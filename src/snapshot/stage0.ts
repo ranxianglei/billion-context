@@ -731,6 +731,20 @@ function tryEgressPin(
         } else {
             log("info", `[${sessionId}] [2x2:${lane}] egress pin: inconsistent client/ledger offset (matched=${matched.length}) — reanchor now`);
         }
+    } else {
+        // Zero overlap (matched=0): the client's incremental tail carries a
+        // RETIRED anchor (folded into a summary, gone from the live ledger)
+        // plus fresh increments — e.g. dsh-IR-CB: a fold retires the anchor,
+        // then the next incremental append anchors on it. matched-based d is
+        // unavailable, and d=0 is only correct for the FULL form (L==V). For a
+        // short tail (L<V) the fresh increments past the ledger would read
+        // tailIds[k] with k>=L → undefined → rows record with empty msgids →
+        // the next turn anchors on an empty id → envelope_reanchor 400 bricks
+        // the session. Align the list to the END of the view instead: the last
+        // list id is the client's newest message, which is also the last view
+        // element, so d = L - V (full form L==V keeps d=0, anchored cases are
+        // untouched).
+        d = tailIds.length - viewEls.length;
     }
     if (!anchored) {
         log("debug", `[${sessionId}] [2x2:${lane}] egress pin: no consistent overlap (list=${tailIds.length}, view=${viewEls.length}, ledger=${ledgerEls.length}) — reanchor now (append-all)`);
@@ -774,6 +788,19 @@ function tryEgressPin(
         // ledger already grew z1) fell through to the list slot and mis-stamped
         // the view's z1 element with u2.
         const viewElem = elementOfCore(msgs[el.cores[0]!]!.id).element;
+        // #8402 identity-at-rank, hoisted out of the `anchored` gate: a view element
+        // whose own id EQUALS ledgerEls[k] IS that ledger message (ids are never
+        // reused), so it takes the canonical ledger id regardless of whether this turn
+        // anchored. After a fold the client's incremental tail carries a retired anchor
+        // (folded into a summary) + new messages → zero overlap → matched=0 → d=0 →
+        // REANCHOR_NOW; without this guard the client's short tail list is stamped from
+        // view index 0, clobbering the healthy post-fold ledger prefix (seq1..N) with the
+        // tail ids → the egress-authority probe then fails and the session bricks. The
+        // MINTED_ROW_RE guard keeps a genuinely h_-poisoned ledger (viewElem is h_) on the
+        // re-anchor path so the client's real ids still heal it.
+        if (k < ledgerEls.length && viewElem === ledgerEls[k] && !MINTED_ROW_RE.test(viewElem)) {
+            return elHostId.get(ledgerEls[k]!) ?? undefined;
+        }
         if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
             return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
         }
