@@ -107,6 +107,22 @@ function regBackoffMs(failStreak: number): number {
     return Math.min(retryIntervalMs() * 2 ** steps, REG_RETRY_MAX_MS);
 }
 
+// #8574: a respawn that keeps failing must back off the way the registration
+// streak (#3380) already does. Field: a root-owned `~/.local/state` made every
+// instance-registry write fail, so each spawn landed a proxy nobody could
+// discover; the flat retryIntervalMs wall spawned ~50 proxies/hour (~100 MB
+// each, 76 GB resident overnight) and the children App Napped instead of
+// answering health probes. Doubling per consecutive failure with a hard cap
+// keeps a transient fault healing while making the pathological loop ~30×
+// cheaper; the third consecutive failure is named once with the likely cause.
+const SPAWN_RETRY_MAX_MS = 10 * 60 * 1000;
+const SPAWN_FAILURE_NOTICE_STREAK = 3;
+/** #8574: capped exponential back-off for the base-less respawn streak. */
+export function respawnBackoffMs(spawnFailStreak: number): number {
+    const steps = Math.max(0, Math.min(spawnFailStreak, 6));
+    return Math.min(retryIntervalMs() * 2 ** steps, SPAWN_RETRY_MAX_MS);
+}
+
 type AgentLike = {
     session?: {
         id?: unknown;
@@ -235,6 +251,9 @@ type RegisterState = {
     // #3380 P2: consecutive-failure bookkeeping — capped exponential back-off
     // (regBackoffMs) + the one-time "restart dsh" notice.
     failStreak: number;
+    // #8574: consecutive base-less respawn failures — their own streak so the
+    // spawn wall backs off (respawnBackoffMs) independently of registration.
+    spawnFailStreak: number;
     lastRegistrationError: string | undefined;
     // #3380/#3562: giveUp generation — every onGiveUp bumps this. In-flight
     // attach/recovery chains capture it at entry, so a late commit made after
@@ -244,7 +263,7 @@ type RegisterState = {
     giveUpSeq: number;
 };
 
-const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
+const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, spawnFailStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
 
 // #3616: generation of the origin plane. Each non-off apply() (and each test
 // reset) establishes a new world; an in-flight verify/spawn flight from an
@@ -1220,7 +1239,13 @@ function maybeRetry(ctx: PluginContext): void {
     // toolsReady alone would strand a given-up register with no driver left.
     if (!register.dead && (register.base === undefined || !register.toolsReady)) armRecoveryTimer();
     if (register.dead) return;
-    if (register.base !== undefined && register.toolsReady) return;
+    if (register.base !== undefined && register.toolsReady) {
+        // #8574: a healthy register clears the respawn streak, so a later
+        // failure starts from the flat interval again instead of inheriting a
+        // 10-minute wall from an incident that already healed.
+        register.spawnFailStreak = 0;
+        return;
+    }
     if (register.pending !== undefined) return;
     if (Date.now() < register.retryAt) return;
     if (register.base === undefined) {
@@ -1239,7 +1264,7 @@ function maybeRetry(ctx: PluginContext): void {
             respawn = singleFlight(_spawnForTest ?? bootstrap);
             state.respawn = respawn;
         }
-        register.retryAt = Date.now() + retryIntervalMs();
+        register.retryAt = Date.now() + respawnBackoffMs(register.spawnFailStreak);
         // #3616: same supersession rule as bootstrap()'s own guard — a
         // self-heal flight that started in a previous origin world must not
         // bind its (possibly stale) origin onto the current world's register
@@ -1249,16 +1274,33 @@ function maybeRetry(ctx: PluginContext): void {
         const gen = originGen;
         void trackChain(respawn())
             .then((origin) => {
-                if (origin === undefined) return;
+                if (origin === undefined) {
+                    noteSpawnFailure();
+                    return;
+                }
+                register.spawnFailStreak = 0;
                 if (gen !== originGen) return;
                 register.base = origin;
                 state.origin = origin;
                 void registerTools(ctx).catch(() => {});
             })
-            .catch(() => {});
+            .catch(() => {
+                noteSpawnFailure();
+            });
         return;
     }
     void registerTools(ctx).catch(() => {});
+}
+
+/** #8574: a base-less respawn failed — grow the back-off and, once the streak
+ *  is long enough to be an incident rather than a blip, say why once. Silence
+ *  is how the field loop stayed invisible for a whole night. */
+function noteSpawnFailure(): void {
+    register.spawnFailStreak += 1;
+    register.retryAt = Date.now() + respawnBackoffMs(register.spawnFailStreak);
+    if (register.spawnFailStreak === SPAWN_FAILURE_NOTICE_STREAK) {
+        persistClientEvent(`proxy spawn failed ${register.spawnFailStreak}× in a row — backing off (model traffic stays direct until a proxy lands). Check that bili's state dir is writable: $XDG_STATE_HOME/billion-context (default ~/.local/state/billion-context) — an unwritable state dir leaves every spawned proxy unregistered.`);
+    }
 }
 
 /** #4134: resolves once the ACP tools are registered (toolsReady), the
