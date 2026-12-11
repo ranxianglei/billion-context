@@ -72,6 +72,28 @@ test("stripKernelSummaries keeps anchor fail-safe when multiple calls or blocks 
         ["acp_summary_b1", "tc_call_1", "tc_call_2", "u0"],
     );
 
+    // Ambiguity 1b: bare "compress" positive control + two-call ambiguity guard
+    // (pins the ambiguity guard independently of MCP tool-name recognition).
+    const oneBareCall = [
+        summaryMsg("b1"),
+        toolCallMsg("call_bare_1", "compress", lineArgs),
+        tailMsg(0),
+    ];
+    assert.deepEqual(
+        stripKernelSummaries(oneBareCall, singleBlock).map((m) => m.id),
+        ["tc_call_bare_1", "u0"],
+    );
+    const twoBareCalls = [
+        summaryMsg("b1"),
+        toolCallMsg("call_bare_1", "compress", lineArgs),
+        toolCallMsg("call_bare_2", "compress", lineArgs),
+        tailMsg(0),
+    ];
+    assert.deepEqual(
+        stripKernelSummaries(twoBareCalls, singleBlock).map((m) => m.id),
+        ["acp_summary_b1", "tc_call_bare_1", "tc_call_bare_2", "u0"],
+    );
+
     // Ambiguity 2: two active blocks share the same startRef/endRef.
     const oneCall = [
         summaryMsg("b1"),

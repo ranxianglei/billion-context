@@ -2917,14 +2917,15 @@ export function warnResponsesReasoningPairs(
  *  every block. */
 // Mirrored from src/plugin.ts (#7497) / kernel parseLineEntry: matches
 // line-format compress headers ("m00150–m00220 topic") inside plain-string content.
-const CARRIER_LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-–—…~−－]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+// Stored as source and instantiated per scan to avoid mutable module-level /g regex state.
+const CARRIER_LINE_REF_PAIR_SOURCE = "^([mb]\\d{1,7})\\s*(?:[-\\u2013\\u2014\\u2026~\\u2212\\uFF0D]|\\.{2,3}|to)\\s*([mb]\\d{1,7})\\b";
 
 function normalizeCarrierRef(raw: string): string {
     const trimmed = raw.trim();
-    const m = /^([mb])(\d+)$/i.exec(trimmed);
-    if (!m) return trimmed;
-    const digits = String(parseInt(m[2]!, 10));
-    return m[1]!.toLowerCase() === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+    const lower = trimmed.toLowerCase();
+    if (!/^[mb]\d+$/.test(lower)) return trimmed;
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
 }
 
 function carrierRangeKey(startRef: string, endRef: string): string {
@@ -2961,7 +2962,8 @@ function buildCarrierIndex(messages: BiliMessage[]): { callIds: Set<string>; com
                         }
                     }
                 } else if (typeof obj.content === "string") {
-                    for (const match of obj.content.matchAll(CARRIER_LINE_REF_PAIR)) {
+                    const pairRe = new RegExp(CARRIER_LINE_REF_PAIR_SOURCE, "gim");
+                    for (const match of obj.content.matchAll(pairRe)) {
                         seenInCall.add(carrierRangeKey(match[1]!, match[2]!));
                     }
                 } else if (typeof obj.startId === "string" && obj.startId && typeof obj.endId === "string" && obj.endId) {
