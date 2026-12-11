@@ -95,6 +95,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
+import { handlePluginPrepare, handlePluginUsage, PLUGIN_PREPARE_PATH, PLUGIN_USAGE_PATH } from "../plugin-prepare.js";
 import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
@@ -251,6 +252,26 @@ export async function handle(
                 return;
             }
             await handlePluginRender(req, res, log);
+            return;
+        }
+        if (req.method === "POST" && (req.url ?? "").split("?", 2)[0] === PLUGIN_PREPARE_PATH) {
+            const denial = adminGateDenial(req, opts.host);
+            if (denial) {
+                res.writeHead(403, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: denial }));
+                return;
+            }
+            await handlePluginPrepare(req, res, { opts, core, config, log });
+            return;
+        }
+        if (req.method === "POST" && (req.url ?? "").split("?", 2)[0] === PLUGIN_USAGE_PATH) {
+            const denial = adminGateDenial(req, opts.host);
+            if (denial) {
+                res.writeHead(403, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: denial }));
+                return;
+            }
+            await handlePluginUsage(req, res, { log });
             return;
         }
         // #3248 marker divert: a native extension may stamp
