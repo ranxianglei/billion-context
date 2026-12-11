@@ -95,4 +95,31 @@ test("guard tracks local bound identifier and exported origin for aliased named 
     spoofedOut.some((v) => v.code === "UNKNOWN_GLOBAL" && v.detail === "new ClusterCounter"),
     `expected UNKNOWN_GLOBAL for non-newable aliased as ClusterCounter, got ${JSON.stringify(spoofedOut)}`,
   );
+
+  const aliasedCallbackRoot = [
+    `import { helper as localHelper } from "./helper.js";`,
+    `export function f(): void { localHelper(() => 1); }`,
+  ].join("\n");
+  assert.deepEqual(
+    checkGuardedFile({ file: "kernel/src/refs.ts", source: aliasedCallbackRoot, excludedFunctions: new Set() }),
+    [],
+  );
+
+  const unboundCallbackRoot = [
+    `import { helper as localHelper } from "./helper.js";`,
+    `export function f(): void { helper(() => 1); }`,
+  ].join("\n");
+  const unboundCallbackOut = checkGuardedFile({
+    file: "kernel/src/refs.ts",
+    source: unboundCallbackRoot,
+    excludedFunctions: new Set(),
+  });
+  assert.ok(
+    unboundCallbackOut.some((v) => v.code === "UNKNOWN_GLOBAL" && v.detail === "helper"),
+    `expected UNKNOWN_GLOBAL for unbound original name as callback root, got ${JSON.stringify(unboundCallbackOut)}`,
+  );
+  assert.ok(
+    unboundCallbackOut.some((v) => v.code === "FREE_CLOSURE"),
+    `expected FREE_CLOSURE for unbound original name as callback root, got ${JSON.stringify(unboundCallbackOut)}`,
+  );
 });
