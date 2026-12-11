@@ -615,11 +615,10 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // before this plane existed). Sink failures are swallowed inside the
     // emitter (warn-once) — the stream degrades, the request never does.
     setEgressUsageSink((sessionId, events) => {
-        getStore().egressOpLogStore()?.egressUsageAppend(sessionId, events);
+        void getStore().unifiedStore()?.egressUsageAppendAsync(sessionId, events).catch((error) => log("warn", `[egress] usage append failed: ${String(error)}`));
     });
     setEgressUsageStatsSink((sessionId, json) => {
-        const st = getStore().egressOpLogStore();
-        st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
+        void getStore().unifiedStore()?.writeUsageStatsBestEffortAsync(sessionId, json).catch((error) => log("warn", `[egress] usage stats write failed: ${String(error)}`));
     });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local

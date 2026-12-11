@@ -53,7 +53,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids, recordEgressTurnAsync } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -790,7 +790,8 @@ export async function prepareOpenai(
         if (egressArmed && session.meta.title) {
             try {
                 const st = getStore().egressOpLogStore();
-                st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
+                if (st?.ensureEgressIdentityAsync) await st.ensureEgressIdentityAsync(buildEgressIdentityInput(session));
+                else st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
             } catch (err) {
                 log("warn", `[${sessionId}] egress: turn-1 title re-upsert failed (best-effort): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
             }
@@ -917,8 +918,7 @@ export async function prepareOpenai(
             const st = getStore().egressOpLogStore();
             if (st) {
                 try {
-                    const view = recordEgressTurn({
-                        store: st,
+                    const view = await recordEgressTurnAsync(st, {
                         sessionId,
                         prev: egressBaseRows ?? undefined,
                         baseSeq: egressBaseSeq,
@@ -1200,8 +1200,7 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recordEgressTurn({
-                    store: st,
+                await recordEgressTurnAsync(st, {
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,

@@ -3,6 +3,12 @@ import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
 import { rebuildCoreForExport, type EgressExportMessage } from "./egress-serve.ts";
+import { openWorkerBackedStore, type SqliteWorkerClient, type WorkerSqliteOptions } from "./sqlite-worker-client.ts";
+import type { LegacySessionLike } from "./ingest.js";
+import type { ShadowStats } from "./shadow.js";
+import type { StorageMode } from "../knobs.js";
+import type { EgressRecordTurnInput } from "./egress-record.js";
+import type { EgressViewRow } from "./egress-state.js";
 
 /** #3931 / #3388 step 1 — the storage backend contract.
  *
@@ -58,6 +64,7 @@ export interface StorageBackend {
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        reanchor?: { trustedTailSeqs: number[] },
     ): Promise<boolean>;
     sessionCounters(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null>;
     sessionUpdatedAt(sessionId: string): Promise<number | null>;
@@ -169,17 +176,53 @@ export type StorageReadView = Pick<StorageBackend, "getSessionRow" | "getMessage
 export class SqliteBackend implements StorageBackend {
     readonly store: UnifiedStore;
 
-    constructor(store: UnifiedStore) {
+    constructor(store: UnifiedStore, private readonly worker?: SqliteWorkerClient, private readonly reader?: UnifiedStore) {
         this.store = store;
     }
 
-    static open(indexPath: string, engine?: SqliteEngineName): SqliteBackend {
-        return new SqliteBackend(UnifiedStore.open(indexPath, engine));
+    get offloaded(): boolean {
+        return this.worker !== undefined;
     }
 
-    ingestSession(input: IngestSessionInput, delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] }, opts?: { completeLog?: boolean; envelopeImport?: boolean }): Promise<boolean> {
-        return Promise.resolve(this.store.ingestSession(input, delta, opts));
+    static open(indexPath: string, engine?: SqliteEngineName, options: WorkerSqliteOptions = {}): SqliteBackend {
+        if (options.testDisableWorker) return new SqliteBackend(UnifiedStore.open(indexPath, engine, options));
+        const { store, client, reader } = openWorkerBackedStore(indexPath, engine, options);
+        return new SqliteBackend(store, client, reader);
     }
+
+    ingestSession(input: IngestSessionInput, delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] }, opts?: { completeLog?: boolean; envelopeImport?: boolean }, reanchor?: { trustedTailSeqs: number[] }): Promise<boolean> {
+        if (this.worker) return this.worker.call("ingestSession", [input, delta, opts, reanchor]) as Promise<boolean>;
+        return Promise.resolve(this.store.ingestSession(input, delta, opts, reanchor));
+    }
+    recordLegacy(legacy: LegacySessionLike, mode: StorageMode): Promise<{ stats: ShadowStats; ingestFailures: number }> {
+        if (!this.worker) throw new Error("recordLegacy requires the SQLite write worker");
+        return this.worker.call("recordLegacy", [legacy, mode]) as Promise<{ stats: ShadowStats; ingestFailures: number }>;
+    }
+    barrierSync(): void {
+        this.worker?.callSync("barrier");
+    }
+    recordEgressTurnAsync(input: EgressRecordTurnInput): Promise<EgressViewRow[]> {
+        if (!this.worker) throw new Error("recordEgressTurnAsync requires the SQLite write worker");
+        return this.worker.call("recordEgressTurn", [input]) as Promise<EgressViewRow[]>;
+    }
+    async ensureEgressIdentityAsync(...args: Parameters<UnifiedStore["ensureEgressIdentity"]>): Promise<void> {
+        if (this.worker) {
+            await this.worker.call("ensureEgressIdentity", args);
+            return;
+        }
+        this.store.ensureEgressIdentity(...args);
+    }
+
+    async egressUsageAppendAsync(...args: Parameters<UnifiedStore["egressUsageAppend"]>): Promise<number> {
+        if (this.worker) return this.worker.call("egressUsageAppend", args) as Promise<number>;
+        return this.store.egressUsageAppend(...args);
+    }
+
+    async writeUsageStatsBestEffortAsync(sessionId: string, json: string): Promise<boolean> {
+        if (this.worker) return this.worker.call("writeUsageStatsBestEffort", [sessionId, json]) as Promise<boolean>;
+        return this.store.writeUsageStatsBestEffort(sessionId, json, () => undefined);
+    }
+
     sessionCounters(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null> {
         return Promise.resolve(this.store.sessionCounters(sessionId));
     }
@@ -358,8 +401,22 @@ export class SqliteBackend implements StorageBackend {
     contentDedupReport(): Promise<{ rows: number; bytesTotal: number; refcounted: number }> {
         return Promise.resolve(this.store.contentDedupReport());
     }
-    close(): Promise<void> {
-        return Promise.resolve(this.store.close());
+    async close(): Promise<void> {
+        if (!this.worker || !this.reader) {
+            this.store.close();
+            return;
+        }
+        await this.worker.close();
+        this.reader.closeReadOnly();
+    }
+
+    closeSync(): void {
+        if (!this.worker || !this.reader) {
+            this.store.close();
+            return;
+        }
+        this.worker.closeSync();
+        this.reader.closeReadOnly();
     }
 }
 

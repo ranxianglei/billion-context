@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore, type EgressRecordTurnInput } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -337,7 +337,9 @@ export function resolveEgressAuthority(args: {
     // egress_flow directly) — it never fails the request.
     if (armed || session.metadata["egressAuthority"] === true) {
         try {
-        st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
+        const identity = buildEgressIdentityInput(session);
+        if (st.ensureEgressIdentityAsync) void st.ensureEgressIdentityAsync(identity).catch((error: unknown) => log("warn", `[${sessionId}] egress: async identity row upsert failed: ${String(error)}`));
+        else st.ensureEgressIdentity?.(identity);
         } catch (err) {
             log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the egress_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
         }
@@ -404,7 +406,13 @@ export function resolveEgressAuthority(args: {
  * this turn (warn); the next turn re-derives from the stored view. Returns
  * the core the lane should serve (the swapped core, or the client core on a
  * bootstrap turn), or null = keep the lane's own core. */
-export function recordAuthorityTurn(
+export async function recordEgressTurnAsync(store: EgressOpLogStore, input: EgressRecordTurnInput): Promise<EgressViewRow[]> {
+    return store.recordEgressTurnAsync
+        ? store.recordEgressTurnAsync(input)
+        : recordEgressTurn({ ...input, store });
+}
+
+export async function recordAuthorityTurn(
     st: EgressOpLogStore,
     sessionId: string,
     outcome: EgressAuthorityOutcome,
@@ -425,15 +433,11 @@ export function recordAuthorityTurn(
     // exists for. The identity-twin check still runs (it precedes the
     // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
-    // #8514 defense (capability tier): the caller's pluginMode — a client
-    // that declares msgid capability is held to real ids from its first turn
-    // (the host-id guard fires on an h_ turn even before any msgid row exists).
     capabilityDeclared = false,
-): BiliMessage[] | null {
+): Promise<BiliMessage[] | null> {
     if (outcome.recordCore === null) return null;
     try {
-        recordEgressTurn({
-            store: st,
+        await recordEgressTurnAsync(st, {
             sessionId,
             prev: outcome.base.length > 0 ? outcome.base : undefined,
             baseSeq: outcome.baseSeq,
@@ -480,7 +484,7 @@ export function recordAuthorityTurn(
  *  recordAuthorityTurn stays for the record-only callers (the responses
  *  fast path in handle.ts, which never swaps and only lands the fresh
  *  tail) and its tests. */
-export function recordEgressTurnSafely(
+export async function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
     args: {
@@ -509,10 +513,9 @@ export function recordEgressTurnSafely(
           *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
         chainDeclared?: boolean;
     },
-): EgressViewRow[] | null {
+): Promise<EgressViewRow[] | null> {
     try {
-        return recordEgressTurn({
-            store: st,
+        return await recordEgressTurnAsync(st, {
             sessionId,
             prev: args.prev,
             baseSeq: args.baseSeq,

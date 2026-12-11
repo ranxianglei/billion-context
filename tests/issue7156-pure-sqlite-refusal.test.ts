@@ -275,7 +275,7 @@ test("#7156 pure-sqlite (2026-11-21 per-session rework): open no longer writes â
                 blockContents: new Map(),
                 lastMessages: [{ role: "user", content: "hello" }],
             };
-            const sh = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "sqlite" }, () => legacy as never);
+            const sh = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "sqlite" }, () => legacy as never, undefined, undefined, undefined, undefined, { testDisableWorker: true });
             assert.ok(sh, "open performs NO write anymore â€” a pre-verdict corrupt store BOOTS (2026-11-21 per-session watermark fix)");
             assert.equal(hadIntegrityQuickCheckFailure(), false, "no integrity latch before the first write");
             sh.record({});
