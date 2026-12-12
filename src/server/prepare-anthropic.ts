@@ -21,8 +21,8 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
-import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
+import { DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { dshCheckpointLanding, dshHistoryShrank, knownRawIdCount, rememberConsumedDshCheckpoint } from "./dsh-checkpoint-landing.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL, RULE_TOOL, absorbToolsFor, blockOpsTools, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withSummaryBudgetNote } from "../compress-tool.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -496,19 +496,34 @@ export async function prepareAnthropic(
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
         let dshRebased = false;
+        // #8362: only a checkpoint that actually LANDED may rebase ACP state —
+        // an already-judged checkpoint or a re-send under churned ids keeps the
+        // fold state and falls through to the #1921 reconcile ladder below.
+        let dshLandingJudged = false;
         if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
+            const landing = dshGap ? dshCheckpointLanding(session, msgs, knownRefsBefore) : null;
+            if (dshGap && landing !== null) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
-                    // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs);
-                    if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    markNativeCompactionBoundary(session);
-                    dshRebased = reconcileNativeCompactionBoundary(session);
+                    dshLandingJudged = true;
+                    const scale = `${dshGap.matched}/${dshGap.expected} covered id(s) retained`;
+                    if (landing.kind === "already-judged") {
+                        log("info", `[${sessionId}] dsh checkpoint replayed with framing this session already judged (${scale}) — keeping ACP state, no second rebase (#8362)`);
+                    } else if (!dshHistoryShrank(msgs.length, knownRefsBefore)) {
+                        recordConflict(session, "id-churn-adoption", `dsh checkpoint framing with ${scale} but the resent history (${msgs.length} message(s)) is not shorter than the ${knownRawIdCount(knownRefsBefore)} known — id churn, not a landed compaction; ACP state kept (#8362)`);
+                        log("warn", `[${sessionId}] dsh checkpoint framing present BUT the resent history did not shrink (${msgs.length} message(s) vs ${knownRawIdCount(knownRefsBefore)} known, ${scale}) — treating it as id churn and keeping ACP state instead of rebasing (#8362)`);
+                        rememberConsumedDshCheckpoint(session, landing.fingerprint);
+                    } else {
+                        // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
+                        if (landing.authored) session.metadata.dshAuthoredCheckpointLanded = true;
+                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                        log(landing.authored ? "info" : "warn", `[${sessionId}] dsh ${landing.authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${scale}, checkpoint framing in resent history) — ${landing.authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                        rememberConsumedDshCheckpoint(session, landing.fingerprint);
+                        markNativeCompactionBoundary(session);
+                        dshRebased = reconcileNativeCompactionBoundary(session);
+                    }
                 }
             }
         }
@@ -640,7 +655,7 @@ export async function prepareAnthropic(
         // (#2432/#2658): it is already recorded as "native-compaction" and
         // rebased — a second "unannounced-rewrite" entry beside it would present
         // the substrate destruction as "another compressor fighting you".
-        if (!dshRebased) {
+        if (!dshRebased && !dshLandingJudged) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every

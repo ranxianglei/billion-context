@@ -27,8 +27,8 @@ import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-loo
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
-import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
-import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
+import { DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { dshCheckpointLanding, dshHistoryShrank, knownRawIdCount, rememberConsumedDshCheckpoint } from "./dsh-checkpoint-landing.js";
 import { recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -544,23 +544,38 @@ export async function prepareResponses(
             // checkpoint is a NEW id; historical quotes/replays hit old ids.
             const knownIdsBeforeLocalCompact = new Set(Object.keys(session.state.messageRefs.byRaw));
             const codexHit = codexLane && carriesCodexLocalCompactionSummary(msgs);
-            const dshHit = dshLane && (carriesDshLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact) || carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact));
-            const dshAuthored = dshLane && carriesBiliSnapshotCheckpoint(msgs, knownIdsBeforeLocalCompact);
+            // #8362: the framing is only a CANDIDATE — the landing judgment adds
+            // the consumed-checkpoint ledger (id-form immune) and the history
+            // reduction gate, so a re-send under churned ids keeps ACP state.
+            const dshLanding = dshLane && localGap ? dshCheckpointLanding(session, msgs, knownIdsBeforeLocalCompact) : null;
+            const dshHit = dshLanding !== null;
+            const dshAuthored = dshLanding !== null && dshLanding.kind === "landing" && dshLanding.authored;
             if (localGap && (codexHit || dshHit)) {
                 const missing = localGap.expected - localGap.matched;
                 const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
                 if (missing >= minMissing && missing * 2 >= localGap.expected) {
-                    if (dshHit) {
+                    if (dshLanding && dshLanding.kind === "already-judged") {
+                        log("info", `[${sessionId}] dsh checkpoint replayed with framing this session already judged (${localGap.matched}/${localGap.expected} covered id(s) retained) — keeping ACP state, no second rebase (#8362)`);
+                    } else if (dshLanding && !dshHistoryShrank(msgs.length, knownIdsBeforeLocalCompact)) {
+                        // #8362 ②: id churn re-sends the SAME messages under new ids
+                        // (0/N coverage, history intact) — not a landed compaction.
+                        recordConflict(session, "id-churn-adoption", `dsh checkpoint framing with ${localGap.matched}/${localGap.expected} covered id(s) retained but the resent history (${msgs.length} message(s)) is not shorter than the ${knownRawIdCount(knownIdsBeforeLocalCompact)} known — id churn, not a landed compaction; ACP state kept (#8362)`);
+                        log("warn", `[${sessionId}] dsh checkpoint framing present BUT the resent history did not shrink (${msgs.length} message(s) vs ${knownRawIdCount(knownIdsBeforeLocalCompact)} known, ${localGap.matched}/${localGap.expected} covered id(s) retained) — treating it as id churn and keeping ACP state instead of rebasing (#8362)`);
+                        rememberConsumedDshCheckpoint(session, dshLanding.fingerprint);
+                    } else if (dshLanding) {
                         // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
                         if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
                         recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                         log(dshAuthored ? "info" : "warn", `[${sessionId}] dsh ${dshAuthored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${localGap.matched}/${localGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${dshAuthored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                        rememberConsumedDshCheckpoint(session, dshLanding.fingerprint);
+                        markNativeCompactionBoundary(session);
+                        reconcileNativeCompactionBoundary(session);
                     } else {
                         recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
                         log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
+                        markNativeCompactionBoundary(session);
+                        reconcileNativeCompactionBoundary(session);
                     }
-                    markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
                 }
             }
         }
