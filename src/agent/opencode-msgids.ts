@@ -301,6 +301,22 @@ export function alignedMsgIdsForOpenAiWire(sid: string, wire: unknown): string[]
     return stored.entries.map((e) => e.id);
 }
 
+/** Client ids for one GOOGLE-WIRE `contents` array. JUST SEND: the harvested
+ *  ids go out verbatim — no content/role/count proof (owner principle
+ *  2026-12-11: the client never guesses, never proves, never cares whether the
+ *  lists line up). The google wire differs from the openai wire in WHERE the
+ *  system prompt rides: google carries it in the top-level `systemInstruction`
+ *  field and NEVER inside `contents`, while the kernel hoists the leading
+ *  system run out of the id space — so the harvested list pairs with
+ *  `contents` 1:1 with no leading-run skip needed (zipWireEntries does not
+ *  skip a lead run for the google wire, and `contents` has none to skip).
+ *  Correctness is the SERVER's call. Mirrors alignedMsgIdsForOpenAiWire. */
+export function alignedMsgIdsForGoogleWire(sid: string, contents: unknown): string[] | undefined {
+    const stored = harvests.get(sid);
+    if (stored === undefined || !Array.isArray(contents)) return undefined;
+    return stored.entries.map((e) => e.id);
+}
+
 /** Token sequence of one RESPONSES-WIRE message item's `content`, or null on
  *  any unmatchable block. Mirrors the host token alphabet (t/o) so the SAME
  *  harvest proves onto the responses wire: input_text/output_text/text → t␀text,
@@ -503,22 +519,26 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
 }
 
 /** Format-agnostic entry point for the envelope seam: extract the
- *  conversation from a request body and prove harvested ids onto it. Tries
- *  the responses lowering first (`input`), then anthropic, then openai — all
- *  are token-proven, so a false positive would require an exact fingerprint
- *  collision (the ledger joins those as one message anyway). Google (`contents`)
- *  conversations are not yet lowered — those turns ride without ids and the
- *  universal egress gate fails them loudly rather than silently.
+ *  conversation from a request body and lower harvested ids onto it. Tries
+ *  the responses lowering first (`input`), then anthropic/openai (`messages`),
+ *  then google (`contents`). Under JUST SEND (owner principle 2026-12-11) the
+ *  openai/anthropic/google lanes send the harvested ids verbatim — pairing and
+ *  validity are the SERVER's call; the responses lane remains token-proven.
+ *  All four wire shapes now lower, so a google turn rides its ids instead of
+ *  degrading at the universal egress gate.
  *
- *  Returns undefined (whole turn degrades) when no harvest exists, the
- *  conversation shape is unhandled, or no lowering proves 1:1. */
+ *  Returns undefined (whole turn degrades) when no harvest exists or the
+ *  conversation shape is unhandled. */
 export function alignedMsgIdsForWireAuto(sid: string, payload: unknown): string[] | undefined {
     const p = obj(payload);
     if (p === undefined) return undefined;
     if (Array.isArray(p.input)) return alignedMsgIdsForResponsesWire(sid, p.input);
     const messages = p.messages;
-    if (!Array.isArray(messages)) return undefined;
-    return alignedMsgIdsForWire(sid, messages) ?? alignedMsgIdsForOpenAiWire(sid, messages);
+    if (Array.isArray(messages)) {
+        return alignedMsgIdsForWire(sid, messages) ?? alignedMsgIdsForOpenAiWire(sid, messages);
+    }
+    if (Array.isArray(p.contents)) return alignedMsgIdsForGoogleWire(sid, p.contents);
+    return undefined;
 }
 
 /** Client ids for the FULL wire message list of one planned turn.

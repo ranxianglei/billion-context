@@ -19,7 +19,7 @@ process.env.NODE_TEST_CONTEXT = "1";
 
 const { maybeIncrementalOpencode, opencodeIncrementalOnResponse, __resetOpencodeIncrementalForTests, createV1ServerHooks } = await import("../src/agent/opencode-native.ts");
 const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
-const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
+const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForGoogleWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
 const { envelopeWireEntries } = await import("../src/agent/envelope-attach.ts");
 import type { V2HttpRequestEvent, V2State } from "../src/agent/opencode-v2.ts";
 
@@ -491,13 +491,43 @@ test("opencode msgids: openai wire — drift, count mismatch, and duplicate ids 
     ]), ["msg_dup", "msg_dup"], "duplicate ids ride verbatim — the server validates");
 });
 
-test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai payload + non-messages)", () => {
+test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai + google payloads)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_auto_1";
     fireContext(sid, [ctxMessage("msg_au1", "user", [{ type: "text", text: "hi" }])]);
     assert.deepEqual(alignedMsgIdsForWireAuto(sid, { messages: [{ role: "user", content: "hi" }] }), ["msg_au1"],
         "an openai-shaped payload proves its harvested ids through the auto entry point");
-    assert.equal(alignedMsgIdsForWireAuto(sid, { contents: [] }), undefined, "a non-messages/non-input payload (google) rides without ids");
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, { contents: [{ role: "user", parts: [{ text: "hi" }] }] }), ["msg_au1"],
+        "a google-shaped payload (contents) lowers its harvested ids through the auto entry point (JUST SEND)");
+    assert.equal(alignedMsgIdsForWireAuto(sid, { model: "x" }), undefined, "a payload with no conversation array rides without ids");
+});
+
+test("opencode msgids: google wire lowers harvested ids onto contents (JUST SEND — system rides systemInstruction, never contents)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_google_1";
+    fireContext(sid, [
+        ctxMessage("msg_gu1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ga1", "assistant", [
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+    ]);
+    // google wire: `contents` carries the conversation; the system prompt rides
+    // the top-level `systemInstruction` and NEVER appears in `contents`.
+    const contents = [
+        { role: "user", parts: [{ text: "read README" }] },
+        { role: "model", parts: [{ text: "Reading." }] },
+    ];
+    assert.deepEqual(alignedMsgIdsForGoogleWire(sid, contents), ["msg_gu1", "msg_ga1"],
+        "google contents lowers to the harvested ids verbatim — no content/role/count proof (JUST SEND)");
+    // the auto entry point reaches the same lowering for a full google body
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, {
+        contents,
+        systemInstruction: { parts: [{ text: "be terse" }] },
+        generationConfig: { temperature: 0.2 },
+    }), ["msg_gu1", "msg_ga1"], "a full google body lowers through the auto entry point");
+    // no harvest for this sid → degrade safe
+    assert.equal(alignedMsgIdsForGoogleWire("ses_google_missing", contents), undefined, "no harvest → undefined (degrade safe)");
 });
 
 // ── responses-wire alignment (envelope seam — opencode2's /v1/responses lane).
