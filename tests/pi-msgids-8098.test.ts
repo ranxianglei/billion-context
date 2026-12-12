@@ -285,3 +285,110 @@ test("#8452-restart anthropic: orphaned toolCall → merged tool_result element 
     ];
     assert.deepEqual(laneMsgIdsForWire(wire, branch), ["u1", "a2", "a2-sr0"]);
 });
+
+// --- #8584: omp renders custom_message as a mid-body developer element -----
+// The candidate pool minted custom_message as a plain "user" candidate while
+// the openai classifier marked every non-leading sysdev element "skip", so
+// the slot stayed null AND the candidate stayed unclaimed — walkSlots bailed
+// the whole turn and the request rode without host msgids. Provenance tags
+// now let a sysdev element claim only an entry that could have produced it:
+// developer ← custom_message | real developer entry, system ← real system
+// entry only. Anything else still bails all-or-nothing.
+
+const mCm = (id: string, extra: Record<string, unknown> = {}) => ({ type: "custom_message", id, customType: "note", content: "hi", ...extra });
+const mSysdev = (id: string, role: string) => ({ type: "message", id, message: { role, content: "d" } });
+
+test("#8584 openai: custom_message rendered as mid-body developer stamps its own id", () => {
+    const branch = [mUser("u1", "a"), mCm("cm1"), mUser("u2", "b")];
+    const wire = [
+        { role: "system", content: "s" },
+        { role: "user", content: "a" },
+        { role: "developer", content: "hi" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["bili-ps-0", "u1", "cm1", "u2"]);
+});
+
+test("#8584 openai: custom_message rendered as user (pi shape) still stamps", () => {
+    const branch = [mUser("u1", "a"), mCm("cm1"), mUser("u2", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "user", content: "hi" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "cm1", "u2"]);
+});
+
+test("#8584 openai: mid-body system never claims a custom_message candidate → bail", () => {
+    // No converter renders custom_message as system; an injected mid-body
+    // system element has no journal source and must keep bailing.
+    const branch = [mUser("u1", "a"), mCm("cm1"), mUser("u2", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "system", content: "injected" },
+        { role: "user", content: "b" },
+    ];
+    assert.equal(laneMsgIdsForOpenAiWire(wire, branch), undefined);
+});
+
+test("#8584 openai: real developer/system message entries stamp their own ids mid-body", () => {
+    const branch = [mUser("u1", "a"), mSysdev("d1", "developer"), mSysdev("s2", "system"), mUser("u3", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "developer", content: "d" },
+        { role: "system", content: "d" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "d1", "s2", "u3"]);
+});
+
+test("#8584 openai: injected mid-body developer with no journal source → bail", () => {
+    const branch = [mUser("u1", "a"), mUser("u2", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "developer", content: "injected" },
+        { role: "user", content: "b" },
+    ];
+    assert.equal(laneMsgIdsForOpenAiWire(wire, branch), undefined);
+});
+
+test("#8584 openai: excludeFromContext custom_message mints no candidate", () => {
+    const branch = [mUser("u1", "a"), mCm("cm1", { excludeFromContext: true }), mUser("u2", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "u2"]);
+});
+
+test("#8584 openai: dropped custom_message retries without it; a real developer element keeps its own id", () => {
+    // The converter dropped cm1 outright; the developer element is d1's.
+    // The first walk would stamp cm1 onto it — the provenance-strict user
+    // slot refuses d1 next, the walk bails, and the retry (cm candidates
+    // filtered) stamps d1 correctly instead of misassigning cm1.
+    const branch = [mUser("u1", "a"), mCm("cm1"), mSysdev("d1", "developer"), mUser("u2", "b")];
+    const wire = [
+        { role: "user", content: "a" },
+        { role: "developer", content: "d" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["u1", "d1", "u2"]);
+    // Same drop with no developer element at all: retry stamps the rest.
+    const branch2 = [mUser("u1", "a"), mCm("cm1"), mUser("u2", "b")];
+    const wire2 = [
+        { role: "user", content: "a" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire2, branch2), ["u1", "u2"]);
+});
+
+test("#8584 openai: leading journal sysdev entry is consumed by the ps slot, custom_message later still stamps", () => {
+    const branch = [mSysdev("d1", "developer"), mUser("u1", "a"), mCm("cm1"), mUser("u2", "b")];
+    const wire = [
+        { role: "developer", content: "d" },
+        { role: "user", content: "a" },
+        { role: "developer", content: "hi" },
+        { role: "user", content: "b" },
+    ];
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["bili-ps-0", "u1", "cm1", "u2"]);
+});

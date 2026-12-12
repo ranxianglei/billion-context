@@ -32,9 +32,9 @@
 // turn only, and the next turn converges): a non-array input, a slot the
 // walk cannot fill at all (a journal entry that produced no id — e.g. a
 // foreign host that left `id` empty), a wire element with no journal
-// source (a mid-body system/developer message, a local-shell item), or a
-// pool exhausted before the walk ended. Each is structural, not
-// content-based — no byte comparison anywhere.
+// source (a mid-body system/developer message no journal entry produced,
+// a local-shell item), or a pool exhausted before the walk ended. Each is
+// structural, not content-based — no byte comparison anywhere.
 
 import { createHash } from "node:crypto";
 
@@ -72,11 +72,22 @@ type CandidateCls = "user" | "asst" | "toolres";
  *  carrying a signature) — used ONLY to place the responses wire's
  *  function_call / reasoning items onto the entry they came from, never
  *  compared against bytes. */
+/** Journal-entry provenance for candidates whose wire role is not fixed by
+ *  class alone (#8584): a `custom_message` entry renders as a `user`
+ *  element on pi's openai wire but as a mid-body `developer` element on
+ *  omp's, and a real `developer`/`system` message entry renders as a
+ *  sysdev element of its own role. The openai classifier uses provenance
+ *  so a sysdev element can only claim a candidate that could have
+ *  produced it — never a plain user entry, and a `system` element never
+ *  a `custom_message` (no converter renders one as system). */
+type CandidateFrom = "custom_message" | "developer_message" | "system_message";
+
 interface Candidate {
     id: string | null;
     cls: CandidateCls;
     calls?: number;
     hasSig?: boolean;
+    from?: CandidateFrom;
     /** #8452-restart orphaned-toolCall mirror (flushSyntheticToolResults).
      *  Derived, not a journal entry: the openai chat wire carries inline
      *  tool_calls with no separate tool element, so these go unconsumed
@@ -115,7 +126,11 @@ function entryId(e: Record<string, unknown>): string | null {
  *  Empty-content mirrors of the converter's drop rules (openai-completions
  *  skips a user element with no parts and an assistant element with neither
  *  content nor tool calls): such entries push no candidate. */
-function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "keepAll" = "skip"): Candidate[] | undefined {
+function branchCandidates(
+    branch: unknown,
+    degenerate: "skip" | "keepSigned" | "keepAll" = "skip",
+    opts?: { sysdevMessageCandidates?: boolean },
+): Candidate[] | undefined {
     if (!Array.isArray(branch)) return undefined;
     let compIdx = -1;
     for (let i = branch.length - 1; i >= 0; i--) {
@@ -271,11 +286,38 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                 if (tc !== null) fulfilledToolCallIds.add(tc); // pi :171 — the call is answered
                 if (tc === null) out.push({ id: null, cls: "toolres" });
                 else out.push({ id, cls: "toolres" });
+            } else if (opts?.sysdevMessageCandidates && (msg.role === "developer" || msg.role === "system")) {
+                // #8584: a real sysdev message entry DOES produce a wire
+                // element on the openai lane (mid-body, or in the leading
+                // run the ps slots cover). Mint a provenance-tagged
+                // candidate so that element stamps this entry's id instead
+                // of bailing — or worse, claiming a neighbouring
+                // custom_message candidate. Openai-lane only: the
+                // anthropic/responses converters give such entries no
+                // element of their own, so a candidate there would sit
+                // unclaimed and bail the turn. Empty content mirrors the
+                // converter's drop rule, as for user entries.
+                const c = msg.content;
+                if (c == null) continue;
+                if (typeof c === "string" && c.length === 0) continue;
+                if (Array.isArray(c) && c.length === 0) continue;
+                flushSyntheticToolResults();
+                out.push({
+                    id,
+                    cls: "user",
+                    from: msg.role === "developer" ? "developer_message" : "system_message",
+                });
             }
             // any other role: no wire element
         } else if (type === "custom_message") {
             flushSyntheticToolResults();
-            out.push({ id, cls: "user" });
+            // #8584: excludeFromContext entries are dropped by the
+            // converter — no wire element, so no candidate (an unclaimable
+            // candidate would bail the whole turn). Otherwise the entry
+            // renders as user (pi) or mid-body developer (omp); the
+            // provenance tag lets the openai classifier tell it apart
+            // from a plain user entry.
+            if (e.excludeFromContext !== true) out.push({ id, cls: "user", from: "custom_message" });
         } else if (type === "branch_summary") {
             if (typeof e.summary === "string" && e.summary.length > 0) { flushSyntheticToolResults(); out.push({ id, cls: "user" }); }
         } else if (type === "compaction") {
@@ -288,13 +330,24 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
     return out;
 }
 
-/** One wire element's claim on the candidate pool. */
+/** One wire element's claim on the candidate pool. `from` restricts which
+ *  candidate provenance a slot may claim ("plain" = no provenance tag);
+ *  absent means any provenance (the anthropic/responses classifiers,
+ *  whose elements are not provenance-ambiguous). A `ps` slot with `from`
+ *  additionally CONSUMES a matching pool-head candidate: a leading
+ *  sysdev element that a journal sysdev/custom_message entry produced
+ *  still stamps the synthetic ps id, but the entry must not stay in the
+ *  pool to misalign everything after it. */
 type SlotSpec =
-    | { kind: "ps" } // leading system/developer → synthetic bili-ps-N slot
+    | { kind: "ps"; from?: readonly (CandidateFrom | "plain")[] } // leading system/developer → synthetic bili-ps-N slot
     | { kind: "skip" } // no journal source → null slot → bail
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
-    | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
+    | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean; from?: readonly (CandidateFrom | "plain")[] }; // consume k candidates, stamp k slots
+
+function provenanceOk(c: Candidate, from: readonly (CandidateFrom | "plain")[] | undefined): boolean {
+    return from === undefined || from.includes(c.from ?? "plain");
+}
 
 /** #8098 core walk: one pass over the wire elements, consuming the
  *  positional candidate pool. Returns the per-element id array (K-part
@@ -326,6 +379,7 @@ function walkSlots(
         const spec = classify(wire[i], i);
         if (spec.kind === "ps") {
             slots.push(`bili-ps-${i}`);
+            if (spec.from !== undefined && p < cands.length && provenanceOk(cands[p], spec.from)) p += 1;
             continue;
         }
         if (spec.kind === "srv") {
@@ -361,7 +415,7 @@ function walkSlots(
         }
         if (spec.k === 1) {
             const c = p < cands.length ? cands[p] : undefined;
-            if (c !== undefined && c.cls === spec.cls && (!spec.needSig || c.hasSig === true)) {
+            if (c !== undefined && c.cls === spec.cls && (!spec.needSig || c.hasSig === true) && provenanceOk(c, spec.from)) {
                 slots.push(c.id);
                 fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
                 fcOwnerId = spec.cls === "asst" ? c.id : fcOwnerId;
@@ -482,30 +536,61 @@ export function lanePinnableContent(content: unknown): boolean {
  *  decides — assistant elements carrying thinking/redacted_thinking/
  *  function_call fields are paired like any other assistant element (the
  *  old fingerprint bails are gone), tool elements consume toolres
- *  candidates, and a mid-body system/developer element (no journal
- *  source) still bails. */
+ *  candidates. A mid-body sysdev element claims the journal entry that
+ *  could have produced it (#8584): `developer` a custom_message (omp's
+ *  rendering) or a real developer message entry, `system` only a real
+ *  system message entry — a sysdev element with no such candidate at
+ *  the pool head still bails, all-or-nothing as before. */
 export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[] | undefined {
     if (!Array.isArray(wire) || wire.length === 0) return undefined;
     // #8098 (T1 review finding 6): a non-object element is a structurally
     // unalignable wire — bail to "no ids this turn" instead of throwing a
     // TypeError out of the walker into request handling.
     for (const el of wire) if (typeof el !== "object" || el === null) return undefined;
-    const cands = branchCandidates(branch);
+    const cands = branchCandidates(branch, "skip", { sysdevMessageCandidates: true });
     if (cands === undefined) return undefined;
     const els = wire as Record<string, unknown>[];
-    return walkSlots(els, cands, (el, i) => {
+    const classify = (el: Record<string, unknown>, i: number): SlotSpec => {
         const role = el.role;
         if (isSysdevRole(role)) {
             // ps only while leading — every earlier element must be sysdev.
             let lead = true;
             for (let j = 0; j < i; j++) if (!isSysdevRole(els[j].role)) { lead = false; break; }
-            return lead ? { kind: "ps" } : { kind: "skip" };
+            if (lead) {
+                // A leading sysdev element a journal entry produced still
+                // stamps the synthetic ps id, but consumes that entry's
+                // candidate so the pool stays aligned. A custom_message
+                // can only have produced a developer element, never a
+                // system one.
+                return {
+                    kind: "ps",
+                    from: role === "developer"
+                        ? ["custom_message", "developer_message", "system_message"]
+                        : ["developer_message", "system_message"],
+                };
+            }
+            return role === "developer"
+                ? { kind: "norm", cls: "user", k: 1, from: ["custom_message", "developer_message"] }
+                : { kind: "norm", cls: "user", k: 1, from: ["system_message"] };
         }
-        if (role === "tool") return { kind: "norm", cls: "toolres", k: 1 };
-        if (role === "user") return { kind: "norm", cls: "user", k: 1 };
-        if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
+        if (role === "tool") return { kind: "norm", cls: "toolres", k: 1, from: ["plain"] };
+        // A user element is a plain user entry or a custom_message pi
+        // rendered as user — never a sysdev message entry.
+        if (role === "user") return { kind: "norm", cls: "user", k: 1, from: ["plain", "custom_message"] };
+        if (role === "assistant") return { kind: "norm", cls: "asst", k: 1, from: ["plain"] };
         return { kind: "skip" }; // no journal source for other roles
-    });
+    };
+    const exact = walkSlots(els, cands, classify);
+    if (exact !== undefined) return exact;
+    // #8584: a custom_message whose converter output was dropped outright
+    // (a host that emits custom messages on no lane) leaves a candidate
+    // nothing can claim. Retry once without those candidates rather than
+    // giving up the whole turn's ids. The retry is still all-or-nothing:
+    // it only stamps when every remaining element aligns positionally,
+    // so a real developer element in the wire claims its own entry's
+    // candidate on the retry, never the dropped custom_message's.
+    if (!cands.some((c) => c.from === "custom_message")) return undefined;
+    return walkSlots(els, cands.filter((c) => c.from !== "custom_message"), classify);
 }
 
 /* ------------------------------------------------------------------ */
