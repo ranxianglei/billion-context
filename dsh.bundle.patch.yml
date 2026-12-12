@@ -48,19 +48,24 @@
   inject: [biliBasicCompactionPolicy]
 - id: preset-cordis
   inject: [biliBasicCompactionPolicy]
-# #2605: DSH's default retry whitelist omits MALFORMED_RESPONSE, so one
-# sampling flake that breaks a tool-call argument JSON kills the whole turn
+# #2605: DSH's default retry whitelist omitted MALFORMED_RESPONSE, so one
+# sampling flake that breaks a tool-call argument JSON killed the whole turn
 # unretried. A patch replaces the targeted row's WHOLE config (no deep
-# merge), so each row restates every default code plus MALFORMED_RESPONSE —
-# dropping any default code silently removes its retries. Rows absent on a
-# given DSH version are skipped with a warning, never a boot failure.
+# merge), so each row restates every default code instead of inheriting it.
+# The host's default list is versioned: 0.2.2 ships EMPTY_RESPONSE/RATE_LIMIT/
+# SERVER/TIMEOUT/TRANSPORT, and 0.2.3-alpha.2 renamed the broken-argument
+# failure to INVALID_TOOL_ARGUMENTS. Both are listed (#8592): retryableCodes
+# admits free-form strings (union of built-in choices + z.string()), so a
+# code the host never raises is inert, while dropping a live one silently
+# removes its retries. Rows absent on a given DSH version are skipped with a
+# warning, never a boot failure.
 - id: llm-deepseek
   config:
     retryPolicy:
       mode: normal
-      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]
+      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE, INVALID_TOOL_ARGUMENTS]
 - id: llm-deepseek-account
   config:
     retryPolicy:
       mode: normal
-      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]
+      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE, INVALID_TOOL_ARGUMENTS]
