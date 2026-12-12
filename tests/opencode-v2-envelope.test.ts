@@ -380,3 +380,134 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 });
+
+// ───────────────────────────────────────────────────────────────────────────
+// #19 scenario coverage (owner review 2026-12-12): the REAL-build shape on
+// EVERY detectable wire. Real opencode V2 http.request carries NO ids
+// (event.messages undefined) — the host ids live on the `context` hook. These
+// cases fire the context hook (harvest) then http.request with NO e.messages,
+// proving the harvested msgids lower onto each wire's conversation carrier and
+// stamp the x_bili_env envelope: anthropic (`messages` + top-level `system`),
+// openai (`messages`, default detection), google (`contents` +
+// `systemInstruction` — the #19 fix), responses (`input` + `instructions`,
+// token-proven). The per-wire id lowering lives in alignedMsgIdsForWireAuto;
+// these wire it exactly like a live turn, which is the "构造场景 case" the
+// owner asked for on top of the per-wire unit lowering tests.
+// ───────────────────────────────────────────────────────────────────────────
+describe("scenario: real-build harvest stamps x_bili_env on all 4 wires (#19)", () => {
+    // Host conversation as the V2 `context` hook delivers it: AI-SDK parts, no
+    // system entry (system rides a dedicated carrier on every wire).
+    const harvest = (ids: readonly string[]) =>
+        ids.map((id, i) => ({
+            id,
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: [{ type: "text", text: i % 2 === 0 ? "hello" : "hi there" }],
+        }));
+    const envIds = (body: Record<string, unknown>): string[] | undefined => {
+        const env = body.x_bili_env as { entries?: Array<{ id: string }> } | undefined;
+        return env?.entries?.map((x) => x.id);
+    };
+
+    it("anthropic: top-level system carrier, conversation in messages", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_ant`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_sca00000000001", "msg_sca00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    max_tokens: 1024,
+                    system: "you are terse",
+                    messages: [
+                        { role: "user", content: [{ type: "text", text: "hello" }] },
+                        { role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "anthropic envelope stamped from harvest");
+            assert.equal(body.x_bili_system, "you are terse", "system rides the top-level carrier");
+            assert.equal("messages" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_sca00000000001", "msg_sca00000000002"]);
+        });
+    });
+
+    it("openai: messages wire (default detection), no system carrier", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_oai`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_sco00000000001", "msg_sco00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "gpt-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "openai envelope stamped from harvest");
+            assert.equal("messages" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_sco00000000001", "msg_sco00000000002"]);
+        });
+    });
+
+    it("google: contents + systemInstruction carrier (the #19 fix)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_gg`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_scg00000000001", "msg_scg00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "gemini-x",
+                    contents: [
+                        { role: "user", parts: [{ text: "hello" }] },
+                        { role: "model", parts: [{ text: "hi there" }] },
+                    ],
+                    systemInstruction: { parts: [{ text: "be brief" }] },
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "google envelope stamped from harvest (the #19 fix)");
+            assert.equal(body.x_bili_system, "be brief", "system rides systemInstruction");
+            assert.equal("contents" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_scg00000000001", "msg_scg00000000002"]);
+        });
+    });
+
+    it("responses: input + instructions carrier (token-proven)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_rsq`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_scr00000000001", "msg_scr00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL_RESP, {
+                    model: "gpt-r",
+                    instructions: "stay focused",
+                    input: [
+                        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+                        { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "responses envelope stamped from harvest");
+            assert.equal(body.x_bili_system, "stay focused", "system rides instructions");
+            assert.equal("input" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_scr00000000001", "msg_scr00000000002"]);
+        });
+    });
+});
