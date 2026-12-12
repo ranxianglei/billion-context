@@ -375,7 +375,7 @@ test("Responses WS: disconnect fails the turn; next full request reconnects with
 test("Responses WS: unsupported client events/options fail explicitly without upstream traffic", async () => {
     const f = await fixture();
     try {
-        for (const extra of [{ type: "session.update" }, { stream: true }, { stream_id: "named-lane" }, { background: true }]) {
+        for (const extra of [{ type: "session.update" }, { type: "response.interrupt" }, { stream: true }, { stream_id: "named-lane" }, { background: true }]) {
             const events = await f.turn([user("invalid")], undefined, extra);
             assert.equal((events[0].error as Item).code, "invalid_request");
         }
