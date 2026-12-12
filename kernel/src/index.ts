@@ -271,6 +271,11 @@ export type {
   ParsedCompressInput,
 } from "./parse-compress-input.js";
 export {
+  STALE_COMPRESS_STUB_RE,
+  parseStaleCompressStub,
+} from "./stale-compress-stub.js";
+export type { StaleCompressStub } from "./stale-compress-stub.js";
+export {
   renderVisibleRefs,
   renderRefsNode,
   createRenderRefsNode,

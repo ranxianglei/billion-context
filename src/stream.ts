@@ -1364,6 +1364,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
     }
     let { ranges, diagnostics } = parsed;
     if (ranges.length === 0) {
+        // #8153: a replayed stale-call pointer is kernel-authored historical
+        // context, not a fold the model got wrong. Answer as a no-op (no
+        // failure ledger, no breaker arm) and tell the model exactly how to
+        // recover instead of teaching the line-form protocol again.
+        if (diagnostics.kind === "stale-recall-pointer") {
+            const stub = diagnostics.staleCompressStub;
+            const restoreId = stub?.restoreBlockId ?? stub?.blockIds[0];
+            ctx.log("[acp-proxy: ignored replayed stale compress recall pointer (#8153); nothing compressed.]");
+            const restoreHint = restoreId !== undefined
+                ? ` If you need the archived summary, call decompress({ blockId: "${restoreId}" }) — otherwise do not.`
+                : "";
+            return compressResult(
+                `[Compression no-op: the submitted content is a historical stale-compress recall pointer emitted by this context manager, not a fold request. Nothing was compressed; do NOT re-send that pointer.${restoreHint} If compression is still needed, call acp_status and submit fresh mNNNNN ranges. Continue the current task.]`,
+                "applied",
+                0,
+                "stale-recall-pointer",
+            );
+        }
         ctx.log("[acp-proxy: compress call had no valid ranges; nothing compressed.]");
         const rawReasons = diagnostics.invalidReasons ?? [];
         for (const reason of rawReasons) ctx.log(`[acp-proxy: rejected entry: ${reason}]`);
