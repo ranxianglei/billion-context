@@ -282,7 +282,37 @@ function runWaterfall(
     return composed(options, () => base()) as AsyncIterable<number>;
 }
 
-async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>, factory = startMockProxy): Promise<void> {
+test("DSH 0.3 scopes Bili tool declarations and lookups to the current model", async () => {
+    const registries: Array<Parameters<NonNullable<PluginContext["tools"]["include"]>>[0]> = [];
+    await withSetup(async () => {
+        let model = "ali/codex/gpt-test";
+        const viewer = { model: { current: () => ({ provider: "test", model }) } };
+        const other = { model: { current: () => ({ model: "glm-test" }) } };
+        configureNativeCompaction([{ model: "ali/codex/gpt-*" }, { model: "anthropic/claude-*" }]);
+        try {
+            assert.ok(registries.length);
+            for (const registry of registries) {
+                const [tool] = registry.getAll();
+                for (model of ["ali/codex/gpt-test", "glm-test", "anthropic/claude-test", "kimi-test"]) {
+                    const routed = model === "glm-test" || model === "kimi-test";
+                    assert.deepEqual(registry.getAll(viewer), routed ? [tool] : []);
+                    assert.equal(registry.get(tool.name, viewer), routed ? tool : undefined);
+                    assert.equal(registry.get("unrelated", viewer), undefined);
+                    assert.equal(registry.get(tool.name, other), tool);
+                }
+            }
+        } finally {
+            configureNativeCompaction(undefined);
+        }
+    }, startMockProxy, handle => {
+        handle.ctx.tools.include = registry => {
+            registries.push(registry);
+            handle.registered.push(...registry.getAll());
+        };
+    });
+});
+
+async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<void>, factory = startMockProxy, setup?: (handle: CtxHandle) => void): Promise<void> {
     __resetConversationRecallForTests();
     const home = mkdtempSync(join(tmpdir(), "dsh-llm-stream-"));
     const saved: Record<string, string | undefined> = {};
@@ -295,6 +325,7 @@ async function withSetup(fn: (handle: CtxHandle, proxy: MockProxy) => Promise<vo
     _resetRegisterForTest(proxy.origin);
     const handle = makeCtx();
     try {
+        setup?.(handle);
         await apply(handle.ctx);
         await waitFor(() => handle.registered.length >= 1, "attach tool registration");
         await fn(handle, proxy);

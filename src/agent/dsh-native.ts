@@ -160,7 +160,14 @@ type ToolDefinition = {
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
-    tools: { register: (definition: ToolDefinition, options?: { when: (context: { agent?: AgentLike; modelSelection?: { provider?: unknown; model?: unknown } }) => boolean }) => unknown; get?: (name: string) => unknown };
+    tools: {
+        register: (definition: ToolDefinition, options?: { when: (context: { agent?: AgentLike; modelSelection?: { provider?: unknown; model?: unknown } }) => boolean }) => unknown;
+        get?: (name: string) => unknown;
+        include?: (registry: {
+            get: (name: string, agent?: AgentLike) => ToolDefinition | undefined;
+            getAll: (agent?: AgentLike) => ToolDefinition[];
+        }) => unknown;
+    };
     commands: { register: (command: { name: string; description: string; handler: (invocation?: CommandInvocation) => Promise<CommandOutcome> }) => unknown };
     agents: { currentInitiator?: () => AgentLike | undefined; get?: (id: string) => AgentLike | undefined };
     // Runtime-info sources (#955), resolved via dynamic ctx.inject when the
@@ -1076,7 +1083,17 @@ function restoreTools(owner: ToolsOwner): void {
                 // a restart or dispose removes it and tools/change lets the next
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
-                owner.ctx.tools.register(definition, { when: ({ agent, modelSelection }) => !compactionGenerationIsolation() || !nativeModel(modelSelection ?? agent?.model?.current() ?? agent?.session?.requestHeader?.()?.config) });
+                // DSH 0.3 captures the viewing agent's declarations before pre-step.
+                // A scoped registry filters both discovery and lookup on each model change.
+                const tools = owner.ctx.tools;
+                if (tools.include) {
+                    tools.include({
+                        get: (key, agent) => key === name && !nativeAgent(agent) ? definition : undefined,
+                        getAll: agent => nativeAgent(agent) ? [] : [definition],
+                    });
+                } else {
+                    tools.register(definition, { when: ({ agent, modelSelection }) => !compactionGenerationIsolation() || !nativeModel(modelSelection ?? agent?.model?.current() ?? agent?.session?.requestHeader?.()?.config) });
+                }
             } catch (err) {
                 if (!errMessage(err).includes("already registered")) throw err;
                 adopted++;
@@ -2911,23 +2928,23 @@ export async function apply(ctx: PluginContext): Promise<void> {
     state.beforeSend = async (url, init) => {
         // Each host replacement starts a fresh bili substrate. Do not carry a
         // negotiated alias, fork adoption or incremental seed across that boundary.
+        let isolated = false;
         if (compactionGenerationIsolation()) {
             if (dispatchScope.getStore()?.auxiliary) return;
             const attr = attributionOf(ctx);
             if (attr.state === "ok") {
                 const id = dispatchScope.getStore()?.conversationId ?? compactionConversationId(compactionAgentOf(ctx, attr.sid), attr.sid);
-                if (id !== attr.sid) return;
+                isolated = id !== attr.sid;
             }
         }
-        // #4082 review: learn + stamp run FIRST — the boundary fingerprint
-        // must come from the ORIGINAL full history; fork-adopt and the
-        // incremental swap both rewrite init.body afterwards (the delta form
-        // happens to end with the newest message today, but learning must not
-        // rest on that shape).
-        await maybeRecallBeforeSend(ctx, url, init);
-        await maybeForkAdoptBeforeSend(ctx, init);
-        await maybeIncrementalNative(url, init);
-        await maybeStampEnvelopeMsgIds(ctx, url, init);
+        if (!isolated) {
+            // #4082: learn the boundary from the original full history before
+            // fork adoption or the incremental swap rewrites the body.
+            await maybeRecallBeforeSend(ctx, url, init);
+            await maybeForkAdoptBeforeSend(ctx, init);
+            await maybeIncrementalNative(url, init);
+            await maybeStampEnvelopeMsgIds(ctx, url, init);
+        }
         // #5841: warm the model-window cache BEFORE headersFor reads it. The
         // first request of a process used to fire refreshModelInfo (async) from
         // headersFor itself and then stamp synchronously from a still-empty
