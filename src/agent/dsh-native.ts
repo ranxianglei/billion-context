@@ -2928,23 +2928,23 @@ export async function apply(ctx: PluginContext): Promise<void> {
     state.beforeSend = async (url, init) => {
         // Each host replacement starts a fresh bili substrate. Do not carry a
         // negotiated alias, fork adoption or incremental seed across that boundary.
-        let isolated = false;
+        let replacementId: string | undefined;
         if (compactionGenerationIsolation()) {
             if (dispatchScope.getStore()?.auxiliary) return;
             const attr = attributionOf(ctx);
             if (attr.state === "ok") {
                 const id = dispatchScope.getStore()?.conversationId ?? compactionConversationId(compactionAgentOf(ctx, attr.sid), attr.sid);
-                isolated = id !== attr.sid;
+                if (id !== attr.sid) replacementId = id;
             }
         }
-        if (!isolated) {
+        if (!replacementId) {
             // #4082: learn the boundary from the original full history before
             // fork adoption or the incremental swap rewrites the body.
             await maybeRecallBeforeSend(ctx, url, init);
             await maybeForkAdoptBeforeSend(ctx, init);
             await maybeIncrementalNative(url, init);
-            await maybeStampEnvelopeMsgIds(ctx, url, init);
         }
+        await maybeStampEnvelopeMsgIds(ctx, url, init, replacementId);
         // #5841: warm the model-window cache BEFORE headersFor reads it. The
         // first request of a process used to fire refreshModelInfo (async) from
         // headersFor itself and then stamp synchronously from a still-empty
@@ -3142,7 +3142,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // strips the field before forwarding and gates the pin on pluginMode +
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
-    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
+    async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined, replacementId?: string): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
@@ -3199,7 +3199,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
             const env = dshEnvelope.attach(
                 parsed as Record<string, unknown>,
-                attr.sid,
+                replacementId ?? attr.sid,
                 () => zipWireEntries(parsed[convKey], coreAligned, fmt),
             );
             if (env !== undefined) {
@@ -3214,6 +3214,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
         } else {
             logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
         }
+        // A replacement owns its own envelope acknowledgements. Without
+        // an envelope it must send the full history without old pin state.
+        if (replacementId) return;
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system

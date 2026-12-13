@@ -124,7 +124,15 @@ function maskWallClockTime(value: unknown): unknown {
     return value;
 }
 
-test("bili-only and model-routed bili have identical real proxy folds and forwarded requests", { timeout: 30_000 }, async () => {
+test("bili-only and model-routed bili have identical real proxy folds and forwarded requests", { timeout: 30_000 }, async (t) => {
+    // This fixture exercises the full-history protocol on both ends. The
+    // envelope tests below cover the other protocol across model switches.
+    const plane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    t.after(() => {
+        if (plane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = plane;
+    });
     const { createServer } = await import("node:http");
     const { fork } = await import("node:child_process");
     const forwards: unknown[] = [];
@@ -154,11 +162,18 @@ test("bili-only and model-routed bili have identical real proxy folds and forwar
                 const agent = { model: { current: () => ({ provider: "test", model: "glm-test" }) }, session: { id: "bili-parity", surface: { replaceGeneration: mode === "routed-after-native-checkpoint" ? 2 : 0 } } };
                 handle.ctx.agents.get = sid => sid === agent.session.id ? agent : undefined;
                 const manifest = await (await fetch(proxy.origin + "/__bili/plugin/manifest")).json() as { tools: { openai: unknown[] } };
-                const messages: Array<{ id: string; role: string; content: string | null; tool_calls?: unknown[]; tool_call_id?: string }> = Array.from({ length: 24 }, (_, i) => ({ id: `history-${i}`, role: i % 2 ? "assistant" : "user", content: `Archive ${i}: keep ROUTE-811 and never modify production. `.repeat(240) }));
+                const messages: Array<{ id: string; role: string; content: string | null; tool_calls?: {id: string; type: string; function: {name: string; arguments: string}}[]; tool_call_id?: string }> = Array.from({ length: 24 }, (_, i) => ({ id: `history-${i}`, role: i % 2 ? "assistant" : "user", content: `Archive ${i}: keep ROUTE-811 and never modify production. `.repeat(240) }));
                 resetFetchIntercept(); installNativeFetchIntercept(_nativeStateForTest());
                 const send = async () => {
                     const body = JSON.stringify({ model: "glm-test", max_tokens: 64000, messages: messages.map(({ id, ...m }) => m), tools: [{ type: "function", function: { name: "read", description: "Read a test fixture", parameters: { type: "object", properties: {} } } }, ...manifest.tools.openai] });
-                    const stream = runWaterfall(handle.events, { sessionId: agent.session.id, provider: "test", model: "glm-test", messages }, async function* () {
+                    // DSH supplies host tool blocks, not the vendor's tool_calls/tool_call_id fields.
+                    const hostMessages = messages.map(m => ({
+                        id: m.id, role: m.role, toolCallId: m.tool_call_id,
+                        content: m.tool_calls?.map(call => ({
+                            type: "tool-call", id: call.id, name: call.function.name, input: JSON.parse(call.function.arguments),
+                        })) ?? m.content,
+                    }));
+                    const stream = runWaterfall(handle.events, { sessionId: agent.session.id, provider: "test", model: "glm-test", messages: hostMessages }, async function* () {
                         const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body });
                         assert.equal(response.status, 200, await response.text());
                         yield 1;
@@ -185,8 +200,17 @@ test("bili-only and model-routed bili have identical real proxy folds and forwar
                     assert.equal(after.blocks.length, 1);
                     assert.equal(after.blocks[0].active, true);
                     assert.ok(JSON.stringify(forwards[1]).includes(args.content[0].summary));
+
                     assert.ok(JSON.stringify(forwards[1]).length < JSON.stringify(forwards[0]).length);
-                    outcomes.push({ forwards: structuredClone(forwards).map(maskWallClockTime), blocks: after.blocks.map(({ createdAt, compressCallId, durationMs, ...b }) => b), tools: handle.registered.map(t => t.name) });
+                    // The base can pin host IDs; isolated generations use wire IDs.
+                    // Require identical coverage in original history order in both namespaces.
+                    const blocks = after.blocks.map(({ createdAt, compressCallId, durationMs, ...b }) => {
+                        const expected = Object.keys(refs).slice(0, 10);
+                        assert.deepEqual(b.directMessageIds, expected);
+                        assert.deepEqual(b.effectiveMessageIds, expected);
+                        return { ...b, directMessageIds: expected.map(id => refs[id]), effectiveMessageIds: expected.map(id => refs[id]) };
+                    });
+                    outcomes.push({ forwards: structuredClone(forwards).map(maskWallClockTime), blocks, tools: handle.registered.map(t => t.name) });
                 } finally { resetFetchIntercept({ anchor: savedFetch }); globalThis.fetch = savedFetch; }
             }, async () => {
                 child = fork(new URL("./fixtures/dsh-compaction-parity-proxy.mjs", import.meta.url), [`http://127.0.0.1:${address.port}`], { execArgv: ["--import", "tsx"], stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, BILI_PERSIST: "0" } });
@@ -751,6 +775,30 @@ function withEnvelopeGates(fn: () => Promise<void>): Promise<void> {
         rmSync(tmp, { recursive: true, force: true });
     });
 }
+
+test("a Bili request after a native checkpoint creates an envelope in the new namespace", async () => {
+    await withSetup(async (handle, proxy) => withEnvelopeGates(async () => {
+        const session = { id: "session-switch", surface: { replaceGeneration: 2 } };
+        handle.ctx.agents.get = id => id === session.id ? { session } : undefined;
+        configureNativeCompaction([{ model: "gpt-*" }]);
+        try {
+            const messages = [{ id: "u1", role: "user", content: "current request", timestamp: 1 }];
+            const init = { body: JSON.stringify({ model: "glm-test", messages: [{ role: "user", content: messages[0].content }] }) };
+            const url = `${proxy.origin}/v1/chat/completions`;
+            const stream = runWaterfall(handle.events, { sessionId: session.id, model: "glm-test", messages }, async function* () {
+                await _stateBeforeSendForTest()!(url, init);
+                const headers = _stateHeadersForTest()!(url);
+                assert.equal(headers?.["x-bili-plugin-conversation"], session.id + "|dsh-generation:2");
+                const body = JSON.parse(init.body);
+                assert.equal(body.x_bili_env?.cmd, "create");
+                assert.equal(body.x_bili_env.entries[0].id, "u1");
+                assert.equal(body.messages, undefined);
+                yield 1;
+            });
+            for await (const _ of stream) { /* consume the scoped request */ }
+        } finally { configureNativeCompaction(undefined); }
+    }));
+});
 
 test("side dispatches (declared purpose) never ride the envelope; the main turn does (#6880 × envelope)", async () => {
     await withSetup(async (handle, proxy) => {
