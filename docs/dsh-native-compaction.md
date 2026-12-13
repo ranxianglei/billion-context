@@ -31,6 +31,8 @@ This adapter only selects the compaction owner. DSH retains control of summary i
 
 Native steps do not expose bili compression tools; bili steps do not trigger host compaction. Native HTTP requests preserve their bodies, headers and provider transport. A WebSocket reused across ownership modes rejects that frame and closes so the existing host transport recovery can reconnect.
 
+Switching models also changes the tools visible to the current agent. On DSH 0.3, bili uses `tools.include` to filter both the tool list and individual lookups. Hosts with the earlier registry keep their `register` filter. Switching one agent does not change another agent's tool list.
+
 When switching bili → native, DSH uses its own durable history and checkpoints with its existing compaction strategy. Bili fold summaries are not assembled into a replacement native summary. If the selected history exceeds the summary model window, the native request and native failure/recovery behavior are preserved, without secretly splitting history or switching models. A switch cannot guarantee successful compaction of arbitrarily long history. Consecutive native compactions remain controlled by the stock pressure strategy.
 
 When switching native → bili, the host's durable `surface.replaceGeneration` changes the bili conversation namespace. The generation number survives replay/restart and does not change on ordinary appends or model switches without a host replacement. Original DSH session IDs and append-only history are unchanged. After a replacement, negotiated aliases, fork adoption and incremental conversion are disabled for that substrate; full sends plus a fresh watermark seed provide a conservative boundary. Other sessions retain their existing path. The Context tab and `/acp` follow the active namespace; native mode reports its ownership rather than showing stale bili data.
@@ -47,7 +49,7 @@ For new folds after a handoff, `decompress` reads the original messages used to 
 
 ## Compatibility and validation
 
-Validated with DSH `0.2.2-rc.1` / `0.2.2-rc.5`. The integration script uses the real Cordis loader, isolated compaction realm, token meter, Session replay and native checkpoint engine, with a deterministic fake LLM (no account traffic). Run after building:
+Validated with DSH `0.2.2-rc.1`, `0.2.2-rc.5` and `0.3.0-rc.1`. The integration script uses the real Cordis loader, isolated compaction realm, token meter, session replay and native checkpoint engine with deterministic model responses and no account traffic. After building, run the following command.
 
 ```sh
 node scripts/test-dsh-native-compaction.mjs /absolute/path/to/isolated-dsh-runtime

@@ -118,6 +118,7 @@ export async function prepareOpenai(
     decide?: DecideConfig,
     bodyText?: string,
     bodyParseDeferred = false,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -407,7 +408,11 @@ export async function prepareOpenai(
         // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
-            checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
+            // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
+            // re-injects the SAME envelope whose tail the first prepare already
+            // recorded, so the replay fence would wrongly 400. Skip it for the
+            // internal re-prepare only; a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds;
             incomingTailIds = handoff.incomingTailIds;

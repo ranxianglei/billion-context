@@ -233,7 +233,12 @@ try {
   console.log("== leg E0: control (gate off, no envelope) ==");
   let bili = await startBili(false);
   {
-    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }] });
+    // #8452: the egress plane is on for every instance (egress_debug needs it),
+    // so a plain request needs a host msgid or the universal h_ gate 400s it.
+    // Stamp one body id (parallel to the single message) + the plugin marker —
+    // this is what every real client sends; the control still proves the
+    // NO-ENVELOPE path passes.
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], biliMsgIds: ["e0-probe-1"] }, { "x-bili-plugin": "probe" });
     check("E0 plain request → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
   }
   await killBili(bili);
@@ -266,7 +271,12 @@ try {
   console.log("== leg B: x_bili_env well-formed, gate ON ==");
   bili = await startBili(true);
   {
-    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED });
+    // #8452: the envelope's entry ids are host identity, but they are only
+    // CONSUMED by a plugin-lane turn (the stage-0 pin gate needs pluginMode);
+    // without the marker the conversation falls back to content-hash ids and
+    // the universal egress gate 400s it. Real envelope hosts (e.g. pi) send the
+    // marker — the probe must too.
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED }, { "x-bili-plugin": "probe" });
     check("B1 accepted → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("B2 x-bili-ack header", typeof r.headers.get("x-bili-ack") === "string" && r.headers.get("x-bili-ack").length > 0, `ack=${r.headers.get("x-bili-ack")}`);
     await new Promise((res) => setTimeout(res, 300)); // log flush
@@ -306,9 +316,11 @@ try {
   console.log("== leg D: x_bili_env on the anthropic lane, gate ON ==");
   bili = await startBili(true);
   {
+    // #8452: plugin marker so the envelope's entry ids are consumed by the
+    // stage-0 pin gate (a content-hash id would trip the universal egress gate).
     const r = await post(bili.port, "/v1/messages", {
       model: "probe", x_bili_env: WELL_FORMED,
-    }, { "x-session-id": "env-gate-d" });
+    }, { "x-session-id": "env-gate-d", "x-bili-plugin": "probe" });
     const ack = r.headers.get("x-bili-ack");
     check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("D2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
@@ -328,9 +340,11 @@ try {
   console.log("== leg E: x_bili_env on the responses lane, gate ON ==");
   bili = await startBili(true);
   {
+    // #8452: plugin marker so the envelope's entry ids are consumed by the
+    // stage-0 pin gate (a content-hash id would trip the universal egress gate).
     const r = await post(bili.port, "/v1/responses", {
       model: "probe", x_bili_env: WELL_FORMED,
-    }, { "x-session-id": "env-gate-e" });
+    }, { "x-session-id": "env-gate-e", "x-bili-plugin": "probe" });
     const ack = r.headers.get("x-bili-ack");
     check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("E2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);

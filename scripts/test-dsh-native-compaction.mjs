@@ -7,7 +7,9 @@ const root = pathToFileURL(path.resolve(process.argv[2], 'node_modules/@deepseek
 const load = async name => import(new URL(`${name}/lib/index.js`, root));
 const { Context } = await load('cordis');
 const { default: Loader } = await load('cordis-plugin-loader');
-const { Session, SessionStore } = await load('dsh-session');
+const sessionApi = await load('dsh-session');
+const { Session, SessionStore } = sessionApi.SessionStore ? sessionApi : await load('dsh-session-store');
+const sessionData = sessionApi.SessionStore ? undefined : await load('dsh-session-data-persisted');
 const { SessionProjectionRegistry } = await load('dsh-session-projection');
 const { TokenMeter } = await load('dsh-token-meter');
 const { createUserMessage, createSystemMessage } = await load('dsh-llm');
@@ -53,7 +55,8 @@ async function run(scenario, routed, seed) {
                 yield { type: 'finish', reason: 'stop' };
             },
         }));
-        await ctx.plugin(SessionStore);
+        if (sessionData) await ctx.plugin(sessionData.PersistedSessionDataService).await();
+        await ctx.plugin(SessionStore).await();
         await ctx.plugin(SessionProjectionRegistry);
         await ctx.plugin(TokenMeter);
         await ctx.plugin(Loader, { baseUrl: root.href });
@@ -67,7 +70,15 @@ async function run(scenario, routed, seed) {
         assert.ok(engine);
         assert.equal(ctx.get('compaction'), undefined);
         const id = `parity-${scenario.name}`;
-        const session = seed ? ctx.sessions.create(id, { seed: seed.events, meta: seed.header }) : ctx.sessions.create(id);
+        let session;
+        if (sessionData) {
+            const data = seed ? await ctx.sessionData.create(seed.header, { seed: seed.events }) : await ctx.sessionData.create(id);
+            session = ctx.sessions.prepare(data, { mode: seed ? 'restore' : 'create' });
+            ctx.effect(() => ctx.sessions.enter(session));
+            ctx.sessions.announce(session);
+        } else {
+            session = seed ? ctx.sessions.create(id, { seed: seed.events, meta: seed.header }) : ctx.sessions.create(id);
+        }
         if (!seed) {
             session.append('system/message', { message: createSystemMessage('Keep the facts.') }, { surfaceOp: 'append' });
             session.append('request/header', { header: { config: { provider: 'fake', model: scenario.previous ?? model, maxTokens: model === 'gpt-luna' ? 70464 : 200 }, ...(scenario.tools ? { tools: scenario.tools } : {}) }, reason: 'initial' });
@@ -109,7 +120,9 @@ async function run(scenario, routed, seed) {
             const generation = session.surface.replaceGeneration;
             assert.equal(await engine.compactIfNeeded(agent, 'pressure'), null);
             assert.equal(session.surface.replaceGeneration, generation);
-            const restored = Session.create(id, session.snapshotEvents(), session.header);
+            const restored = sessionData
+                ? Session.fromData(await ctx.sessionData.create(session.header, { seed: session.snapshotEvents() }), { mode: 'restore' })
+                : Session.create(id, session.snapshotEvents(), session.header);
             assert.equal(policy.compactionConversationId({ session: restored }, id), nativeNamespace);
             assert.equal(nativeNamespace, generation ? `${id}|dsh-generation:${generation}` : id);
         }

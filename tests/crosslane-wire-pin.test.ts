@@ -192,11 +192,14 @@ test("wire-granularity pin: agentic split + lane switch keeps ids and placement 
         //    reject it loudly (400, x-bili-env-fault: egress_identity)
         //    and leave the ledger untouched (no silent h_ rebase). #8098
         //    supersedes #7439's "degrade, never a 400" here (owner
-        //    ruling, 2026-12-02).
+        //    ruling, 2026-12-02). Since the 2026-12-10 server-issued
+        //    identity change the rejection comes from the recordEgressTurn
+        //    host-id-ledger pre-check (a content-hash id may never re-base a
+        //    ledger that carries host ids) — same 400, same untouched ledger.
         const r3 = await post("/v1/chat/completions", "conv-split", { model: MODEL, stream: false, messages: [...oaiHist, { role: "user", content: "again" }], biliMsgIds: ["x1", "x2"] });
         assert.equal(r3.status, 400, `the h_ re-mint over ledger content must be a loud 400 (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.equal(r3.headers.get("x-bili-env-fault"), "egress_identity", `fault header must name the identity gate (headers: ${JSON.stringify([...r3.headers.entries()])})`);
-        assert.match(r3.body, /re-minted over ledger row/);
+        assert.match(r3.body, /reached a host-id ledger|re-minted over ledger row/);
         assert.deepEqual(store!.snapPinLiveIds("conv-split").filter((id) => id && !id.startsWith("h_") && id !== "egress-system").sort(), ["host-0", "host-1", "host-1#p1", "host-2", "host-3"], "the ledger must be untouched by the rejected turn (no silent h_ rebase)");
 
         // D. The pi/qwen regression shape: a REASONING conversation on the

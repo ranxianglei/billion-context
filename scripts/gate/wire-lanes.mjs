@@ -182,10 +182,18 @@ const transcript = []; // { id, text, role: "user" | "assistant" }
 let idSeq = 0;
 const nid = () => `gate-w-${String(++idSeq).padStart(4, "0")}`;
 
+// A thinking model (qwen4 on :8399) spends its whole completion budget on
+// reasoning before any text: at max_tokens=1024 the t3 recall turn returned
+// ZERO text blocks (stop_reason=max_tokens), which both fails the recall and
+// orphans a whitespace ledger row downstream. 1024 was sized for a
+// non-reasoning model; give reasoners headroom (the cap, not the target —
+// a marker recall stops at a few hundred tokens). gate 2026-12-07.
+const TURN_MAX_TOKENS = 8192;
+
 function buildChat(text) {
   const newId = nid();
   const msgs = [...transcript.map((t) => ({ role: t.role, content: t.text })), { role: "user", content: text }];
-  return { body: { model: MODEL, stream: false, max_tokens: 1024, messages: msgs, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
+  return { body: { model: MODEL, stream: false, max_tokens: TURN_MAX_TOKENS, messages: msgs, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
 }
 function buildAnthropic(text) {
   const newId = nid();
@@ -197,12 +205,12 @@ function buildAnthropic(text) {
     role: t.role,
     content: [{ type: "text", text: t.text }],
   }));
-  return { body: { model: MODEL, stream: false, max_tokens: 1024, messages: msgs, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
+  return { body: { model: MODEL, stream: false, max_tokens: TURN_MAX_TOKENS, messages: msgs, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
 }
 function buildResponses(text) {
   const newId = nid();
   const input = [...transcript.map((t) => ({ role: t.role, content: t.text })), { role: "user", content: text }];
-  return { body: { model: MODEL, stream: false, max_output_tokens: 1024, input, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
+  return { body: { model: MODEL, stream: false, max_output_tokens: TURN_MAX_TOKENS, input, biliMsgIds: [...transcript.map((t) => t.id), newId] }, newId };
 }
 
 function extractAssistant(resJson, wire) {

@@ -13,7 +13,7 @@
 | U | registry | dsh 托管代理读 `update.registry`,拒绝原地自更新,「profile bundle up to date」 | `scripts/release-gate-local.mjs` |
 | I | 安装 | `npm i -g <tarball> --install-links` = **真拷贝**(无 symlink 泄漏,#1225),CLI 报告候选版本 | `docker-lanes.mjs` |
 | X | 自动更新 | 发一个假新版本的同 commit 构建 → `bili update` **装上了它**,CLI 落到新版本 | `docker-lanes.mjs` |
-| P | 宿主车道 | 真实宿主 CLI(dsh/dsh-google/pi/opencode/codex/claude——四种客户端 wire:openai-chat、google、responses、anthropic)走 bili **插件模式**:流量到上游、compress 工具在 wire 上活着、nudge 上 wire、fold 开火+暗号回忆(细节见下) | `plugin-lanes.mjs` |
+| P | 宿主车道 | 真实宿主 CLI(dsh/dsh-google/pi/opencode/codex/claude——四种客户端 wire:openai-chat、google、responses、anthropic)走 bili **插件模式**:流量到上游、compress 工具在 wire 上活着、nudge 上 wire、fold 开火+暗号回忆(细节见下);`GATE_SNAPBASE` 开启时 **pi** 车道另跑 phase-4 三轮折叠/重启马拉松(36 次真实读文件、每轮 3 次折后聊天并重启整个服务)并由 `egress-db-assert.mjs` 逐行断言 egress plane 数据库(细节见下) | `plugin-lanes.mjs` |
 | W | wire 切换 | egress 平面建立在单模型单 wire 假设上,gate 此前对它零覆盖(#7439;症状 issue #6781/#7102/#6957/#4920 全是切换过的会话)。Lane W 以切换宿主的姿态(plugin 模式、wire 粒度 `biliMsgIds`、按请求窗口)打真模型,同一会话**中途换 wire**:t1 大窗 12 暗号语料(必须回声)→ t2 小窗折叠压力(无 500/422)→ t3 切到 `/v1/messages`——暗号必须**穿越切换**被召回(跨 lane 渲染+flow 重放,真实字节)→ t4 再切 `/v1/responses`(第 2 次切换,同契约)。硬断言:只准 200、recorder 见过目标 wire 的 POST(wire 事实,不认 bili 日志)、`[lane-switch]` 行 from→to 正确、无 pin 拒绝/unreadable。上游缺门时该次切换降级 env-blocked(同 dsh wire 变体规则) | `wire-lanes.mjs` |
 | C | 压缩后缓存稳态 | **守护进程代理**(`bili start --host`——用户真实会话跑的拓扑,P/R/W 都是插件/内联引擎,没覆盖它)+ **pi** 宿主(openai-chat wire):大窗读语料(~80k tok,大量 read 工具调用 = 纯追加压力)→ 翻小窗(16384)折叠必须触发 → N 个稳态**工具调用轮**,**不 kill,会话继续活着**。硬门禁:折后聚合上游缓存命中 = Σ`cached_tokens`/Σ`prompt_tokens`(折叠轮+稳态轮)≥50%(`cc.cacheRatio`),低于即整条车道红——#7366 塌方签名是逐轮命中 0/22/60/**0**,本车道就是为抓它而设。全程不报 usage 的上游按比例降级为证据行(Lane R 规则);全会话逐轮命中%记证据(健康形态=单调爬升) | `cache-lanes.mjs` |
 | R | 重启 | 长会话先被压过上下文墙(默认 16384 token 小窗 ⇒ 有余量的 fold;更小的墙结构上不可行——折后稳态 ~20k tok,preflight 拒绝压不下的回合),真模型持续应答;**claude**(经 `agentsR` 选入)把 anthropic wire 带进矩阵——prefix 拓扑,代理子进程由 harness 管理,被杀后在同一端口重建,会话必须续上;然后反复 kill 且必须继续干活:**dsh**——自起的代理子进程经 kill -15 / kill -9 / 干净退出被杀,每次重生从磁盘恢复同一会话,出站远低于裸历史大小**且**高于裸问候地板(既压缩又非空),恰好一个活代理持有会话(无脑裂);**pi**——引擎内联在 pi CLI 里,kill 矩阵直接打在 pi 宿主进程身上。每次 kill 后重问近区标记词(证据行——折后逐字质量是 Lane A 的断言),上报 `cached_tokens` 时须恢复到先前 prompt token 的 ≥50% | `restart-lanes.mjs` |
@@ -201,6 +201,8 @@ node scripts/gate/plugin-lanes.mjs
 
 - `GATE_AGENTS` 选车道子集;`GATE_TURN_TIMEOUT_MS`(默认 300000)、
   `GATE_BIG/MID/SMALL_WINDOW`、`GATE_P_CONC`(在途 agent 上限,默认 4)、
+  `GATE_SNAPBASE`(on 值:P/R 车道 bili 打开 egress plane——pi phase-4 马拉松
+  判定的前提;缺省 = 与旧 gate 字节等价)、
   `PLUGIN_LANES_WORK`(工件目录,默认 `./plugin-lanes/`)可调
 - dsh 车道:`GATE_DSH_VERSION`(每车道自装 `@deepseek-ai/dsh@<v>`,默认
   latest——系统 dsh 可能太旧且全局 billion-context 会遮蔽候选 bundle)、
@@ -208,8 +210,33 @@ node scripts/gate/plugin-lanes.mjs
   默认 4096;思考型模型吃光预算只出 reasoning 不出正文时调大)、
   `GATE_DSH_SMALL_WINDOW`(固定覆盖 t3 小窗;默认从 t2 末尾实际 payload
   推导——dsh 固定脚手架 ~18k tok,静态 24576 扣掉输出预留后连空会话都装不下)
-- 每车道工件:`<work>/<agent>/turn-t{1..4}.txt`、`upstream.jsonl`、`bili.log`
-  (dsh 家族另有 `egress-sample.json`)
+- 每车道工件:`<work>/<agent>/turn-t{1..4}.txt`、`upstream.jsonl`、`bili.log`  (dsh 家族另有 `egress-sample.json`;pi phase-4 马拉松另有
+  `turn-t6c{cycle}f{file}.txt` / `turn-t6c{cycle}chat{n}.txt` /
+  `turn-t6c{cycle}restart.txt` + `egress-assert.json` 逐行判定)
+- **phase-4 三轮折叠/重启马拉松 + egress 数据库判定**(仅 pi 车道,且仅在
+  `GATE_SNAPBASE` 开启时生效——它把车道 bili 切到 egress plane;不开 =
+  与旧 gate 字节等价):t4 之后 pi 会话降到小窗
+  (`GATE_MARATHON_WINDOW`,默认 12288),共跑 3 轮。每轮先读
+  `GATE_MARATHON_CHUNKS / 3` 个全新文件(默认 12 × 3 = 36,落在 30–50
+  个文件范围内),再做 3 次折后聊天,然后杀掉全部已注册 bili 实例,并通过
+  重新生成的服务完成 1 轮对话。每次读文件都必须从文件里答出 MARKER、
+  禁止从压缩摘要回忆;单轮退化允许重试一次。MARKER 是每块确定性的
+  64 位 hex 令牌(不是词池暗号):同形状的暗号能被模型凭记忆编出来,hex
+  编不出来——答对即真实重读的证明。文件里还固定包含字面文档引用
+  `m00134` / `m01840`,复现 #8372 的误判输入形态。
+
+  每轮 gate 记录:至少新增 1 次 fold、3 次折后聊天成功、旧代理 PID 已退出、
+  出现新的实例记录、egress session 不变、standing system prompt 前后 sha256
+  逐字一致、system `U` 行为 0、日志无 `acp-gen-boundary` /
+  `Generation boundary:` 误报。最终实例杀掉后,由 `egress-db-assert.mjs`
+  对车道 `index.db` 逐行回放 egress plane:≥ `GATE_MARATHON_MIN_FOLDS`
+  次折叠入账(默认 5,按 usage `F` 行 / 块 `I` 行计)、块状态 == 块流回放
+  (双时钟)、每个块的 `startSeq/endSeq` 与 `effectiveMessageIds` 都能 join
+  到真实 flow 行(#8098 形状)、每个非 b0 块保留非空 `summaryText` 和
+  `full`、每个 D 批次实际删除的 rid 集合都必须落在对应 fold block 的
+  effective-message 目标内、**包括 system 行在内零 `U` 行**、零 `h_` id、
+  `egress_state` == `egress_flow` 全量回放(含写时钟)。plane 缺席记
+  skip 不记红
 - opencode2 车道不进默认集:transport websocket 直通 Responses-WS(HTTP-only
   上游握手必死)、transport http 依赖上游 /v1/responses 质量——见 #3461;
   车道仍断言 tools/claim/流量

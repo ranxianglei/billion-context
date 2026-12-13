@@ -46,8 +46,9 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -94,6 +95,7 @@ export async function prepareGoogle(
     upstreamOrigin: string,
     req: http.IncomingMessage,
     decide?: DecideConfig,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -145,6 +147,12 @@ export async function prepareGoogle(
     const laneDecisions = resolveLaneDecisions({ protocol: "google", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
     // #2483: this lane used to ignore renderNone entirely (hardcoded "text-only"
     // in processTurn, Prepared and countTokens) — the knob was dead config on /v1beta.
+    // #8523: stays "text-only" — client-sent functionResponse parts ride out
+    // verbatim via rawGoogleParts (toolResultParts raw-first), so a flipped
+    // strategy would be a wire no-op on the main flow while the rebuild path's
+    // jsonValue fallback would reshape structured responses. Enabling tool-result
+    // tags here needs the contentParts-style "changed text re-renders parts"
+    // treatment for functionResponse first — separate wire decision (#8260).
     const renderStrategy = knobRenderNone() ? "none" : "text-only";
 
     // #2798: google previously only stripped chain carriers — panels, status
@@ -204,7 +212,10 @@ export async function prepareGoogle(
         // (anchor + width, the width = the tail elements), lane "google".
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId);
-            checkAppendReplay(env, sessionId);
+            // #8452 fold-rebuild: skip the replay fence for the internal
+            // post-fold re-prepare (same envelope, tail already recorded);
+            // a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             const ids = handoff.incomingMsgIds ?? handoff.incomingTailIds;
             incomingMsgIds = ids;
@@ -265,6 +276,32 @@ export async function prepareGoogle(
                 }
             } else {
                 log("info", `[${sessionId}] [msgid] google-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#6525)`);
+            }
+        }
+        // #8312 PRE-KERNEL AUTHORITY SEAM (discussions/8312): the egress flow
+        // is the kernel's input domain — resolve + swap BEFORE processTurn
+        // (the openai lane's shape; this lane used to swap post-kernel, which
+        // let the kernel eat client bytes on recorded-only turns). Unreadable
+        // flow → hard fail (reject), never a silent legacy run.
+        let egressAuth: EgressAuthorityOutcome | null = null;
+        let egressArmed = false;
+        let egressSwapApplied = false;
+        if (!isTitleGen && egressPlaneGateOn()) {
+            egressArmed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen })
+                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // #7574: resolve runs on EVERY egress-on turn, armed or not — a
+            // damaged mirror log must log "turn not recorded" (record-only,
+            // write skipped) exactly as it refuses to run on client bytes
+            // (armed, hard fail). The record gate below keys off the outcome
+            // (recordCore === null → skip).
+            const st = getStore().egressOpLogStore();
+            if (st) {
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                if (egressArmed && egressAuth.swappedCore !== null) {
+                    msgs = egressAuth.swappedCore;
+                    originalMessages = msgs;
+                    egressSwapApplied = true;
+                }
             }
         }
         // #3756 snapshot render: the outbound prefix renders from the unified
@@ -500,30 +537,34 @@ export async function prepareGoogle(
         // instead of being re-serialized into a new shape.
         const extraSystemParts = sysParts.slice(googleClientSystem ? 1 : 0);
         systemInstruction = extraSystemParts.length > 0 ? { parts: sysParts.map((text) => ({ text })) } : parsed.systemInstruction;
-        // #7398 all-lanes (ruling 7439-4/5): the single shared authority
-        // seam (egress-lane-io), POST-kernel: the swapped core becomes the
-        // outbound rebuild and the recorded bytes. Unreadable flow → hard
-        // fail.
-        // #7574: the swap (server authority) is armed by the ONE shared rule
-        // (egressAuthorityArmed — same as the OpenAI lane). Every other main
-        // turn is only recorded.
+        // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG: record the kernel's
+        // output (fold atomically with the block ledger — discussions/8312),
+        // then serve this turn's outbound from the recorded rows. The swap
+        // itself moved pre-kernel (the seam above); record-only and
+        // bootstrap turns keep their default outbound bytes (no regression).
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
-            if (st) {
-                // #8098: session-latch arming (KDD#25) — once latched, degraded
-                // turns stay gated (see the identical note in prepare-openai).
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen })
-                    || (pluginMode && session.metadata["egressAuthority"] === true);
-                // The reject check sits AFTER processTurn here (the openai
-                // lane has it pre-kernel, prepare-openai.ts:384): the decision
-                // does not depend on the turn content, but the record needs
-                // the transformed lane shape. A rejected turn leaves only
-                // in-memory kernel state — nothing is recorded and the retry
-                // self-heals (single-txn, idempotent).
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed);
-                if (served !== null) {
-                    rebuiltContents = coreToGoogle(served, { model });
+            // #7574: recordCore === null = resolve refused to hand this turn a
+            // recordable view (damaged log — "turn not recorded" already
+            // logged — or armed probe failure: the ruling keeps the flow
+            // unadvanced). Skip the write; the turn keeps its default
+            // outbound and the retry self-heals.
+            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
+                const recorded = recordEgressTurnSafely(st, sessionId, {
+                    prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
+                    baseSeq: egressAuth?.baseSeq ?? 0,
+                    conversation: laneCoreForRecord,
+                    systemText: googleOutboundSystem ?? googleClientSystem,
+                    log,
+                    blockLedger: egressBlockLedgerFor(session),
+                    armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
+                });
+                if (recorded !== null && egressSwapApplied) {
+                    const rebuilt = rebuildCoreFromLog(recorded);
+                    if (rebuilt !== null) {
+                        rebuiltContents = coreToGoogle(rebuilt, { model });
+                    }
                 }
             }
         }

@@ -50,9 +50,9 @@ traffic out of classification.
 | **goose** | `agent-session-id` (= sqlite `sessions.id`) | distinct (`summon` spawns a new session) | IN ROSTER | none |
 | **CodeBuddy** | `X-Conversation-ID` (persisted conv id, restart-stable) | distinct (`setupSubAgentSession`, own scope) | IN ROSTER | none |
 | **zcode** | `x-session-id` (`subagent_agent_` prefix stripped pre-wire) | subagent distinct; **memory worker shares** parent id → already split server-side to `\|aux:zcode-memory:<query>` | IN ROSTER + `zcodeMemoryConversation()` `src/session-id.ts:110` | none |
-| **jcode** | body `prompt_cache_key` (**Responses wire only**) | n/a (single wire id) | **PROMOTED** `preferPromptCacheKeyIdentity()` `src/session-id.ts:409` | none on Responses; anthropic/openrouter wires have no id → still content-fallback there |
+| **jcode** | body `prompt_cache_key` (**Responses wire only**) | n/a (single wire id) | **PROMOTED** `preferPromptCacheKeyIdentity()` `src/session-id.ts:409` | none on Responses; anthropic/openrouter wires have no id → still content-fallback there. **Caveat (#8310): the promoted key is process-scoped (`jcode-<pid>-…`), so one jcode process serving multiple sessions merges them — no server-side fix (#962)** |
 | **dsh / pi** | in-process plugin mints canonical ids | distinct | WIRED (in-process) | none — **full** (also the reference for purpose stamping) |
-| **zed** | body `thread_id` (cloud `POST /completions`; OpenAI-subscribed path sends `session-id`+`thread-id` headers) | distinct (own thread id + `parent_thread_id`) | **NOT READ** — but `bili zed` cert-MITM already intercepts zed traffic (`src/cli.ts:96`) | **new wire** (scoped, `research/zed-scope.md`): zed's `/completions` is a non-standard envelope bili does not decode today (protocol=null → verbatim passthrough, **no** session at all). Needs an envelope classifier + `zed-wire.ts` unwrap/rewrap codec + provider→protocol dispatch; ~550-900 ln, one focused PR. Bonus: the OpenAI-subscribed path already sends `session-id`+`thread-id` headers (~10-ln roster add, independent). |
+| **zed** | body `thread_id` (cloud `POST /completions`; OpenAI-subscribed path sends `session-id`+`thread-id` headers) | distinct (own thread id + `parent_thread_id`) | **WIRED** (241aa17fc, 2026-11-22): `src/zed-wire.ts` decodes the cloud envelope; `preferZedThreadIdIdentity` (`src/session-id.ts:445`) reads `thread_id`; the OpenAI-subscribed `session-id`+`thread-id` headers ride the roster | design record: `research/zed-scope.md` (~550-900 ln estimate, shipped as one PR) |
 
 ### (b) subagents SHARE the parent session id → 第三类 (below)
 
@@ -84,10 +84,10 @@ distinct id or a clean per-task signal:
 | client | what source actually shows | on wire? | subagent-reliable? | bili consumes? | minimal change | conf |
 |---|---|---|---|---|---|---|
 | **mcode** 0.7.9 | **premise wrong** — a subagent rides a *fresh child* `X-Mavis-Session-Id` (minted per spawn) | header | yes (structural) | yes (roster :99) | **none — drop the shared-id premise** | high |
-| **copilot** 1.0.114 | `X-Agent-Task-Id` / `X-Parent-Agent-Id` on the model wire (runtime.node) | header | yes (subagent ⇒ parent-id present) | no | roster: insert `x-agent-task-id` before `x-session-id` | med-high |
-| **claude-code** 2.1.330 | new `x-claude-code-request-class` (main/subagent/workflow/compaction/auxiliary/side_reply), **off** under a 3rd-party base URL unless `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` | header | yes once env on; absent by default | no | launcher sets env=1; session-id.ts read+validate; handle.ts split `subagent\|…`→`\|sub:`/`\|aux:`; keep #5095 token as fallback | high (default-off empirical) |
+| **copilot** 1.0.114 | `X-Agent-Task-Id` / `X-Parent-Agent-Id` on the model wire (runtime.node) | header | yes (subagent ⇒ parent-id present) | **yes — DONE**: roster consumes `x-agent-task-id` (567a54f47) | med-high |
+| **claude-code** 2.1.330 | new `x-claude-code-request-class` (main/subagent/workflow/compaction/auxiliary/side_reply), **off** under a 3rd-party base URL unless `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` | header | yes once env on; absent by default | **yes — DONE**: launcher sets env=1; `claudeRequestClassOf` reads+validates; `handle.ts` splits on `subagent`/`main`; #5095 token kept as fallback (2.1.247 capture 2026-12-05: header absent even with env on — the 2.1.330 floor is right) | high (default-off empirical) |
 | **qoder** 1.1.95 | body `metadata.task_id`/`business_type`/`sub_task` (agent_summary/webfetch_summary/hook_prompt) — **side tasks only**; plain Task subagents carry nothing but a fresh `X-Request-Set-Id` | body | no for plain subagents; yes-ish for side tasks | no (only `x-session-id`) | handle.ts qoder clause: sidecar `webfetch_summary\|hook_prompt\|agent_summary` as `\|aux:` (zcode pattern :109); plain subagents unfixable on the wire | high |
-| **kiro** 3.5.0 | body `metadata` `kiro:agent_continuation_id` / `root_conversation_id` / `agent_mode` (RE'd `cfd()`) | body | unknown (conditional emission, unverified on 3.5.0) | no (kiro.ts:71-78 reads conversation_id only) | extend kiro.ts lineage reader + `\|sub:kiro` **after one live `bili kiro` capture** | med / low-med |
+| **kiro** 3.5.0 | body `metadata` `kiro:agent_continuation_id` / `root_conversation_id` / `agent_mode` (RE'd `cfd()`) | body | unknown (conditional emission, unverified on 3.5.0) | conversation half — `kiro.ts` reads `metadata.kiro.conversation_id` (42ca54f54); subagent half no | extend kiro.ts lineage reader + `\|sub:kiro` **after one live `bili kiro` capture** | med / low-med |
 
 **Takeaway:** mcode → no work. copilot + claude-code → clean header additions (claude's needs
 bili's launcher to set one env var — zero client patch). qoder → side tasks separable, plain
@@ -102,6 +102,12 @@ Notes:
   case via the body key + a turn heuristic.
 
 ## 6. Fix worklist (by effort, source-verified 2026-11-22)
+
+> **2026-12-05 status note:** items 2–4 and the zed wire below shipped the same day they were
+> written — copilot `x-agent-task-id` is in the roster (567a54f47), the claude request-class read
+> + split is in `src/session-id.ts`/`handle.ts`, and the zed cloud wire landed as 241aa17fc
+> (`src/zed-wire.ts` + `preferZedThreadIdIdentity`). The worklist below is kept as the historical
+> plan; §8 carries the current status.
 
 **A. bili-side only (no client change):**
 1. **no work** — opencode / codex / goose / CodeBuddy / zcode / dsh **and mcode** (already distinct
@@ -121,7 +127,8 @@ Notes:
 6. **zero client code change** — gemini-cli (env + `--session <id>`), crush (env `$VAR` header),
    aider (wrapper-minted uuid via `--model-settings-file`).
 7. **per-process stamp** (fine single-session) — kimi.
-8. **new wire** — zed (envelope classifier + `zed-wire.ts` codec + dispatch; ~550-900 ln, one PR; scope report `research/zed-scope.md`). Bonus: OpenAI-subscribed zed sends `session-id`+`thread-id` headers (~10-ln roster add).
+8. **new wire** — zed: **DONE** (241aa17fc) — `src/zed-wire.ts` envelope codec + `thread_id`
+   identity + dispatch shipped; scope report `research/zed-scope.md` kept as design record.
 
 ## 7. Rollout: GA-on (owner ruling 2026-11-22), residual risk accepted
 
@@ -140,13 +147,12 @@ only **qoder plain Task subagents** and **kiro** (unverified); the rest are hand
 
 ## 8. Status
 
-- 第一类 (have id): 7/8 already wired into bili; **zed** = bounded new work (`bili zed` MITM
-  intercepts the traffic; read body `thread_id` as the session key).
+- 第一类 (have id): **8/8 wired** — zed shipped 2026-11-22 (241aa17fc: cloud-envelope codec +
+  `thread_id` identity; `bili zed` MITM decodes the envelope, not verbatim passthrough).
 - 第二类 (no id): **DONE** (`research/group2-get-id.md`) — all 4 land a per-session id; gemini-cli /
   crush / aider need **zero** client code change; kimi is per-process only.
 - 第三类 (share id): **DONE** (`research/group3-share-alt.md`) — mcode premise wrong (child ids
   distinct); copilot + claude-code have clean per-task headers; qoder side-tasks only; kiro needs
   one live `bili kiro` capture.
-- zed: scoped as a **new wire** (~550-900 ln, one PR) — `research/zed-scope.md`. The `bili zed` MITM
-  already intercepts the traffic; the gap is that bili does not decode zed's envelope (protocol=null),
-  so a classifier + codec + dispatch are needed, not a simple body read.
+- zed: **shipped** (241aa17fc) — envelope classifier + `zed-wire.ts` codec + dispatch landed as
+  one PR; `research/zed-scope.md` is kept as the design record.

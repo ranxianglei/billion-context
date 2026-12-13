@@ -67,15 +67,15 @@ share it.
 | **goose** | header `agent-session-id` (per-provider overridable, e.g. `x-opencode-session` for opencode_go); Responses body `prompt_cache_key` = session id | sqlite `sessions.id`, stable per session | subagent session id is ACP tool-meta only, **not** on the wire |
 | **qwen-code** (opt-in) | user-configurable headers via `${session_id}` interpolation, e.g. `x-opencode-session` | `config.getSessionId()` stable per session; opt-in only | nothing built-in — whatever the user's custom header expresses |
 | **crush** (opt-in) | `extra_headers` config (any header, `$VAR` expansion) | internal session uuid (`session.go`), stable | nothing built-in; `extra_headers` is the landing seam |
-| **jcode** | body `prompt_cache_key` (Responses wire only) | **process-scoped** `jcode-<pid>-<µs>-<n>`, or env `JCODE_OPENAI_PROMPT_CACHE_KEY` | no conversation identity on the wire by design (#962: no plugin seam) |
-| **copilot** (closed, 1.0.114) | headers `X-Agent-Task-Id` + `X-Parent-Agent-Id` on the model wire (verified by bili); runtime-internal | per task | parent/task explicit on the wire but bili does not yet consume them (roster gap noted in `client-session-ids.md`) |
+| **jcode** | body `prompt_cache_key` (Responses wire only) | **process-scoped** `jcode-<pid>-<µs>-<n>`, or env `JCODE_OPENAI_PROMPT_CACHE_KEY` | no conversation identity on the wire by design (#962: no plugin seam); **pck is process-scoped — one process serving multiple sessions merges them** |
+| **copilot** (closed, 1.0.114) | headers `X-Agent-Task-Id` + `X-Parent-Agent-Id` on the model wire (verified by bili); runtime-internal | per task | bili WIRED: the roster consumes `x-agent-task-id` (`src/session-id.ts`, 567a54f47) so every task — main and each subagent — keys itself apart; `X-Parent-Agent-Id` is not consumed (the task id already separates) |
 | **codebuddy** (closed, 2.181.0) | header `X-Conversation-ID` | persistent, survives restart (transcript filename = id) | subagents get independent conversations (`setupSubAgentSession`) |
 | **workbuddy** (closed, embedded CodeBuddy Code fork) | headers `X-Conversation-ID` (same CLI fork as codebuddy) + `X-User-Id` (SSO user id) + SSO bearer | persistent, survives restart (per codebuddy 2.181.0 measurement) | subagents get independent conversations (codebuddy `setupSubAgentSession`); bili WIRED via `src/identity-codebuddy.ts` (#7456) |
 | **iflow** (closed bundle, 0.5.19, live-verified) | headers `session-id` (`session-<uuidv4>`) + `conversation-id` + `x-iflow-signature` (HMAC-SHA256 over `UA:session-id:timestamp`, key = apiKey) + `x-iflow-timestamp` + `traceparent`; UA `iFlow-Cli`; body `extend_fields.sessionId` on internal whale-wave hosts | session-id reused across processes via `--continue`/`--resume <id>` (live-verified); conversation-id is per-process random in non-interactive mode | nothing classifies the streams sharing a session-id; the signature binds session-id to apiKey+timestamp |
 | **mcode** (closed, 0.7.9) | header `X-Mavis-Session-Id` (`mvs_` prefix) | per session | subagents ride **fresh** child session ids (corrects the earlier "shared" assumption) |
 | **qoder** (closed, 1.1.95) | body `metadata.task_id` / `business_type` / `sub_task` on side tasks only; ordinary subagents mint a fresh `X-Request-Set-Id` | per conversation | side tasks distinguished by task_id; ordinary subagents **not distinguishable** on the wire |
-| **kiro** (closed, 3.5.0) | body `metadata` (`kiro:agent_continuation_id`, `root_conversation_id`, `agent_mode`) | per conversation | continuation/root ids present; needs one live capture before wiring (per `client-session-ids.md`) |
-| **zed** (doc-derived, not re-verified this round) | body `thread_id` (cloud completions); `session-id` + `thread-id` headers on the OpenAI-subscription path | per thread | not consumed by bili yet (per `client-session-ids.md`) |
+| **kiro** (closed, 3.5.0) | body `metadata` (`kiro:conversation_id`, `kiro:agent_continuation_id`, `root_conversation_id`, `agent_mode`) | per conversation | conversation half WIRED: `preferKiroConversationIdentity` (`src/kiro.ts:84`, 42ca54f54) promotes `metadata.kiro.conversation_id` → `kiro-<id>`; the subagent/role split still awaits one live capture |
+| **zed** (doc-derived, not re-verified this round) | body `thread_id` (cloud completions envelope); `session-id` + `thread-id` headers on the OpenAI-subscription path | per thread | WIRED: `src/zed-wire.ts` unwraps the cloud envelope and `preferZedThreadIdIdentity` (`src/session-id.ts:445`, 241aa17fc) consumes `thread_id`; the subscription-path headers ride the roster directly |
 
 ### 2.2 Agents with no session-scoped identity on the wire
 
@@ -108,7 +108,13 @@ hermes-agent `85073b31`, aider `5dc9490`. pi: `ranxianglei/pi-stable` working tr
 installed binary 2.1.247 (strings) + 2.1.330 observation in `client-session-ids.md`.
 Live captures (2026-12-05): gemini-cli **0.72.0** and iflow **0.5.19** npm bundles run headless
 against a loopback capture server with a dummy API key and a scratch `HOME` — the exact request
-headers they put on the wire are quoted below.
+headers they put on the wire are quoted below. Same day, codex **0.147.0**, claude-code
+**2.1.247**, opencode **1.14.47** and iflow were captured and then replayed through bili's real
+resolvers (`conversationHeaderSource` / `preferPromptCacheKeyIdentity` / `preferZedThreadIdIdentity`
+/ `codexTurnIdentity` / `claudeSubagentSplit`): every client-provided identity resolved as
+expected; dsh **0.2.0-rc.2** and omp **17.3.8** were verified against their installed bundles
+(`x-deepseek-harness-session-id` is sent but process-local; omp's `prompt_cache_key ?? sessionId`
+matches source).
 
 ### pi (native tool lane + launcher)
 
@@ -255,7 +261,10 @@ headers they put on the wire are quoted below.
 - Body `prompt_cache_key` (Responses wire only) = **process-scoped**
   `jcode-<pid>-<timestamp µs>-<counter>` or env `JCODE_OPENAI_PROMPT_CACHE_KEY`
   (`crates/jcode-provider-openai-runtime/src/lib.rs:720-737,805`). No conversation identity by
-  design (#962).
+  design (#962). Known limitation (promoted via pck, audit #8310): the key is process-scoped, so
+  one jcode process that switches sessions sends the same key for every conversation → bili merges
+  them into one conversation. No server-side fix (#962: no plugin seam); run one process per
+  conversation, or set a per-session `JCODE_OPENAI_PROMPT_CACHE_KEY`.
 
 ### gemini-cli, kimi, hermes, aider — no session-scoped wire identity
 
@@ -313,15 +322,17 @@ writes `~/.workbuddy/settings.json` (base-URL wrapper + `autoCompactEnabled:fals
 
 ### Closed group (cited from `client-session-ids.md`, versions pinned there)
 
-- **copilot 1.0.114:** `X-Agent-Task-Id` / `X-Parent-Agent-Id` on the model wire — explicit
-  task/parent distinction exists but bili does not consume it yet.
+- **copilot 1.0.114:** `X-Agent-Task-Id` / `X-Parent-Agent-Id` on the model wire — bili consumes
+  `x-agent-task-id` (roster, 567a54f47), so each task keys itself apart; the parent id is not
+  needed for the split.
 - **codebuddy 2.181.0:** `X-Conversation-ID` = transcript filename; persistent across restarts;
   subagents get independent conversations.
 - **mcode 0.7.9:** `X-Mavis-Session-Id` (`mvs_`); subagents ride fresh child ids.
 - **qoder 1.1.95:** side tasks carry `metadata.task_id`/`business_type`/`sub_task`; ordinary
   subagents are indistinguishable on the wire (fresh `X-Request-Set-Id` only).
-- **kiro 3.5.0:** `metadata.kiro.{agent_continuation_id, root_conversation_id, agent_mode}`; needs
-  one live capture before wiring.
+- **kiro 3.5.0:** `metadata.kiro.conversation_id` is wired (`src/kiro.ts:84`, 42ca54f54); the
+  `agent_continuation_id`/`root_conversation_id`/`agent_mode` subagent split still awaits one
+  live capture.
 - **trae / amp / antigravity:** no usable wire identity recorded (closure memos in
   `identity-channels.md`; amp: no artifact obtainable externally; trae is handled as an anonymous
   prefix-affinity client, #309). iflow and workbuddy — previously lumped in here — do send
@@ -381,9 +392,13 @@ pins commits for the open ones.
 
 - The roster in `src/session-id.ts` already consumes the signals this survey found; nothing here
   contradicts the 2026-11-22 owner ruling (identity verbatim, purpose server-derived).
-- Known gaps this survey confirms: copilot task/parent headers unconsumed; zed thread id
-  unconsumed; kiro needs a live capture; omp fork siblings and claude <2.1.330 subagents are
-  server-derivation cases by design, not bugs.
+- Known gaps this survey confirms (status corrected 2026-12-05 against master): copilot
+  `x-agent-task-id`, zed `thread_id` and kiro `conversation_id` ARE wired (567a54f47, 241aa17fc,
+  42ca54f54 — an earlier revision of this survey said otherwise, following stale rows in
+  `client-session-ids.md` that were never updated after those commits landed). What remains open:
+  the kiro subagent split (needs one live capture) and the closure-memo clients in
+  `identity-channels.md`. omp fork siblings and claude <2.1.330 subagents are server-derivation
+  cases by design, not bugs.
 - When auditing a new host or a version bump, follow the same method: clone from the AGENTS.md
   table, grep for header-set/prompt-cache/metadata seams, and record file:line + version here or
   in `client-session-ids.md` — never guess. For closed bundles whose repo is absent or stale

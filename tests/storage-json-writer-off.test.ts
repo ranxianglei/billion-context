@@ -5,6 +5,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, storageStatusLabel } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// storage.jsonWriter=off index-only contract (#2960 phase-3), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 
 /**

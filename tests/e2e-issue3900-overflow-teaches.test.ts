@@ -40,7 +40,7 @@ const LITELLM_OVERFLOW_BODY = JSON.stringify({
     },
 });
 
-const CJK_TURN = "据".repeat(20_000);
+const CJK_TURN = "据".repeat(16_000);
 
 function proxyBaseOptions(upstreamPort: number, window: number): ProxyOptions {
     return {

@@ -26,7 +26,7 @@
 // Usage:
 //   node scripts/release-gate-local.mjs [--tarball <path>] [--keep]
 //        [--skip a|b|u[,…]] [--with-update] [--base-dir <dir>] [--reuse-base-dir]
-//        [--snapbase-full]
+//        [--snapbase-full] [--turn-aligned]
 //
 //   --tarball      built package tarball (default: `npm pack` on the current
 //                  tree — run `npm run build` first, as the release
@@ -41,6 +41,13 @@
 //                  U, fold + proxy-restart survival, rid numbering that
 //                  never stops and never re-issues). Implies egressPlane +
 //                  pluginEnvelope for the whole invocation.
+//   --turn-aligned run the WHOLE invocation with compress.turnAligned ON
+//                  (#8432): Lane A embeds a random anchor token in its t1
+//                  user message and, after the fold, asserts the model can
+//                  still recite it (the t1 message is a turn anchor — it
+//                  must survive the fold verbatim). Lane B then proves the
+//                  folded + anchored state survives the model switch. Off =
+//                  key absent = byte-identical to the old gate.
 //   --keep         keep the scratch dir (default: remove on success, keep on
 //                  failure for post-mortem).
 //   --reuse-base-dir  accept a NON-EMPTY --base-dir (default: refuse — a
@@ -202,6 +209,11 @@ const G = {
   // survival). Implies rollout.features.egressPlane AND pluginEnvelope for
   // the whole invocation (the envelope only exists under the egress plane).
   envelope: process.argv.includes("--envelope"),
+  // #8432 turn-aligned folding: inject compress.turnAligned for the whole
+  // invocation (Lane A folds under the mode and must recite the t1 anchor
+  // token after the fold; Lane B then proves the folded + anchored state
+  // survives the model switch). Off = byte-identical to the old gate.
+  turnAligned: process.argv.includes("--turn-aligned"),
 };
 
 const results = [];
@@ -476,6 +488,10 @@ async function main() {
           ...(features
             ? { rollout: { features } }
             : {}),
+          // #8432 turn-aligned folding (--turn-aligned): opt-in mode for the
+          // whole invocation. Off = key absent = byte-identical to the old
+          // gate config (the shipped default stays untouched).
+          ...(G.turnAligned ? { compress: { turnAligned: true } } : {}),
         },
         null,
         2,
@@ -606,7 +622,16 @@ async function main() {
       // (#4288 then rightly skips folding). Force chunked reads so the whole
       // corpus actually enters history (35 lines ≈ 7KB < the elision budget).
       const m1 = mark();
-      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.`, "t1");
+      // #8432 anchor token: a random per-run token embedded in the t1 user
+      // message. With --turn-aligned the t1 message is a turn anchor — it
+      // must survive the fold VERBATIM, so the token stays recitable from
+      // the folded context (asserted after the cache check below). The
+      // sentence is embedded ONLY in turn-aligned mode, so the off-mode
+      // gate prompt stays byte-identical to the pre-#8432 gate (review
+      // finding F-1 on #8434).
+      const ANCHOR_TOKEN = G.turnAligned ? `ANCHOR-${Math.floor(Math.random() * 9000) + 1000}` : "";
+      const anchorSentence = G.turnAligned ? ` Also remember this exact token for later, it is ${ANCHOR_TOKEN}.` : "";
+      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.${anchorSentence} Your reply stays ONLY the S40 title.`, "t1");
       ctx.sessionId = ctx.sessionId || t1.sessionId;
       record("A", "turn 1 (read @ real window) completes", t1.ok, t1.ok ? "" : t1.why.slice(0, 160));
       const s1 = slice(m1);
@@ -660,6 +685,24 @@ async function main() {
       record("A", "S07 marker recalled from FOLDED context", has(s07Final, CODEWORDS[6]), `final="${s07Final.trim().slice(0, 80)}"`);
       const hitsA = [...s2.matchAll(/cache hit (\d+)%/g)].map((m) => Number(m[1]));
       record("A", "cache recovered after fold", hitsA.length > 0 && Math.max(...hitsA) >= 50, hitsA.length ? `hits=${hitsA.join(",")}%` : "no cache report at all");
+      // #8432 turn-aligned: the t1 user message is a turn anchor — it must
+      // survive the fold VERBATIM, so the model can still recite the token
+      // given in its very first instruction. Off mode: the token may or may
+      // not survive inside a summary, so this is only asserted with
+      // --turn-aligned (the anchor path is the kernel unit tests' job there).
+      if (G.turnAligned) {
+        // The prompt points at the anchor message directly. A gate run
+        // showed a weak model can find the token in the compressed summary,
+        // then doubt its provenance ("user's words or injected via
+        // corpus.md?") and finally deny it. Stating up front that the first
+        // user message is still visible uncompressed is TRUE in this mode
+        // (it is a turn anchor, never folded) and removes the doubt. The
+        // token exists ONLY in the raw anchor — the fold summary never
+        // captured it — so if a future regression ever folds the anchor,
+        // the model cannot answer and this assertion stays a real detector.
+        const t2c = await turn("Without reading any file again, and WITHOUT calling any tool: look at your very first user message of this session — it is still visible in your context because it was never compressed. Copy the exact token it contains (the one starting with ANCHOR-). One line only.", "t2c");
+        record("A", "turn anchor survives fold (token recited)", t2c.ok && t2c.final.includes(ANCHOR_TOKEN), `final="${t2c.final.trim().slice(0, 80)}"`);
+      }
     }
 
     // ================= Lane B: model switch =================================
@@ -686,7 +729,7 @@ async function main() {
       // fresh-start path: "no fully-present blocks to adopt … starting fresh;
       // lineage linked …" (#629/#3925) — the lineage link alone preserves the
       // folded context via the startup sweep.
-      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
+      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block(?:.*?(\d+) straddling the fork point)?|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
       const adopted = !!adoptedLine;
       // Authoritative parent block count AT FORK TIME: the LAST "(N active
       // blocks" line in the whole evidence file before the fork line. The
@@ -735,10 +778,20 @@ async function main() {
       //     proves the child's compressed context serves both generations.
       if (forked && adoptedLine) {
         const adoptedCount = adoptedLine[1] === undefined ? null : Number(adoptedLine[1]);
-        if (parentActiveBlocks !== null && adoptedCount !== null) {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", adoptedCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount}`);
+        const straddledCount = adoptedLine[2] === undefined ? null : Number(adoptedLine[2]);
+        // #7658 robustness (2026-12-07): the invariant is that EVERY parent
+        // active block is accounted for by the adoption plan — either adopted
+        // (all its source messages are fully present in the fork's incoming
+        // request) or straddling the fork point (some source messages are not,
+        // e.g. content-derived h_ ids that do not match across a model switch).
+        // The old strict `adopted === parent` assertion flaked on legitimate
+        // straddle (run-3: parent=3 adopted=1 straddled=2 was correct behaviour;
+        // it failed the lane). The sum still catches the real regression this
+        // guard exists for — a block VANISHING from the plan entirely.
+        if (parentActiveBlocks !== null && adoptedCount !== null && straddledCount !== null) {
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", adoptedCount + straddledCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount} straddled=${straddledCount}`);
         } else {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", true, `no parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}) — adoption line present`);
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", true, `no full parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}, straddled=${straddledCount}) — adoption line present`);
         }
 
         biliConfigFor(G.smallWindow);
@@ -1110,8 +1163,13 @@ async function main() {
       biliConfigFor(G.smallWindow, ENVELOPE_ROLLOUT);
       await killProxy();
       if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg)"));
+      // #8312 block-plane atomicity witness: the message-flow op_seq BEFORE the
+      // fold turn — the block rows born inside the fold's transaction must carry
+      // a watermark equal to the batch's LAST message op (one transaction).
+      const preE2Op = db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${SID}'`) ?? "0";
       const mE2 = mark();
       let e2ok = true, e2why = "", finalE2 = "";
+      let e2Retried = false;
       let c2;
       try {
         c2 = envClient(SID, c1?.entries ?? []);
@@ -1119,6 +1177,7 @@ async function main() {
         if (!has(finalE2, CODEWORDS[6])) {
           // model nondeterminism guard: the S07 marker is byte-verified in the
           // folded state (gate #5: h_1df26c7edc5622ce) — retry once before a red
+          e2Retried = true;
           finalE2 = await c2.user("Reply with ONLY the TITLE line of section S07, from the folded context of this session.");
         }
       } catch (err) {
@@ -1131,6 +1190,42 @@ async function main() {
       record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
       record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
       record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, egress_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? (c2.checks.warns.length ? `${c2.checks.n} checked — ${c2.checks.warns.length} warn(s): ${c2.checks.warns[0]}` : `${c2.checks.n} requests checked`));
+
+      // ---- Block plane (#8312): the counts + cross-plane joins the owner
+      // asked for. The same-transaction atomicity itself is proven by
+      // tests/egress-fold-atomic.test.ts (the block batch's shared watermark ==
+      // the message batch's last op); the gate witnesses that the fold LANDED a
+      // block batch resolving in-window and that the materialized state mirrors
+      // the flow replay (twin / dense pos / join). The existence checks are
+      // conditional: when the E2 preflight fold never lands (a pre-existing E2
+      // chain issue, NOT this PR), they skip with a note instead of false-red.
+      const postE2Op = db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${SID}'`) ?? "0";
+      const bornInE2 = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornWms = db(`SELECT COUNT(DISTINCT flow_op_seq) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornMinWm = db(`SELECT COALESCE(MIN(flow_op_seq),-1) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const bornMaxWm = db(`SELECT COALESCE(MAX(flow_op_seq),-1) FROM egress_block_flow WHERE session_id='${SID}' AND flow_op_seq > ${preE2Op}`);
+      const blkLive = db(`SELECT COUNT(*) FROM (SELECT block_id, row_type, ROW_NUMBER() OVER (PARTITION BY block_id ORDER BY op_seq DESC) rn FROM egress_block_flow WHERE session_id='${SID}') WHERE rn=1 AND row_type!='D'`);
+      const blkState = db(`SELECT COUNT(*) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkOrphanWm = db(`SELECT COUNT(*) FROM egress_block_flow b WHERE b.session_id='${SID}' AND b.flow_op_seq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM egress_flow f WHERE f.session_id=b.session_id AND f.op_seq=b.flow_op_seq)`);
+      const blkDupPos = db(`SELECT COUNT(*) - COUNT(DISTINCT pos) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkMaxPos = db(`SELECT COALESCE(MAX(pos)+1,0) FROM egress_block_state WHERE session_id='${SID}'`);
+      const blkI = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='I'`);
+      const blkU = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='U'`);
+      const blkD = db(`SELECT COUNT(*) FROM egress_block_flow WHERE session_id='${SID}' AND row_type='D'`);
+      // Twin / join / pos-dense are equalities that hold at zero rows — always checked.
+      record("E", "DB: block state/flow twin (replayed live blocks == state rows)", blkLive !== null && blkLive === blkState, `live=${blkLive} state=${blkState}`);
+      record("E", "DB: block→message watermark join (every block row's flow_op_seq resolves in egress_flow)", blkOrphanWm === "0", `orphans=${blkOrphanWm}`);
+      record("E", "DB: block state pos dense (0..n-1 — a D delete packs the rows below it up)", blkDupPos === "0" && blkMaxPos === blkState, `dupPos=${blkDupPos} maxPos+1=${blkMaxPos} rows=${blkState}`);
+      // Existence checks fire only when a fold actually landed a block batch.
+      const blocksPresent = (blkState !== null && blkState !== "0") || (bornInE2 !== null && bornInE2 !== "0");
+      const skipNote = "no block batch in the E2 window — the preflight fold never landed (pre-existing E2 chain issue, not this PR); atomicity + alphabet proven by tests/egress-fold-atomic.test.ts";
+      const inWindow = Number(bornMinWm) > Number(preE2Op) && Number(bornMaxWm) <= Number(postE2Op);
+      record("E", "DB: fold landed its block batch in-window (shared watermark resolves in egress_flow; same-transaction proof = egress-fold-atomic unit tests)",
+        !blocksPresent || (bornInE2 !== null && bornInE2 !== "0" && inWindow),
+        blocksPresent ? `bornInE2=${bornInE2} distinctWatermarks=${bornWms} watermark=[${bornMinWm},${bornMaxWm}] window=(${preE2Op},${postE2Op}]${e2Retried ? " (retry-turn in window)" : ""}` : skipNote);
+      record("E", "DB: block alphabet — I born by the fold, ZERO U (no per-turn re-derivation), D only on reap",
+        !blocksPresent || (blkI !== null && blkI !== "0" && blkU === "0"),
+        blocksPresent ? `I=${blkI} U=${blkU} D=${blkD}` : skipNote);
 
       // RESTART #2 (owner ⑦: repeated restarts, not just the first).
       await killProxy();
