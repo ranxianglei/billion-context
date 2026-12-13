@@ -1,6 +1,6 @@
 # DSH 按模型使用原生压缩
 
-对应 #6121。此可选功能用于包含 `@deepseek-ai/dsh-compaction-basic` 的 DSH Web 预设：standard、ptc、cordis 及结构相同的自定义预设。默认空列表维持既有 bili 行为。修改后需重启宿主，因为运行中的 Agent 会保留原预设实例。
+对应 #6121。此可选功能适用于包含 `@deepseek-ai/dsh-compaction-basic` 的 DSH Web 预设，包括 standard、ptc、cordis 及结构相同的自定义预设。默认不设置 `dsh.nativeCompactionModels`，bili 沿用原会话 ID。使用过原生压缩后，如果要让全部模型回到 bili，请显式设为 `[]`，这样仍会按 DSH 替换代数隔离历史。修改规则后需重启 DSH。
 
 ```json
 {
@@ -73,4 +73,4 @@ bili 对照使用真实插件请求拦截、代理及压缩工具，比较仅 bi
 
 未来上游可能产生冲突或改变语义，即使补丁文本能套用也不代表兼容。检查失败时应保留已安装版本并重新审查补丁，不能保证未知的所有未来版本均可自动应用。
 
-使用后若要让全部模型回到 bili，请保留配置键并设为 `nativeCompactionModels: []`；显式空列表仍保留代数隔离。删除整个配置键或移除补丁属于另一次迁移，可能重新暴露旧 bili 命名空间，不能等同于清空规则。
+删除 `dsh.nativeCompactionModels` 或移除补丁都可能让旧的 bili 命名空间重新生效。请把这两种操作当作单独的迁移处理。
