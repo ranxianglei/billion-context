@@ -65,6 +65,14 @@ import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
 
+// Server-side SIDE-request agents whose dispatches must NOT carry the turn envelope.
+// The server's side lane (resolveSideLane, x-bili-plugin-agent) strips x_bili_env from
+// these requests and re-serializes the stripped minimal body; a body left without any
+// vendor conversation is rejected upstream and the turn ack is then dropped (the anchor
+// silently vanishes from every later forward). opencode's session-title dispatch runs as
+// agent "title" — skipping it here mirrors dsh-native's side-dispatch skip.
+const TITLE_SIDE_AGENTS = new Set(["title"]);
+
 // OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
 // length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
 // The ~1KB timeline cap was observed ONLY on 2026-09 2.x dev builds, which disagreed with each other
@@ -432,6 +440,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
             const sid = typeof e.sessionID === "string" ? e.sessionID : "";
             if (sid.length === 0) return;
+            // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
+            // "title" → resolveSideLane "agent=title" → the side lane strips x_bili_env from the
+            // forwarded body). Attaching the envelope here is useless AND destructive: the server's
+            // side-body rewrite re-serializes the stripped minimal body, the upstream rejects the
+            // now-conversation-less dispatch, and noteEnvelopeResponse then forgets the turn ack —
+            // the anchor silently vanishes from every later forward of this session. Skip, the same
+            // way dsh-native skips side dispatches.
+            const agentId = typeof e.agent === "string" ? e.agent.trim() : "";
+            if (agentId.length > 0 && TITLE_SIDE_AGENTS.has(agentId)) return;
             // The structural type cannot know the runtime shape; opencode
             // hands the hook a real fetch Request (probed on 2.0.x, same
             // finding as the fork adoption above).
