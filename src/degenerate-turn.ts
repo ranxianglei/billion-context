@@ -112,17 +112,18 @@ export function endsWithAnnouncement(text: string): boolean {
 // precomputed compression) instructs the model, in the final user message, to
 // answer with plain text only: "Wrap your summary in <summary></summary>
 // tags" / "Do NOT call any tools. Respond with plain text only — an
-// <analysis> block followed by a <summary> block." A compliant reply
+// <analysis> block followed by a <summary> block." #8605 adds "Your entire
+// response must be plain text: a <summary> block." A compliant reply
 // NECESSARILY ends with </summary> and carries no tool call, so the #2303
 // verdict reads a correct answer as a stalled handoff draft: the retry
 // re-asks, the retry also complies, and the #870 in-band error breaks the
 // client's compaction entirely ("automatic compaction failed"). Detection
-// matches the two distinctive instruction phrases verbatim (case-insensitive
+// matches the distinctive instruction phrases verbatim (case-insensitive
 // for #1731-style drift) rather than bare "<summary>" — the tag alone also
 // appears in bili's own compress receipts riding the history, which must NOT
 // suppress the retry for ordinary turns.
 const CLIENT_SUMMARY_INSTRUCTION =
-    /(?:Wrap your summary in \x3csummary\x3e\x3c\/summary\x3e tags|\x3canalysis\x3e block followed by a \x3csummary\x3e block)/i;
+    /(?:Wrap your summary in \x3csummary\x3e\x3c\/summary\x3e tags|\x3canalysis\x3e block followed by a \x3csummary\x3e block|Your entire response must be plain text: a \x3csummary\x3e block)/i;
 export function requestExpectsProseSummary(requestText: string | undefined): boolean {
     return typeof requestText === "string" && requestText.length > 0 && CLIENT_SUMMARY_INSTRUCTION.test(requestText);
 }
