@@ -1503,7 +1503,13 @@ async function handleRequest(
         // sentinel: dsh leaves purpose unset for ordinary conversation and
         // the plugin only stamps the real value).
         const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
-        const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
+        // Guardian can carry inspection tools, so body heuristics alone treat
+        // reviews as main turns. Use the same purpose for isolation and dispatch.
+        const codexGuardian = protocol === "responses"
+            && (req.headers["x-openai-subagent"] === "guardian" || req.headers["x-codex-guardian"] === "reviewer");
+        const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
+            ? undefined
+            : rawDeclaredPurpose ?? (codexGuardian ? "codex-guardian" : undefined);
         // #6884 (pi's leg of the #6880 declaration; cross-agent session-id
         // audit in discussions/6884): the "conversation" sentinel means
         // DIFFERENT things per client. dsh derives it ("dsh left

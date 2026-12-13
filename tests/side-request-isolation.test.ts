@@ -796,6 +796,43 @@ async function closeRig(rig: Rig): Promise<void> {
     await once(rig.upstream, "close");
 }
 
+test("e2e: Codex Guardian headers select guarded passthrough even with review tools", async () => {
+    const rig = await startRig({ modelContextLimit: 4_096, compressModelContextLimit: 4_096 });
+    try {
+        const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/backend-api/codex/responses`;
+        const body = {
+            model: "gpt-5.5", stream: true,
+            input: [{ role: "user", content: "Review this request" }],
+            tools: [{ type: "function", name: "inspect", parameters: { type: "object" } }],
+        };
+        async function post(headers: Record<string, string>, payload = body) {
+            const response = await fetch(url, {
+                method: "POST", body: JSON.stringify(payload),
+                headers: { "content-type": "application/json", ...headers },
+            });
+            await response.text();
+            return response.status;
+        }
+        const reviewHeaders: Record<string, string>[] = [
+            { "x-openai-subagent": "guardian" },
+            { "x-codex-guardian": "reviewer" },
+        ];
+        for (const headers of reviewHeaders) {
+            assert.equal(await post(headers), 200);
+            assert.deepEqual(rig.lastBody, body);
+        }
+        const oversized = { ...body, input: [{ role: "user", content: "word ".repeat(30_000) }] };
+        assert.equal(await post({ "x-openai-subagent": "guardian" }, oversized), 413);
+        assert.equal(rig.upstreamHits, 2);
+
+        assert.equal(await post({ "x-openai-subagent": "guardian_classifier", "x-codex-guardian": "other" }), 200);
+        assert.equal(rig.upstreamHits, 3);
+        assert.ok((rig.lastBody?.tools as { name: string }[]).some(tool => tool.name === "compress"));
+    } finally {
+        await closeRig(rig);
+    }
+});
+
 test("e2e: opencode v2 title-gen is classified by intent, not token budget (#1699)", async () => {
     const rig = await startRig();
     try {
