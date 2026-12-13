@@ -425,3 +425,85 @@ test("engine: a marker line WITH prose in the latest user turn strips the marker
         assert.ok(c.includes("what do I do?"), `${wire}: user prose survives`);
     }
 });
+
+// ── #8625: final assistant content must not end with trailing whitespace ──
+// Anthropic 400s on it; marker stripping can leave a leftover newline or
+// the single-space placeholder as the tail of the final assistant message.
+test("engine: final assistant trailing whitespace is trimmed after stripping (#8625)", () => {
+    for (const wire of ["anthropic", "openai"] as const) {
+        // leftover newline + blanked-slot placeholder block
+        const blocks = {
+            messages: [
+                { role: "user", content: "q" },
+                { role: "assistant", content: [{ type: "text", text: "ok \n" }, { type: "text", text: " " }] },
+            ],
+        };
+        stripRawStage(blocks, wire);
+        assert.deepEqual(blocks.messages[1]!.content, [{ type: "text", text: "ok" }], wire);
+
+        // marker line stripped off the tail of a string slot
+        const str = {
+            messages: [
+                { role: "user", content: "q" },
+                { role: "assistant", content: "ok\n❌ [ACP] compress FAILED: x" },
+            ],
+        };
+        stripRawStage(str, wire);
+        assert.equal(str.messages[1]!.content, "ok", wire);
+
+        // marker-only final assistant degrades to the placeholder, then drops
+        const dropped = {
+            messages: [
+                { role: "user", content: "q" },
+                { role: "assistant", content: "❌ [ACP] compress FAILED: x" },
+            ],
+        };
+        stripRawStage(dropped, wire);
+        assert.deepEqual(dropped.messages, [{ role: "user", content: "q" }], wire);
+    }
+});
+
+test("engine: final-assistant trim stops at non-text tails and non-final messages (#8625 boundary)", () => {
+    // tool_use tail: the text before it is not the final content
+    const toolTail = {
+        messages: [
+            { role: "user", content: "q" },
+            {
+                role: "assistant",
+                content: [
+                    { type: "text", text: "ok \n" },
+                    { type: "tool_use", id: "t1", name: "compress", input: {} },
+                ],
+            },
+        ],
+    };
+    stripRawStage(toolTail, "anthropic");
+    assert.equal((toolTail.messages[1]!.content[0] as { text: string }).text, "ok \n");
+
+    // signed thinking tail rides byte-for-byte (KDD #10)
+    const thinkingTail = {
+        messages: [
+            { role: "user", content: "q" },
+            {
+                role: "assistant",
+                content: [
+                    { type: "text", text: "ok \n" },
+                    { type: "thinking", thinking: "signed ", signature: "sig-1" },
+                ],
+            },
+        ],
+    };
+    stripRawStage(thinkingTail, "anthropic");
+    assert.equal((thinkingTail.messages[1]!.content[0] as { text: string }).text, "ok \n");
+    assert.equal((thinkingTail.messages[1]!.content[1] as { thinking: string }).thinking, "signed ");
+
+    // non-final assistant trailing whitespace is history, left alone
+    const mid = {
+        messages: [
+            { role: "assistant", content: "ok \n" },
+            { role: "user", content: "q" },
+        ],
+    };
+    stripRawStage(mid, "anthropic");
+    assert.equal(mid.messages[0]!.content, "ok \n");
+});
