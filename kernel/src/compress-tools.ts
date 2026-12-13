@@ -195,19 +195,27 @@ export const COMPRESS_TOOL_OPENAI = {
 /** #4313 (toggle, PR #5236): timestamps-off default — the exact pre-feature ACP TAGS section; the default assembly ships these so `messageTimestamps` off renders byte-identical to pre-#4313 masters. The time-aware variants below reach hosts that enable the feature (bili selects them at the prompt-exit when compress.messageTimestamps / BILI_MESSAGE_TIMESTAMPS is on). */
 const FUNCTION_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 export const FUNCTION_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 const TEXT_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
 
 export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
 
 /** "WHEN NOT TO COMPRESS" gate block — the default for the
  *  `whenNotToCompress` section slot, sitting between philosophy and
@@ -358,7 +366,9 @@ const HYBRID_PROMPT_SECTIONS: ReadonlyArray<
     "acpTags",
     `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`,
+Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`,
   ],
   [
     "textProtocol",

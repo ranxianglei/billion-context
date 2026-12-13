@@ -239,7 +239,13 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
     try {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        assert.equal(envelopeGateOn(SID), false, "both gates absent → plane off dominates");
+        // #8452 flipped the egress-plane default ON and pluginEnvelope ships
+        // percent 100, so ABSENT env now means ON for BOTH gates (the old
+        // "plane off dominates" premise is gone).
+        assert.equal(envelopeGateOn(SID), true, "both gates absent → both default ON");
+        // the egress plane is the MASTER gate: explicitly off → envelope off.
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        assert.equal(envelopeGateOn(SID), false, "plane explicitly off → envelope off regardless of the feature");
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         // #8279 GA: pluginEnvelope ships percent 100, so "feature off" is now an
         // EXPLICIT "0" — deleting the env means ON.
@@ -253,4 +259,113 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
         if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; else process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = prevEnv;
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+// ---------------------------------------------------------------------------
+// Fold-aware anchor resolution (resolveAnchorIndex, 2026-12-10 fold-retired-anchor fix). When a
+// fold retires the append anchor into a block, the anchor is no longer a live
+// row, but the block's summary carrier (acp_summary_<blockId>) sits at the fold
+// point in the live view. resolveAnchorIndex maps the anchor to that carrier so
+// the append continues from the fold point instead of faulting. checkAppendAnchor
+// is the gate that 400'd; rebuildAppendPrefix shares the same resolveAnchorIndex
+// call. Pinned here: the fold resolution + every safe-degradation path (a
+// corrupt/absent block view, or a block without effectiveMessageIds, degrades to
+// the direct -1 answer → envelope_reanchor — NEVER a false resolution).
+// ---------------------------------------------------------------------------
+
+/** A fake egress store whose op-log view also carries a block snapshot map
+ *  (egressBlockView), so resolveAnchorIndex can resolve a folded anchor. */
+function fakeEgressStoreWithBlocks(
+    view: { msgid: string }[],
+    blocks: Map<string, { effectiveMessageIds?: string[] }>,
+    opts: { blockViewThrows?: boolean } = {},
+): () => void {
+    const fake = {
+        egressStateMaxSeq: (sid: string) => (sid === SID ? view.length : 0),
+        egressStateView: (sid: string) => (sid === SID ? view : []),
+        egressBlockView: (sid: string) => {
+            if (opts.blockViewThrows) throw new Error("corrupt block store");
+            return sid === SID ? blocks : new Map();
+        },
+        closeQuietly: () => undefined,
+    };
+    _setStoreForTest({
+        egressOpLogStore: () => fake,
+        closeQuietly: () => undefined,
+        setSessionCommitListener: (_fn: unknown) => undefined,
+    } as never);
+    return () => _resetStoreForTest();
+}
+
+const appendEnv = (anchorId: string): Envelope => ({
+    cmd: "append",
+    anchorId,
+    ids: ["u-new"],
+    entries: [{ id: "u-new", msg: { role: "user", content: "the next turn" } }],
+});
+
+test("checkAppendAnchor: a folded anchor resolves to its block's summary carrier (fold-aware, no 400)", () => {
+    // The anchor "folded-anchor" is NOT a live row — a fold retired it into
+    // block b1. Block b1's effectiveMessageIds carries it, and the live view
+    // holds b1's summary carrier "acp_summary_b1" at the fold point.
+    // resolveAnchorIndex maps the anchor → the carrier → the append passes.
+    const view = [{ msgid: "egress-system" }, { msgid: "u1" }, { msgid: "acp_summary_b1" }];
+    const blocks = new Map([["b1", { effectiveMessageIds: ["folded-anchor", "u1", "more"] }]]);
+    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    try {
+        checkAppendAnchor(appendEnv("folded-anchor"), SID); // must NOT throw
+    } finally { restore(); }
+});
+
+test("checkAppendAnchor: a genuinely absent anchor (not live, not in any block) still faults envelope_reanchor", () => {
+    // Never recorded / branch divergence — no block carries it → -1 → 400.
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
+    const blocks = new Map([["b1", { effectiveMessageIds: ["some-other-anchor"] }]]);
+    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    try {
+        assert.throws(
+            () => checkAppendAnchor(appendEnv("never-recorded"), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
+        );
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkAppendAnchor: a block WITHOUT effectiveMessageIds degrades to envelope_reanchor (never a false resolution)", () => {
+    // Pre-#7658 block snapshots carry no effectiveMessageIds → the includes()
+    // short-circuits → -1 → the OLD 400. The fix degrades safely (no false
+    // resolution), it does not silently invent a position.
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
+    const blocks = new Map([["b1", {}]]); // no effectiveMessageIds
+    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    try {
+        assert.throws(
+            () => checkAppendAnchor(appendEnv("folded-anchor"), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
+        );
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkAppendAnchor: a corrupt block view (egressBlockView throws) degrades to envelope_reanchor", () => {
+    // resolveAnchorIndex wraps egressBlockView in try/catch → a throwing block
+    // store degrades to the direct -1 answer → 400, never a crash / false hit.
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
+    const restore = fakeEgressStoreWithBlocks(view, new Map(), { blockViewThrows: true });
+    try {
+        assert.throws(
+            () => checkAppendAnchor(appendEnv("folded-anchor"), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
+        );
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkAppendAnchor: a LIVE anchor wins over the block view (live row preferred, fold resolution not consulted)", () => {
+    // The anchor IS a live row (not folded) → resolveAnchorIndex returns the
+    // live index immediately; the block view is never consulted (a stale block
+    // that also carries the id must not redirect a live anchor).
+    const view = [{ msgid: "egress-system" }, { msgid: "live-anchor" }, { msgid: "acp_summary_b1" }];
+    const blocks = new Map([["b1", { effectiveMessageIds: ["live-anchor"] }]]);
+    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    try {
+        checkAppendAnchor(appendEnv("live-anchor"), SID); // passes on the live row
+    } finally { restore(); }
 });

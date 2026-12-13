@@ -1017,6 +1017,29 @@ export class UnifiedShadow {
                         const derived = store.egressTsStamps(id);
                         if (derived !== null) view.state.tsStamps = derived;
                     }
+                    // #8378: the block CONTENTS ride the block ledger
+                    // (egress_block_state payload one/full — #8312 carries the
+                    // kernel verbatim), but the load rebuilt only the STATE:
+                    // the legacy blocks/block_contents legs are frozen (#7474
+                    // P2) or absent (KDD #25), so the web detail saw an empty
+                    // map — the content tabs 404 ("no-content-snapshot") and
+                    // the snapshot fallback in messageLeaves stays dark,
+                    // rendering every block message "gone from the session".
+                    // Rebuild the contents from the same ledger. Degrade,
+                    // never guess: a corrupt snapshot row is skipped, a
+                    // corrupt ledger keeps whatever the builder loaded.
+                    try {
+                        for (const [blockId, snap] of store.egressBlockView(id)) {
+                            if (typeof snap.full !== "string" || snap.full === "") continue;
+                            try {
+                                const full = JSON.parse(snap.full) as BlockView;
+                                const one = typeof snap.one === "string" && snap.one !== "" ? (JSON.parse(snap.one) as BlockView) : null;
+                                view.blockContents.set(blockId, { one, full });
+                            } catch { /* corrupt snapshot row — skip it */ }
+                        }
+                    } catch (err) {
+                        loggerLog("warn", `[storage] egress block-contents rebuild failed for ${id} (${String(err)}) — block content tabs stay unavailable`);
+                    }
                 }
                 return view as LegacySessionLike;
             });

@@ -124,10 +124,10 @@ const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => (
 
 /** A kernel block set (in-memory CompressionState shape) covering the given
  *  wire ids — what a fold hands the recorder (same shape as the 8098 suite). */
-const foldLedger = (blockId: string, ids: string[]): EgressBlockLedgerInput =>
+const foldLedger = (blockId: string, ids: string[], summary = `summary of ${ids.join(", ")}`): EgressBlockLedgerInput =>
     ({
         state: {
-            blocks: [{ blockId, tier: 1, active: true, summary: `summary of ${ids.join(", ")}`, effectiveMessageIds: ids }],
+            blocks: [{ blockId, tier: 1, active: true, summary, effectiveMessageIds: ids }],
         },
         blockContents: new Map(),
     }) as unknown as EgressBlockLedgerInput;
@@ -312,6 +312,32 @@ test("#8312-7: an unreadable block plane (egressBlockView throws) keeps the mess
         const idle = turn(H, S, [M("a1", "alpha"), M("b1", "bravo")], { blockLedger: foldLedger("blk1", ["a1"]) });
         assert.equal(flowCount(H.db, S), idleBefore, "no throw, no write");
         assert.ok(Array.isArray(idle));
+    } finally {
+        close(H);
+    }
+});
+
+test("#8312-8: a refold that changes only its summary emits a block U through recordEgressTurn", () => {
+    const H = open();
+    try {
+        const S = "s-fold-refold-summary";
+        turn(H, S, [M("a1", "alpha"), M("b1", "bravo")]);
+        const conversation = [M("acp_summary_blk1", "old summary", "assistant"), M("c1", "charlie")];
+        turn(H, S, conversation, { blockLedger: foldLedger("blk1", ["a1", "b1"], "old summary") });
+        const before = blockFlowCount(H.db, S);
+        assert.equal(before, 1, "the initial fold block is I");
+
+        // Same block id and coverage, new summary: the kernel refolds the
+        // existing block in place. The message view is unchanged, so only the
+        // block ledger may advance.
+        turn(H, S, conversation, { blockLedger: foldLedger("blk1", ["a1", "b1"], "new summary") });
+
+        const rows = H.db.prepare(
+            "SELECT row_type, payload FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq",
+        ).all(S) as { row_type: string; payload: string }[];
+        assert.deepEqual(rows.map((r) => r.row_type), ["I", "U"]);
+        assert.equal(JSON.parse(rows[1]!.payload).summaryText, "new summary");
+        assert.equal(egressBlockView(H.db, S).get("blk1")!.summaryText, "new summary");
     } finally {
         close(H);
     }

@@ -215,3 +215,39 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **块平面 join。** `buildEgressBlockSnapshots`（`src/storage/egress-block.ts`）把块的四个坐标从其 `effectiveMessageIds` 对 part 行（`(element, part_num)` 键，精确）、头行（其跨度覆盖 part 行——裸 element id 取其 part 区间）、以及——仅出生轮——退役行（one-shot rid 在折叠同轮 D 之后仍存于 pre-turn 视图）解析。**坐标是出生事实（owner 裁定 2026-12-04，#8242）**：新块（I 行）只解析一次；此后每轮该块从存储**结转**坐标、永不再解析——折叠 D 的次轮起，覆盖 rid 已从活视图与 pre-turn 视图双双消失，重解析只会塌缩坐标（0/0，或 pinned head 存活时回归）、每轮多发一条假 U、并把出生值写毁。gate 位 H9（`scripts/gate/ledger/assert.mjs`）钉死账本侧：任何 U/D 行不得移动 I 行坐标；**#8312 把 H9 延伸到物化侧**——`egress_block_state` 必须镜像 flow 重放（每会话 twin 计数 == 活块数、`pos` 稠密、每个 `flow_op_seq` 都能 join 到 `egress_flow` 行——折叠把两个平面写在一笔事务里，watermark 指向虚空即红）。坐标是真实 rid，`egress_block_state` 可按 `rid BETWEEN start_seq AND end_seq` join 到 `egress_flow`。
 
 **测试。** `tests/egress-assertions-8098.test.ts`（冻结 no-op+warn；身份碰撞 400 且 flow 不动；h_ 重铸 400；折叠重派生放行；无覆盖 D 500；fork 后缀与客户端折叠 flank 放行；part 裁剪放行+整元素删除对照 500；隐藏压缩交换放行+普通工具对照 500；摘要载体放行+仿形前缀对照 500；reanchor+降级 `h_` 收敛；record-only 宽松；系统行 `U`；块快照边界含 JOIN）；`tests/pi-msgids-8098.test.ts`（断流尾、字节全改历史、余尾、合成 bridge、正文中 system、K-part merged tool_result、responses 调用预算、reasoning 签名、dsh 扁平条目）。
+
+## 14. 服务端派发身份——rid 就是身份,msgid 退居其次(2026-12-10)
+
+**问题。** 这个平面原本假设客户端提供稳定的逐消息 id(`msgid` 信封:`biliMsgIds` body 字段 / `x-bili-msg-ids` header / wire-native)。没有这类 id 的客户端——纯 proxy、MCP host、任何只是重发对话的东西——没有稳定身份可提供:内核退回到内容派生 id(`h_…`,`deriveMessageId`),而内容哈希是指纹、不是身份。它在编辑或重发内容时会重现,所以无法安全地寻址一行。#8452 在写边界把这点挑明:任何 `h_` id 到达 `egress_flow` 写入即硬 400。结果是一种割裂——带 id 的 plugin 会话能工作,而 proxy / MCP / 无 id 会话要么 400、要么静默丢失身份:服务端自己的 reply 被塞进 `session.metadata`(从不进 op log),于是一次重启就把它丢掉,下一轮再用新哈希重新派生它。
+
+**裁定(2026-12-10)。** 身份由服务端派发。egress flow 的 `rid`(op seq)是每一条消息——请求与响应 alike——唯一的权威身份。`msgid` 退居为次级的、可选的身份:客户端提供时(host / plugin 会话)就记录它,不提供时为空(`""`)。列本身保持 `NOT NULL`——`""` 是无 id 哨兵值,改成可空是一个推迟的装饰性迁移——但对无 id 会话,没有任何东西以它为身份键。
+
+**机制。**
+- **无 id 行以 `msgid = ""` 记录。** `buildEgressViewRows`(`src/storage/egress-record.ts`)把内容哈希 element id 映射为 `""` 而非放行;`diffEgressView` 分配的 `rid` 才是身份。host id 或 client id 则原样记录。
+- **host-id 账本永不在哈希 id 下重基。** `recordEgressTurn` 的前置检查:当已存视图带 host id 而传入对话带 `h_` id 时,该轮是 400(`EgressIdentityFaultError`——"……到达了 host-id 账本……绝不在哈希 id 下重基……客户端通过 re-anchor 恢复")。这正是 #8452 防止的永久身份丢失;host 会话上的一轮降级(无 id)是响亮的,不是静默的。空——或完全无 id——的账本加一段 `h_` 对话才是服务端派发路径:以 `msgid = ""` 记录。`writeFlowOps` 的 `h_` 门(`src/storage/egress-state.ts`)作为其下的防御层保留。
+- **服务端 reply 在返回时进入 op log。** `recordEgressReply`(`src/server/egress-lane-io.ts`),由 reply 写回(`src/server/handoff-response.ts` 的 `save()`)调用,在响应返回时把 assistant reply 记为一行 `I`(`msgid = ""`、服务端派发 rid)。reply 不再是 metadata-only——它像其它任何行一样在重启后存活。该钩子对整个 reply 序列幂等(等于尾部行的 reply——同数量、逐位置同 role 与 bytes-id——跳过,所以 chain-continuation 客户端重发相同多部分 reply 不会累积重复),并在折叠重渲染快照上从完整 op-log 账本(`rebuildCoreFromLog`)播种 cluster 计数器而非被裁剪的快照——所以 watermark 轮里的 reply 仍会持久化(被裁剪的视图会以错误方式播种计数器,但账本视图才是权威)。
+- **无 id 匹配是结构化的,绝不靠哈希。** `diffEgressView` 的 occurrence-aware 脊按到达位置 + element 形状 + `contentType`(tool 行按 `toolCallId`)匹配一行,所以一行无 id 行以相同内容重发会保留其 `rid`(零 `U` op),同一行上的编辑内容则是该 rid 上的一条 `U`。`stampEgressRids` 从同一 rid 空间 stamp 活路径,所以活编号与冷重建编号按构造一致。
+- **冷加载 tag 保持稳定。** `rebuildEgressKstateOverlay`(`src/storage/egress-block.ts`)用一行 `""` 行所记字节内的内核 id 来键它,所以一条消息携带的 `m`+`rid` tag 在重启后存活,即便该行没有 msgid。
+
+**这还不做什么(暂时)。** 回显提取——客户端把服务端派发的 id 回显回来(经由 ACP tag `m`+`rid`),好让服务端仅凭 id 匹配——需要 reply 在返回客户端途中被打 tag,这是一处 wire 可见的改动。无 id 客户端目前依赖结构化匹配,它对相同重发与编辑(同一 rid 上的 `U`)都是正确的;tag-echo 精细化是未来工作。
+
+**局限与已知边界。**
+- **身份升级的重基是单向的。** 前置检查拒绝危险方向(host-id 账本在 `h_` 内容哈希下重基 → 400);反方向——无 id(`""`)账本收到 host-id 对话——把升级记为合法 re-anchor(`""` 行退役 `D`、host-id 行插入 `I`),客户端*获得*身份通道。对称 gate 需要逐账本 mode tracking(超出本 PR 范围)。推论:host-id 账本的 host 行全删后(只剩 system + `""`)不再注册为 host-id,故后续 `h_` 轮在 `""` 下 re-anchor——同一形态。
+- **armed freeze 路径按到达序配对无 id 行。** `applyEgressFreeze` 只在 armed 轮跑(plugin 模式 + pinned);无 id proxy/MCP 客户端永不 armed——`diffEgressView` 的结构化匹配才是其权威。*降级*的 plugin-mode 客户端开始带 `""` 行时,中插入会撞上 freeze 路径的到达序配对(role-flip 抛误导性 identity fault;同 role 插入可能丢插入字节)。可达性窄 + #8351/#8098 freeze 逻辑复杂 ⇒ 文档化,不重写。
+- **B3 dedup 分不开单次精确内容重复。** occurrence-aware dedup 每条新消息消耗一个账本 occurrence,故 re-prepare(同 id)正确 collapse;但真正新的 B3 消息内容恰等于早一行的时不可区分,会从 op log 过滤(仍转发 upstream)。仅单次重复 case 受影响;多 occurrence 内容已处理。
+- **`h_`-形 client id 被视为 kernel 内容哈希。** `validateIdEntries` 拒 `acp_summary_` / `x` 保留前缀但不拒 `h_…`;`buildEgressViewRows` 把任何 `h_`-形 element 映射 `""`。铸 `h_<16hex>`-形 id 的 host 被静默降级 idless——host 铸 hex/uuid id(非 `h_`-前缀 kernel-hash 形),故这是文档化约束,非受支持配置。
+- **reply 记录 O(n)/响应**(全史 rebuild + diff),长会话每轮存储工作加倍;符合现有 per-request 成本模型;trailing-region 快速路径是未来工作。
+
+**测试。** `tests/server-issued-identity.test.ts`(无 id 首轮以递增 rid 记录 `""` 行;相同重发零 op;编辑是同一 rid 上的 `U`;重复内容保持在不同 rid;reply 在返回时记录并在重启后存活;幂等;冷加载 overlay 加 `stampEgressRids`/`stampEgressSeqs` 键 `""` 行)。`tests/egress-assertions-8098.test.ts`(#7/-8 重切:无 id 账本以 `""` 记录 `h_`;host-id 账本以 400 拒绝 `h_`,flow 不动)。
+
+## 15. protocol guard——egress plane 的请求 header 白名单(2026-12-10)
+
+**问题。** egress plane 一旦开启,plugin-lane 请求就应当只说 `x-bili-env` envelope 协议、别无其它。实际上 host 与中间人仍会挂上一堆在请求路径里没有任何消费者的 header:被取代的 transport / id 载体(`x-bili-msg-ids`、`x-bili-pf-*` watermark 握手、`x-bili-plugin-turn` 增量标记、`x-bili-turn-id`、`x-bili-msgid-mode`),以及 bili 从不读取的 tracing / host 噪声(`b3`、`traceparent`、`tracestate`、opencode 的 `x-opencode-client` / `x-opencode-project`……)。它们此前被静默容忍,于是没有任何力量把它们清出去。
+
+**guard(`src/server/protocol-guard.ts`)。** 一份严格**白名单**,不是黑名单。当 egress plane 开启、且请求以 plugin lane 自报家门(带 `x-bili-plugin`)时,任何不在 `PROTOCOL_HEADER_ALLOWLIST` 上的请求 header 都以 **400** 拒绝,并点名违规 header。意图明确:让非协议流量响亮地失败(并把 CI 弄红),从而那些没用的 header 被**退役**,而不是被永久容忍。白名单以一份基线出厂——标准 HTTP 管道、`x-bili-plugin-*` lane 戳、客户端提供的会话身份阶梯、以及少数几个其它被消费的 lane header——之后每证明一个 header 属于协议,就一个个放进来。
+
+**范围。** guard 只对 egress-on 下的 plugin-lane 流量触发。管理 / admin 端点在 guard 运行前已由 `handleAdminRoute` 应答,增量 lane 分流在 `handleRequest` 前就消费了 `x-bili-plugin-turn`,所以二者都到不了 guard。非 plugin 流量与 egress-off 部署不受影响。检查只看 header、在读 body 前运行,所以违规请求无需解析工作即被拒。
+
+**暂不在范围内。** body 侧断言——egress-on 下 plugin-lane 请求必须真的带 `x_bili_env` envelope(而非 legacy `biliMsgIds` body)——另行跟踪;本 guard 是 header 面这一半。仍在 envelope 轮上 stamp legacy 载体的 host(如 opencode V2 那个惰性的 `x-bili-msg-ids`)会在这里被拒,必须去掉那个 stamp;这正是预期的退役压力。
+
+**测试。** `tests/protocol-guard.test.ts`(owner 的真实 opencode title-sidecar header 集被点名恰好四个注入垃圾名;每个 legacy `x-bili-*` 载体都被拒;全 on-protocol 集合通过;大小写不敏感;guard 只对 plugin-lane + egress-on 生效;被消费的身份 / plugin 面保持在白名单上)。

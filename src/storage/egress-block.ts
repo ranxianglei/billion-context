@@ -355,9 +355,25 @@ export function rebuildEgressKstateOverlay(
         // derived here and never stored; the system row stays outside the
         // citation space (it is the session's standing preamble, not a
         // message a kernel ref could point at).
-        if (row.msgid === EGRESS_SYSTEM_MSGID || row.msgid === undefined || row.msgid === "") continue;
+        // 2026-12-10 (server-issued identity): a "" row (no client id — pure
+        // proxy / MCP / idless lanes) is keyed by the core id recorded in its
+        // BYTES: the content hash is deterministic for the same content and
+        // the rid IS its issued number, so the cold kernel seed lines up with
+        // what the live lane stamped. An empty msgid must NOT silently drop
+        // the row from the citation space — that is the tag-drift class on an
+        // idless session's restart.
+        let idKey: string | undefined = row.msgid;
+        if (idKey === "") {
+            try {
+                const parsed = JSON.parse(row.bytes) as { id?: unknown };
+                idKey = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
+            } catch {
+                idKey = undefined; // not core JSON — nothing to key on
+            }
+        }
+        if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
         const ref = "m" + String(row.rid).padStart(5, "0");
-        const wireId = renderCoreId(row.msgid, row.partNum ?? 0);
+        const wireId = renderCoreId(idKey, row.partNum ?? 0);
         // 2026-11-29 (owner ruling): the kernel looks its ref map up by the
         // WIRE id — for a #pN-part message that is "<element>#pN", NOT the
         // element msgid. Key the part id too (explicit column, fixed at the
@@ -370,13 +386,13 @@ export function rebuildEgressKstateOverlay(
         // assignRefs, first-come), so the head wins here too — a later part
         // must not overwrite the element key (that would renumber the head
         // on the very next restart).
-        if (!(row.msgid in byRaw)) byRaw[row.msgid] = ref;
+        if (!(idKey in byRaw)) byRaw[idKey] = ref;
         byRef[ref] = wireId;
         if (row.partNum !== undefined) {
             byRaw[wireId] = ref;
         }
         if (row.ts !== undefined) {
-            if (!(row.msgid in tsStamps)) tsStamps[row.msgid] = row.ts;
+            if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
             if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
         }
     }
@@ -500,6 +516,10 @@ function flowWatermark(db: SqliteDatabase, sessionId: string): number {
     return Number(flow?.o) || 0;
 }
 
+function sameJson(a: unknown, b: unknown): boolean {
+    return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
         && a.startMsgid === b.startMsgid
@@ -510,7 +530,18 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.active === b.active
         && a.reaped === b.reaped
         && a.one === b.one
-        && a.full === b.full;
+        && a.full === b.full
+        && a.summaryText === b.summaryText
+        && a.runId === b.runId
+        && sameJson(a.effectiveMessageIds, b.effectiveMessageIds)
+        && sameJson(a.directMessageIds, b.directMessageIds)
+        && sameJson(a.directBlockIds, b.directBlockIds)
+        && a.compressedTokens === b.compressedTokens
+        && a.createdAt === b.createdAt
+        && a.survivedCount === b.survivedCount
+        && sameJson(a.generation, b.generation)
+        && a.expanded === b.expanded
+        && sameJson(a.block ?? null, b.block ?? null);
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads

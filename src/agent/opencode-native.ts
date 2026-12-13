@@ -81,7 +81,7 @@ import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouchEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
-import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWire, alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
@@ -295,8 +295,9 @@ export function _resetOpencodeDeclaredWindowForTest(): void {
 // ACTUAL wire (alignedMsgIdsForWire), never a verbatim copy of the stored
 // list: two concurrent same-session LLM requests can interleave
 // (A-transform, B-transform, A-fetch), and only the fetch-time re-proof
-// converts that race from a mis-pin into a degrade. Anthropic-wire only
-// (opencode's LLM egress); a turn pins only when every message lowers 1:1 to
+// converts that race from a mis-pin into a degrade. Covers the anthropic and
+// openai-compatible wires (opencode's LLM egress); a turn pins only when every
+// message lowers 1:1 to
 // one core (pure-text user/assistant) — tool/reasoning parts or any
 // count/role/text drift drop the whole list to content-derived, exactly like
 // the incremental lane. The server re-proves count parity + canonical shape
@@ -307,10 +308,12 @@ const V1_ENVELOPE_MAX_BYTES = 16 * 1024; // == stampedMsgIdsHeaderFromMessages b
 
 // #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) client for
 // the V1 lane — the wire-level id protocol for egress-plane sessions (same
-// SDK instance-per-lane as pi/dsh/opencode-V2). ANTHROPIC WIRE ONLY: the
-// token-level pairing proof above (alignedMsgIdsForWire) is the only one
-// this lane has for V1 bodies; IC/IR/GA V1 turns keep the legacy header
-// lane (their V2 twins stamp the envelope — every wire is covered per mode).
+// SDK instance-per-lane as pi/dsh/opencode-V2). #8464: it started out
+// anthropic-wire-only (alignedMsgIdsForWire was the only prover this lane had);
+// alignedMsgIdsForWireAuto now also lowers the openai-compatible wire, so V1
+// covers both natively instead of leaning on a V2 twin. IC/IR/GA V1 turns keep
+// the legacy header lane (their V2 twins stamp the envelope — every wire is
+// covered per mode).
 const v1Envelope = createEnvelopeAttach();
 const v1EnvelopeStampedSids = new Set<string>();
 const v1EnvelopeBailLogged = new Set<string>();
@@ -328,10 +331,15 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         if (parsed === null || typeof parsed !== "object") return;
         const b = parsed as { model?: unknown; messages?: unknown };
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) return;
-        if (!wireMessagesLookAnthropic(b.messages)) return; // anthropic-wire only
+        // #8187 was anthropic-wire-only because alignedMsgIdsForWire was the
+        // only prover this lane had; the openai lowering (alignedMsgIdsForOpenAiWire,
+        // reached via alignedMsgIdsForWireAuto) now exists too, so V1 covers the
+        // openai-compatible wire on its own instead of relying on a V2 twin.
+        // google (`contents`) / responses (`input`) bodies never reach here —
+        // the messages-array guard above already excludes them.
         const sid = headers.get("x-bili-plugin-conversation");
         if (typeof sid !== "string" || sid.trim().length === 0) return;
-        const ids = alignedMsgIdsForWire(sid.trim(), b.messages);
+        const ids = alignedMsgIdsForWireAuto(sid.trim(), b);
         // #5403/#5418: feed the shared watermark channel with the SAME proven
         // list — undefined (any misalignment) CLEARS the slot; the chokepoint
         // emitter degrades to count-only rather than riding a stale anchor.
@@ -363,7 +371,7 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             init.body = JSON.stringify(env);
             if (!v1EnvelopeStampedSids.has(sid)) {
                 v1EnvelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
             }
             return;
         }

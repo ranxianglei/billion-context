@@ -36,8 +36,18 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-function buildBody(history: unknown[]): string {
-    return JSON.stringify({ model: MODEL, stream: false, messages: history });
+// #8452: an egress-on session must declare host msgids or the universal gate
+// 400s the flow write. Both arms declare the SAME index-stable ids (append-only
+// history => message i keeps id i across turns) so the served-vs-legacy byte
+// comparison below stays apples-to-apples; the assertion reads `.messages`,
+// which msgid metadata does not touch.
+function buildBody(history: unknown[], sessionName: string): string {
+    return JSON.stringify({
+        model: MODEL,
+        stream: false,
+        messages: history,
+        biliMsgIds: history.map((_, i) => `${sessionName}-id-${i}`),
+    });
 }
 
 async function runSession(
@@ -54,8 +64,10 @@ async function runSession(
                 // The server only honors opts.sessionHeader ("x-acp-session");
                 // send the session NAME as its value so session.id (and every
                 // egress-serve log line) carries it for the direction asserts.
-                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName },
-                body: buildBody(turn.messages),
+                // x-bili-plugin turns on pluginMode so the declared biliMsgIds
+                // are honored (the pin gate requires pluginMode || wireNative).
+                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName, "x-bili-plugin": "dsh" },
+                body: buildBody(turn.messages, sessionName),
                 signal: ctrl.signal,
             });
             const t = await res.text();

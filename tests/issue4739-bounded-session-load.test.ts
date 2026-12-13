@@ -23,6 +23,10 @@ process.env.BILI_CONFIG_FILE = path.join(
     "no-config.json",
 );
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This bounded-load
+// suite exercises the legacy storage tier, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // Keep the persisted tail SMALL relative to the seeded history so the
 // pointer set is a strict subset of the message table.
 process.env.BILI_PERSIST_TAIL_TOKENS = "600";

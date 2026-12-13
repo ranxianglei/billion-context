@@ -36,7 +36,11 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
-import { projectUnit, collectCoverage } from "./unit-projection.js";
+import {
+  projectUnit,
+  collectCoverage,
+  buildProjectionShared,
+} from "./unit-projection.js";
 import {
   appendMediaRefsSection,
   collectFoldMediaRefs,
@@ -1513,6 +1517,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ctx.config,
       computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
       warn,
+      ctx.countTokens,
     );
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
@@ -1825,6 +1830,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // #3236: the pre-block sequence runs as ONE shared projection
   // (unit-projection.ts) that the recommendation side screens with — same
   // definition for advertise and execute; fatal errors are thrown verbatim.
+  // #8434: apply builds the SAME shared the screen uses (real covered set +
+  // the production countTokens), so turn-aligned steer classification no
+  // longer drifts between advertise and execute. For non-turnAligned
+  // configs every shared field is value-identical to the old inline path.
   const projection = projectUnit({
     messages: input.messages,
     state: input.state,
@@ -1833,6 +1842,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     endRef: input.spec.endRef,
     preExistingCoverage: input.preExistingCoverage,
     protectedMessageIds: input.protectedMessageIds,
+    shared: buildProjectionShared(
+      input.messages,
+      input.state,
+      input.config,
+      input.countTokens,
+    ),
     warnings,
   });
   if (projection.fatal) {
@@ -2755,6 +2770,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       maxPending,
     },
     contextBreakdown: ctxBreakdown,
+    // #8432: renderer stamp — the turn-boundary rule note rides the nudge
+    // text only when the mode is on (absent = byte-identical text).
+    turnAligned: config.turnAligned === true,
   };
 }
 
