@@ -39,7 +39,9 @@ When switching native → bili, the host's durable `surface.replaceGeneration` c
 
 ### Reusing earlier summaries
 
-Continue in the same session. Before forwarding a full replay to a generation with no folds, Bili looks back up to eight generations. It can skip missing generations and failed, fold-free ledgers with matching history. It stops at a busy or incompatible ledger. OpenAI Chat and Anthropic Messages can reuse verified folds. Responses, auxiliary calls, partial deltas and the experimental egress plane are excluded.
+This recovery path applies to full-history requests with `rollout.features.egressPlane` disabled. The current upstream default uses the egress log. In that mode the new generation gets its own envelope and acknowledgements without importing folds from the earlier transcript.
+
+Continue in the same session. Before forwarding a full replay to a generation with no folds, Bili looks back up to eight generations. It can skip missing generations and failed, fold-free ledgers with matching history. It stops at a busy or incompatible ledger. OpenAI Chat and Anthropic Messages can reuse verified folds. Responses, auxiliary calls and partial deltas are excluded.
 
 For Anthropic Messages, complete SQLite history can establish which ranges are safe to rebuild even if the source lacks a wire witness or the child already recorded a request. A tool result can receive a new SQLite sequence number without moving in the conversation. Bili checks transcript order, content, inline images and tool pairs. A retired row can explain missing assistant reasoning only. A missing ordinary message prevents reuse of the affected range. Bili leaves unverified history visible and never overwrites existing folds.
 

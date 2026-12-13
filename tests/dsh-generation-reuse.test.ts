@@ -422,6 +422,9 @@ test("full unified history repairs a failed child through a missing and a failed
     const { detectGenerationBoundary } = await import("../src/generation-boundary.js");
     const { reconcileNativeCompactionBoundary } = await import("../src/session.js");
     const before = process.env.BILI_STORAGE_UNIFIED;
+    // Raw-history recovery reads the SQLite transcript, not the egress op log.
+    const plane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     process.env.BILI_STORAGE_UNIFIED = "full";
     const store = new SessionStore({ dir, enabled: true });
     _setStoreForTest(store);
@@ -430,6 +433,8 @@ test("full unified history repairs a failed child through a missing and a failed
         _setStoreForTest(new SessionStore({ enabled: false }));
         if (before === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = before;
+        if (plane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = plane;
         fs.rmSync(dir, { recursive: true });
     });
     const f = historicalPrefix();

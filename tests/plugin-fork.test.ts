@@ -1965,16 +1965,22 @@ test("DSH reuse requires a declared main request and the supported storage plane
         for (const kind of ["no-purpose", "auxiliary", "egress-plane"]) {
             const sid = "session-gate-" + kind;
             if (kind === "egress-plane") process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-            const r = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
+            // Send exactly the protocol headers. Node fetch adds sec-fetch-mode,
+            // which would trip the egress header guard before the reuse gate.
+            const req = http.request(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
                 method: "POST",
                 headers: {
                     "content-type": "application/json", "x-bili-plugin": "dsh",
                     "x-bili-plugin-conversation": sid, "x-bili-dsh-generation-owner": sid,
                     ...(kind === "no-purpose" ? {} : { "x-bili-plugin-purpose": kind === "auxiliary" ? "session-title" : "conversation" }),
                 },
-                body: JSON.stringify({ model: "test", max_tokens: 4096, messages: h.messages }),
             });
-            assert.equal(r.status, 200, await r.text());
+            const response = once(req, "response");
+            req.end(JSON.stringify({ model: "test", max_tokens: 4096, messages: h.messages }));
+            const [r] = await response;
+            let text = "";
+            for await (const chunk of r) text += chunk;
+            assert.equal(r.statusCode, 200, text);
             assert.equal(getSession(sid).metadata.dshGenerationWitness, undefined, kind);
         }
     } finally {
