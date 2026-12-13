@@ -1,6 +1,6 @@
 # DSH model-selective native compaction
 
-Proposed in #6121. This opt-in feature targets DSH Web agent presets containing `@deepseek-ai/dsh-compaction-basic` (standard, ptc, cordis, and equivalent custom presets). Default configuration `[]` preserves bili's existing behavior. Restart the host after changing the list; existing preset instances retain their original composition.
+Proposed in #6121. This opt-in feature targets DSH Web agent presets containing `@deepseek-ai/dsh-compaction-basic` (standard, ptc, cordis, and equivalent custom presets). By default, `dsh.nativeCompactionModels` is absent and bili keeps its original session IDs. To return all models to bili after using native compaction, set the list to `[]` so that history stays isolated across DSH replacement generations. Restart DSH after changing the rules.
 
 ```json
 {
@@ -61,4 +61,4 @@ Keep the source commit/patch and tests in version control. Build candidates from
 
 Unknown future upstream versions can conflict or change behavior even when a patch applies. Stop on conflicts or failed compatibility checks, retain the installed version, and review/rebase the patch. No finite test suite guarantees compatibility with every future release.
 
-To return every model to bili after using this feature, keep the key and set `nativeCompactionModels: []`. An explicitly present empty list retains generation isolation; deleting the key or removing the patch is a separate migration and can expose an earlier bili namespace.
+Deleting `dsh.nativeCompactionModels` or removing the patch can expose an earlier bili namespace. Treat either change as a separate migration.
