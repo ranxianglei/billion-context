@@ -233,14 +233,10 @@ export function zipWireEntries(
     // and go out verbatim; whether the wire can carry a role is the SERVER's
     // call (owner principle 2026-12-11: the client never guesses, never
     // proves, never falls back).
-    // An EMPTY id cannot ride the envelope: the server rejects "" entries
-    // (envelope.ts assertLaneWireEntry — "entry has no id", a 400). A message
-    // the host never gave an id to means the envelope cannot represent this
-    // turn faithfully, so the whole turn bails and the SERVER assigns identity
-    // on the full-resend path. This is the envelope format's own floor, not a
-    // client fallback — the client is not guessing whether an id is correct,
-    // it is refusing to ship an entry the protocol says is invalid.
-    if (ids.some((id) => id === "")) return undefined;
+    // §14 (docs/egress-plane.md:232): an EMPTY id rides the envelope as "" — the
+    // server records it under its dispatched rid (row.msgid === ""), so a message
+    // the host never gave an id to (opencode V2 tool-result) no longer bails the
+    // whole turn. JUST SEND: the client never mints, rehashes, or falls back.
     return wire_.map((msg, i) => ({ id: ids[i] as string, msg }));
 }
 

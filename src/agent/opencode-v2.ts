@@ -471,14 +471,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
             const body = payload as Record<string, unknown>;
             // The entries: the SDK zip (wire detection + conversation key +
-            // length/role hard checks) over the harvested host id list. The
-            // context hook stored the ids (the http.request event carries none
-            // on real 2.x builds), alignedMsgIdsForWireAuto proves them 1:1
-            // onto THIS wire (anthropic or openai lowering, token-proof).
-            // Builds that DO surface ids on the event fall back to the legacy
-            // #5825 list (count/role-checked by the zip). undefined ids =
-            // whole-turn degrade (the legacy header lane carries the pin).
-            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body) ?? opencodeV2MsgIdList(e.messages)));
+            // length hard check) over the harvested host id list. The context
+            // hook stored the ids (the http.request event carries none on real
+            // 2.x builds). §14 / JUST SEND: with the gate on the envelope is the
+            // ONLY id channel — no legacy #5825 event.messages fallback; the
+            // server pins from the envelope and adjudicates (empty ids ride as
+            // "" under their dispatched rid).
+            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body)));
             if (env === undefined) {
                 if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
                 return;

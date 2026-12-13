@@ -543,14 +543,14 @@ export function alignedMsgIdsForWireAuto(sid: string, payload: unknown): string[
 
 /** Client ids for the FULL wire message list of one planned turn.
  *  JUST SEND: the harvested ids go out verbatim — no content/role/duplicate
- *  proof, no all-or-nothing degrade. The ONLY structural precondition is the
- *  count (positional pairing is undefined for different-length arrays); when
- *  it holds, every harvested id rides, duplicates and shape:null entries
- *  included. Correctness is the SERVER's call (owner principle 2026-12-11:
- *  the client never guesses, never proves, never falls back). */
+ *  proof, no all-or-nothing degrade, and NO client-side count proof either
+ *  (§14 / owner principle 2026-12-11: the client never guesses, never proves,
+ *  never falls back). The positional-pairing structural floor (different-length
+ *  arrays are unpairable) is enforced DOWNSTREAM by the SDK zip
+ *  (envelope-attach.ts zipWireEntries), and correctness is the SERVER's call. */
 export function alignedMsgIdsForWire(sid: string, wire: unknown): string[] | undefined {
     const stored = harvests.get(sid);
-    if (stored === undefined || !Array.isArray(wire) || stored.entries.length !== wire.length) return undefined;
+    if (stored === undefined || !Array.isArray(wire)) return undefined;
     return stored.entries.map((e) => e.id);
 }
 
