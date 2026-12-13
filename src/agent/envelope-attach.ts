@@ -216,11 +216,15 @@ function extractSystemContentForWire(payload: Record<string, unknown>, wire: Wir
 
 /** The OUTBOUND body's wire elements as {id, msg}, 1:1 with the vendor
  *  conversation array (minus the leading system/developer run where the
- *  wire keeps system INSIDE the array — openai only; responses' leading
- *  run rides the entries, its `instructions` rides x_bili_system). The ids
- *  are CORE-aligned — the kernel hoists the leading openai system run out
- *  of the id space, so it never appears in a host id list. Length mismatch
- *  = undefined: degrade over mis-pair, never zip a shifted array. */
+ *  wire keeps system INSIDE the array — openai AND responses both do:
+ *  opencode2 puts its system prompt at `input[0]` as a developer message,
+ *  and the server rejects system/developer in entries — envelope.ts
+ *  assertLaneWireEntry — so the leading run is skipped here for both; it
+ *  rides x_bili_system / the server's own systemParts hoist, never the
+ *  entries). The ids are CORE-aligned — the kernel hoists the leading
+ *  system run out of the id space, so it never appears in a host id list.
+ *  Length mismatch = undefined: degrade over mis-pair, never zip a shifted
+ *  array. */
 export function zipWireEntries(
     messages: unknown,
     ids: readonly string[] | undefined,
@@ -228,7 +232,7 @@ export function zipWireEntries(
 ): EnvelopeEntry[] | undefined {
     if (ids === undefined || !Array.isArray(messages)) return undefined;
     let lead = 0;
-    if (wire === "openai") {
+    if (wire === "openai" || wire === "responses") {
         while (lead < (messages as unknown[]).length) {
             const m = (messages as unknown[])[lead];
             const role = m !== null && typeof m === "object" && !Array.isArray(m)

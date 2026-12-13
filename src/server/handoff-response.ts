@@ -4,6 +4,11 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
+import { recordEgressReply } from "./egress-lane-io.js";
+import { getStore } from "../persist.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { recordEgressGenerationOrphan, EGRESS_SYSTEM_MSGID } from "../storage/egress-record.js";
+import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -117,6 +122,58 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discard,
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // Record-at-generation (#8452 h_ orphan): persist each reply message
+            // into the egress flow NOW — before the client echoes it back — so the
+            // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
+            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
+            // h_… rows by content and blanks them, so the response never faults on
+            // the identity guard and never duplicates a row. No-op when the egress
+            // plane is off (no egress store); a recording failure never breaks the
+            // reply path.
+            try {
+                if (egressPlaneGateOn()) {
+                    const egressStore = getStore()?.egressOpLogStore?.();
+                    if (egressStore != null) {
+                        // Host-skip — the SAME policy recordEgressReply enforces
+                        // (src/server/egress-lane-io.ts): orphan rows exist for
+                        // IDLESS sessions (proxy/MCP/no-msgid), whose reply has
+                        // no other durable record. Host (pluginMode) sessions
+                        // re-send their whole conversation on restart (replies
+                        // included), and a "" row would collide with the idless
+                        // sentinel — fork copies the op log verbatim and
+                        // tail-drops by msgid, and fold coordinates index rows
+                        // positionally, so extra "" rows break both (every turn
+                        // would churn +1I+1D retiring the orphan the host echo
+                        // never matches). A ledger holding any host-id row IS a
+                        // host session; skip it. #8514 sticky rule: a session
+                        // that EVER held a real msgid stays skipped even if a
+                        // fold retired those rows from the view. No recorded
+                        // request yet → nothing to append to (same precondition
+                        // as recordEgressReply).
+                        const view = egressStore.egressStateView(session.id);
+                        const ledgerIsHost =
+                            view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
+                            || (egressStore.egressHasHostMsgid?.(session.id) ?? false);
+                        if (view.length > 0 && !ledgerIsHost) {
+                            const nowMs = Date.now();
+                            for (const entry of messages.values()) {
+                                const m = restampForJoin(protocol, entry.message);
+                                const base = baseIdOfCore(m);
+                                if (base === null) continue;
+                                recordEgressGenerationOrphan({
+                                    store: egressStore,
+                                    sessionId: session.id,
+                                    message: { ...m, id: base, orphan: true },
+                                    nowMs,
+                                });
+                            }
+                        }
+                    }
+                }
+            } catch {
+                // egress recording is best-effort (shadow lane, zero impact):
+                // a store or write failure must never break the reply path.
+            }
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
@@ -172,6 +229,51 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // bounded by the HANDOFF_REPLY_MAX_BYTES cap) — accepted to
                 // close the idle-persistence gap without touching the view.
                 if (rows.length > 0) session.metadata["handoffReply"] = { request, rows };
+            }
+            // 2026-12-10 (server-issued identity): record the reply into the
+            // egress op log so it carries a server-issued rid and survives a
+            // restart. The metadata stash above is stripped for egress sessions,
+            // so without this the reply would be lost on restart (the #6947
+            // idle-persistence gap, egress flavour). Kernel ids are derived
+            // EXACTLY as the stash does (ClusterCounter pre-seeded from the
+            // conversation) and the same case the stash skips is skipped here.
+            // Best-effort — never breaks the response.
+            //
+            // m7 (review): a folded re-render snapshot is a PRUNED view, so
+            // seeding the cluster counter from it under-counts occurrences and
+            // mints reply ids that won't join the re-send (churn). The egress
+            // ledger is the full, unpruned history — seed from it when the
+            // snapshot is folded so the reply is STILL recorded (fold state must
+            // not block reply persistence; a restart in this window used to lose
+            // it, and chain-continuation clients never re-send to self-heal).
+            // When the ledger is unavailable the snapshot fallback degrades to
+            // the pre-m7 best effort — recordEgressReply self-guards on the same
+            // ledger, so a wrong-seed recording is rejected before it lands.
+            if (Array.isArray(snapshot)) {
+                try {
+                    let ledgerCore: BiliMessage[] | null = null;
+                    if (session.lastMessagesFolded === true) {
+                        const st = getStore()?.egressOpLogStore();
+                        const view = st?.egressStateView(session.id) ?? [];
+                        if (view.length > 0) ledgerCore = rebuildCoreFromLog(view);
+                    }
+                    const egressClusters = new ClusterCounter();
+                    const seed: readonly BiliMessage[] = ledgerCore ?? snapshot;
+                    for (const m of seed) {
+                        const b = baseIdOfCore(m);
+                        if (b !== null) egressClusters.next(b);
+                    }
+                    const derived: BiliMessage[] = [];
+                    for (const entry of messages.values()) {
+                        const m = restampForJoin(protocol, entry.message);
+                        const b = baseIdOfCore(m);
+                        if (b === null) continue; // image-part core — skip (same rule as the stash)
+                        derived.push({ ...m, id: egressClusters.next(b) });
+                    }
+                    if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
+                } catch {
+                    /* best-effort: reply recording must never break the response */
+                }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);

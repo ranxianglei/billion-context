@@ -43,6 +43,10 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const HERMETIC = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4323-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(HERMETIC, "no-config.json");
 delete process.env.BILI_STORAGE_UNIFIED;
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This drift-escalation
+// suite exercises the legacy shadow tier, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const PREV_UNIFIED = process.env.BILI_STORAGE_UNIFIED;
 

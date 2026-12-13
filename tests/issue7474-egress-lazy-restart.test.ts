@@ -46,10 +46,16 @@ function history(n: number): unknown[] {
 }
 
 async function turn(base: string, n: number): Promise<unknown[]> {
+    // #8452: an egress-on session must declare host msgids or the universal gate
+    // 400s the flow write. The ids are deterministic per message POSITION and
+    // stable across turns AND the restart below — history is append-only, so
+    // position i is the same message every turn, and the flow matches rows by
+    // msgid to serve the canonical prefix byte-identically after a flow-only boot.
+    const messages = history(n);
     const res = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": SID },
-        body: JSON.stringify({ model: MODEL, stream: false, messages: history(n) }),
+        headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": SID, "x-bili-plugin": "dsh" },
+        body: JSON.stringify({ model: MODEL, stream: false, messages, biliMsgIds: messages.map((_, i) => `${SID}-id-${i}`) }),
     });
     const body = await res.text();
     assert.equal(res.status, 200, `turn ${n} failed: ${res.status} ${body.slice(0, 200)}`);

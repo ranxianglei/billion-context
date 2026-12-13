@@ -54,7 +54,8 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
@@ -77,6 +78,7 @@ export async function prepareAnthropic(
      *  `model`, so the diag line below would otherwise print `undefined`. */
     resolvedModel?: string,
     decide?: DecideConfig,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -202,7 +204,9 @@ export async function prepareAnthropic(
     // #2483: single source for the effective render strategy — processTurn, the
     // diag log and Prepared must all report what was actually rendered (the
     // log label used to hardcode "text-only" and lie under renderNone).
-    const renderStrategy = knobRenderNone() ? "none" : "text-only";
+    // #8523: aligned with the openai lane (#8260) — tool results are plain
+    // string content on this wire too, so a leading <acp> line is wire-safe.
+    const renderStrategy = knobRenderNone() ? "none" : "text-plus-tool-result";
 
     // #1085: sticky head-system anchor — freeze the client's own `system` text
     // at first sight and forward it byte-stable; detected changes ride as
@@ -299,7 +303,10 @@ export async function prepareAnthropic(
         // tryIncrementalPin (anchor + width, the width = the tail elements).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId);
-            checkAppendReplay(env, sessionId);
+            // #8452 fold-rebuild: skip the replay fence for the internal
+            // post-fold re-prepare (same envelope, tail already recorded);
+            // a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
@@ -365,6 +372,36 @@ export async function prepareAnthropic(
         // client must be told to send the full form again).
         if (msgidPinMode === "full" || (featureEnabled("pluginMsgIdIncremental") && msgidPinMode !== null)) {
             msgidModeHeaders = { [MSGID_MODE_HEADER]: msgidPinMode };
+        }
+        // #8312 (the table-as-input-domain flip): PRE-KERNEL authority seam —
+        // this lane joins the openai lane's shape: the kernel's INPUT is the
+        // flow's bytes for existing rows (probe-verified) plus the client's
+        // fresh tail. The swap feeds maybeSnapshotView / stampEgressRids
+        // below exactly as the client view did; post-kernel, the RECORDED
+        // view is served back through coreToAnthropic (the outbound IS the
+        // table). Unreadable flow → hard fail (EgressAuthorityRejectError);
+        // probe failure = legacy for this turn (flow NOT advanced).
+        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
+        let egressAuth: EgressAuthorityOutcome | null = null;
+        let egressArmed = false;
+        let egressSwapApplied = false;
+        if (egressPlaneGateOn() && !anthropicTitleGen) {
+            egressArmed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen })
+                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // #7574: resolve runs on EVERY egress-on turn, armed or not — a
+            // damaged mirror log must log "turn not recorded" (record-only,
+            // write skipped) exactly as it refuses to run on client bytes
+            // (armed, hard fail). The record gate below keys off the outcome
+            // (recordCore === null → skip).
+            const st = getStore().egressOpLogStore();
+            if (st) {
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                if (egressArmed && egressAuth.swappedCore !== null) {
+                    msgs = egressAuth.swappedCore;
+                    originalMessages = msgs;
+                    egressSwapApplied = true;
+                }
+            }
         }
         // #3756 snapshot render: outbound prefix from the unified transcript
         // (fold-time ids, immune to identity re-mints); live tail keeps the
@@ -459,7 +496,6 @@ export async function prepareAnthropic(
             log("info", `[${sessionId}] [acp-gen-boundary] ref ledger belongs to a previous generation — ACP compression state rebased onto the current one`);
         }
         let dshRebased = false;
-        const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
         if (!anthropicTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
@@ -675,35 +711,38 @@ export async function prepareAnthropic(
         }
 
         systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMarkers, laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log));
-        // #7398 all-lanes (ruling 7439-4/5): the single shared authority
-        // seam (egress-lane-io). This lane sits POST-kernel: the swapped
-        // core becomes the outbound rebuild and the recorded bytes. Turn 1
-        // = bootstrap (client bytes recorded once); turn 2+ = existing rows
-        // carry flow bytes, fresh rows stay client bytes; probe failure =
-        // legacy (flow NOT advanced, re-attempts next turn). Unreadable
-        // flow → hard fail.
-        // #7574: the swap (server authority) is armed by the ONE shared rule
-        // (egressAuthorityArmed — same as the OpenAI lane: plugin turn, ids
-        // pinned, not a title request). Every other main turn is only
-        // recorded, and an unreadable log then means "not recorded", not a
-        // failed request.
+        // #8312 (the table-as-input-domain flip): RECORD the kernel's output
+        // against the pre-kernel resolve's base, then serve the recorded view
+        // back through the lane's converter — the outbound IS the table (flow
+        // bytes for existing rows + this turn's fresh tail). The reject check
+        // now sits pre-kernel (the seam above): a rejected turn never runs
+        // processTurn, nothing is recorded, the retry self-heals. Record-only
+        // turns (never armed, no latch) resolve pre-kernel too (so a damaged
+        // mirror logs "turn not recorded" here as well), record against the
+        // resolved base, and keep their default outbound — no swap.
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             const st = getStore().egressOpLogStore();
-            if (st) {
-                // #8098: session-latch arming (KDD#25) — once latched, degraded
-                // turns stay gated (see the identical note in prepare-openai).
-                const armed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen })
-                    || (pluginMode && session.metadata["egressAuthority"] === true);
-                // The reject check sits AFTER processTurn here (the openai
-                // lane has it pre-kernel, prepare-openai.ts:384): the decision
-                // does not depend on the turn content, but the record needs
-                // the transformed lane shape. A rejected turn leaves only
-                // in-memory kernel state — nothing is recorded and the retry
-                // self-heals (single-txn, idempotent).
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, extractSystem(systemOut) ?? "", log, egressBlockLedgerFor(session), armed);
-                if (served !== null) {
-                    rebuiltMessages = coreToAnthropic(served, anthropicCacheMarks ?? clientCacheControls);
+            // #7574: recordCore === null = resolve refused to hand this turn a
+            // recordable view (damaged log — "turn not recorded" already
+            // logged — or armed probe failure: the ruling keeps the flow
+            // unadvanced). Skip the write; the turn keeps its default
+            // outbound and the retry self-heals.
+            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
+                const recorded = recordEgressTurnSafely(st, sessionId, {
+                    prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
+                    baseSeq: egressAuth?.baseSeq ?? 0,
+                    conversation: laneCoreForRecord,
+                    systemText: extractSystem(systemOut) ?? "",
+                    log,
+                    blockLedger: egressBlockLedgerFor(session),
+                    armed: egressArmed,
+                    reanchor: envDebug?.cmd === "create",
+                });
+                if (recorded !== null && egressSwapApplied) {
+                    const rebuilt = rebuildCoreFromLog(recorded);
+                    if (rebuilt !== null) {
+                        rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls);
+                    }
                 }
             }
         }

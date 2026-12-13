@@ -55,7 +55,7 @@ const ANCHOR_INPUT = 5000;
 // regressed).
 const LINE = (i: number) =>
     `const handler_${i} = (req: Request, res: Response) => { res.status(200).json({ status: "ok", id: ${i}, ts: Date.now() }); };`;
-const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(62);
+const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(50);
 
 type Msg = { role: string; content: unknown };
 

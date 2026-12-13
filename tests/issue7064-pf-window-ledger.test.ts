@@ -43,6 +43,10 @@ test("watermark-HIT window snapshot must not retire the ledger prefix (#7064)", 
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+    // any self-generated h_ id fails the egress_flow write). This pf-window-ledger
+    // suite exercises the legacy storage tail, not the egress plane — pin it OFF.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const savedRollout = process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK;
     process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = "1";
     const logs: string[] = [];

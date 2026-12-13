@@ -26,6 +26,8 @@ import {
 } from "./turn-integrity.js";
 import type { IntegrityPre } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
+import { defaultCountTokens } from "./tokenize.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
@@ -80,8 +82,10 @@ export interface UnitProjectionInput {
   warnings?: string[];
   /** #5337 option A: per-pass O(n) derivations shared by every unit screened
    *  against the SAME (messages, state, config) triple — build once with
-   *  {@link buildProjectionShared}. Omitted callers (the single-shot
-   *  apply/report paths) compute inline exactly as before. */
+   *  {@link buildProjectionShared}. #8434: screen, report AND apply all pass
+   *  it now, so the turn-aligned classification cannot drift between the
+   *  advertise and execute sides; the inline fallbacks below remain for
+   *  standalone projections only. */
   shared?: ProjectionShared;
   /** #5789 recovery ladder (internal): nested block ids kept ACTIVE even
    *  though they sit inside the span — the merge proceeds without consuming
@@ -921,6 +925,10 @@ export interface ProjectionShared {
   toolPairExtremes: Map<string, [number, number]>;
   /** Last visible user anchor (drives the #3953 truncation warning note). */
   anchorMessage: CoreMessage | undefined;
+  /** #8432 turn-aligned: raw ids of mid-turn user appends ("steers") —
+   *  carved from fold ranges like protected exchanges. Undefined when
+   *  turnAligned is off (zero cost on the default path). Immutable. */
+  turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
   /** Index spans [start..end] of every active block's effectiveMessageIds
@@ -936,6 +944,7 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
+  countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
@@ -957,6 +966,7 @@ export function buildProjectionShared(
     }
   }
   const byId = buildIndexByMessageId(messages);
+  const covered = coveredMessageIds(state);
   return {
     byId,
     liveCarrierIds,
@@ -966,9 +976,17 @@ export function buildProjectionShared(
     baseProtectedCallIds,
     pairByCallId: buildPairMap(messages),
     toolPairExtremes: buildToolPairExtremes(messages),
-    anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
+    anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
     blockSpans: buildBlockIndexSpans(state, byId),
+    // #8432: one classification per projection pass. Screen, report AND
+    // apply all build it here from the same real covered set + production
+    // estimator (#8434 Findings A/B); the ?? fallback in
+    // filterProtectedToolMessages is a defensive last resort only.
+    turnSteers:
+      config.turnAligned === true
+        ? classifyTurnMessages(messages, covered, config, countTokens).steers
+        : undefined,
   };
 }
 
@@ -1304,6 +1322,24 @@ function filterProtectedToolMessages(
       protectedCallIds.has(msg.toolCallId)
     ) {
       removedIds.add(id);
+    }
+  }
+
+  // #8432 turn-aligned: mid-turn appends ("steers") carve exactly like
+  // protected exchanges — span-safe, stay visible, never folded. Turn
+  // ANCHORS are NOT carved here: they are soft-zone members and the range-
+  // level #3953 truncation (protectedMessageIds) keeps them out of ranges
+  // before this gate runs. All projection passes (screen, report, apply)
+  // classify from the SAME real covered set via buildProjectionShared
+  // (#8434 Finding B — an empty covered set can disagree across a fold);
+  // the inline empty-covered fallback below is a defensive last resort for
+  // callers that bypass shared entirely.
+  if (config.turnAligned === true) {
+    const steers =
+      shared?.turnSteers ??
+      classifyTurnMessages(messages, new Set<string>(), config).steers;
+    for (const id of directMessageIds) {
+      if (steers.has(id)) removedIds.add(id);
     }
   }
 

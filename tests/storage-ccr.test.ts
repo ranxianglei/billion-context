@@ -11,6 +11,10 @@ import { createContentStore, createInitialState } from "acp-kernel";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { loadLegacyView } from "../src/storage/ingest.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// CCR content-store persistence (#2960 ③), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // readRecord-style file inspection requires the plain-JSON codec.
 process.env.BILI_PERSIST_ZSTD = "0";

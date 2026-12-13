@@ -99,18 +99,9 @@ export function sanitizeResponsesInputIds(input: unknown): void {
     }
 }
 
-/**
- * Responses input flattens a mixed assistant turn (text + tool calls) into
- * separate items, so the whitespace-only text deltas SGLang/vllm-class models
- * emit before tool calls land as standalone 1-2 token message items (omp
- * serializes exactly this shape). Left alone, every one gets an acp render
- * tag — a 42-token wrapper around pure whitespace — and burns a message ref
- * the model later has to reason about. Content-free by definition, so drop
- * them before projection; deterministic per request, keeping refs stable.
- */
-export function dropWhitespaceResponsesMessages(input: unknown): number {
-    if (!Array.isArray(input)) return 0;
-    let dropped = 0;
+function whitespaceDroppableIndices(input: unknown): number[] {
+    const dropped: number[] = [];
+    if (!Array.isArray(input)) return dropped;
     for (let i = input.length - 1; i >= 0; i--) {
         const rec = input[i] as Record<string, unknown>;
         if (rec === null || typeof rec !== "object") continue;
@@ -149,11 +140,51 @@ export function dropWhitespaceResponsesMessages(input: unknown): number {
         // tag wrapping a real ref over real content keeps the message alive;
         // only tag-over-nothing is droppable.
         if (text !== undefined && stripRenderTags(text).trim() === "") {
-            input.splice(i, 1);
-            dropped++;
+            dropped.push(i);
         }
     }
-    return dropped;
+    return dropped.reverse();
+}
+
+/**
+ * Responses input flattens a mixed assistant turn (text + tool calls) into
+ * separate items, so the whitespace-only text deltas SGLang/vllm-class models
+ * emit before tool calls land as standalone 1-2 token message items (omp
+ * serializes exactly this shape). Left alone, every one gets an acp render
+ * tag — a 42-token wrapper around pure whitespace — and burns a message ref
+ * the model later has to reason about. Content-free by definition, so drop
+ * them before projection; deterministic per request, keeping refs stable.
+ */
+export function dropWhitespaceResponsesMessages(input: unknown): number {
+    if (!Array.isArray(input)) return 0;
+    const dropped = whitespaceDroppableIndices(input);
+    for (let i = dropped.length - 1; i >= 0; i--) input.splice(dropped[i], 1);
+    return dropped.length;
+}
+
+/**
+ * Same decision as dropWhitespaceResponsesMessages, but reports the dropped
+ * item indices (ascending) WITHOUT mutating — callers that carry a PARALLEL
+ * per-item array (the msgid envelope, src/msgid-pin.ts) must shrink it in
+ * lockstep: the responses lane pins ids positionally, so a dropped item
+ * whose id survives desynchronizes the two arrays and the FULL-form check
+ * in runStage0 re-classifies the request as a TAIL delta — every id after
+ * the hole mis-pins and the fold anchor row loses its identity downstream.
+ */
+export function dropWhitespaceResponsesMessageIndices(input: unknown): number[] {
+    return whitespaceDroppableIndices(input);
+}
+
+/** Shrink a POSITIONAL per-item id array in lockstep with dropped items:
+ *  the responses lane pins msgids by index (src/msgid-pin.ts applyMsgIdPin),
+ *  so every dropped item index must remove exactly the id at that position —
+ *  an id array that outlives its item desynchronizes the two arrays and the
+ *  FULL-form check in runStage0 (declaredIds.length === msgs.length) then
+ *  misreads the request as a TAIL delta, mis-pinning every id after the hole.
+ *  Pure: the input array is never mutated. */
+export function shrinkParallelMsgIds(ids: readonly unknown[], droppedIdx: readonly number[]): unknown[] {
+    const drop = new Set(droppedIdx);
+    return ids.filter((_item, i) => !drop.has(i));
 }
 
 const RENDER_TAG_RE = new RegExp("\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\x3e[^\x3c]*\x3c\\/" + ACP_NAME_ALT + "\x3e|\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\\/\x3e", "g");

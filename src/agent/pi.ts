@@ -645,7 +645,7 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
             return undefined;
         }
         const wireAligned = fmt === "anthropic"
-            ? laneMsgIdsForWire(wire, branch)
+            ? laneMsgIdsForWire(wire, branch, { elementAligned: true })
             : fmt === "responses"
             ? laneMsgIdsForResponsesWire(wire, branch)
             : laneMsgIdsForOpenAiWire(wire, branch);

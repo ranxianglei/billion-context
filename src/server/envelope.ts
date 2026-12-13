@@ -67,6 +67,7 @@ import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 
 const ENV_BODY_FIELD = "x_bili_env";
 export const ENV_ACK_HEADER = "x-bili-ack";
@@ -122,14 +123,19 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
 }
 
 /** The reject class the lane catch rethrows and the server funnel maps to
- *  a hard 400 (x-bili-env-fault: malformed|reanchor|egress_identity).
+ *  a hard 400 (x-bili-env-fault: malformed|reanchor|egress_identity|
+ *  chain_anchor_unresolved).
  *  `envelope_reanchor` recovery = one create; `envelope_malformed` recovery
  *  = the client permanently disables the session (legacy lane) — see the v5
  *  header. `egress_identity` (#8098: a content-derived id minted into a
  *  host-id session, or a wire id reused for a different message) recovery =
- *  forget the ack, next turn re-sends `create` — the ledger is untouched. */
+ *  forget the ack, next turn re-sends `create` — the ledger is untouched.
+ *  `chain_anchor_unresolved` (2026-12-10 owner ruling — previous_response_id
+ *  as identity anchor: a declared chain turn whose record would rewrite or
+ *  retire ledger rows) recovery = resend the full input without
+ *  previous_response_id — the ledger is untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -142,7 +148,7 @@ export function envelopeGateOn(sessionId: string): boolean {
     return egressPlaneGateOn() && featureEnabled("pluginEnvelope");
 }
 
-function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity", detail: string): never {
+function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved", detail: string): never {
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 
@@ -182,12 +188,55 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
 }
 
+/** Resolve an append anchor to its position in the live view. The anchor is
+ *  normally a live ledger row; but a fold may have retired it — preflight
+ *  compression relaxes the soft recent-zone under context pressure (#1841/#330)
+ *  and can fold the last-acked element into a block. The block's summary
+ *  carrier (`acp_summary_<blockId>`) then sits at the fold point and IS the
+ *  anchor's new position: the append's tail continues from there (the client's
+ *  tail is unchanged). Returns the view index (the anchor row, or its fold
+ *  summary), or -1 when the anchor is genuinely absent (never recorded / branch
+ *  divergence) — the caller faults `envelope_reanchor`. A corrupt/unavailable
+ *  block view degrades to the direct answer; never a false resolution. */
+function resolveAnchorIndex(
+    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot> } | null | undefined,
+    sessionId: string,
+    view: readonly { msgid: string }[],
+    anchorId: string,
+): number {
+    let idx = -1;
+    for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) idx = i;
+    if (idx >= 0) return idx;
+    // Not a live row: it may have been folded into a block. Resolve the anchor
+    // to that block's summary carrier position in the live view.
+    if (!st || typeof st.egressBlockView !== "function") return idx;
+    let blocks: Map<string, EgressBlockSnapshot>;
+    try {
+        blocks = st.egressBlockView(sessionId);
+    } catch {
+        return idx;
+    }
+    for (const [blockId, snap] of blocks) {
+        if (snap.effectiveMessageIds?.includes(anchorId)) {
+            const summaryId = `acp_summary_${blockId}`;
+            for (let i = view.length - 1; i >= 0; i--) {
+                if (view[i]!.msgid === summaryId) return i;
+            }
+        }
+    }
+    return idx;
+}
+
 /** Anchor check (append): the anchor id must be a LIVE ledger row — the
  *  positional proof the new tail continues from. Id lookup, no byte
- *  reship (the server owns the rows). Not found (never recorded, or
- *  retired by a fold) → 400 envelope_reanchor: one `create` re-sends the
- *  full branch and the ledger converges in one turn. A corrupt/missing
- *  store is the same fault — never guess a position. */
+ *  reship (the server owns the rows). A fold may have retired the anchor into
+ *  a block; resolveAnchorIndex then maps it to that block's summary carrier, so
+ *  the append continues from the fold point instead of faulting (the
+ *  fold-retired-anchor case: a fold retires the message a client anchors to).
+ *  Genuinely absent (never recorded / branch divergence) → 400
+ *  envelope_reanchor: one `create` re-sends the full branch and the ledger
+ *  converges in one turn. A corrupt/missing store is the same fault — never
+ *  guess a position. */
 export function checkAppendAnchor(env: Envelope, sessionId: string): void {
     if (env.cmd !== "append" || env.anchorId === undefined) return;
     const st = getStore()?.egressOpLogStore();
@@ -199,8 +248,7 @@ export function checkAppendAnchor(env: Envelope, sessionId: string): void {
         reject(sessionId, "envelope_reanchor", "ledger unreadable — re-anchor");
         return;
     }
-    const live = new Set(view.map((r) => r.msgid));
-    if (!live.has(env.anchorId)) {
+    if (resolveAnchorIndex(st, sessionId, view, env.anchorId) < 0) {
         loggerLog("warn", `[envelope][${sessionId}] anchor ${env.anchorId} not in the live ledger (${view.length} rows) — 400, client re-creates`);
         reject(sessionId, "envelope_reanchor", `anchor id not in the live ledger`);
     }
@@ -402,7 +450,7 @@ export function rebuildAppendPrefix(sessionId: string, anchorId: string): { pref
     const view = st?.egressStateView(sessionId);
     let anchorLast = -1;
     if (view !== undefined) {
-        for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) anchorLast = i;
+        anchorLast = resolveAnchorIndex(st, sessionId, view, anchorId);
     }
     if (view === undefined || anchorLast < 0) {
         reject(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");
