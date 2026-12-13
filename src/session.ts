@@ -828,6 +828,12 @@ export type Session = {
      *  sessions are deliberately NOT stamped — their staleness is real and they
      *  must stay first in line to go. */
     coldLoadedAt?: number;
+    /** In-memory only (NOT persisted): on-disk savedAt / updated_at captured at
+     *  cold-load before stampExisting/adoptOrCreate bumps lastSeen (#8206). */
+    persistedSavedAt?: number;
+    /** In-memory only (NOT persisted): true once the one-shot orphaned pre-#7525
+     *  legacy fork-lane check has run for this cold-loaded session (#8206). */
+    legacyForkChecked?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): the most recent
      *  successful compress, set by applyRanges and read by the replay/preflight
      *  retry callbacks to correlate a transient upstream rejection with the

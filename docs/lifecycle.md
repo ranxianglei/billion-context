@@ -31,7 +31,7 @@
 | `BILI_CODEX_COMPACT` | #3008 | codex compaction 拦截 kill-switch（intercept/pass）；intercept 覆盖显式与内联 auto-compact（SUMMARIZATION_PROMPT 识别） | intercept-by-default 站稳后评估 pass 模式是否还有人需要 | 默认 intercept |
 | `BILI_CODEX_STATE_MODE` | #2222/#3321 | codex 状态库策略逃生舱：`auto`（默认，二进制支持 CODEX_SQLITE_HOME 则 shared，否则 legacy）/ `legacy`（始终旧拷贝路径）/ `shared`（请求 shared，二进制太旧时降级 legacy 并告警）；非法值告警后按 auto（src/launcher.ts:3674） | shared/auto 策略站稳（#3321 并发车道落地后观察）后评估去留 | 在用（默认 auto） |
 | `BILI_SQLITE_AUTO_DOWNLOAD` | #2833 | sqlite 引擎自下载开关（严格 1/0 > 文件 > 默认 true；被拒时仍用缓存副本） | —（转正为常设安全阀则移 §2） | 在用（默认 true） |
-| `BILI_NATIVE_ATTACH_EXTERNAL` | #1322/#1335 | 外部 attach opt-in：默认拒绝 attach 到会长命于会话的实例（拒绝文案见 launcher.ts:3561） | —（长期安全姿态则移 §2） | opt-in（默认 false） |
+| `BILI_NATIVE_ATTACH_EXTERNAL` | #1322/#1335/#8002 | 外部 attach opt-in：默认拒绝 attach 到会长命于会话的实例（拒绝文案见 launcher.ts:3561）；#8002 起为 attach-only —— 无可附着实例时拒绝派生会话代理（降级直连+重试） | —（长期安全姿态则移 §2） | opt-in（默认 false） |
 | `BILI_LAUNCHER_DIRECT` | launcher direct-URL 模式 | `=1` 进入直通 URL 模式：LLM 流量不过代理 ⇒ 无压缩（只有 bili MCP 调用可用）；默认 MITM | —（两种模式都是正式入口则移 §2） | opt-in（`=1`） |
 | `BILI_LAUNCHER_PLUGIN` | launcher plugin 车道 | `=0` kill switch 回 wire 注入工具；`=1` 强制 plugin 车道；缺省自动 | plugin 车道成为唯一车道后退役 kill switch | 默认 auto |
 | `BILI_RESIGN` / `BILI_RESIGN_PASSTHROUGH` / `BILI_RESIGN_BENEFIT` / `BILI_CODEARTS_REF` | #1884 / #2090 | 签名上游重签特性族：`=0` 整族下线（回到 #1884 前重写行为）；passthrough 是「此链路不带压缩」的显式确认通道 | 特性族定型后各成员转 §2 | 特性族在用（`=0` 可整族下线） |
@@ -144,6 +144,9 @@
 | `BILI_STORAGE_ALLOW_LEGACY_DEGRADE` | 纯 SQLite 姿态下证实损坏拒启的逃生阀（#7156）：设 1/true/on 恢复旧契约（响亮告警后不挂索引启动、以 JSON 路径服务，尽管此时损坏索引是唯一持久副本）；缺省 off、不被任何配置值隐含 |
 | `BILI_TEST_FORCE_FULL_DDL` | TEST-ONLY 逃生口（KDD #25 / #7735）：egressPlane 开的实例设 1 时强制创建全部 12 张 legacy 表（测试套件在 eg 实例上走 legacy 读路径用）；生产永不设置；无配置文件键（刻意测试面） |
 | `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES` | storage.walJournalSizeLimitBytes——SQLite WAL 回收字节上限（#3250；垃圾/非正值落回文件/默认层，不让 typo 崩 boot） |
+| `BILI_FOLD_MAX_ORDER` | compress.foldMaxOrder，默认 32768（下限 1024）——持久化的 fold 顺序主干/锚点窗口长度；主干随每次保存整块重写，按会话规模控制写放大 |
+| `BILI_FOLD_FAST_RESEND_DELTA` | compress.foldFastResendDelta，默认 512——干净重发快路径允许的最大追加尾巴（条消息）；超出则退回完整对账阶梯 |
+| `BILI_CACHE_LEDGER_LINES_MAX` | compress.cacheLedgerLinesMax，默认 0＝不限——metadata_json 内 cache-ledger `lines` 窗口上限；账本仍是完整诊断历史（#6256），需要限制单次保存体积时才开启 |
 | `BILI_MYSQL_DSN` | storage.mysql.dsn——mysql 引擎连接串（env > 文件 > ""；空 = mysql 不可用走 sqlite，#3388/#3931） |
 | `BILI_TEST_FORCE_FULL_DDL` | 测试专用逃生口（KDD #25，#7735）：`egressPlane` 开启时**新建**库默认只建 7 表（核心三件套 sessions/session_ext/kv_store + 四张 egress 表）、12 张 legacy 表不建；断言门禁前 legacy 表形状的测试套件设 `=1` 强制建全表、模拟门禁前的库；生产永不设置（读点 src/storage/shadow.ts:429 `UnifiedShadow.maybeOpen`） |
 
@@ -154,7 +157,7 @@
 | `BILI_DUMP_4XX` | `=1` 或 diagnostics.dump4xx：4xx 时落盘精确重放 body（#762/#276，默认 off） |
 | `BILI_DUMP_4XX_MAX_BYTES` | dump 单文件上限，2 MiB（floor 1 KiB） |
 | `BILI_DUMP_MAX_TOTAL_BYTES` | dump 总量上限，默认 off(null) |
-| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 off(null) |
+| `BILI_DUMP_MAX_AGE_DAYS` | dump 年龄上限，默认 3 天（#2412 默认开启；0/负数 = 关闭；启动时还有一次清扫，捕获关闭时也回收陈旧 dump） |
 | `BILI_FAKE_BUF_CAP` | fake-completion 缓冲上限，16 MiB |
 | `BILI_CONFLICT_SCAN` | thirdparty-scan 冲突扫描开关 |
 | `BILI_INVARIANT_JUDGE` | diagnostics.invariantJudge，默认 on——I1/I2 出站不变量法官（L1 顾问：violation 只 warn、流量永不拦；`=0` 解除武装，#3938 decision ②） |

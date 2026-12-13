@@ -34,6 +34,7 @@ import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { dataDir } from "../src/paths.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 
@@ -113,6 +114,7 @@ test("#7857 F3: a non-pinned session persists its core row on a 7-table egress D
         await postOk(post(body(2)), "turn 2");
 
         const candidates = [
+            join(dataDir(), "sessions", "index.db"), // XDG_DATA_HOME=dir; local (tsx) builds use the channel-suffixed data root
             join(dir, "sessions", "index.db"),
             join(dir, "data", "billion-context", "sessions", "index.db"),
         ];

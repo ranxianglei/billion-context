@@ -11,6 +11,11 @@ import { SqliteBackend } from "../src/storage/backend.ts";
 import { planIngest } from "../src/storage/ingest.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this content export suite renders from the legacy unified
+// tables, so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 function session(): Session {
     return {
         id: "jsonl-content", meta: { title: "Historical content", protocol: "responses" },

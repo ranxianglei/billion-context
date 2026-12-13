@@ -316,7 +316,7 @@ test("CLI run: holds the lock while the suite runs, second run fails fast <2s, r
 
 // ---- #5107: production-sessions leak guard + hermetic preload wiring ----
 
-test("resolveProductionSessionsDir mirrors paths.ts sessionsDir() (explicit > XDG > ~/.local/share)", () => {
+test("resolveProductionSessionsDir pins the PRODUCTION (main-channel) root (explicit > XDG > ~/.local/share)", () => {
     const explicit = join(tmpdir(), "x", "sessions-explicit");
     assert.equal(
         lck.resolveProductionSessionsDir({ BILI_SESSIONS_DIR: explicit } as NodeJS.ProcessEnv),

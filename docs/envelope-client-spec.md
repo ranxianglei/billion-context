@@ -5,13 +5,18 @@
 > silent degrade. Server side: `docs/egress-plane.md` §envelope +
 > `src/server/envelope.ts`. This page is the CONTRACT for client integrators.
 >
-> **v5 change (2026-11-30):** entries are **OpenAI wire messages** (element-
+> **v5 change (2026-11-30):** entries are **wire messages** (element-
 > granular ids), not core messages. This lets the envelope carry agentic
 > conversations — reasoning + tool_calls + tool-results + image parts — which
 > v4's core entries could not (a wire element splits into several cores; one
 > entry id must map to exactly one ledger element). Version skew is explicit:
 > v4 core-shaped entries are a hard `400 envelope_malformed`, and the client
 > then disables the session and falls back to the legacy full-resend lane.
+>
+> **4-lane extension (2026-12-04, owner ruling 四个协议都接入, #8225):** the
+> envelope rides ALL FOUR wire lanes (openai / anthropic / google /
+> responses), not only the OpenAI lane. §2 carries the per-lane entry shapes;
+> §6 carries the per-host wiring status (scan 2026-12-05).
 
 The envelope turns "who am I / what did you already store from me" from a
 per-channel best-effort into a two-command protocol: the client declares its
@@ -34,9 +39,11 @@ An integration is a fill-in-the-blanks job. A host needs to supply:
      core: the server splits one wire element into several cores (reasoning /
      text / tool-call), and the ledger's derived sibling rows (`<id>#p1`,
      …) are server-owned.
-   - `msg` is the element's **OpenAI wire message** — the same bytes that
-     ride `messages` at that position ({role, content: string|parts,
-     tool_calls?, tool_call_id?, reasoning_content?}). The server
+   - `msg` is the element's **lane wire message** — the same bytes that
+     ride the lane's conversation field at that position (openai: `messages`,
+     anthropic: `messages`, google: `contents`, responses: `input`) in that
+     lane's shape (openai: {role, content: string|parts, tool_calls?,
+     tool_call_id?, reasoning_content?}; the other lanes per §2). The server
      canonicalizes with the kernel codec; it does not store client bytes.
    - The leading system/developer run is NOT an entry — it rides
      `x_bili_system` (see §2).
@@ -53,13 +60,33 @@ fallback logic — the SDK holds all of it.
 
 ## 2. Wire contract (host-agnostic)
 
-**Scope: the OpenAI lane only.** `x_bili_env` is accepted on
-`/chat/completions` (the openai wire format). On any other lane the field is
-stripped and the request hard-fails `400 envelope_malformed` ("only accepted
-on the OpenAI lane") — a message-less minimal body relayed verbatim upstream
-would be an undiagnosable 400 from the model, never from the proxy. A client
-that only stamps openai-wire requests (the gate in the reference
-integration) never sees this.
+**Scope: all four wire lanes** (2026-12-04 owner ruling 四个协议都接入,
+#8225 — 接入就是接入: a gate-on session never falls back to the legacy
+stamp, no per-turn protocol mixing). `x_bili_env` is accepted on
+`/chat/completions` (openai wire), `/v1/messages` (anthropic wire), the
+Google `:generateContent` / `:streamGenerateContent` lanes (contents wire)
+and `/v1/responses` (Responses wire); each lane validates entries against
+ITS wire (`assertLaneWireEntry`). The field is stripped from the body on
+EVERY lane unconditionally (upstream never sees the bili key, even on
+passthrough), and a PRESENT field with the envelope gate off is a hard
+`400 envelope_malformed` drift fault on every lane — a message-less minimal
+body relayed verbatim upstream would be an undiagnosable 400 from the model,
+never from the proxy.
+
+Per-lane entry shapes:
+
+| Lane | Conversation field | Entry shape |
+|---|---|---|
+| openai | `messages` | v5 rules: role user/assistant/tool; content string or parts, assistant `tool_calls` |
+| anthropic | `messages` | role user/assistant; content string or content-block array (tool_use / thinking ride inside content) |
+| google | `contents` | role user/model; `parts` array required |
+| responses | `input` | role message (user/assistant, content string/null/block-array) or type-tagged item (`function_call` needs a string `name`, `function_call_output` a string `call_id`; other typed items lenient — the element-COUNT check is the drop guard) |
+
+System/developer content rides `x_bili_system` on EVERY lane — a
+system/developer ENTRY is a malformed 400 on all four. The client extracts
+it per wire: openai/responses → the leading system/developer run, the
+Responses `instructions` string, the Anthropic top-level `system` text, the
+Google `systemInstruction` text.
 
 Outbound request — the **minimal body** (owner ruling 2026-11-30: envelope
 sessions ship ONLY our fields — no vendor `messages`):
@@ -197,11 +224,38 @@ function onResponse(status: number, headers: Record<string, string>) {
 }
 ```
 
-Reference integration (request builder + response hook placement):
-`src/agent/pi.ts` — `attachEnvelope` + `envelopeWireEntriesOf` (outbound,
-inside the pi plugin's `before_provider_request`; ids come from the lane
-walker `resolveEnvelopeIdsForFullResend`) and `noteEnvelopeResponse`
-(inbound, in the `before_provider_response` handler).
+Reference integrations (outbound attach + inbound ack):
+
+- `src/agent/pi.ts` — `attachEnvelope` + `envelopeWireEntriesOf` (outbound,
+  inside the pi plugin's `before_provider_request`; ids come from the lane
+  walker `resolveEnvelopeIdsForFullResend`) and `noteEnvelopeResponse`
+  (inbound, in the `after_provider_response` handler). omp inherits this
+  wholesale: `src/agent/omp-native.ts` re-exports `createBiliPlugin("omp")`
+  — the omp extension IS the pi plugin, so both host ids and the ack seam
+  are the same code.
+- `src/agent/dsh-native.ts` — `maybeStampEnvelopeMsgIds` in the
+  fetch-intercept `beforeSend` chain, AFTER the incremental divert (a
+  diverted marker body never re-enters); the envelope attach runs first and
+  the legacy `x-bili-msg-ids` stamp happens only when the attach bailed.
+  Ack: `onResponse` feeds `noteResponse`. Declared-purpose (auxiliary)
+  dispatches never attach — they ride the server's SIDE LANE (passthrough,
+  no splice, #6880), where a minimal body would 400 upstream and leak the
+  bili-only fields (egressplane gate finding 2026-12-05); the server strips
+  the field on the side lane as defense in depth.
+- `src/agent/opencode-native.ts` (V1) — `opencodeV1EnvelopeBeforeSend` in
+  the fetch-intercept `beforeSend`: anthropic-wire turns whose harvested ids
+  align 1:1 with the wire (`alignedMsgIdsForWire`) swap to the minimal body;
+  every other turn keeps the legacy stamp lane. The pre-swap body is stashed
+  under a turn id so a dead-proxy direct send restores the original
+  (#3304 `prepareDirectSend`).
+- `src/agent/opencode-v2.ts` (V2) — `maybeAttachEnvelope` LAST in the
+  `http.request` hook (after the incremental divert): the body's wire is
+  detected with `detectWireFormat`, ids come from the structured
+  `e.messages` (`opencodeV2MsgIdList`), and the swapped request goes out
+  through `replaceRequestPayload` — all four lanes covered per mode. Ack:
+  the unconditionally-registered `http.response` seam feeds
+  `noteResponse` (a host without the seam keeps the create-mode degrade:
+  safe, just no append savings).
 
 ## 5. Conformance
 
@@ -223,14 +277,33 @@ An integration is "on" when:
   for a stamped session, server + client restart → create re-converges over
   the folded ledger, rid numbering strictly advances, state/flow twin stays
   exact.
+- the **egressplane gate** verifies the EVIDENCE, not just the wire
+  (owner ruling 2026-12-05: the database must record what went out).
+  `scripts/gate/ledger/selftest-envelope-gate.mjs` opens the instance's
+  `sessions/index.db` after each accepted leg and asserts the `egress_debug`
+  row's `ids` carries `body.x_bili_env` and `resp.x-bili-ack` (plus the
+  negative leg: an envelope rejected at prepare leaves NO such row); Lane P
+  (`scripts/gate/plugin-lanes.mjs`, `GATE_SNAPBASE` — the envelope rides on
+  by default with the plane, `GATE_ENVELOPE=0/1` to override) asserts the
+  same per native agent lane, with `x-bili-plugin-conversation` present in
+  the row's `inc_headers`; prefix lanes assert row presence only (their
+  bodies are stamped by the proxy itself, not by an in-process host client).
 
 ## 6. What deliberately is NOT here
 
 - **Per-host attach code** (dsh-native, opencode, …): each host fills the
   two seams above against its own request/response pipeline. The protocol is
   host-agnostic; the seams are the only per-host surface.
-- **Non-openai lanes**: the envelope is openai-lane v1. Other lanes keep the
-  legacy full-resend stamps; sending `x_bili_env` there is a loud 400.
+- **Per-host wiring status** (scan 2026-12-05, this branch):
+
+  | Host | Status | Why |
+  |---|---|---|
+  | dsh / pi / omp | wired | in-process JS seam (fetch intercept / pi extension hooks; omp re-exports the pi plugin) |
+  | opencode V1 | wired | fetch-intercept `beforeSend`; the anthropic-wire turns whose ids align 1:1 swap to the minimal body, other turns keep the legacy `x-bili-msg-ids` lane |
+  | opencode V2 | wired (id-seam build-dependent) | `http.request` hook; all four lanes via `detectWireFormat`; ack via the `http.response` seam. The host id seam itself varies by build: @opencode/cli 2.4.4 carries no ids in the event OR the wire `input`, so BOTH the envelope and the legacy stamp degrade (full resend, correct) — a build that exposes per-message ids gets full coverage without code changes |
+  | hermes | follow-up | the seam EXISTS (the `llm_request` middleware receives the full provider kwargs incl. the message list, and internal messages carry stable `MESSAGE_UID`s) but the envelope client is TypeScript: wiring needs a Python port of the §3 state machine, a two-seam uid↔wire-message alignment walker (merge witnesses make one wire message composite), and its own gate lane — owner-level identity design (KDD #18), not silently skipped |
+  | kimi / zcode | n/a | config-seam lanes (config.toml / provider-store rewrite) — no in-process body access, headers only; the full body reaches bili anyway and the egress ledger is built server-side |
+  | claude / codex / MITM + launcher lanes | n/a | no in-process JS body seam (native binaries, or bili itself sits on the path); same server-side ledger coverage |
 - **Server-side changes**: alignment, ledger writes, ack/400 emission live
   in `src/server/envelope.ts` + `prepare-openai.ts` and are covered by
   `tests/envelope-e2e.test.ts` / `tests/envelope-unit.test.ts`.

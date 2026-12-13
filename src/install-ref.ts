@@ -30,6 +30,7 @@ import { cacheDir } from "./paths.js";
 import { formatPinUntil, parsePinDuration, readPin, writePin } from "./update-pin.js";
 import type { PinRecord } from "./update-pin.js";
 import { tryAcquireLock } from "./update.js";
+import { describeChannel, parseBuildSource } from "./version.js";
 
 /** The repo this installer knows how to build. Fixed by design — this is a
  *  self-installer, not a generic git tool (scope creep = supply-surface). */
@@ -48,28 +49,74 @@ export const DEFAULT_INSTALL_PIN_DAYS = 30;
 export const DEFAULT_INSTALL_PIN_DURATION = `${DEFAULT_INSTALL_PIN_DAYS}d`;
 
 interface InstallRefSpec {
-    /** The ref git will fetch: `pull/N/head` for PRs, else the raw name. */
+    /** The ref git will fetch: `pull/N/head` for PRs, else the raw name.
+     *  "HEAD" (bare canonical-repo URL) is resolved to the default branch
+     *  at install time — git fetch accepts the raw form as a fallback. */
     ref: string;
     kind: "pr" | "ref";
 }
 
+const CANONICAL_OWNER = "ranxianglei";
+const CANONICAL_REPO = "billion-context";
+
+function isCanonicalRepo(owner: string, repo: string): boolean {
+    return owner.toLowerCase() === CANONICAL_OWNER && repo.toLowerCase().replace(/\.git$/, "") === CANONICAL_REPO;
+}
+
+/** Map a github.com URL to an install spec when it names the canonical repo.
+ *  Returns undefined for anything that is not a github.com URL. A github.com
+ *  URL of ANOTHER repo yields an error — the old code accepted any owner in a
+ *  PR URL and then failed cryptically at fetch time (the remote is fixed); a
+ *  self-installer that can only build one repo should say so up front. */
+export function urlInstallRef(t: string): { ref: string; kind: "pr" | "ref" } | { error: string } | undefined {
+    const pr = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(t);
+    if (pr) {
+        if (isCanonicalRepo(pr[1]!, pr[2]!)) return { ref: `pull/${pr[3]}/head`, kind: "pr" };
+        return { error: `bili install only builds PRs of the canonical repo (${INSTALL_REPO_URL}) — got ${t}` };
+    }
+    const repo = /github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?(?:[?#].*)?$/.exec(t);
+    if (repo) {
+        if (isCanonicalRepo(repo[1]!, repo[2]!)) return { ref: "HEAD", kind: "ref" };
+        return { error: `bili install only builds the canonical repo (${INSTALL_REPO_URL}) — got ${t}` };
+    }
+    return undefined;
+}
+
 /** Map user input to a fetchable ref. Bare PR numbers and PR URLs become
- *  `pull/N/head` (the PR's RAW head — what the PR CI tested, as-is).
- *  Anything else passes through as a branch/tag name; git validates it. */
+ *  `pull/N/head` (the PR's RAW head — what the PR CI tested, as-is). A bare
+ *  canonical-repo URL means the default branch (ref "HEAD", resolved at
+ *  install time). Anything else passes through as a branch/tag name; git
+ *  validates it. */
 export function resolveInstallRef(input: string): InstallRefSpec {
     const t = input.trim();
-    if (/^\d+$/.test(t)) return { ref: `pull/${t}/head`, kind: "pr" };
-    const m = /github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/.exec(t);
-    if (m) return { ref: `pull/${m[1]}/head`, kind: "pr" };
     if (!t) throw new Error("empty ref");
+    if (/^\d+$/.test(t)) return { ref: `pull/${t}/head`, kind: "pr" };
+    const url = urlInstallRef(t);
+    if (url !== undefined) {
+        if ("error" in url) throw new Error(url.error);
+        return url;
+    }
     // The ref reaches `git fetch origin <ref>` as a single argv slot: a
     // refspec (`a:b`) would UPDATE a local ref, a leading dash would parse
     // as an option, and anything beyond [\w./-] cannot be a branch/tag name.
     // Plain names only — git still validates existence on the fetch.
     if (!/^[\w./-]+$/.test(t) || t.startsWith("-")) {
-        throw new Error(`unsupported ref "${t}": expected a plain branch or tag name (bare PR numbers and PR URLs are mapped automatically)`);
+        throw new Error(`unsupported ref "${t}": expected a branch/tag name, a PR number, a PR URL, or the canonical repo URL (bare PR numbers and PR URLs are mapped automatically)`);
     }
     return { ref: t, kind: "ref" };
+}
+
+/** The canonical repo's default branch (symref of its remote HEAD).
+ *  undefined on any failure (offline, no network route) — callers keep the
+ *  raw ref ("HEAD") and let the git fetch resolve it the same way. */
+export async function lsRemoteHead(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+    try {
+        const out = await run("git", ["ls-remote", "--symref", INSTALL_REPO_URL, "HEAD"], { env, timeoutMs: 30_000 });
+        const m = /^ref:\s+refs\/heads\/([\w./-]+)\s+HEAD$/m.exec(out);
+        return m ? m[1] : undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 interface RunOpts {
@@ -143,13 +190,17 @@ interface InstallOptions {
     force?: boolean;
     /** Child-process env (tests inject PATH shims). Default: childEnv(). */
     env?: NodeJS.ProcessEnv;
+    /** Test seam: the persistent clone dir. Default: installSrcDir() — the
+     *  real lane MUST use that; the suite redirects so its shims cannot
+     *  poison the machine's cache (a fake .git dir there broke real installs). */
+    srcDir?: string;
     log?: (line: string) => void;
     now?: number;
 }
 
 /** The persistent shallow-clone working tree (reused across installs so
  *  re-fetching a ref is one fetch, not a fresh clone). */
-export function installSrcDir(): string {
+function installSrcDir(): string {
     return path.join(cacheDir(), SRC_DIR_NAME);
 }
 
@@ -237,8 +288,22 @@ export async function installFromRef(input: string, opts: InstallOptions = {}): 
 }
 
 async function installFromRefLocked(input: string, spec: InstallRefSpec, opts: InstallOptions, log: ((line: string) => void) | undefined, env: NodeJS.ProcessEnv, now: number): Promise<InstallResult> {
-    const srcDir = installSrcDir();
+    const srcDir = opts.srcDir ?? installSrcDir();
     await mkdir(srcDir, { recursive: true });
+
+    // "HEAD" (bare canonical-repo URL) means the repo's DEFAULT BRANCH:
+    // resolve it up front so the logs, the pin, and the build stamp record
+    // what was actually built. Resolution failure (offline) keeps the raw
+    // "HEAD" — git fetch resolves it the same way at fetch time.
+    let ref = spec;
+    log?.(`building from GitHub source: ${INSTALL_REPO_URL.replace(/^https?:\/\//, "").replace(/\.git$/, "")}${spec.ref === "HEAD" ? "" : ` @ ${spec.ref}`}`);
+    if (spec.ref === "HEAD") {
+        const branch = await lsRemoteHead(env);
+        if (branch) {
+            log?.(`default branch of the canonical repo: ${branch}`);
+            ref = { ...spec, ref: branch };
+        }
+    }
 
     // 1) Fetch the ref into the persistent shallow clone.
     const gitOpts: RunOpts = { cwd: srcDir, env, timeoutMs: FETCH_TIMEOUT_MS };
@@ -248,10 +313,20 @@ async function installFromRefLocked(input: string, spec: InstallRefSpec, opts: I
         await run("git", ["remote", "remove", "origin"], { ...gitOpts, timeoutMs: 30_000 }).catch(() => {});
         await run("git", ["remote", "add", "origin", INSTALL_REPO_URL], gitOpts);
     } else {
-        await run("git", ["remote", "set-url", "origin", INSTALL_REPO_URL], gitOpts);
+        try {
+            await run("git", ["remote", "set-url", "origin", INSTALL_REPO_URL], gitOpts);
+        } catch {
+            // The .git dir exists but is NOT a working clone (half-finished
+            // metadata, or a directory another tool wrote — a bare directory
+            // called .git is enough to fool the stat above). Re-init from
+            // scratch instead of failing the lane on stale state.
+            await rm(path.join(srcDir, ".git"), { recursive: true, force: true });
+            await run("git", ["init", "-q"], gitOpts);
+            await run("git", ["remote", "add", "origin", INSTALL_REPO_URL], gitOpts);
+        }
     }
-    log?.(`fetching ${spec.ref} …`);
-    await run("git", ["fetch", "-q", "--depth", "1", "origin", spec.ref], gitOpts);
+    log?.(`fetching ${ref.ref} …`);
+    await run("git", ["fetch", "-q", "--depth", "1", "origin", ref.ref], gitOpts);
     const sha = (await run("git", ["rev-parse", "FETCH_HEAD"], gitOpts)).trim();
     if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error(`unexpected FETCH_HEAD: ${sha}`);
     // Already on this exact build? The pin's git provenance (source.ref +
@@ -262,18 +337,20 @@ async function installFromRefLocked(input: string, spec: InstallRefSpec, opts: I
         const globalRootNow = await npmGlobalRoot(env);
         const diskVersion = await readDirVersion(path.join(globalRootNow, PKG_DIR_NAME));
         const pin = (await readPin()) ?? undefined;
-        if (diskVersion && pin?.version === diskVersion && pin.source?.kind === "git" && pin.source.ref === spec.ref && pin.source.sha === sha) {
-            log?.(`${spec.ref} @ ${sha.slice(0, 8)} is already installed (${diskVersion}) — skipping; use --force to rebuild`);
-            return { ok: true, skipped: true, version: diskVersion, sha, spec, installDir: path.join(globalRootNow, PKG_DIR_NAME) };
+        if (diskVersion && pin?.version === diskVersion && pin.source?.kind === "git" && pin.source.ref === ref.ref && pin.source.sha === sha) {
+            log?.(`${ref.ref} @ ${sha.slice(0, 8)} is already installed (${diskVersion}) — skipping; use --force to rebuild`);
+            return { ok: true, skipped: true, version: diskVersion, sha, spec: ref, installDir: path.join(globalRootNow, PKG_DIR_NAME) };
         }
     }
     await run("git", ["checkout", "-q", "--detach", sha], gitOpts);
 
     // 2) Build in the working tree (root npm install covers workspaces; the
     //    package's build script chains kernel → pi-subagents → tsup).
+    //    BILI_BUILD_SOURCE stamps the build with the ref it was built from —
+    //    the dist's build-info.json cannot know its own ref any other way.
     log?.("installing dependencies + building (this can take a few minutes) …");
     await run("npm", ["install", "--no-audit", "--no-fund"], { ...gitOpts, timeoutMs: INSTALL_TIMEOUT_MS });
-    await run("npm", ["run", "build"], { ...gitOpts, timeoutMs: INSTALL_TIMEOUT_MS });
+    await run("npm", ["run", "build"], { ...gitOpts, timeoutMs: INSTALL_TIMEOUT_MS, env: { ...env, BILI_BUILD_SOURCE: `git:${ref.ref}` } });
 
     // 3) Swap: back up the current install, then install the new tree. The
     //    backup rename is the point of no return — from here on a failure
@@ -305,7 +382,7 @@ async function installFromRefLocked(input: string, spec: InstallRefSpec, opts: I
         //    it — the pin is what keeps auto-upgrade check-only.
         const dur = parsePinDuration(opts.pinDurationText ?? DEFAULT_INSTALL_PIN_DURATION);
         if ("error" in dur) throw new Error(dur.error);
-        const pin: PinRecord = { v: 1, version, setAt: now, source: { kind: "git", ref: spec.ref, sha } };
+        const pin: PinRecord = { v: 1, version, setAt: now, source: { kind: "git", ref: ref.ref, sha } };
         if (dur.ms !== undefined) pin.until = now + dur.ms;
         await writePin(pin);
 
@@ -313,7 +390,7 @@ async function installFromRefLocked(input: string, spec: InstallRefSpec, opts: I
             ok: true,
             version,
             sha,
-            spec,
+            spec: ref,
             pinUntil: pin.until,
             pinDescription: formatPinUntil(pin),
             installDir: cur,
@@ -354,36 +431,63 @@ interface InstallStatus {
     /** The pin's provenance — present only for `bili install` pins. */
     source?: PinRecord["source"];
     pinUntil?: number;
-    /** Rendered line for `bili install status`. */
+    /** The global build stamp's build time, if the install carries one. */
+    builtAt?: string;
+    /** Rendered line for `bili install status` (multi-line). */
     line: string;
 }
 
-/** What is installed and where it came from (disk version + pin state). */
+/** What is installed and where it came from: disk version, the build stamp
+ *  (channel + build time), and the pin state. The channel line answers the
+ *  question users actually ask — "where did this come from, npm or github?" —
+ *  using the same vocabulary as `bili --version` (describeChannel). */
 export async function installStatus(env: NodeJS.ProcessEnv = childEnv()): Promise<InstallStatus> {
     let version: string | undefined;
+    let channelLine: string | undefined;
+    let builtAt: string | undefined;
+    let globalRoot: string | undefined;
     try {
-        const globalRoot = await npmGlobalRoot(env);
+        globalRoot = await npmGlobalRoot(env);
         version = await readDirVersion(path.join(globalRoot, PKG_DIR_NAME));
     } catch {
         version = undefined;
     }
     const pin = await readPin();
+    if (version && globalRoot) {
+        try {
+            const raw = JSON.parse(await readFile(path.join(globalRoot, PKG_DIR_NAME, "dist", "build-info.json"), "utf8")) as { commit?: unknown; channel?: unknown; builtAt?: unknown; source?: unknown };
+            builtAt = typeof raw.builtAt === "string" && raw.builtAt ? raw.builtAt : undefined;
+            channelLine = describeChannel(version, {
+                commit: typeof raw.commit === "string" && raw.commit ? raw.commit : "unknown",
+                channel: typeof raw.channel === "string" && raw.channel ? raw.channel : "dev",
+                builtAt,
+                source: parseBuildSource(raw.source),
+            }, pin);
+        } catch {
+            // no stamp (pre-timestamp install) — the channel line is omitted
+        }
+    }
     if (!pin || !version) {
         return {
             version,
             pinned: false,
-            line: version
-                ? `installed: ${version} (no pin — auto-upgrade active)`
-                : "no global billion-context found",
+            builtAt,
+            line: [
+                version ? `installed: ${version} (no pin — auto-upgrade active)` : "no global billion-context found",
+                channelLine ? `channel:   ${channelLine}` : undefined,
+                builtAt ? `built:     ${builtAt}` : undefined,
+            ].filter((x): x is string => x !== undefined).join("\n"),
         };
     }
     const expired = pin.until !== undefined && Date.now() >= pin.until;
     const line = [
         `installed: ${version}`,
+        channelLine ? `channel:   ${channelLine}` : undefined,
+        builtAt ? `built:     ${builtAt}` : undefined,
         pin.source
             ? `source:    git ${pin.source.ref} @ ${pin.source.sha.slice(0, 8)}`
             : `pinned:    manually (not a bili install)`,
         `pin:       ${formatPinUntil(pin)}${expired ? " (EXPIRED — auto-upgrade resumes on next check)" : ""}`,
-    ].join("\n");
-    return { version, pinned: !expired, source: pin.source, pinUntil: pin.until, line };
+    ].filter((x): x is string => x !== undefined).join("\n");
+    return { version, pinned: !expired, source: pin.source, pinUntil: pin.until, builtAt, line };
 }

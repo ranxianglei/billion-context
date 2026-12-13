@@ -151,24 +151,29 @@ test("empty branch / empty sid -> nothing to send", () => {
     assert.equal(c.shape("", [E("u1")]), undefined);
 });
 
-// ── v5 (2026-11-30): the livelock escape ──────────────────────────────────
-// A 400 + x-bili-env-fault: envelope_malformed means the PAYLOAD itself is
-// unacceptable (client/server version skew, an uncarriable shape). Re-creating
-// would 400 forever — the session is permanently disabled for the envelope
-// and the legacy full-resend lane takes over.
+// ── 2026-12-04 owner ruling: the envelope is the ONLY id protocol ─────────
+// NO fallback to the legacy full-resend msgid stamp and NO permanent
+// disable: a 400 + x-bili-env-fault: envelope_malformed (payload
+// unacceptable — client/server version skew, an uncarriable shape) forgets
+// the ack (the next turn re-sends `create`) AND surfaces the fault through
+// `lastError` so the host logs it. A stuck-400 session is now visible by
+// construction instead of hiding on a legacy lane the ruling removed.
 
-test("400 + envelope_malformed permanently disables the sid (livelock escape)", () => {
+test("400 + envelope_malformed surfaces loudly and retries create (no fallback, no disable)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
-    // no more envelopes for this sid — ever (the legacy lane owns it now)
-    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")]), undefined);
-    // even a fresh 200 + ack cannot re-enable it (a re-skew loop would restart)
+    assert.equal(c.lastError, "status=400 fault=envelope_malformed", "the fault is surfaced for the host log");
+    // the session KEEPS the envelope protocol — next turn re-creates
+    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")])?.cmd, "create");
+    // a recovered 200 + ack clears the surfaced fault
     c.noteResponse("s1", 200, { "x-bili-ack": "4,4" });
-    assert.equal(c.shape("s1", [...branch, E("u5")]), undefined);
+    assert.equal(c.lastError, "", "a healthy response clears the last fault");
+    // the branch now holds u1..u4 (the acked tail) + the new u5
+    assert.equal(c.shape("s1", [E("u1"), E("u2"), E("u3"), E("u4"), E("u5")])?.cmd, "append");
 });
 
 test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload fault)", () => {
@@ -191,26 +196,16 @@ test("400 without a fault header stays recoverable (upstream error, not a payloa
     assert.equal(env?.cmd, "create");
 });
 
-test("the disable is per-sid — other sessions keep the envelope", () => {
+test("a malformed 400 on one sid leaves other sessions on the normal flow", () => {
     const c = new EnvelopeClientState();
+    // s1 sends and gets the payload fault
     c.shape("s1", [E("u1")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
-    c.shape("s2", [E("u1")]);
-    const env = c.shape("s2", [E("u1"), E("u2")]);
-    assert.equal(env?.cmd, "create", "s2 was never disabled");
-    assert.equal(c.shape("s1", [E("u1"), E("u2")]), undefined, "s1 stays disabled");
-});
-
-test("the disable table is bounded like the others (oldest evicted past the cap)", () => {
-    const c = new EnvelopeClientState(2);
-    const disable = (sid: string) => {
-        c.shape(sid, [E("u1")]);
-        c.noteResponse(sid, 400, { "x-bili-env-fault": "envelope_malformed" });
-    };
-    disable("s1");
-    disable("s2");
-    disable("s3"); // evicts s1 — its late skew 400 aged out of the process
-    const env = c.shape("s1", [E("u1"), E("u2")]);
-    assert.equal(env?.cmd, "create"); // s1 is alive again (a re-skew would re-disable it)
-    assert.equal(c.shape("s3", [E("u1"), E("u2")]), undefined, "s3 stays disabled");
+    // s2 (a different sid) flows normally: send → ack → append (the acked
+    // entry must sit mid-branch — an append anchors past at least one entry)
+    c.shape("s2", [E("u1"), E("u2")]);
+    c.noteResponse("s2", 200, { "x-bili-ack": "2,2" });
+    assert.equal(c.shape("s2", [E("u1"), E("u2"), E("u3")])?.cmd, "append", "s2 keeps its ack flow — s1's fault never touched it");
+    // s1 retries create next turn — never silenced, never on a legacy lane
+    assert.equal(c.shape("s1", [E("u1"), E("u2")])?.cmd, "create", "s1 retries create, never silenced");
 });

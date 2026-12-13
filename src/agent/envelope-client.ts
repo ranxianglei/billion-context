@@ -4,18 +4,21 @@
 // only reachable through a live pi process).
 //
 // The client ships its wire elements (one entry per non-system wire
-// element; ids proven by the lane walker in pi.ts) in the body under
+// element; ids proven by the host's own id seam) in the body under
 // `x_bili_env`; the server re-canonicalizes, aligns against the egress
 // ledger and acks the tail in `x-bili-ack` ("<op_seq>,<element count>").
 //
-// Recovery: after any failed turn the previous ack is FORGOTTEN (next turn
-// re-sends `create`, which converges the ledger). ONE escape from that
-// loop: a 400 + `x-bili-env-fault: envelope_malformed` means the PAYLOAD
-// ITSELF is unacceptable (client/server version skew, an uncarriable
-// shape) — re-creating would 400 forever (the 2026-11-30 field livelock),
-// so the session is permanently disabled for the envelope and falls to the
-// legacy full-resend. `envelope_reanchor` stays recoverable (ledger drift,
-// a fresh create re-anchors).
+// Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
+// — NO fallback to the legacy full-resend msgid stamp, NO permanent
+// disable): after any failed turn the previous ack is FORGOTTEN (next turn
+// re-sends `create`, which converges the ledger). A 400 +
+// `x-bili-env-fault: envelope_malformed` (payload unacceptable — client/
+// server version skew, an uncarriable shape) is NOT silently escaped to a
+// legacy lane: the ack is forgotten (the next create retries the protocol)
+// AND the fault is surfaced through `lastError` so the host logs it loudly
+// — a session stuck 400ing is now visible by construction instead of
+// hiding on a legacy lane it cannot reach. `envelope_reanchor` is likewise
+// recoverable (ledger drift, a fresh create re-anchors).
 
 export interface EnvEntry {
     id: string;
@@ -43,10 +46,6 @@ export class EnvelopeClientState {
     /** sid -> id of the LAST entry of the envelope just attached — promoted
      *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
     private lastSent = new Map<string, string>();
-    /** sids the server rejected as `envelope_malformed` — permanently on
-     *  the legacy path for this process (a re-create would 400 forever).
-     *  Capped like the other maps. */
-    private disabled = new Set<string>();
 
     constructor(private ackCap = 4096) {}
 
@@ -69,7 +68,6 @@ export class EnvelopeClientState {
      * acked id vanished from the branch). */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
-        if (this.disabled.has(sid)) return undefined; // malformed 400 — legacy full-resend, permanently
         const ack = this.acks.get(sid);
         const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
         if (ack !== undefined && at > 0 && at < entries.length - 1) {
@@ -83,29 +81,29 @@ export class EnvelopeClientState {
         return { v: 1, cmd: "create", entries };
     }
 
+    /** The last response fault observed for a sid (status + fault header),
+     *  cleared on the next 200 — host observability: the no-fallback ruling
+     *  (2026-12-04) makes a stuck-400 session RECUR every turn, so the host
+     *  must see it once per fault instead of guessing. "" = none/healthy. */
+    lastError = "";
+
     /** Record (or reset) the ack from a response. Only consulted for the
      *  sid that just sent an envelope — a concurrent legacy response never
      *  stamps the state. 200 + well-formed ack → remember; anything else →
      *  FORGET the previous ack (the next turn re-sends `create`, which
      *  converges the ledger). Forgetting matters: a stale anchor kept after
      *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. EXCEPT a
-     *  400 + x-bili-env-fault: envelope_malformed, where even re-creating
-     *  loops (the payload itself is unacceptable — version skew,
-     *  uncarriable shape): the sid is disabled, the session stays on the
-     *  legacy path. */
+     *  loop forever — create is the ONLY recovery path. 2026-12-04 ruling:
+     *  a 400 `envelope_malformed` no longer permanently disables the sid —
+     *  it is surfaced via `lastError` and the protocol is retried (no
+     *  legacy escape hatch exists anymore). */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
         const lastId = this.lastSent.get(sid);
         if (!this.sent.delete(sid) || lastId === undefined) return;
         if (status !== 200) {
-            if (status === 400 && headers?.["x-bili-env-fault"] === "envelope_malformed") {
-                this.disabled.add(sid);
-                if (this.disabled.size > this.ackCap) {
-                    const oldest = this.disabled.keys().next().value;
-                    if (oldest !== undefined) this.disabled.delete(oldest);
-                }
-            }
-            this.acks.delete(sid); // 400 envelope_reanchor / any failure → create mode
+            const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
+            this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
+            this.acks.delete(sid); // any failure → create mode (incl. reanchor — the only recovery)
             return;
         }
         const ack = headers?.["x-bili-ack"];
@@ -113,6 +111,7 @@ export class EnvelopeClientState {
         const seq = Number(ack.split(",")[0]);
         if (!Number.isInteger(seq) || seq <= 0) { this.acks.delete(sid); return; }
         this.acks.set(sid, { seq, lastId });
+        this.lastError = "";
         if (this.acks.size > this.ackCap) {
             const oldest = this.acks.keys().next().value;
             if (oldest !== undefined) this.acks.delete(oldest);

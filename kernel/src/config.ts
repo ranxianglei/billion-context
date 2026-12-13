@@ -94,6 +94,11 @@ export function validateConfig(config: Config): string[] {
       "bandBaseLimit must be a positive number not below modelContextLimit (pre-reservation window for the nudge percentage bands)",
     );
   }
+  // #8432: turn-aligned folding is an opt-in boolean mode. Absent/false = the
+  // legacy path (byte-identical); only an explicit non-boolean is a wiring bug.
+  if (config.turnAligned !== undefined && typeof config.turnAligned !== "boolean") {
+    errors.push("turnAligned must be a boolean when set (#8432 turn-aligned folding)");
+  }
   if (config.nudge.minContextLimitPct > config.nudge.maxContextLimitPct) {
     errors.push(
       "nudge.minContextLimitPct must not exceed nudge.maxContextLimitPct",

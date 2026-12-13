@@ -35,6 +35,7 @@ import { test } from "node:test";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.js";
 import { UnifiedStore } from "../src/storage/store.js";
 import { openSqliteDatabase } from "../src/storage/driver.js";
+import { dataDir } from "../src/paths.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
@@ -219,7 +220,10 @@ test("#8167 point 5: test-runner guard truth table — ambient XDG never resolve
         process.env.XDG_DATA_HOME = fakeXdgData;
         r = _defaultDirForTest();
         assert.equal(r.guard, false, "deliberate temp XDG placement is not the ambient vector");
-        assert.equal(r.dir, path.join(fakeXdgData, "billion-context", "sessions"), "default resolves under the test's own XDG home");
+        // #8167 channel split: under local builds (channel "dev") the default
+        // data root carries the suffix, so follow dataDir() instead of a
+        // hard-coded folder name.
+        assert.equal(r.dir, path.join(dataDir(), "sessions"), "default resolves under the test's own XDG home");
 
         // (b) explicit BILI_SESSIONS_DIR always wins over the guard
         process.env.BILI_SESSIONS_DIR = path.join(fakeXdgData, "explicit");
@@ -233,7 +237,7 @@ test("#8167 point 5: test-runner guard truth table — ambient XDG never resolve
         process.argv[1] = path.join(ROOT, "dist", "index.js");
         r = _defaultDirForTest();
         assert.equal(r.guard, false, "non-test entry (dist/index.js) does not trigger the guard");
-        assert.equal(r.dir, path.join(fakeXdgData, "billion-context", "sessions"), "ambient XDG resolution unchanged when the guard is off");
+        assert.equal(r.dir, path.join(dataDir(), "sessions"), "ambient XDG resolution unchanged when the guard is off (channel-suffixed data root)");
 
         // (d) direct file run without the test runner → guard off (the guard
         //     targets the node --test runner specifically)

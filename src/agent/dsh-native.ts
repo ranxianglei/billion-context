@@ -63,7 +63,7 @@ import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -71,6 +71,7 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -536,12 +537,37 @@ function modelInfoRetryCooldownMs(): number {
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
+// #5841: how long the first request of a process waits for the model-window
+// resolve before giving up and sending un-folded (today's behavior). The host
+// catalog read is in-process and fast; the bound only catches a wedged host
+// adapter so a resolve can never stall request dispatch indefinitely.
+const MODEL_INFO_WARM_TIMEOUT_MS = 3_000;
+// #5841: the #1812 cooldown-retry stops the failure-shaped cache from latching
+// for the PROCESS lifetime, but the cooldown (30s default) outlives a single
+// request turn — so a resumed session whose FIRST request is the only request
+// still sent its whole history un-folded and overflowed the host's real window.
+// The warm below therefore retries the resolve inside its own (smaller) budget
+// instead of waiting out the cooldown. Bounded so a model the host genuinely
+// cannot resolve degrades to today's windowless behavior after ~this budget,
+// not after the full warm timeout.
+const MODEL_WINDOW_WARM_RETRY_BUDGET_MS = 2_500;
+const MODEL_WINDOW_WARM_BACKOFF_MS = 100;
+const MODEL_WINDOW_WARM_BACKOFF_MAX_MS = 400;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    pending: Map<string, Promise<void>>;
     retryAtByKey: Map<string, number>;
+    inflight: Map<string, { ready: Promise<void>; release: () => void }>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), pending: new Map(), retryAtByKey: new Map() };
+} = { byKey: new Map(), retryAtByKey: new Map(), inflight: new Map() };
+
+// #8199: adapters-updated carries no provider id. Wake callers waiting
+// on the old adapter so they can join the current generation immediately.
+function invalidateModelInfo(): void {
+    modelInfo.byKey.clear();
+    modelInfo.retryAtByKey.clear();
+    for (const lookup of modelInfo.inflight.values()) lookup.release();
+    modelInfo.inflight = new Map();
+}
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -625,20 +651,11 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-// Adapter updates carry no provider id. Replace the pending map as well as
-// clearing cached limits: a lookup started on a retired adapter must not
-// publish metadata or remove the new adapter's in-flight lookup.
-function invalidateModelInfo(): void {
-    modelInfo.byKey.clear();
-    modelInfo.retryAtByKey.clear();
-    modelInfo.pending = new Map();
-}
-
-function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): Promise<void> | undefined {
+function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }, opts?: { force?: boolean }): Promise<void> {
     const svc = modelInfo.services;
-    if (svc === undefined) return;
+    if (svc === undefined) return Promise.resolve();
     const sel = target ?? globalModelTarget(svc);
-    if (sel === undefined) return;
+    if (sel === undefined) return Promise.resolve();
     const provider = sel.provider;
     const model = sel.model;
     const key = modelInfoKey(provider, model);
@@ -646,11 +663,19 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     // window (or the service has no resolver at all). A failure-shaped cache
     // ({provider, model}, no contextWindow) retries after the cooldown.
     const cached = modelInfo.byKey.get(key);
-    if (cached !== undefined && cached.contextWindow !== undefined) return;
+    if (cached !== undefined && cached.contextWindow !== undefined) return Promise.resolve();
+    // #5841: `force` lets the awaited pre-send warm re-resolve past a failure
+    // cooldown — the boot-race window is ~1s, far shorter than the cooldown, so
+    // waiting it out would leave a single-request (resumed) turn windowless.
     const retryAt = modelInfo.retryAtByKey.get(key);
-    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    const pending = modelInfo.pending;
-    if (pending.has(key)) return pending.get(key);
+    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt && opts?.force !== true) return Promise.resolve();
+    // #5841: an in-flight resolve is AWAITED, not skipped, so the first request of
+    // a process blocks on the window instead of racing past it. The inflight map is
+    // both the "already running" marker and the awaitable handle (replaces the old
+    // refreshingKeys-only guard, which fire-and-forget left un-awaitable).
+    const generation = modelInfo.inflight;
+    const inflight = generation.get(key);
+    if (inflight !== undefined) return inflight.ready;
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -660,13 +685,21 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (resolve === undefined) {
         modelInfo.byKey.set(key, { provider, model });
         evictModelInfoEntries();
-        return;
+        return Promise.resolve();
     }
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    const lookup = Promise.resolve()
+    // Bound the wait shared by all sends. The resolver may complete later,
+    // but it can publish limits only into the generation that started it.
+    let release!: () => void;
+    const ready = new Promise<void>(done => {
+        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
+        release = () => { clearTimeout(timer); done(); };
+    });
+    generation.set(key, { ready, release });
+    void Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
-            if (modelInfo.pending !== pending) return;
+            if (generation !== modelInfo.inflight) return;
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
             // model switch mid-resolve can no longer strand or clobber it —
             // stamping reads only the live request's key, and a switched-away
@@ -686,15 +719,16 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
             if (modelInfo.byKey.get(key)?.contextWindow !== undefined) modelInfo.retryAtByKey.delete(key);
         })
         .catch(() => {
-            if (modelInfo.pending !== pending) return;
+            if (generation !== modelInfo.inflight) return;
             // Resolution failed (transient catalog read, model offline): keep
             // the model id (usable for registry lookup) without window claims.
             modelInfo.byKey.set(key, { provider, model });
             evictModelInfoEntries();
         })
         .finally(() => {
-            if (modelInfo.pending !== pending) return;
-            pending.delete(key);
+            release();
+            if (generation !== modelInfo.inflight) return;
+            generation.delete(key);
             const entry = modelInfo.byKey.get(key);
             if (entry !== undefined && origin !== undefined) {
                 void reportRuntimeInfo(origin, {
@@ -706,27 +740,41 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
-    // Bound the first send even if the host resolver stalls. Late results
-    // still warm the cache, but only for the current adapter generation.
-    const ready = new Promise<void>(done => {
-        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
-        void lookup.then(() => {
-            clearTimeout(timer);
-            done();
-        });
-    });
-    pending.set(key, ready);
     return ready;
 }
 
-async function awaitModelInfo(ctx: PluginContext): Promise<void> {
-    let generation;
-    do {
-        generation = modelInfo.pending;
-        const ready = refreshModelInfo(register.base, sessionModelTargetOf(ctx));
-        if (ready === undefined) return;
-        await ready;
-    } while (generation !== modelInfo.pending);
+// #5841: retry the window resolve until the cache holds a window or the retry
+// budget expires. A boot-time catalog race (#1812) fails the FIRST resolve of a
+// fresh process; the #1812 cooldown would only re-resolve after the cooldown
+// elapses, which outlives a single request turn — so a resumed session whose
+// first (only) request is the one that must not send un-folded history went out
+// windowless and overflowed the host's real window. Retrying inside the warm
+// closes that gap. The caller wraps this in withTimeout so a WEDGED host resolve
+// (one that never settles) still degrades instead of stalling dispatch; this
+// loop's own budget only bounds the fast-fail-retry path.
+async function warmModelWindow(origin: string | undefined, target: { provider: string; model: string }): Promise<void> {
+    const key = modelInfoKey(target.provider, target.model);
+    const deadline = Date.now() + MODEL_WINDOW_WARM_RETRY_BUDGET_MS;
+    let backoff = MODEL_WINDOW_WARM_BACKOFF_MS;
+    for (;;) {
+        const generation = modelInfo.inflight;
+        await refreshModelInfo(origin, target, { force: true });
+        if (modelInfo.byKey.get(key)?.contextWindow !== undefined) return;
+        // Invalidation wakes the waiters. A timed-out lookup, on the other
+        // hand, is still running and must not spend the retry budget again.
+        if (Date.now() >= deadline) return;
+        if (generation !== modelInfo.inflight) continue;
+        if (generation.has(key)) return;
+        // No resolver to retry against (host has no llm service / no
+        // resolveModelInfo): retrying cannot help, so stop instead of burning
+        // the whole budget on a guaranteed failure.
+        const svc = modelInfo.services;
+        if (svc?.llm?.resolveModelInfo === undefined) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return;
+        await new Promise<void>((resolve) => { setTimeout(resolve, Math.min(backoff, remaining)); });
+        backoff = Math.min(backoff * 2, MODEL_WINDOW_WARM_BACKOFF_MAX_MS);
+    }
 }
 
 function errMessage(err: unknown): string {
@@ -1389,6 +1437,22 @@ function dshFpContent(content: unknown): unknown {
         if (b === null || typeof b !== "object") return b;
         const o = b as Record<string, unknown>;
         if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
+        // dsh names its thinking block `reasoning` with a `text` field; the
+        // fingerprint walker (branchCandidates, pi-msgids.ts) only recognises
+        // the pi-ai `thinking`/`thinking`+`thinkingSignature` shape. Without
+        // this normalisation a reasoning-ONLY assistant (a degenerate turn that
+        // ended on max_tokens with thinking present and no visible text / tool
+        // calls) is invisible to the candidate pool, yet the wire still carries
+        // it (the reasoning block serialises to a text element) — the walk then
+        // hits a wire assistant element with no candidate and bails the whole
+        // turn to content-derived ids, which the #8098 twin guard 400s as an
+        // h_ re-mint on every subsequent turn (the dsh-anthropic 400-loop).
+        if (o.type === "reasoning") {
+            const out: Record<string, unknown> = { type: "thinking" };
+            if (typeof o.text === "string") out.thinking = o.text;
+            if (typeof o.thinkingSignature === "string") out.thinkingSignature = o.thinkingSignature;
+            return out;
+        }
         return b;
     });
 }
@@ -1426,7 +1490,7 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
-        ? laneMsgIdsForWire(wire, entries)
+        ? laneMsgIdsForWire(wire, entries, { elementAligned: true })
         : fmt === "responses"
         ? laneMsgIdsForResponsesWire(wire, entries)
         : laneMsgIdsForOpenAiWire(wire, entries);
@@ -2846,8 +2910,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         await maybeForkAdoptBeforeSend(ctx, init);
         await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
+        // #5841: warm the model-window cache BEFORE headersFor reads it. The
+        // first request of a process used to fire refreshModelInfo (async) from
+        // headersFor itself and then stamp synchronously from a still-empty
+        // cache, so a fresh session sent its whole history un-folded and
+        // overflowed the host's real window (dsh reports 16K; bili sized against
+        // its configured 262K). headersFor is sync (it must stay so — the fetch
+        // path consults it without awaiting), so the wait lives here, in the
+        // awaited pre-send slot. Bounded: a wedged host resolve degrades to
+        // today's behavior instead of stalling dispatch. headersFor then finds a
+        // warm cache and stamps x-bili-plugin-context-window on this very request.
+        const winTarget = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+        if (winTarget !== undefined) {
+            await withTimeout(warmModelWindow(register.base, winTarget), MODEL_INFO_WARM_TIMEOUT_MS);
+        }
         emitHostParseDiagnostic(init);
-        await awaitModelInfo(ctx);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
     // strict shared guard applies — mutated + unrestorable ⇒ refuse locally.
@@ -2880,6 +2957,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
+    // (unsupported wire, walker failure, reanchor) degrade to the legacy
+    // x-bili-msg-ids stamp below, byte-identical to before — and log once
+    // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
+    // silent steady-state; see the scoping note at the stamp site).
+    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
+    // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
+    // pairing for a turn full-resent with zero signal in any log (the same
+    // field failure mode pi.ts logLegacyLaneBail exists for). Mirror that
+    // once-per-(session, reason) cadence. Gate-off / no-sid bails keep
+    // lastBail empty (per-call reset in the SDK), so steady state stays silent.
+    const loggedDshEnvelopeBails = new Set<string>();
+    function logDshEnvelopeBail(sid: string | undefined, why: string): void {
+        if (!sid) return;
+        const key = `${sid}\u0000${why}`;
+        if (loggedDshEnvelopeBails.has(key)) return;
+        if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+        loggedDshEnvelopeBails.add(key);
+        console.error(`bili-native-dsh: envelope bail — sid=${sid} — ${why} — this request rides the legacy x-bili-msg-ids full-resend lane (byte-identical to pre-envelope behavior); the legacy channel stays server-supported until #8187 item 1 retires it`);
+    }
     async function maybeIncrementalNative(url: string, init: RequestInit | undefined): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
@@ -2938,6 +3037,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        // #8187: new-Envelope ack bookkeeping — the server answers the minimal
+        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // shared SDK records it so the next dispatch stamps `append` with a
+        // fresh anchor. ANY non-200 must reach the SDK too: its contract
+        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
+        // create is the ONLY recovery path". Gating on the ack header (which
+        // the server stamps only on 200) kept a dead anchor after a hard 400
+        // and looped envelope_reanchor forever. The conversation header is
+        // stamped by the client on every envelope turn, and the SDK's own
+        // `sent` set filters to envelope dispatches — so it alone is the gate
+        // (pi precedent, pi.ts noteEnvelopeResponse).
+        const conversationId = headers?.["x-bili-plugin-conversation"];
+        if (conversationId !== undefined) {
+            dshEnvelope.noteResponse(conversationId, response.status, response.headers);
+        }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
@@ -2997,6 +3111,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        // #6880 side dispatches (declared auxiliary purpose — title-gen,
+        // auto-review, single-shot aux) ride the server's SIDE LANE:
+        // passthrough + tag strip only, kernel state untouched — and that
+        // lane has no envelope splice. Attaching there would ship the
+        // minimal body (bili-only fields, NO vendor conversation) verbatim
+        // to the upstream, which 400s it and leaks the internal fields on
+        // the wire (egressplane gate finding, dsh session-title lane). Side
+        // calls were never part of the id-seam population either. Main
+        // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
+        // is applied only at header-stamp time), so this can't false-fire.
+        if (attr.purpose !== undefined) return;
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
@@ -3021,7 +3146,39 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed) as string | undefined;
+        const fmt = detectWireFormat(parsed);
+        // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
+        // the shared SDK walks the SAME wire (all four: openai/anthropic/
+        // google/responses) and decides create/append from the ledger ack
+        // state. On success the request ships the minimal body (envelope
+        // field only; system content rides x_bili_system from the wire's own
+        // system carrier). On ANY pre-attach bail the legacy x-bili-msg-ids
+        // stamp below runs untouched — byte-identical to pre-envelope.
+        // Scoping note (2026-12-04 review): the no-fallback ruling banned the
+        // SILENT post-400 lane switch (a malformed envelope must retry its
+        // wire loudly); this is a different, pre-existing case — a turn the
+        // SDK cannot prove ids for rides the legacy channel, which the
+        // server still supports. Such bails log once per (session, reason)
+        // instead of going quiet.
+        if (fmt !== undefined) {
+            const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const env = dshEnvelope.attach(
+                parsed as Record<string, unknown>,
+                attr.sid,
+                () => zipWireEntries(parsed[convKey], coreAligned, fmt),
+            );
+            if (env !== undefined) {
+                init.body = JSON.stringify(env);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                }
+                return;
+            }
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+        } else {
+            logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
+        }
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system

@@ -1,0 +1,15 @@
+node_modules/
+results/
+*.log
+.env
+.DS_Store
+# 私有依赖(模型端点/密钥)永不入库
+private/
+
+# 大数据集不入库(由 download-data.sh 从 HuggingFace 拉取;见 benchmark/README.md)
+#   LME ~280MB + MAB ~190MB(转换后磁盘,共 ~470MB;下载 ~350MB;CB 已弃用不再拉)
+tasks/memory-1500/data/
+tasks/memory-agentbench/data/
+tasks/contextbench/data/
+# 验证用临时结果目录
+results-verify*/

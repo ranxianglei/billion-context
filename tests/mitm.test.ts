@@ -43,8 +43,8 @@ test.after(() => {
 });
 
 // Isolate the CA directory to a per-test tmp dir so we never touch the real
-// ~/.local/share/billion-context/ca. caDir() = dataDir()/ca =
-// XDG_DATA_HOME/billion-context/ca.
+// data dir's ca/ (dataDir()/ca = XDG_DATA_HOME/<billion-context[-channel]>/ca;
+// local builds run on the channel-suffixed root).
 async function withTmpCa<T>(fn: () => Promise<T> | T): Promise<T> {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-mitm-"));
     const prev = process.env.XDG_DATA_HOME;
