@@ -634,13 +634,16 @@ interface DomEl {
     dataset: Record<string, unknown>;
     className: string;
     title: string;
-    children: unknown[];
+    children: DomEl[];
+    parentElement: DomEl | null;
     disabled: boolean;
     classList: { add(): void; remove(): void; contains(): boolean; toggle(): void };
     addEventListener(type: string, fn: (ev?: unknown) => void): void;
     removeEventListener(): void;
     dispatch(type: string): Promise<void>;
-    appendChild(child: { tagName: string; innerHTML: string }): unknown;
+    appendChild(child: DomEl): DomEl;
+    insertBefore(child: DomEl, before: DomEl | null): DomEl;
+    removeChild(child: DomEl): DomEl;
     remove(): void;
     focus(): void;
     blur(): void;
@@ -656,9 +659,15 @@ interface DomEl {
 
 function makeDomStub(tag: string): DomEl {
     const listeners = new Map<string, Array<(ev?: unknown) => void>>();
-    const el = {
+    let markup = "";
+    const el: DomEl = {
         tagName: tag.toUpperCase(),
-        innerHTML: "",
+        get innerHTML() { return el.children.length ? el.children.map(child => `<${child.tagName.toLowerCase()}>${child.innerHTML}</${child.tagName.toLowerCase()}>`).join("") : markup; },
+        set innerHTML(value: string) {
+            markup = value;
+            for (const child of el.children) child.parentElement = null;
+            el.children.length = 0;
+        },
         textContent: "",
         value: "",
         hidden: false,
@@ -666,7 +675,8 @@ function makeDomStub(tag: string): DomEl {
         dataset: {},
         className: "",
         title: "",
-        children: [] as unknown[],
+        children: [],
+        parentElement: null,
         disabled: false,
         classList: { add() { }, remove() { }, contains() { return false; }, toggle() { } },
         addEventListener(type: string, fn: (ev?: unknown) => void) {
@@ -678,13 +688,24 @@ function makeDomStub(tag: string): DomEl {
         async dispatch(type: string) {
             for (const fn of [...(listeners.get(type) ?? [])]) await fn();
         },
-        appendChild(child: { tagName: string; innerHTML: string }) {
-            el.children.push(child);
-            const t = child.tagName.toLowerCase();
-            el.innerHTML += `<${t}>${child.innerHTML}</${t}>`;
+        appendChild(child: DomEl) { return el.insertBefore(child, null); },
+        insertBefore(child: DomEl, before: DomEl | null) {
+            if (child === before) return child;
+            child.remove();
+            const index = before === null ? el.children.length : el.children.indexOf(before);
+            assert.ok(index >= 0, "insertBefore reference belongs to its parent");
+            el.children.splice(index, 0, child);
+            child.parentElement = el;
             return child;
         },
-        remove() { }, focus() { }, blur() { }, select() { }, click() { el.dispatch("click"); },
+        removeChild(child: DomEl) {
+            const index = el.children.indexOf(child);
+            assert.ok(index >= 0, "removeChild target belongs to its parent");
+            el.children.splice(index, 1);
+            child.parentElement = null;
+            return child;
+        },
+        remove() { el.parentElement?.removeChild(el); }, focus() { }, blur() { }, select() { }, click() { el.dispatch("click"); },
         getAttribute(name: string) { return (el as unknown as Record<string, unknown>)[name] ?? null; },
         setAttribute(name: string, v: unknown) { (el as unknown as Record<string, unknown>)[name] = String(v); },
         querySelector() { return null; },
@@ -700,6 +721,7 @@ async function runWebClient(
     hash: string,
     requests: string[] = [],
     fetcher: (url: string, opts?: RequestInit) => Promise<Response> = globalThis.fetch,
+    now?: () => number,
 ): Promise<Map<string, DomEl>> {
     const byId = new Map<string, DomEl>();
     const idEl = (id: string) => { let e = byId.get(id); if (!e) { e = makeDomStub("div"); byId.set(id, e); } return e; };
@@ -730,6 +752,7 @@ async function runWebClient(
         location: { hash },
         navigator: { language: "en-US" },
         localStorage: { getItem: () => null, setItem() { } },
+        ...(now ? { Date: class extends Date { static override now() { return now(); } } } : {}),
     };
     vm.createContext(sandbox);
     vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
@@ -744,6 +767,105 @@ async function waitFor(predicate: () => boolean, message: string, timeoutMs = 30
     }
     assert.fail(message);
 }
+
+type TableRow = { id: string; title: string; protocol: string; [key: string]: unknown };
+
+async function sessionTableFixture() {
+    const clock = { now: Date.parse("2026-12-13T08:00:00Z") };
+    const rows: TableRow[] = Array.from({ length: 3 }, (_, i) => ({
+        id: `session / ${i}`, title: `Synthetic ${i}`, protocol: "openai", requests: 1,
+        contextTokens: 1000, lastSeen: clock.now - 120_000,
+    }));
+    const data = { sessions: rows, total: rows.length };
+    const elements = await runWebClient("https://fixture.invalid", "#/sessions", [], async (url) => {
+        const target = new URL(url);
+        return Response.json(target.pathname.endsWith("/sessions")
+            ? { ...data, page: Number(target.searchParams.get("page")) || 1, pageSize: 50 }
+            : { overview: {}, releases: [] });
+    }, () => clock.now);
+    await waitFor(() => elements.get("sessions-body")?.children.length === rows.length, "session rows rendered");
+    const table = elements.get("sessions-body")!;
+    return { clock, data, table, elements, refresh: () => elements.get("ses-refresh")!.dispatch("click") };
+}
+
+test("session polls retain row nodes when their rendered values are unchanged", async () => {
+    const f = await sessionTableFixture();
+    const original = [...f.table.children];
+    const html = f.table.innerHTML;
+    for (let i = 0; i < 20; i++) {
+        f.data.sessions = f.data.sessions.map(row => ({ ...row, unusedServerField: i }));
+        await f.refresh();
+    }
+    assert.equal(f.table.innerHTML, html);
+    original.forEach((row, i) => assert.equal(f.table.children[i], row));
+});
+
+test("session updates refresh visible values without replacing navigation rows", async () => {
+    const f = await sessionTableFixture();
+    const original = [...f.table.children];
+    const unchanged = original[1].innerHTML;
+    f.data.sessions[0] = { ...f.data.sessions[0], title: "Renamed", clientHint: "new-client",
+        requests: 19, contextBest: { tokens: 9000 }, netSaved: 2000, savedUsd: 0.25,
+        live: true, restored: false, engineLane: "inline", modelSwitches: 2,
+        keepalive: { tierLabel: "short", cadenceMs: 60_000, pingCount: 7, lastHitAt: f.clock.now - 5000 } };
+    await f.refresh();
+    const html = f.table.children[0].innerHTML;
+    for (const visible of ["Renamed", "new-client", ">19<", "9.0K", "$0.2500", "inline", "×7"])
+        assert.ok(html.includes(visible), `updated row contains ${visible}`);
+    assert.equal(f.table.children[1].innerHTML, unchanged);
+    original.forEach((row, i) => assert.equal(f.table.children[i], row));
+});
+
+test("session rows follow new ordering and discard rows outside the result", async () => {
+    const f = await sessionTableFixture();
+    const original = [...f.table.children];
+    f.data.sessions.reverse();
+    await f.refresh();
+    assert.equal(f.table.children[0], original[2]);
+    assert.equal(f.table.children[1], original[1]);
+    assert.equal(f.table.children[2], original[0]);
+    f.data.sessions = [f.data.sessions[0], { id: "new / id", title: "New", protocol: "google" }];
+    f.data.total = 2;
+    await f.refresh();
+    assert.equal(f.table.children[0], original[2]);
+    assert.equal(f.table.children[1].title, "new / id");
+    assert.match(f.table.children[1].innerHTML, /#\/session\/new%20%2F%20id/);
+    assert.equal(original[0].parentElement, null);
+    assert.equal(original[1].parentElement, null);
+});
+
+test("relative timestamps advance even when session payloads are unchanged", async () => {
+    const f = await sessionTableFixture();
+    const original = f.table.children[0];
+    assert.match(original.innerHTML, />2m</);
+    f.clock.now += 61_000;
+    await f.refresh();
+    assert.match(f.table.children[0].innerHTML, />3m</);
+    assert.equal(f.table.children[0], original);
+});
+
+test("session rows leaving the visible page are not retained for later results", async () => {
+    const f = await sessionTableFixture();
+    const firstRows = f.data.sessions;
+    const original = f.table.children[0];
+    f.data.total = 100;
+    await f.refresh();
+    f.data.sessions = [{ id: "page-two", title: "Page two", protocol: "openai" }];
+    await f.elements.get("ses-next")!.dispatch("click");
+    assert.equal(f.table.children.length, 1);
+    assert.equal(f.table.children[0].title, "page-two");
+    assert.equal(original.parentElement, null);
+    f.data.sessions = firstRows;
+    await f.elements.get("ses-prev")!.dispatch("click");
+    assert.equal(f.table.children[0].title, original.title);
+    assert.notEqual(f.table.children[0], original);
+    f.data.sessions = []; f.data.total = 0;
+    await f.refresh();
+    assert.match(f.table.innerHTML, /colspan="13"/);
+    f.data.sessions = firstRows; f.data.total = firstRows.length;
+    await f.refresh();
+    assert.equal(f.table.children.length, firstRows.length);
+});
 
 test("#1535: web UI stays aligned with the model-switch column", async () => {
     const root = path.join(tmpdir(), `bili-web-sess-ui-${process.pid}-${Date.now()}`);

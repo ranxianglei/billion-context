@@ -651,6 +651,8 @@ export const WEB_CLIENT = `(function () {
     const PAGES = ["overview", "sessions", "config", "updates", "connect", "logs", "blog"];
     let current = "overview";
     let sessionsCache = [];
+    let sessionRows = new Map();
+    let sessionEmptyHtml = "";
     // #1682: last overview alert payload — lets a dismiss re-render without refetching.
     let latestAlerts = [];
     // #1937: server-side paging state for the session list (50 rows per page).
@@ -800,11 +802,9 @@ export const WEB_CLIENT = `(function () {
         return '<td class="num" title="' + escapeHtml(t("ses.th_switches_tip")) + '">' + parts.join(" ") + "</td>";
     }
 
-    function sessionRow(s, compact) {
-        const tr = document.createElement("tr");
-        tr.title = s.id;
+    function sessionRowHtml(s, compact) {
         if (compact) {
-            tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td>' + protoBadge(s.protocol) + '</span></td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td>' + savedTd(s) + '<td class="dim">' + timeAgo(s.lastSeen) + "</td>";
+            return "<td>" + sessionTitleCell(s) + '</td><td>' + protoBadge(s.protocol) + '</span></td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td>' + savedTd(s) + '<td class="dim">' + timeAgo(s.lastSeen) + "</td>";
         } else {
             const clientHint = s.clientHint ? String(s.clientHint) : "";
             // #4571: inline sessions carry a lane chip beside the client hint so
@@ -815,15 +815,21 @@ export const WEB_CLIENT = `(function () {
             const clientCell = clientHint
                 ? '<span class="mono small clip w-client" title="' + escapeHtml(clientHint) + '">' + escapeHtml(clientHint) + "</span>" + laneChip
                 : '<span class="dim">' + t("common.none") + "</span>" + laneChip;
-            tr.innerHTML = "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
+            return "<td>" + sessionTitleCell(s) + '</td><td class="client-cell">' + clientCell + '</td><td>' + protoBadge(s.protocol) + '</td><td><span class="mono dim small clip w-up">' + escapeHtml(hostOf(s.upstreamOrigin)) + '</td><td class="num">' + (s.requests ? s.requests : t("common.none")) + '</td><td class="num">' + fmtW(s.contextBest ? s.contextBest.tokens : s.contextTokens) + '</td><td class="num">' + (s.inputTokens ? fmtW(s.inputTokens) : '<span class="dim">' + t("common.none") + "</span>") + "</td>" + savedTd(s) + hitTd(s) + switchTd(s) + '<td class="num">' + (s.foldCount || 0) + '</td><td class="num">' + (s.blocks || 0) + '</td><td class="dim">' + timeAgo(s.lastSeen) + "</td>";
         }
+    }
+    function sessionRow(s, compact, html = sessionRowHtml(s, compact)) {
+        const tr = document.createElement("tr");
+        const sessionId = s.id;
+        tr.title = sessionId;
+        tr.innerHTML = html;
         let navTimer = null;
         tr.addEventListener("click", (ev) => {
             if (ev.target.closest && ev.target.closest("button,a,input,textarea,.copy-btn,.qmark")) return;
             if (window.getSelection && String(window.getSelection()).length > 0) return;
             clearTimeout(navTimer);
             navTimer = setTimeout(() => {
-                if (!window.getSelection || String(window.getSelection()).length === 0) location.hash = "#/session/" + encodeURIComponent(s.id);
+                if (!window.getSelection || String(window.getSelection()).length === 0) location.hash = "#/session/" + encodeURIComponent(sessionId);
             }, 250);
         });
         tr.addEventListener("dblclick", () => clearTimeout(navTimer));
@@ -2028,12 +2034,28 @@ function changelogCatOf(rawLine) {
             else { heEl.hidden = true; heEl.textContent = ""; }
         }
         const tb = $("sessions-body");
-        tb.innerHTML = "";
         if (!rows.length) {
-            tb.innerHTML = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>";
+            const html = '<tr><td colspan="13"><div class="empty"><div class="big">🗂</div>' + t("ses.empty") + "<br>" + t("ses.empty_hint") + "</div></td></tr>";
+            if (sessionRows.size || sessionEmptyHtml !== html) tb.innerHTML = html;
+            sessionRows.clear();
+            sessionEmptyHtml = html;
             return;
         }
-        rows.forEach((s) => tb.appendChild(sessionRow(s, false)));
+        sessionEmptyHtml = "";
+        const next = new Map();
+        rows.forEach((s, index) => {
+            const html = sessionRowHtml(s, false);
+            let row = sessionRows.get(s.id);
+            if (!row) row = { element: sessionRow(s, false, html), html };
+            else if (row.html !== html) {
+                row.element.innerHTML = html;
+                row.html = html;
+            }
+            if (tb.children[index] !== row.element) tb.insertBefore(row.element, tb.children[index] || null);
+            next.set(s.id, row);
+        });
+        while (tb.children.length > rows.length) tb.removeChild(tb.children[rows.length]);
+        sessionRows = next;
     }
 
     function mini(parts, label, value, good, sub, info) {
