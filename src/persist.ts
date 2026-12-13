@@ -2708,6 +2708,15 @@ export class SessionStore {
         }
     }
 
+    unifiedGenerationEvidence(sessionId: string) {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.generationEvidence(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
     /** #3756 snapshot render: the logical transcript view's seq pointers
      *  (tail_json.tailSeqs). Null when the unified store is unavailable. */
     unifiedTailSeqs(sessionId: string): number[] | null {

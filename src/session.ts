@@ -1875,6 +1875,7 @@ export function resetSessionCompression(session: Session): void {
     // it gets its own first preflight attempt (matches the reset semantics
     // of the arm and baseline it rides alongside).
     delete session.stats.preflightRuns;
+    delete session.metadata.dshPartialRecovery;
     // #3450: same boundary — the proven completion reservation described the
     // pre-compaction payload lineage, and the rebuilt conversation re-arms the
     // one-time mismatch warning.

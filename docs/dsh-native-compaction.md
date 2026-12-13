@@ -35,7 +35,15 @@ When switching bili → native, DSH uses its own durable history and checkpoints
 
 When switching native → bili, the host's durable `surface.replaceGeneration` changes the bili conversation namespace. The generation number survives replay/restart and does not change on ordinary appends or model switches without a host replacement. Original DSH session IDs and append-only history are unchanged. After a replacement, negotiated aliases, fork adoption and incremental conversion are disabled for that substrate; full sends plus a fresh watermark seed provide a conservative boundary. Other sessions retain their existing path. The Context tab and `/acp` follow the active namespace; native mode reports its ownership rather than showing stale bili data.
 
-Continue in the same session. Before forwarding a full replay to a generation with no folds, Bili looks back up to eight generations. OpenAI Chat and Anthropic Messages can reuse verified folds. For Anthropic Messages, complete SQLite history can also establish which ranges are safe to rebuild, even if the source lacks a wire witness or the child already recorded a request. Bili compares ordered content, inline images and tool pairs. The search can skip missing generations and failed, fold-free ledgers with matching history; it stops at a busy or incompatible ledger. Unverified history stays visible and existing folds are never overwritten. Recovery neither calls a model for a new summary nor resends a failed request. Responses, auxiliary calls, partial deltas and the experimental egress plane are excluded.
+### Reusing earlier summaries
+
+Continue in the same session. Before forwarding a full replay to a generation with no folds, Bili looks back up to eight generations. It can skip missing generations and failed, fold-free ledgers with matching history. It stops at a busy or incompatible ledger. OpenAI Chat and Anthropic Messages can reuse verified folds. Responses, auxiliary calls, partial deltas and the experimental egress plane are excluded.
+
+For Anthropic Messages, complete SQLite history can establish which ranges are safe to rebuild even if the source lacks a wire witness or the child already recorded a request. A tool result can receive a new SQLite sequence number without moving in the conversation. Bili checks transcript order, content, inline images and tool pairs. A retired row can explain missing assistant reasoning only. A missing ordinary message prevents reuse of the affected range. Bili leaves unverified history visible and never overwrites existing folds.
+
+Reusing a summary costs no model call. If recovery is partial, the first main request can still run normal preflight compression once when both text estimates exceed the input budget. This step can call the summarizer. A fitting request uses up that opportunity without an extra fold. Bili does not automatically resend a failed request.
+
+For new folds after a handoff, `decompress` reads the original messages used to form the fold, even if the displayed tool output was clipped. This change does not repair previously stored caches.
 
 ## Compatibility and validation
 

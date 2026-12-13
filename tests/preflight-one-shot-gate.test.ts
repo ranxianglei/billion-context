@@ -228,6 +228,56 @@ test("one-shot gate: managed session regrows over-window on new content → trig
     }
 });
 
+test("incomplete DSH inheritance gets one rescue for a confirmed over-budget replay, not a new loop", async () => {
+    const env = await startPair();
+    const id = "session-partial|dsh-generation:2";
+    try {
+        await post(env.proxyPort, env.upstreamPort, id, [{ role: "user", content: "start the task" }]);
+        const s = getSession(id);
+        s.metadata.pluginAgent = "dsh";
+        s.metadata.dshGenerationParent = "session-partial|dsh-generation:1";
+        s.metadata.dshPartialRecovery = true;
+        s.state.stats!.compressionCount = 2;
+        const response = await post(env.proxyPort, env.upstreamPort, id, overWindowPayload());
+        assert.equal(response.status, 200);
+        assert.ok(env.calls.some(c => !c.stream), "an inherited fold is not a preflight attempt");
+        assert(!env.calls.at(-1)!.body.includes("A".repeat(100)));
+        assert.equal(s.metadata.dshPartialRecovery, undefined);
+        const before = env.calls.filter(c => !c.stream).length;
+        const retry = await post(env.proxyPort, env.upstreamPort, id, [...overWindowPayload(), ...wireHistory("BIG", 24, 500)]);
+        assert.equal(retry.status, 200);
+        assert.equal(env.calls.filter(c => !c.stream).length, before, "normal growth does not re-arm preflight");
+    } finally {
+        await env.close();
+    }
+});
+
+test("an incomplete handoff never re-arms a disconnected DSH preflight or folds a fitting request", async () => {
+    const env = await startPair();
+    try {
+        for (const mode of ["fits", "aborted", "other"] as const) {
+            const id = `session-hand-${mode}|dsh-generation:2`;
+            const s = getSession(id);
+            s.metadata.pluginAgent = mode === "other" ? "pi" : "dsh";
+            s.metadata.dshGenerationParent = `session-hand-${mode}|dsh-generation:1`;
+            s.metadata.dshPartialRecovery = true;
+            s.state.stats!.compressionCount = 2;
+            if (mode === "aborted") s.stats.preflightRuns = 1;
+            const before = env.calls.length;
+            const messages = mode === "fits" ? [{ role: "user", content: "short" }] : overWindowPayload();
+            const result = await post(env.proxyPort, env.upstreamPort, id, messages);
+            assert.equal(result.status, 200, mode);
+            assert.equal(env.calls.length - before, 1, mode);
+            assert(env.calls[before]!.stream, "forward without starting another summary");
+            if (mode !== "other") assert.equal(s.metadata.dshPartialRecovery, undefined);
+            resetSessionCompression(s);
+            assert.equal(s.metadata.dshPartialRecovery, undefined);
+        }
+    } finally {
+        await env.close();
+    }
+});
+
 // C (NEGATIVE): the log-32 livelock shape — an ABORTED first attempt (flag set,
 // nothing committed) must not re-start the multi-minute summary on the retry:
 // the identical over-window payload is forwarded as-is, zero summary calls.

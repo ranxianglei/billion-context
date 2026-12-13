@@ -3477,13 +3477,18 @@ export class UnifiedStore {
      *  watermark; it just reads the pointer list. Null when absent/malformed
      *  — the render lane degrades to legacy. */
     tailSeqs(sessionId: string): number[] | null {
+        return this.transcriptTail(sessionId)?.order ?? null;
+    }
+
+    /** The folded flag and the logical order must come from the same save. */
+    transcriptTail(sessionId: string): { order: number[]; folded: boolean } | null {
         const row = this.db
             .prepare("SELECT tail_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { tail_json: string } | undefined;
         if (!row) return null;
         try {
-            const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null };
-            return Array.isArray(tail.tailSeqs) ? tail.tailSeqs : null;
+            const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null; tailFolded?: boolean };
+            return Array.isArray(tail.tailSeqs) ? { order: tail.tailSeqs, folded: tail.tailFolded === true } : null;
         } catch {
             return null;
         }

@@ -490,6 +490,74 @@ test("full unified history repairs a failed child through a missing and a failed
     assert.equal(detectGenerationBoundary(first, [{ ...f.rows[0]!, text: "m80000 m90000" }]), true);
     assert.equal(reconcileNativeCompactionBoundary(target), false);
     assert.deepEqual(run()?.adopted, []);
+    await t.test("re-ingested rows keep their logical position, not their newer SQLite seq", (t) => {
+        const parent = generation(40), child = generation(41);
+        parent.meta.protocol = "anthropic";
+        const body = { messages: [
+            { role: "user", content: "opening" },
+            { role: "assistant", content: f.text },
+            { role: "user", content: f.text + "next" },
+            { role: "assistant", content: f.text + "last" },
+            { role: "user", content: "current question" },
+        ] };
+        const rows = anthropicToCore(body as Parameters<typeof anthropicToCore>[0]).msgs;
+        const ids = rows.slice(1, 4).map(m => m.id);
+        parent.lastMessages = [...rows];
+        parent.lastMessages[1] = { ...rows[1]!, id: "previous", text: "old" };
+        assert.ok(store.flushSync(parent));
+        parent.lastMessages = rows;
+        assert.ok(store.flushSync(parent));
+        parent.state.blocks.push({ ...root, effectiveMessageIds: ids, directMessageIds: ids });
+        const order = store.unifiedTailSeqs(parent.id)!;
+        assert.equal(order.length, rows.length);
+        assert.ok(order[1]! > order[2]!, "fixture must exercise a physical inversion");
+        const visit = () => visitGeneration(child, generationScope(sid, child.id)!, "anthropic", body, policy, () => parent, true);
+        const recovered = visit();
+        assert.deepEqual(recovered?.adopted, ["b1"], JSON.stringify(recovered));
+        [body.messages[1], body.messages[3]] = [body.messages[3]!, body.messages[1]!];
+        assert.deepEqual(visit()?.adopted, [], "real reorder must still fail closed");
+        [body.messages[1], body.messages[3]] = [body.messages[3]!, body.messages[1]!];
+        const read = store.unifiedGenerationEvidence.bind(store);
+        let tail: number[] | null = null;
+        let folded = false;
+        t.mock.method(store, "unifiedGenerationEvidence", (id: string) => tail && ({ ...read(id)!, order: tail, folded }));
+        assert.deepEqual(visit()?.adopted, [], "missing pointers cannot establish order");
+        tail = [...order, order[1]!];
+        assert.deepEqual(visit()?.adopted, [], "duplicate pointers");
+        parent.metadata.dshGenerationWitness = {
+            sid, generation: 40, wire: "anthropic", hashes: {}, order: rows.map(m => m.id),
+        };
+        tail = [order[0]!, order[4]!];
+        assert.deepEqual(visit()?.adopted, [], "a truncated raw tail is not a folded view");
+        folded = true;
+        assert.deepEqual(visit()?.adopted, ["b1"], "the full witness can order the originals of a folded tail");
+        tail.reverse();
+        assert.deepEqual(visit()?.adopted, [], "contradictory witness and folded tail");
+        tail = [...order].reverse();
+        assert.deepEqual(visit()?.adopted, [], "contradictory witness and raw order");
+    });
+    await t.test("only proven retired reasoning may disappear from an inherited block", async (t) => {
+        const { DatabaseSync } = await import("node:sqlite");
+        const { join } = await import("node:path");
+        const db = new DatabaseSync(join(dir, "index.db"));
+        t.after(() => db.close());
+        for (const [i, kind] of (["reasoning", "text"] as const).entries()) {
+            const parent = generation(50 + i * 2), child = generation(51 + i * 2);
+            parent.meta.protocol = "anthropic";
+            parent.lastMessages = [...f.rows, { id: "removed", role: "assistant", contentType: kind, text: "retired" }];
+            assert.ok(store.flushSync(parent));
+            const tail = store.unifiedTailSeqs(parent.id)!;
+            assert.equal(tail.length, f.rows.length + 1);
+            const retired = db.prepare("UPDATE messages SET retired_at=1 WHERE session_id=? AND seq=? AND msg_id='removed'")
+                .run(parent.id, tail.at(-1)!);
+            assert.equal(retired.changes, 1);
+            db.prepare("UPDATE sessions SET tail_json=json_remove(tail_json, '$.tailSeqs[#-1]') WHERE session_id=?").run(parent.id);
+            parent.state.blocks.push({ ...root, effectiveMessageIds: [...f.rows.slice(1, 7).map(m => m.id), "removed"] });
+            const result = visitGeneration(child, generationScope(sid, child.id)!, "anthropic", f.body, policy, () => parent);
+            assert.deepEqual(result?.adopted, kind === "reasoning" ? ["b1"] : [], JSON.stringify(result));
+            assert(!child.state.blocks.some(b => b.effectiveMessageIds.includes("removed")));
+        }
+    });
     await t.test("a protected middle range does not discard or mislabel the other folds", () => {
         const parent = generation(30), child = generation(31);
         parent.meta.protocol = "anthropic";
@@ -515,6 +583,7 @@ test("full unified history repairs a failed child through a missing and a failed
             { ...policy, preserveRecentMessages: 4, neverPreserveRecentTools: ["bash"] }, () => parent);
         assert.deepEqual(report?.adopted, ["b1", "b3"], JSON.stringify(report));
         assert.equal(report?.rejected.b2, "range-left-visible");
+        assert.equal(child.metadata.dshPartialRecovery, true);
         assert.deepEqual(child.state.blocks.map(b => [b.summary, b.effectiveMessageIds]),
             [["summary 0", ids[0]], ["summary 2", ids[2]]]);
     });
@@ -555,6 +624,7 @@ test("full unified history repairs a failed child through a missing and a failed
         );
         assert.deepEqual(report?.adopted, ["b1"], JSON.stringify(report));
         assert.equal(child.state.blocks[0]!.summary, "m1 `x = b2` 历史块#2");
+        assert.equal(child.metadata.dshPartialRecovery, true, "a cropped range can leave ordinary rows visible");
         assert.deepEqual(
             child.state.blocks[0]!.effectiveMessageIds,
             rows.slice(5, 9).map((m) => m.id),

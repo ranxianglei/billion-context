@@ -86,6 +86,26 @@ async function harness() {
     }, close: async () => { store.cancelAll(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); } };
 }
 
+test("DSH handoff caches all original rows when the resident projection has been clipped", async () => {
+    const h = await harness();
+    try {
+        const session = resolveConversation("provenance").session!;
+        session.metadata.pluginAgent = "dsh";
+        session.metadata.dshGenerationParent = "session-previous";
+        const view = session.transient!.pluginMessages!;
+        assert.equal(view.original.length, 3);
+        view.processed = [{ ...view.original[0]!, text: "truncated prefix" }, view.original[2]!];
+        const compressed = await h.tool("compress", h.compressArgs);
+        assert.match(compressed.result, /^\[Compressed /);
+        const restored = await h.tool("decompress", { blockId: "b1", full: true });
+        assert.match(restored.result, /2 item\(s\), full/);
+        for (const m of h.messages.slice(0, 2)) assert(restored.result.includes(m.content));
+        assert(!restored.result.includes("truncated prefix"));
+    } finally {
+        await h.close();
+    }
+});
+
 test("HTTP usage -> compress -> decompress -> request keeps context provenance separate from billing", async (t) => {
     const h = await harness();
     try {

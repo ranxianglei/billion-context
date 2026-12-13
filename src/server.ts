@@ -4321,7 +4321,19 @@ export async function preflightCompressIfNeeded(
             return { failFast: true, status: 413, message: countMessage, retryable: false, respond: !res.writableEnded };
         }
     }
-    if (limit <= 0 || !model || !triggerFires) return prepared;
+    if (limit <= 0 || !model) return prepared;
+    // Only the first main request after an incomplete DSH handoff may
+    // bypass the committed-fold gate. A stale usage floor or images alone
+    // must not trigger another fold. Keep the normal upstream verdict (#7537).
+    const partialDsh = session.metadata.dshPartialRecovery === true && !!session.metadata.dshGenerationParent &&
+        !prepared.sidePassthrough && (pluginAgentHeader(req.headers) ?? session.metadata.pluginAgent) === "dsh";
+    const rescue = partialDsh && triggerFires && calibratedText > limit &&
+        (measuredWire?.tokens ?? measuredOutbound(prepared)?.tokens ?? 0) > limit;
+    if (partialDsh) {
+        delete session.metadata.dshPartialRecovery;
+        markDirty(session);
+    }
+    if (!triggerFires) return prepared;
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
     // compressed by bili (a committed fold) or its fold attempt was aborted
@@ -4350,7 +4362,7 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    if ((compressionCommitted && !rescue) || preflightSpent) {
         if (!preflightGateBlockedLogged.has(session.id)) {
             preflightGateBlockedLogged.add(session.id);
             log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted by a client disconnect"}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
@@ -4402,7 +4414,7 @@ export async function preflightCompressIfNeeded(
         knownKeys: Object.keys(opts.routes),
     });
     const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
-    if (probeForEvidence && !wireMeter) {
+    if (probeForEvidence && !wireMeter && !rescue) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
         // positive expected value only while SOME tokenizer could make the

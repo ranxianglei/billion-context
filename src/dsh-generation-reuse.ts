@@ -278,29 +278,66 @@ function snapshot(m: Row) {
     return m.role === "user" && m.contentType === "text" && /^MNEMON RUNTIME MEMORY SNAPSHOT\b/.test(m.text ?? "");
 }
 
-// The unified log can repeat a row after re-ingest. All incarnations must
-// agree. Only the position of the wire unit can shift when DSH drops thinking.
+// seq is a storage address. Re-ingested results can get higher seqs while
+// staying at their original positions in the logical transcript.
 function storedProof(s: Session, view: Frame) {
-    const stored = getStore().unifiedRawMessages(s.id);
-    if (!stored?.length) return;
+    const history = getStore().unifiedGenerationEvidence(s.id);
+    if (!history?.order?.length || new Set(history.order).size !== history.order.length) return;
     const current = new Map(view.rows.map((m, i) => [m.id, i]));
     const omitted = new Set<string>();
     const matched = new Set<string>();
     const conflicts = new Set<string>();
-    let last = -1;
-    let high = -1;
-    let lastUnit: number | undefined;
-    for (const row of stored) {
+    const live = new Map<number, Row>();
+    const liveIds = new Set<string>();
+    for (const row of history.rows) {
         let m: Row;
         try {
             m = JSON.parse(row.content);
         } catch {
             return;
         }
-        if (typeof m?.id !== "string" || !m.id) return;
+        if (!m?.id || m.id !== row.msgId || row.kind !== m.contentType || row.role !== m.role) return;
+        if (row.retiredAt !== null) {
+            // A tombstone cannot prove live content or ordering. It can only
+            // explain a missing assistant reasoning item in an old fold.
+            if (!current.has(m.id)) {
+                if (m.role === "assistant" && m.contentType === "reasoning") omitted.add(m.id);
+                else conflicts.add(m.id);
+            }
+            continue;
+        }
+        if (liveIds.has(m.id)) conflicts.add(m.id);
+        liveIds.add(m.id);
+        live.set(row.seq, m);
+    }
+    const witnessed = witnessOf(s)?.order;
+    let ordered = history.order.map(seq => live.get(seq));
+    if (witnessed && history.folded && ordered.length < witnessed.length) {
+        // A sparse rendered tail cannot establish order for hidden messages.
+        // Use the full witness only if all original rows remain unambiguous
+        // and every surviving tail item agrees with that order.
+        const byId = new Map([...live.values()].map(m => [m.id, m]));
+        const positions = new Map(witnessed.map((id, i) => [id, i]));
+        if (positions.size !== witnessed.length) return;
+        let previous = -1;
+        for (const row of ordered) {
+            if (!row) return;
+            if (row.id.startsWith("acp_summary_")) continue;
+            const pos = positions.get(row.id);
+            if (pos === undefined || pos <= previous) return;
+            previous = pos;
+        }
+        ordered = witnessed.map(id => byId.get(id));
+    }
+    if (witnessed && witnessed.length !== ordered.length) return;
+    let last = -1;
+    let high = -1;
+    let lastUnit: number | undefined;
+    for (const [i, m] of ordered.entries()) {
+        if (!m || (witnessed && witnessed[i] !== m.id)) return;
         const pos = current.get(m.id);
         if (pos === undefined) {
-            if (m.contentType === "reasoning" || snapshot(m)) omitted.add(m.id);
+            if ((m.role === "assistant" && m.contentType === "reasoning") || snapshot(m)) omitted.add(m.id);
             else conflicts.add(m.id);
             continue;
         }
@@ -545,7 +582,9 @@ function repairRanges(
         adopted.push(...g.roots.map((root) => root.blockId));
         return true;
     });
-    return { state: result.state, adopted };
+    const covered = new Set(result.state.blocks.flatMap(b => b.effectiveMessageIds));
+    const partial = spans.some(g => [...g.ids].some(id => to.has(id) && refs.byRaw[id] !== BLOCKED_REF && !covered.has(id)));
+    return { state: result.state, adopted, partial };
 }
 
 // Called under the target lock, without yielding between source lookup,
@@ -654,6 +693,7 @@ export function visitGeneration(
                     one: null,
                 });
             target.metadata.dshGenerationParent = p.id;
+            if (rebuilt.partial) target.metadata.dshPartialRecovery = true;
             // These blocks were authored NOW, against the complete current frame.
             witness.prefix = view!.positional;
             witness.hashes = view!.hashes;
@@ -924,6 +964,7 @@ export function visitGeneration(
         }
     } else repair();
     if (!preview) {
+        if (adopted.length && Object.keys(rejected).length) target.metadata.dshPartialRecovery = true;
         const boundary = target.metadata.nativeCompactionBoundary as Record<string, unknown> | undefined;
         if (adopted.length && boundary?.pendingRebase) {
             target.metadata.nativeCompactionBoundary = { ...boundary, pendingRebase: false, rebasedAt: Date.now() };
