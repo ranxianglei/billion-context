@@ -1645,6 +1645,91 @@ test("#3816: remote page + loopback origin (relay off) shows the adminRelay guid
     }
 });
 
+test("#8612: desktop shell (dsh-app:) + absolute loopback origin shows the fallback notice instead of a blank frame; relay and web pages still embed", async () => {
+    // Positive: the shell cancels non-dsh-app subframe navigations, so the
+    // loopback iframe would stay blank even with an "ok" probe verdict.
+    {
+        const opened: string[] = [];
+        const m = await mountClient({
+            location: { protocol: "dsh-app:", hostname: "app" },
+            URL,
+            open: (url: string) => { opened.push(String(url)); },
+            fetch: async (url: string) => {
+                if (String(url).endsWith("/__bili/?embed=1")) return htmlOk();
+                return { ok: true, json: async () => ({ origin: "http://127.0.0.1:18787" }) };
+            },
+            setTimeout,
+            clearTimeout,
+        });
+        m.resetHooks();
+        m.component();
+        await tick();
+        m.component();
+        await tick();
+        const tree = m.component() as ElementNode;
+        const texts: string[] = [];
+        collectText(tree, texts);
+        assert.ok(texts.join(" ").includes("桌面端外壳会拦截"), "the notice explains the shell block");
+        assert.ok(!texts.join(" ").includes("adminRelay"), "the local shell page is not a remote page");
+        assert.equal(findTag(tree, "iframe"), undefined, "no blank frame under the desktop shell");
+        const btns = collectButtons(tree);
+        assert.equal(btns.length, 1, "exactly one action: open the Web UI in the browser");
+        assert.equal(btns[0].props?.title, "http://127.0.0.1:18787", "the button names the live origin");
+        (btns[0].props!.onClick as () => void)();
+        assert.deepEqual(opened, ["http://127.0.0.1:18787/__bili/"], "clicking opens the absolute panel URL");
+        m.runCleanups();
+    }
+    // Negative 1: relay mode under the desktop shell — the frame src is
+    // same-origin (dsh-app://app/__bili/…), inside the shell allowlist.
+    {
+        const m = await mountClient({
+            __BILI__: { origin: null, relay: true },
+            location: { protocol: "dsh-app:", hostname: "app" },
+            URL,
+            open: (_url: string) => {},
+            fetch: async (url: string) => {
+                if (String(url).endsWith("/__bili/?embed=1")) return htmlOk();
+                return { ok: true, json: async () => ({ origin: null, relay: true }) };
+            },
+            setTimeout,
+            clearTimeout,
+        });
+        m.resetHooks();
+        m.component();
+        await tick();
+        m.component();
+        await tick();
+        const tree = m.component() as ElementNode;
+        const texts: string[] = [];
+        collectText(tree, texts);
+        assert.ok(!texts.join(" ").includes("桌面端外壳会拦截"), "relay mode gets no desktop notice");
+        assert.ok(findTag(tree, "iframe") !== undefined, "the relayed frame renders under the shell");
+        m.runCleanups();
+    }
+    // Negative 2: plain web page + loopback origin — no shell, frame renders.
+    {
+        const m = await mountClient({
+            location: { protocol: "http:", hostname: "127.0.0.1" },
+            URL,
+            open: (_url: string) => {},
+            fetch: async (url: string) => {
+                if (String(url).endsWith("/__bili/?embed=1")) return htmlOk();
+                return { ok: true, json: async () => ({ origin: "http://127.0.0.1:18787" }) };
+            },
+            setTimeout,
+            clearTimeout,
+        });
+        m.resetHooks();
+        m.component();
+        await tick();
+        m.component();
+        await tick();
+        const tree = m.component() as ElementNode;
+        assert.ok(findTag(tree, "iframe") !== undefined, "the web frame stays");
+        m.runCleanups();
+    }
+});
+
 // #3693: a failing probe must never read as endless "connecting…" — the raw
 // engine error (plus the failed URL) rides beneath the hint with its own copy
 // action. Primary path: navigator.clipboard.writeText.
