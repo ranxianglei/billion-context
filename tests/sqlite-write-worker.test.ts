@@ -156,4 +156,3 @@ test("worker reads form a write barrier and preserve committed refs", async () =
         await close(h);
     }
 });
-
