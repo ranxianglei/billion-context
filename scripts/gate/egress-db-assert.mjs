@@ -25,6 +25,7 @@
 // ---------------------------------------------------------------------------
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
+import { coverageFingerprint } from "./coverage-fingerprint.mjs";
 
 const argv = process.argv.slice(2);
 const argOf = (name, dflt) => {
@@ -251,15 +252,9 @@ record(
       for (const rid of targetRids(Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) target.add(rid);
     }
     blockGroups.set(flowOp, target);
-    const coverage = [...liveBlocks.entries()]
-      .map(([id, r]) => {
-        let p;
-        try { p = JSON.parse(r.payload); } catch { return `${id}:invalid`; }
-        const ids = Array.isArray(p.effectiveMessageIds) ? [...p.effectiveMessageIds].sort().join(",") : "";
-        return `${id}:${p.startSeq ?? ""}:${p.endSeq ?? ""}:${ids}:${p.active !== false}`;
-      })
-      .sort()
-      .join("\u0000");
+    // Bounded sha256 fingerprint (scripts/gate/coverage-fingerprint.mjs) —
+    // equality-exact with the old full-ids join string, 64 chars per block.
+    const coverage = coverageFingerprint(liveBlocks.entries());
     if (coverage !== previousCoverage) coverageGroups.add(flowOp);
     previousCoverage = coverage;
   }
