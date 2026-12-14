@@ -436,9 +436,31 @@ entries:
     default: "{}"
     env: BILI_ALLOW_DSH_COMPACTION
     group: behavior
-    desc_en: "Section recognized but its former escape hatch is gone (#3666, superseding #2028): the allowDshCompaction key and the BILI_ALLOW_DSH_COMPACTION env var no longer exist — dsh native compaction is refused unconditionally by the wire guard on every lane. Leftover dsh.allowDshCompaction values are ignored with a one-time deprecation warning; apply host-side suppression instead (#3354/#2474). The live keys — dsh.authoredCompaction, dsh.contextTab, dsh.contextTabLabel — are documented in the following entries."
-    desc_zh: "段仍被识别，但其原逃生门已移除（#3666，取代 #2028）：allowDshCompaction 键与 BILI_ALLOW_DSH_COMPACTION 环境变量已不存在——dsh 原生压缩现在在所有线路上被无条件拒绝。遗留的 dsh.allowDshCompaction 取值会被忽略（一次性弃用警告）；请改用宿主侧抑制（#3354/#2474）。存活的键——dsh.authoredCompaction、dsh.contextTab、dsh.contextTabLabel——见接下来的条目。"
-    desc_ja: "セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — dsh ネイティブコンパクションは、すべてのレーンにおいてワイヤガードによって無条件に拒否される。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel` — は以下のエントリに文書化されている。"
+    desc_en: "Section recognized but its former escape hatch is gone (#3666, superseding #2028): the allowDshCompaction key and the BILI_ALLOW_DSH_COMPACTION env var no longer exist — the wire guard refuses unmanaged native compaction. Explicit dsh.nativeCompactionModels rules coordinate host ownership and bypass that wire lane. Leftover dsh.allowDshCompaction values are ignored with a one-time deprecation warning; apply host-side suppression instead (#3354/#2474). The live keys — dsh.authoredCompaction, dsh.contextTab, dsh.contextTabLabel — are documented in the following entries."
+    desc_zh: "段仍被识别，但其原逃生门已移除（#3666，取代 #2028）：allowDshCompaction 键与 BILI_ALLOW_DSH_COMPACTION 环境变量已不存在——线级守卫拒绝未受管理的原生压缩。显式 dsh.nativeCompactionModels 规则协调宿主压缩归属并绕过该线路。遗留的 dsh.allowDshCompaction 取值会被忽略（一次性弃用警告）；请改用宿主侧抑制（#3354/#2474）。存活的键——dsh.authoredCompaction、dsh.contextTab、dsh.contextTabLabel——见接下来的条目。"
+    desc_ja: "セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — ワイヤガードは管理されていないネイティブコンパクションを拒否する。明示的な `dsh.nativeCompactionModels` ルールはホストの所有権を調整し、そのワイヤレーンをバイパスする。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel` — は以下のエントリに文書化されている。"
+  - key: dsh.nativeCompactionModels
+    type: "{ provider?: string, model: string }[]"
+    default: "unset"
+    default_zh: "未设置"
+    group: behavior
+    desc_en: "Matching DSH Web models use native compaction and their summaries bypass bili (#6121). Other models use bili. Match the model ID exactly or by prefix (`gpt-*`, `codex/gpt-*`) and optionally specify an exact provider ID. Omitting the key keeps the original bili session ID. An explicit `[]` routes all models to bili while retaining isolation across DSH replacement generations. Restart DSH after changes. An invalid rule prevents plugin activation. See docs/dsh-native-compaction.md."
+    desc_zh: "DSH Web 中匹配的模型使用原生压缩，摘要请求绕过 bili（#6121）。其余模型使用 bili。按模型 ID 精确匹配或匹配前缀（`gpt-*`、`codex/gpt-*`），可指定完整的供应商 ID。未设置时沿用原 bili 会话 ID。显式设为 `[]` 时所有模型使用 bili，仍按 DSH 替换代数隔离历史。修改后需重启 DSH。规则格式错误会阻止插件激活。详见 docs/dsh-native-compaction.zh-CN.md。"
+    desc_ja: "DSH Web で一致するモデルはネイティブ圧縮を使い、要約リクエストは bili を経由しません（#6121）。それ以外は bili を使います。モデル ID は完全一致または前方一致（`gpt-*`、`codex/gpt-*`）で指定し、必要に応じてプロバイダー ID を完全一致で指定します。キーを省略すると従来の bili セッション ID を使います。`[]` を明示すると全モデルで bili を使い、DSH が履歴を置き換えた世代ごとに状態を分離します。変更後は DSH を再起動してください。ルールの形式に誤りがあるとプラグインを有効化できません。詳細は docs/dsh-native-compaction.md を参照してください。"
+  - key: dsh.nativeCompactionModels.model
+    type: string
+    default: "required per rule"
+    group: behavior
+    desc_en: "Each native-compaction rule's exact model ID or prefix ending in *. Display names and other wildcard forms are not accepted."
+    desc_zh: "每条原生压缩规则的模型 ID，精确匹配或末尾 * 前缀匹配，不使用显示名或其他通配形式。"
+    desc_ja: "各ネイティブコンパクションルールの正確なモデル ID、または末尾 * で終わる接頭辞。表示名やその他のワイルドカード形式は受け入れられない。"
+  - key: dsh.nativeCompactionModels.provider
+    type: string
+    default: "omitted (all providers)"
+    group: behavior
+    desc_en: "Optional exact DSH provider ID restricting one native-compaction model rule."
+    desc_zh: "可选的 DSH 供应商 ID，精确限定该条原生压缩模型规则。"
+    desc_ja: "ネイティブコンパクションのモデルルールを 1 つに制限する、任意の正確な DSH provider ID。"
   - key: dsh.authoredCompaction
     type: boolean
     default: "true (on, #3901 flip)"

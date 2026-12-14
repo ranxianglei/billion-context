@@ -26,6 +26,9 @@ import { resetToolRingForTest } from "../src/tool-ring.ts";
 // history plus the title instruction (so the inherited-prefix receipt always
 // matches), on the anthropic wire (top-level system, messages replay raw).
 process.env.NODE_ENV = "test";
+// Like plugin-fork.test.ts, the parent and its side requests use the
+// full-history protocol. Select it before seeding the parent in harness().
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-side-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
@@ -69,7 +72,13 @@ async function harness() {
     ];
     // seed the parent on the ANTHROPIC wire (/v1/messages, top-level system) — dsh plugin lane
     const r = await fetch(`${origin}/bili/${upstream.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "parent", "x-bili-plugin-agent": "main" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, system: "MAIN OPERATING SYSTEM", messages }) });
-    assert.equal(r.status, 200);
+    if (r.status !== 200) {
+        const reason = await r.text();
+        store.cancelAll();
+        proxy.close();
+        await upstream.close();
+        assert.fail(`parent seed returned ${r.status}: ${reason}`);
+    }
     await r.text();
     // dsh-shaped request sender (anthropic wire: system is TOP-LEVEL, messages replay the raw conversation)
     const dshSend = async (conversationId: string, msgs: unknown[], agent: string, system: string, maxTokens = 1024) => {
@@ -79,6 +88,32 @@ async function harness() {
     };
     return { request, messages, forwarded, dshSend, upstreamUrl: upstream.url, origin, close: async () => { store.cancelAll(); proxy.close(); upstream.close(); await new Promise((r2) => setTimeout(r2, 50)); } };
 }
+
+test("a full-history DSH title replay cannot overwrite the main generation witness", async () => {
+    const h = await harness();
+    const sid = "session-generation-side";
+    try {
+        const send = async (purpose: string, messages: typeof h.messages) => {
+            const response = await fetch(h.origin + "/bili/" + h.upstreamUrl + "/v1/messages", {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid,
+                    "x-bili-dsh-generation-owner": sid, "x-bili-plugin-purpose": purpose },
+                body: JSON.stringify({ model: "claude-test", max_tokens: 4096, messages }),
+            });
+            assert.equal(response.status, 200, await response.text());
+        };
+        await send("conversation", h.messages);
+        const session = resolveConversation(sid).session!;
+        const witness = structuredClone(session.metadata.dshGenerationWitness);
+        assert.ok(witness, "the equivalent main request records its evidence");
+        const before = session.stats.requests;
+        await send("session-title", [...h.messages, { role: "user", content: "Give this conversation a title." }]);
+        assert.equal(session.stats.requests, before);
+        assert.deepEqual(session.metadata.dshGenerationWitness, witness, "a side replay cannot replace proof of the main history");
+    } finally {
+        await h.close();
+    }
+});
 
 test("fork-child title-gen rides the #388 passthrough and never pollutes the child's main session", async () => {
     const h = await harness();

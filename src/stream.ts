@@ -1706,7 +1706,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        // DSH inherited sessions keep a processed view with clipped tool
+        // results and hidden receipts. Cache from the same original rows
+        // that applyCompression used to establish this block's membership.
+        const inheritedDsh = ctx.session.metadata.pluginAgent === "dsh" && ctx.session.metadata.dshGenerationParent;
+        const contentSource = inheritedDsh || !ctx.messages.length ? (ctx.compressMessages ?? ctx.messages) : ctx.messages;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });

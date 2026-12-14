@@ -1403,6 +1403,16 @@ export class UnifiedShadow {
         return this.sync.getMessages(sessionId, fromSeqExclusive !== undefined ? { fromSeqExclusive } : undefined).map((m) => ({ seq: m.seq, content: m.content, ts: m.ts ?? null }));
     }
 
+    generationEvidence(sessionId: string) {
+        if (!this.sync) return null;
+        const tail = this.sync.transcriptTail(sessionId);
+        if (!tail?.order.length) return null;
+        return {
+            ...tail,
+            rows: this.sync.getMessages(sessionId, { includeRetired: true }),
+        };
+    }
+
     /** #3756 snapshot render: the logical view's seq pointer list
      *  (tail_json.tailSeqs). Null when absent/malformed. */
     tailSeqs(sessionId: string): number[] | null {

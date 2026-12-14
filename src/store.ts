@@ -156,6 +156,10 @@ export function adoptContentStore(session: Session, store: MessageContentStore):
     if (added.length === 0) return;
     let saved = 0;
     for (const [ref, entry] of added) {
+        // A future DSH generation must not mistake a lost CCR binding for
+        // a session that never enabled CCR. No plaintext is duplicated.
+        const witness = session.metadata.dshGenerationWitness as {ccr?: Record<string,string>} | undefined;
+        if (witness?.ccr) witness.ccr[entry.rawId] = entry.hash;
         const placeholder = buildStoredPlaceholder({
             ref,
             kind: entry.kind,

@@ -62,8 +62,17 @@ async function harness() {
     const origin = `http://127.0.0.1:${paddr.port}`;
     const messages = [{ role: "user", content: "first original ".repeat(250) }, { role: "assistant", content: "second original ".repeat(250) }, { role: "user", content: "tail original" }];
     const send = async (history: unknown[] = messages) => {
-        const r = await fetch(`${origin}/bili/${upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "provenance" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: history }) });
-        assert.equal(r.status, 200, await r.text());
+        // Keep Node fetch's automatic sec-fetch-mode out of the plugin protocol.
+        const req = http.request(`${origin}/bili/${upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "provenance" },
+        });
+        const response = once(req, "response");
+        req.end(JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: history }));
+        const [r] = await response;
+        let text = "";
+        for await (const chunk of r) text += chunk;
+        assert.equal(r.statusCode, 200, text);
     };
     const request = async <T>(path: string, body?: unknown): Promise<T> => {
         const r = await fetch(origin + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -75,7 +84,12 @@ async function harness() {
     const status = () => request<StatusResponse>("/__bili/plugin/status?conversationId=provenance");
     const tool = (name: string, args: Record<string, unknown>) => request<{ result: string }>("/__bili/plugin/tool", { conversationId: "provenance", tool: name, args });
     const compressArgs = { content: [{ startId: "m00001", endId: "m00002", summary: "The prefix preserves the first user request and second assistant response. Original content remains available for decompression using stable references." }] };
-    await send();
+    try { await send(); } catch (error) {
+        store.cancelAll();
+        proxy.close();
+        upstream.close();
+        throw error;
+    }
     return { status, send, tool, messages, compressArgs, origin, setUsage: (value: typeof usage) => { usage = value; }, holdNext: () => {
         let entered!: () => void;
         let release!: () => void;
@@ -85,6 +99,26 @@ async function harness() {
         return { waiting, release };
     }, close: async () => { store.cancelAll(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); } };
 }
+
+test("DSH handoff caches all original rows when the resident projection has been clipped", async () => {
+    const h = await harness();
+    try {
+        const session = resolveConversation("provenance").session!;
+        session.metadata.pluginAgent = "dsh";
+        session.metadata.dshGenerationParent = "session-previous";
+        const view = session.transient!.pluginMessages!;
+        assert.equal(view.original.length, 3);
+        view.processed = [{ ...view.original[0]!, text: "truncated prefix" }, view.original[2]!];
+        const compressed = await h.tool("compress", h.compressArgs);
+        assert.match(compressed.result, /^\[Compressed /);
+        const restored = await h.tool("decompress", { blockId: "b1", full: true });
+        assert.match(restored.result, /2 item\(s\), full/);
+        for (const m of h.messages.slice(0, 2)) assert(restored.result.includes(m.content));
+        assert(!restored.result.includes("truncated prefix"));
+    } finally {
+        await h.close();
+    }
+});
 
 test("HTTP usage -> compress -> decompress -> request keeps context provenance separate from billing", async (t) => {
     const h = await harness();
