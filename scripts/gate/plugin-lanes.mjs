@@ -66,6 +66,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
+import { readJsonl } from "./bounded-read.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -178,12 +179,6 @@ async function freePort() {
     s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
   });
 }
-function readJsonl(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-}
-
 function dbAll(dbPath, sql, params = []) {
   if (!fs.existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
