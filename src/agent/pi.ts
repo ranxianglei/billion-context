@@ -1362,10 +1362,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 if (!(typeof provider === "string" && provider.length > 0 && nonHttpProvidersFromEnv().has(provider))) return false;
             }
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
-            // #8621: on the pi lane a missing/blank session id is no evidence
-            // of carriage, so native compaction must proceed. OMP keeps the
-            // historical derived-identity behavior.
-            if (sid === undefined || sid.trim().length === 0) return agent !== "pi";
+            // Hosts exposing no stable session id keep the historical
+            // cancel (see above); #8621 is only about the status probe
+            // below reporting sessionId null for a known id.
+            if (sid === undefined || sid.length === 0) return true;
             if (agent === "pi" ? state.carriedSids?.has(sid) === true : state.identityAt === sid) return true;
             try {
                 const status = await fetchStatus(proxyBase, sid);
