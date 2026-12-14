@@ -27,6 +27,7 @@
 | [msgid-infrastructure](msgid-infrastructure.zh-CN.md) / [English](msgid-infrastructure.md) / [日本語](msgid-infrastructure.ja.md) | sessionid+msgid 的生产、校验（六份副本）、钉住与消费 |
 | [msgid-protocol-convergence](proposals/msgid-protocol-convergence.zh-CN.md) / [English](proposals/msgid-protocol-convergence.md) | **提案（架构裁定）**：把五代消息身份协议收敛为一套信封协议 + 三种获取模式（客户端推送 / wire-native / harvest）+ 一条消费链 + 一个兜底，退役前四代客户端载体（PR #8279） |
 | [opencode-responses-websocket](opencode-responses-websocket.zh-CN.md) / [English](opencode-responses-websocket.md) / [日本語](opencode-responses-websocket.ja.md) | OpenCode V2 Responses-over-WebSocket 集成（#1844） |
+| [codex-cloud-compaction](codex-cloud-compaction.zh-CN.md) / [English](codex-cloud-compaction.md) | Codex 云端 checkpoint ↔ ACP 历史代：边界通知、只读归档、ref/块号连续性、跨代检索 |
 | [plugin-protocol](plugin-protocol.md) | 协作插件协议 v2（实验性，无中文版） |
 | [wire-contracts](wire-contracts.zh-CN.md) / [English](wire-contracts.md) | WC 台账：可声明自定义 wire 端点（#1295）背后的上游 wire 约束永久账本；条目只被取代（SUPERSEDED），不删除 |
 

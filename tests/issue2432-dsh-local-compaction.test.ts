@@ -13,9 +13,14 @@
 // (#2432 item 1), so the surfaces stop inviting the failing calls.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
@@ -23,12 +28,13 @@ process.env.BILI_PERSIST = "0";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession, _resetSessionsForTest } from "../src/session.ts";
+import { getSession, historyGenerationsOf, _resetSessionsForTest } from "../src/session.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import { carriesDshLocalCompactionSummary, DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
+import { rmrf } from "./tmp-rm.ts";
 
 const MODEL = "deepseek-flash";
 const NUDGE_PREFIX = "This is an efficiency nudge";
@@ -42,7 +48,11 @@ type Rig = {
 
 type KernelNudgeOverrides = { growthFloor?: number; growthCap?: number; minGrowthFloor?: number };
 
-async function startRig(compress: { injectTool: boolean; injectNudge?: boolean }, kernelNudge?: KernelNudgeOverrides): Promise<Rig> {
+async function startRig(
+    compress: ProxyOptions["compress"],
+    kernelNudge?: KernelNudgeOverrides,
+    store = new SessionStore({ enabled: false }),
+): Promise<Rig> {
     const bodies: string[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -67,7 +77,7 @@ async function startRig(compress: { injectTool: boolean; injectNudge?: boolean }
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(store);
     setRegistryForTest({});
     _resetSessionsForTest();
     _resetPluginStateForTest();
@@ -137,11 +147,22 @@ function checkpointMessage() {
 
 const FOLD_SUMMARY = "MAIN-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK";
 
-async function seedAndFold(rig: Rig, conv: string): Promise<void> {
+async function pluginTool(rig: Rig, conv: string, tool: string, args: Record<string, unknown>) {
+    const response = await fetch(`http://127.0.0.1:${rig.proxyPort}/__bili/plugin/tool`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: conv, tool, args }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { ok: boolean; outcome: string; result: string };
+    assert.equal(result.ok, true);
+    return result;
+}
+
+async function seedAndFold(rig: Rig, conv: string, messages: readonly unknown[] = seedInput()): Promise<void> {
     const r1 = await fetch(chatUrl(rig), {
         method: "POST",
         headers: dshHeaders(conv),
-        body: JSON.stringify({ model: MODEL, messages: seedInput() }),
+        body: JSON.stringify({ model: MODEL, messages }),
     });
     assert.equal(r1.status, 200, "seed request succeeds");
     await r1.text();
@@ -149,14 +170,10 @@ async function seedAndFold(rig: Rig, conv: string): Promise<void> {
     assert.ok(s, "seed session exists under the conversation key");
     assert.ok(Object.keys(s!.state.messageRefs.byRaw).length >= 14, "refs assigned to the seeded history");
 
-    const r2 = await fetch(`http://127.0.0.1:${rig.proxyPort}/__bili/plugin/tool`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId: conv, tool: "compress", args: { content: [{ startId: "m00001", endId: "m00009", summary: FOLD_SUMMARY }] } }),
+    const fold = await pluginTool(rig, conv, "compress", {
+        content: [{ startId: "m00001", endId: "m00009", summary: FOLD_SUMMARY }],
     });
-    const j = (await r2.json()) as { ok: boolean; result?: string };
-    assert.ok(j.ok, `fold accepted (${r2.status})`);
-    assert.ok(!j.result?.includes("[Compression FAILED"), `fold succeeded: ${j.result?.slice(0, 200)}`);
+    assert.equal(fold.outcome, "applied", fold.result);
     const covered = new Set((s!.state.blocks ?? []).flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
     assert.ok(covered.size >= 8, `fold covers >=8 ids (got ${covered.size})`);
 }
@@ -262,6 +279,99 @@ test("e2e #2432: dsh replaying [checkpoint, retained tail] rebases the ACP state
         assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
     } finally {
         await rig.close();
+    }
+});
+
+test("#6215: a ref from archived search retrieves the original over HTTP, including after a full SQLite reopen", async (t) => {
+    const conv = "dsh-archived-ref";
+    const original = "The blue seals in inventory ARC6215 number seven.";
+    const longOriginal = "Ledger NOTE6215\n" + "Seven seals were counted in the workshop.\n".repeat(260);
+    const fileContents = "The cabinet contains seven blue seals.\n".repeat(700);
+    const reopenedDir = process.env.TEST_6215_REOPEN_DIR;
+    const dir = reopenedDir ?? mkdtempSync(join(tmpdir(), "bili-archived-ref-"));
+    const previous = { BILI_STORAGE_UNIFIED: process.env.BILI_STORAGE_UNIFIED, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+    Object.assign(process.env, { BILI_STORAGE_UNIFIED: "full", XDG_STATE_HOME: join(dir, reopenedDir ? "reopened-state" : "warm-state") });
+    t.after(() => {
+        for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+        if (!reopenedDir) rmrf(dir);
+    });
+
+    const store = new SessionStore({ dir, enabled: true });
+    const rig = await startRig({ injectTool: true, injectNudge: false, ccr: { enabled: true, minToolTokens: 50 } }, undefined, store);
+    try {
+        assert.equal(store.liveStorageStamp, "full");
+        if (!reopenedDir) {
+            const messages: Record<string, unknown>[] = seedInput();
+            messages[2] = { role: "user", content: original };
+            messages[3] = { role: "assistant", content: null, tool_calls: [
+                { id: "inventory", type: "function", function: { name: "read_file", arguments: '{"path":"inventory.txt"}' } },
+            ] };
+            messages[4] = { role: "tool", tool_call_id: "inventory", content: fileContents };
+            messages[6] = { role: "user", content: longOriginal };
+            await seedAndFold(rig, conv, messages);
+            const replay = await fetch(chatUrl(rig), {
+                method: "POST", headers: dshHeaders(conv),
+                body: JSON.stringify({ model: MODEL, messages: [checkpointMessage(), ...messages.slice(-2)] }),
+            });
+            assert.equal(replay.status, 200);
+            await replay.text();
+            await store.writeNow(getSession(conv));
+        }
+
+        async function archivedUserRef(query: string): Promise<string> {
+            const search = await pluginTool(rig, conv, "search_context", { query });
+            assert.equal(search.outcome, "success");
+            const hit = /^(m\d+) \(user, generation 1\)$/m.exec(search.result);
+            assert.ok(hit, search.result);
+            return hit[1];
+        }
+        const ref = await archivedUserRef("ARC6215");
+        const [archive] = historyGenerationsOf(getSession(conv));
+        const stored = archive.contentStore;
+        assert.ok(stored);
+        assert.equal(stored.byRef[ref], undefined, "the short user original was never CCR-stored");
+        const ccrRef = Object.keys(stored.byRef).find(key => stored.byHash[stored.byRef[key].hash] === fileContents);
+        assert.ok(ccrRef, "the same archive contains an actual CCR file result");
+        const exported = await pluginTool(rig, conv, "acp_retrieve", { ref: ccrRef });
+        assert.equal(exported.outcome, "success", exported.result);
+        const path = /<acp-retrieved-file [^>]*path="([^"]+)"/.exec(exported.result);
+        assert.ok(path, exported.result);
+        assert.equal(readFileSync(path[1], "utf8"), fileContents);
+        const unknown = await pluginTool(rig, conv, "acp_retrieve", { ref: "m99991" });
+        assert.equal(unknown.outcome, "failure", unknown.result);
+        const retrieved = await pluginTool(rig, conv, "acp_retrieve", { ref });
+        assert.equal(retrieved.outcome, "success", retrieved.result);
+        const [header, ...body] = retrieved.result.split("\n");
+        assert.match(header, /history generation 1/);
+        assert.equal(body.join("\n"), original);
+
+        const longRef = await archivedUserRef("NOTE6215");
+        assert.equal(stored.byRef[longRef], undefined);
+        const archivedFile = await pluginTool(rig, conv, "acp_retrieve", { ref: longRef });
+        assert.equal(archivedFile.outcome, "success", archivedFile.result);
+        const archivedPath = /written to: (.+)\n/.exec(archivedFile.result);
+        assert.ok(archivedPath, archivedFile.result);
+        assert.equal(readFileSync(archivedPath[1], "utf8"), longOriginal);
+    } finally {
+        await rig.close();
+        _resetStoreForTest();
+        _resetSessionsForTest();
+    }
+
+    // Drop the resident session and the decoded generation cache by opening the same directory in a new process.
+    if (!reopenedDir) {
+        const env: NodeJS.ProcessEnv = { ...process.env, TEST_6215_REOPEN_DIR: dir };
+        delete env.NODE_TEST_CONTEXT;
+        const child = spawnSync(process.execPath, [
+            "--import", "./tests/preload-test-env.mjs", "--import", "tsx", "--test", "--test-reporter=tap",
+            "--test-name-pattern=^#6215:", fileURLToPath(import.meta.url),
+        ], { cwd: new URL("../", import.meta.url), env, encoding: "utf8", timeout: 60_000, windowsHide: true });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stdout + child.stderr);
+        assert.match(child.stdout, /# pass 1\b/, "the fresh process ran the archived lookup");
     }
 });
 
