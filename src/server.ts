@@ -509,7 +509,7 @@ export interface EngineContext {
     watcherLastSeen: Map<number, number>;
     initialWatcherPid: number | null;
     /** #3544: shutdown seam wired by startServer (admin POST /__bili/shutdown → rotation). */
-    lifecycleHooks: { requestShutdown?: (reason: string) => void };
+    lifecycleHooks: { requestShutdown?: (reason: string) => void; isShuttingDown?: () => boolean };
     /** #2941 health gate — the owning lane flips this once ITS announce step is done. */
     markBootReady(): void;
     bootReady(): boolean;
@@ -589,7 +589,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     const watcherLastSeen = new Map<number, number>();
     // #3544: wired to startServer's graceful shutdown after context creation,
     // so the admin route can trigger a supervised exit (stale-proxy rotation).
-    const lifecycleHooks: { requestShutdown?: (reason: string) => void } = {};
+    const lifecycleHooks: { requestShutdown?: (reason: string) => void; isShuttingDown?: () => boolean } = {};
     // Reload persisted compression state before accepting traffic so sessions
     // that survived a restart keep their folded view (otherwise long sessions
     // re-send oversized raw history and hang).
@@ -675,6 +675,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         // #3544: indirect so the route can be built before startServer wires
         // the real shutdown (which lives in its closure).
         requestShutdown: (reason: string) => { lifecycleHooks.requestShutdown?.(reason); },
+        // #18: watcher heartbeats must not pin the graceful drain once shutdown
+        // has begun — same indirect seam so the route sees the live flag.
+        isShuttingDown: () => lifecycleHooks.isShuttingDown?.() ?? false,
         bootReady: () => bootReady,
     };
     return {
@@ -1920,6 +1923,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // #3544: POST /__bili/shutdown (stale-proxy rotation from a newer
     // generation's bring-up) takes this exact graceful path.
     engine.lifecycleHooks.requestShutdown = (reason) => shutdown(reason);
+    // #18: expose the live shutdown flag so the admin watcher route can stop
+    // accepting keep-alive heartbeats mid-drain (they would pin server.close).
+    engine.lifecycleHooks.isShuttingDown = () => shuttingDown;
     const onSigterm = () => shutdown("SIGTERM");
     const onSigint = () => shutdown("SIGINT");
     const onSigbreak = () => shutdown("SIGBREAK");
@@ -3298,8 +3304,9 @@ export function prepareCountTokens(
     const sessionId = session.id;
     try {
         const { msgs, cacheControls } = anthropicToCore(parsed);
-        // Read-only preview: same policy as the google twin above.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        // Read-only preview: same render strategy as the anthropic main lane
+        // (#8523), so the returned count matches what is actually forwarded.
+        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
         const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
         log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);
@@ -4049,7 +4056,11 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
 
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
-    runPrepare: () => Promise<Prepared>,
+    // `runPrepare` re-runs the prepare pipeline (it may re-derive state after
+    // the fold). The optional `isReprepare` flag marks a server-side re-prepare
+    // (post-fold rebuild) so envelope sessions can re-inject their captured
+    // envelope and re-pin client host ids instead of re-deriving h_ (#8452).
+    runPrepare: (isReprepare?: boolean) => Promise<Prepared>,
     req: http.IncomingMessage,
     inboundBody: Buffer,
     res: http.ServerResponse,
@@ -4677,7 +4688,7 @@ export async function preflightCompressIfNeeded(
         result = await preflightCompress(preflightDeps, prepared.originalMessages);
         // #5974 (#4543-①): view-vs-reconstruction convergence. The walk's fit exit judges on its own blind processTurn(originalMessages) view, which can undershoot the full-pipeline reconstruction — fold-reconcile id churn re-enters unfolded mass the two pipelines disagree about. When the fresh rebuild measures over the window while the view exited early-fit with foldable mass left, run ONE corrective second pass seeded with the measured divergence as its exit bar: the fit judgment is forced through the post-reconstruction single source of truth (issue expectation clause ②). Bounded: the divergence must clear max(10K tok, 2% of window), unknown-baseline sessions keep their legacy upper-bound regime (#553), and a corrective pass that folds nothing falls through unchanged to the arms below.
         if (result.compressedRanges > 0 && !unknownBaseline && result.failure === undefined && result.rangesRemaining > 0) {
-            const probe = await runPrepare();
+            const probe = await runPrepare(true);
             session.stats.requests -= 1;
             pendingRebuild = probe;
             const probeMsgs = probe.processedMessages.length > 0 ? probe.processedMessages : probe.originalMessages;
@@ -4750,7 +4761,7 @@ export async function preflightCompressIfNeeded(
     if (result.compressedRanges > 0) {
         // #5974: the corrective probe above may already hold the final rebuild —
         // reuse it (a prepare pass over a multi-MB CJK body is not free).
-        const rebuilt = pendingRebuild ?? await runPrepare();
+        const rebuilt = pendingRebuild ?? await runPrepare(true);
         if (pendingRebuild === undefined) {
             // runPrepare re-incremented stats.requests; the rebuild is internal
             // to this single client request.

@@ -3,114 +3,114 @@
  "turns": [
   {
    "i": 0,
-   "sha": "77a66afc29aa8c7a77c9e2c34c54055def13561d2fbb35457ecb52bf7f26e43a",
-   "bytes": 26111,
-   "shaCiteNorm": "10f2a8149a1c0d89202c690fab2a698b37f567eee5416e11c0d84db5ea0ef53d"
+   "sha": "d5a3875df93e87b6b42286622447fa59418bd6af744c43f5b396ef24a4cb39aa",
+   "bytes": 26553,
+   "shaCiteNorm": "27e715ea17dcf0ed9e06444afc5c53cbe3d4f7ec43c1c849718e90582f766cc1"
   },
   {
    "i": 1,
-   "sha": "2f6e43be1a4f947a7eb9930a4cb6dde9d4262803ccc19bf897970bedea74038c",
-   "bytes": 35039,
-   "shaCiteNorm": "5e7711ad9f386c60ebdab266092a118b03ca12efac07f4a2414219e92cce0362"
+   "sha": "d559ebe15468b618d8f529a446c57443dd6a7d1ba5e8e23015c57c2de0900a32",
+   "bytes": 35530,
+   "shaCiteNorm": "d683ceab716d1b16df0983f9a73d7673a1ace517365d925fda39e8c9ec9917a9"
   },
   {
    "i": 2,
-   "sha": "89b71f63e449afd7dfa7ca3b7ae0490674461cfe654de7004aafcd505268cc82",
-   "bytes": 41161,
-   "shaCiteNorm": "9170c0265229dc4f8bdc34ea97f961e6068474ea75c816174076e1cf3ec72c80"
+   "sha": "614db0f23187d1b9b3b417796214aea44e1a8a10c92fd8081b99441c0b84dad0",
+   "bytes": 41652,
+   "shaCiteNorm": "84991b31f745f93548fba0b7d5b1831b0e4a05da7706312fe0cbb0e1ab9934a2"
   },
   {
    "i": 3,
-   "sha": "bdff4de3d58ba67be60eebc6b9608aa7e433ee2262746ac88b954f08dbf623d4",
-   "bytes": 50089,
-   "shaCiteNorm": "ab6388e5fc2c9ee82743293b43effa1f4b0eb92e6be782eac1ddc8eb1bb93892"
+   "sha": "1eccc8762e88b717cf9beddb0ce95f1e0de46ebc58ebad63a9bcd6c4fd28d810",
+   "bytes": 50629,
+   "shaCiteNorm": "d8311c7eed241461e90d94d1d759abb35411fc10c3830f07e99fcfd2515a98ba"
   },
   {
    "i": 4,
-   "sha": "f6b50919afc86428e77dc4c364780a76eb8666ab5fef106e27049c5df9e0d09a",
-   "bytes": 56211,
-   "shaCiteNorm": "cf825ff459b3a1e41ad6602417019b69c5071c83b82a604000c64ecc8a562a27"
+   "sha": "1d3a5e26a0ca7cbff3b7b78aa9dc94d31aff7416f25822bb79e1d455272f1edd",
+   "bytes": 56751,
+   "shaCiteNorm": "817c7ece202e6c33c1230c992e2bfdb0cf1cc02c70fbc842ce2cfd8f61d63cb3"
   },
   {
    "i": 5,
-   "sha": "0948ec2e163a5977f72f279e12205df4eb68cf1a0bfadcc1a0098ee945b8b680",
-   "bytes": 65139,
-   "shaCiteNorm": "c23180e0d57bb06ea791f5fe4258fd499de42a515c0bd919d9e6e80e82429111"
+   "sha": "85c7076db84f55225f7f3b4c1ef67c036d0442b11f3d8c600fed435c7102b2f4",
+   "bytes": 65728,
+   "shaCiteNorm": "a6724db9c778b2410839f4cd12f2c7c5a317eb1e8f8baf344296893375c90a3a"
   },
   {
    "i": 6,
-   "sha": "99297511ae482b42dbd1bf34e9d256489ad407f4f5450b095134a53f0a320ee4",
-   "bytes": 71261,
-   "shaCiteNorm": "1fad1d9af35a17fdf363b45ecba737526d9209a40269d511fde218bd2888db15"
+   "sha": "beda14d715359c632d7f112eb431b43c124723c942b2433487ea69d274d34e9c",
+   "bytes": 71850,
+   "shaCiteNorm": "d891c755dcab05646d60df5679d548eb694491b6360e19e63f1acf2813d9dafc"
   },
   {
    "i": 7,
-   "sha": "3c118ac9aea829ac1bcb163062e77d9f42b68064e6387c68889a5e7ba1c1993d",
-   "bytes": 80189,
-   "shaCiteNorm": "54f5b53e2216df204ab9b6428838fb56e225a23bd8e3a760112ece318e0bc8f0"
+   "sha": "8adce2da4a43017182f9a0756ace58d353d89ebd3632b93080a800ded3d45a52",
+   "bytes": 80827,
+   "shaCiteNorm": "c960efffe873cb7b1e7752a0f0b2f1b21179b77342cf5bf27609e53ae6e32cad"
   },
   {
    "i": 8,
-   "sha": "dd72c5f9e0359b8ef04355cab600f1416bd8374ba8d72613e2946a285f0c24d8",
-   "bytes": 86311,
-   "shaCiteNorm": "25b6d20b81e9049413c526261a611005dc8cf9fd8f04b04121e77ae46b59cb41"
+   "sha": "8001d5bffdc5d8b717395f75581f3e123fffab6994254c463964eb260b560cf3",
+   "bytes": 86949,
+   "shaCiteNorm": "03edb78e549dfbdc54fead9a2f8c4e5a3b3ad290024b7cc22258b1c0e5e83f02"
   },
   {
    "i": 9,
-   "sha": "55370e9d2d32457be32b1599cecd24cf8373dffbf4036d862a8eecc160e3e49e",
-   "bytes": 54228,
-   "shaCiteNorm": "1ff88b32a1b2d5446c40149da6aa28c65a8b0d49ae0d1b53375f136a5e9ca782"
+   "sha": "1141f84d9680a9924eeb938c7b4a36fc5b743c0ff24c39153d61b61a563f39d9",
+   "bytes": 54727,
+   "shaCiteNorm": "be746b0c5680f21f1b2994c030c7a05965053dde57acaab0fb8d1422f67f58f3"
   },
   {
    "i": 10,
-   "sha": "6610baf29ec8a7e428e061eb9c553840dfd62a834fe732a73cfa740813d557f8",
-   "bytes": 61927,
-   "shaCiteNorm": "62c72c70c3c8b9d608d977e28f633af33a5e85ca7fe5b3cb380095eeb879509e"
+   "sha": "8463a11b3de128a2ce0d44dc4501b771df04d2a90e8d33ab5b0dd66cc7c5e509",
+   "bytes": 62467,
+   "shaCiteNorm": "d03cd68f3388f40a018da4bd01eee6ce36084687e38ca26156e4d9abbe1d3e92"
   },
   {
    "i": 11,
-   "sha": "5aeccdcad90819068a59bb5a67370f9f41b7f1310379ffe27c0e2405e1a6efab",
-   "bytes": 67972,
-   "shaCiteNorm": "9d59ec11921008214bc03be5f3dbba7859b28f8ac6661aa9a5fcf17dacf8c300"
+   "sha": "34a71b1ad4c55b437d37edede684ffe602350a34718e1c4b23e323e30f56404a",
+   "bytes": 68512,
+   "shaCiteNorm": "575a299b0db1be1adee6b76aa65a43b257a5ece2a511c7f72a05002c348a7a5e"
   },
   {
    "i": 12,
-   "sha": "c3d2ee5757e4f062134cbcd0a381f41fba7a3d4c37b8626f4f2d547afdabd141",
-   "bytes": 82390,
-   "shaCiteNorm": "84081972e3d4869f00f3013f7e68f8952f0af6aa55430eb2fea46cb549a6dc95"
+   "sha": "6389ed5aef471121772a3618679492298deff1c695beb6ba0fa9ca2bf18a1088",
+   "bytes": 82979,
+   "shaCiteNorm": "c3cff06c85a98495a16e88428e9c5a35cb15e5f59cfc6cc0f7a0066891979dc5"
   },
   {
    "i": 13,
-   "sha": "da12bab91742cc774441b087725126e5baee95f6f9761eefcd3c1ed34fcbdadc",
-   "bytes": 88438,
-   "shaCiteNorm": "66467533bdbd94e59ae44b6d6b187d78f6e87a8b0e182ad4d4df06a22c82a005"
+   "sha": "8e70deee16b4b82e7eebd9897c79d63632b6f2963c8fdf8bedeb289fe7a8dba4",
+   "bytes": 89027,
+   "shaCiteNorm": "2f74bc2c9e61be4af5bb9667bb8834c3267fced4262fd9d18b22a25d4ab195e0"
   },
   {
    "i": 14,
-   "sha": "183663a2cc4631eb2f598808eacc6cb4763f4dde6ec7af3705ceb8325a45af44",
-   "bytes": 97347,
-   "shaCiteNorm": "b02061fd70405ec7e2752c974564ee1832e9688500c2d74ff47fbdbc4f7d465c"
+   "sha": "f580b78e1192c0b424f92c196aef30ca1fa372fcce41eaec1c47b0c426799aaf",
+   "bytes": 97985,
+   "shaCiteNorm": "f9e3641ed40c48168d022b49c09df7c876b0353e8394ae0bedb085bfc45df51d"
   }
  ],
  "foldAt": 9,
  "editedAt": 12,
  "summaryFrom": 9,
- "stateDigest": "ce1347c44208b33ea9f0223f50760a1af6f28580f40a2f9cea70002678457a86",
- "stateDigestAligned": "3441b42bb715c0598d0f1d7208a90cee0d532b5a1db84f68d8ae9caf3a4e999d",
+ "stateDigest": "833bc0e192d1944e90fc27173b2aa6f24fbb6b16ce430939ede91bfc10b4ff22",
+ "stateDigestAligned": "6d9426a6a4edb156b6c0183d945fa8549d53bd7b0af1fcb850b88842cc2773bd",
  "sectionDigests": {
-  "state": "cf0641d6e141285c",
-  "blockContents": "b6701268a0bdcd8a",
-  "stats": "aeb16b526fa18701",
-  "metadata": "4194436d447d5dac"
+  "state": "bb3ae4707fee8af7",
+  "blockContents": "97144b21428ee613",
+  "stats": "6f6718f695f82076",
+  "metadata": "7f151fd77f817fed"
  },
  "stateKeyDigests": {
-  "blocks": "34b0dc17f8c24595",
+  "blocks": "d77cda7cefeee9c6",
   "messageRefs": "68b7f104b71dcc22",
-  "nudge": "1c072cd93deb2ac3",
+  "nudge": "7f30cf0abd5be1a8",
   "stats": "352f12b97e7f7c2d",
   "nextBlockId": "d4735e3a265e16ee",
   "nextRunId": "d4735e3a265e16ee",
-  "tokenSnapshot": "003006fbddac1a2b",
+  "tokenSnapshot": "72fa7011dc43bd5d",
   "lastPassIds": "de5c5da67428b09f",
   "hiddenOrphanRefs": "4f53cda18c2baa0c",
   "deadRefs": "74234e98afe7498f",

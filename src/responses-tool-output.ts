@@ -58,12 +58,26 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody): Respo
     return projection;
 }
 
+// #8523: the "text-plus-tool-result" render strategy prepends the rendered
+// <acp> tag line to EVERY tool-result text view — including the text-only
+// projection of structured (image-bearing) tool outputs. Structured
+// screenshots must reach upstream byte-identical (the same raw-first posture
+// as the anthropic wire's rawAnthropicBlock sidecar: kernel view carries the
+// tag, the wire carries the client's original bytes). So strip ONE injected
+// leading tag before comparing: when the remainder equals the original text
+// view, emit RAW verbatim. When the text genuinely changed (fold/truncate/
+// repair), write the untagged text into the parts — structured parts never
+// carry our tag; the model locates them by the turn-level anchors + dense
+// consecutive refs documented in the acpTags prompt. Hex-escaped per KDD #2;
+// same idiom as ACP_TAG_RE in decompress-shared.ts, tightened to a bare ref.
+const INJECTED_LEADING_TAG_RE = /^\x3cacp\s[^\x3e]*\x3em\d+\x3c\/acp\x3e\n?/;
+
 function rebuildToolImages(message: CoreMessage): ResponseInputItem | undefined {
     if (message.role !== "tool" || message.contentType !== "tool-result") return undefined;
     const raw = (message as BiliMessage).rawResponsesItem as ResponseInputItem | undefined;
     const parts = responsesToolImageParts(raw);
     if (!raw || !parts) return undefined;
-    const text = message.text ?? "";
+    const text = (message.text ?? "").replace(INJECTED_LEADING_TAG_RE, "");
     if (text === outputText(parts) && message.toolCallId === raw.call_id) return raw;
     let written = false;
     const output = parts.map((part) => {

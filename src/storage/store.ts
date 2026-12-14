@@ -66,7 +66,7 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, egressIsCompressCallName, type EgressIdentityInput } from "./egress-record.js";
 import {
     egressUsageAppend,
     egressUsageDelete,
@@ -3151,6 +3151,70 @@ export class UnifiedStore {
         // row's rid (I rows only, never re-issued) and is not a row cursor.
         const row = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
         return Number(row.mx) || 0;
+    }
+
+    /** #8514 defense (sticky tier): has this session EVER held a real,
+     *  client-issued msgid? The op log is append-only, so a single I row with
+     *  a non-empty, non-`egress-system` msgid is durable proof — a FOLD that
+     *  retires those rows (egress_flow D ops + block summary) cannot demote a
+     *  host session back to idless, which is exactly the view-based
+     *  `ledgerHasHostIds` check's blind spot. Only an operator reset (which
+     *  deletes the rows) clears the proof. Bounded: an index scan that stops
+     *  at the first match (LIMIT 1); an idless session scans its own rows once.
+     *
+     *  SERVER-ISSUED ids are NOT client proof and are excluded: `egress-system`
+     *  (the system row), `''` (the #8514 demoted-h_ identity), and the fold's
+     *  `acp_summary_<blockId>` summary carrier. The carrier is minted by the
+     *  SERVER at fold time, so counting it would arm this sticky gate on a
+     *  session that NEVER carried a client id — the first fold of a pure
+     *  #8514 idless session would then 400 every subsequent legitimate
+     *  kernel-minted message (a session-level false-positive brick). The
+     *  `acp_summary_` prefix is the kernel's reserved anchor namespace (see
+     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. */
+    egressHasHostMsgid(sessionId: string): boolean {
+        const row = this.db.prepare(
+            `SELECT 1 AS hit FROM egress_flow
+              WHERE session_id = ? AND row_type = 'I'
+                AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
+                AND msgid NOT GLOB 'acp_summary_*'
+              LIMIT 1`,
+        ).get(sessionId);
+        return row !== undefined;
+    }
+
+    /** #8439: does the element (msgid) have a compress tool-call row in the
+     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
+     *  hidden-compress-exchange residue exemption probes this to tell "the
+     *  head of an exchange the kernel hid earlier" from "an arbitrary row
+     *  vanished". Rows per element are few (the parts of ONE element), so
+     *  this is a bounded scan. The msgid column holds the ELEMENT id with an
+     *  explicit part_num ordinal (Path A, discussions/7836 — verified against
+     *  the trace3 flow: head and part rows both carry the bare element id);
+     *  the LIKE branch covers the "<element>#pN" wire-id form as
+     *  belt-and-suspenders, and the element re-check keeps the match exact. */
+    egressCompressCallRecorded(sessionId: string, msgid: string): boolean {
+        const escaped = msgid.replace(/[%_\\]/g, (c) => `\\${c}`);
+        const rows = this.db
+            .prepare(
+                `SELECT msgid, bytes FROM egress_flow
+                 WHERE session_id = ? AND row_type = 'I'
+                   AND (msgid = ? OR msgid LIKE ? ESCAPE '\\')`,
+            )
+            .all(sessionId, msgid, `${escaped}#%`) as { msgid: string; bytes: string | null }[];
+        for (const r of rows) {
+            const hash = r.msgid.indexOf("#");
+            const element = hash > 0 ? r.msgid.slice(0, hash) : r.msgid;
+            if (element !== msgid) continue;
+            if (r.bytes === null) continue;
+            try {
+                const c: unknown = JSON.parse(r.bytes);
+                if (typeof c === "object" && c !== null && !Array.isArray(c)) {
+                    const rec = c as Record<string, unknown>;
+                    if (rec.contentType === "tool-call" && egressIsCompressCallName(rec.toolName)) return true;
+                }
+            } catch { /* unparsable bytes: no evidence — the exemption stays off for this row */ }
+        }
+        return false;
     }
 
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —

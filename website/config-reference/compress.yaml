@@ -269,6 +269,17 @@ entries:
     desc_ja: "ユーザー本文のリテラル部分文字列：一致したプロンプトは最新のユーザーメッセージでなくてもフォールドされない。長寿命セッションでホストが現在のタスクを示す用途。"
     site_en: "Protect host-marked current-task prompts from folding (literal substrings)."
     site_zh: "保护 host 标记的当前任务 prompt 不被折叠（字面子串）。"
+  - key: compress.turnAligned
+    type: boolean
+    default: "off"
+    group: compress
+    id: ct.ta
+    render: compress-row
+    desc_en: "Turn-aligned folding (opt-in, issue #8432): fold boundaries align to user turns. Turn-anchor user messages join the soft-protected zone and stay verbatim on the wire; mid-turn user appends (steers) are carved from folds like protected exchanges and never act as a boundary; a user message larger than the kernel cap (~8000 est. tokens) stays foldable so a pasted log cannot pin un-reclaimable context. Unset = byte-identical legacy behavior."
+    desc_zh: "按用户轮次对齐折叠（可选，issue #8432）：折叠边界对齐 user turn。turn 起始的 user 消息进入软保护区、在 wire 上保持原文；轮次进行中追加的 user 消息（steer）与被保护工具消息同样从折叠中挖除、且不作为边界；超过内核上限（约 8000 tokens）的 user 消息仍可折叠，避免大日志长期占用上下文。未设置 = 与旧行为字节级一致。"
+    desc_ja: "ターン整列フォールド（オプション、issue #8432）：フォールド境界をユーザーターンに整列。ターンの先頭ユーザーメッセージはソフト保護圏に入り原文のまま残る。ターン中に追加されたユーザーメッセージ（steer）は保護ツールと同様にフォールドから除外され、境界にもならない。カーネル上限（推定約 8000 トークン）を超えるユーザーメッセージはフォールド可能なまま。未設定は従来動作とバイト単位で同一。"
+    site_en: "Align fold boundaries to user turns (opt-in): anchors stay verbatim, mid-turn appends are carved, oversized user messages stay foldable."
+    site_zh: "折叠边界对齐用户轮次（可选）：锚点保持原文、轮中追加被挖除、超大 user 消息仍可折叠。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"

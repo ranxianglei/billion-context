@@ -44,7 +44,14 @@ function freePortPromise() {
 }
 
 // ---------- bili per leg ----------
-async function startBili({ stubUrl, egressPlane = true, extraEnv = {} }) {
+// egressPlane defaults OFF: this probe exercises the UPSTREAM fault ladder
+// (500 passthrough, degenerate-turn auto-retry, delay, #4124 exoneration,
+// #5998 strip-retry) — none of which involve the egress plane, and no leg
+// asserts on egress recording. Since #8452 the egress plane defaults ON and
+// its identity gate 400s these bare (msgid-less) probe requests before they
+// reach the fault logic, so isolate it OFF here. The #8452 identity gate is
+// exercised by the dedicated egress selftests, not this fault ladder.
+async function startBili({ stubUrl, egressPlane = false, extraEnv = {} }) {
   const baseDir = path.join(tmpdir(), `gate-fault-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
   mkdirSync(baseDir, { recursive: true });
   const cfgPath = path.join(baseDir, "bili.json");
