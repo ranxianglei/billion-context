@@ -116,9 +116,19 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
+            // Real-build shape: the context hook fires first with the full
+            // {id,role,content}[] list and harvests the host ids (the http.request
+            // seam carries NO ids — event.messages is undefined on real builds,
+            // owner ruling 2026-12-09). Fire it so the envelope stamps from the harvest.
+            await h.fireContext({
+                sessionID: SID,
+                messages: [
+                    { id: "msg_v2a00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2a00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                ],
+            });
             const e = {
                 sessionID: SID,
-                messages: [{ id: "msg_v2a00000000001", role: "user" }, { id: "msg_v2a00000000002", role: "assistant" }],
                 request: req(UP_URL, {
                     model: "claude-x",
                     max_tokens: 100,
@@ -140,10 +150,13 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
                 { id: "msg_v2a00000000001", msg: { role: "user", content: "hello" } },
                 { id: "msg_v2a00000000002", msg: { role: "assistant", content: "hi there" } },
             ]);
-            // the stamped lane headers survive the payload replacement
+            // The stamped lane header survives the payload replacement. The
+            // legacy x-bili-msg-ids header is NOT stamped on the envelope lane —
+            // the request seam carries no ids (e.messages undefined on real
+            // builds, owner ruling 2026-12-09) and §14 makes the envelope the
+            // only id channel, so the header is legitimately absent here.
             const swapped = e.request as Request;
             assert.equal(swapped.headers.get("x-bili-plugin-conversation"), SID);
-            assert.equal(swapped.headers.get("x-bili-msg-ids"), "msg_v2a00000000001,msg_v2a00000000002");
         });
     });
 
@@ -151,12 +164,22 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
+            // Real-build shape: harvest the host ids via the context hook first.
+            await h.fireContext({
+                sessionID: `${SID}_resp`,
+                messages: [
+                    { id: "msg_v2b00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2b00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                ],
+            });
             const e = {
                 sessionID: `${SID}_resp`,
-                messages: [{ id: "msg_v2b00000000001", role: "user" }, { id: "msg_v2b00000000002", role: "assistant" }],
                 request: req(UP_URL_RESP, {
                     model: "gpt-x",
-                    input: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                    input: [
+                        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+                        { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] },
+                    ],
                 }),
             };
             await h.fire(e);
@@ -167,8 +190,8 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             assert.equal(env.v, 1);
             assert.equal(env.cmd, "create");
             assert.deepEqual(env.entries, [
-                { id: "msg_v2b00000000001", msg: { role: "user", content: "hello" } },
-                { id: "msg_v2b00000000002", msg: { role: "assistant", content: "hi there" } },
+                { id: "msg_v2b00000000001", msg: { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] } },
+                { id: "msg_v2b00000000002", msg: { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] } },
             ]);
         });
     });
@@ -177,10 +200,16 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
-            // turn 1: create
+            // turn 1: create — harvest the two host ids via the context hook first.
+            await h.fireContext({
+                sessionID: `${SID}_ack`,
+                messages: [
+                    { id: "msg_v2c00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2c00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                ],
+            });
             const e1 = {
                 sessionID: `${SID}_ack`,
-                messages: [{ id: "msg_v2c00000000001", role: "user" }, { id: "msg_v2c00000000002", role: "assistant" }],
                 request: req(UP_URL, {
                     model: "claude-x",
                     messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
@@ -194,14 +223,18 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
                 request: e1.request,
                 response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
             });
-            // turn 2: one more message — the anchor is the last-acked entry
-            const e2 = {
+            // turn 2: one more message — the anchor is the last-acked entry.
+            // Harvest the full 3-id list (the context hook re-fires each turn).
+            await h.fireContext({
                 sessionID: `${SID}_ack`,
                 messages: [
-                    { id: "msg_v2c00000000001", role: "user" },
-                    { id: "msg_v2c00000000002", role: "assistant" },
-                    { id: "msg_v2c00000000003", role: "user" },
+                    { id: "msg_v2c00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2c00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                    { id: "msg_v2c00000000003", role: "user", content: [{ type: "text", text: "next" }] },
                 ],
+            });
+            const e2 = {
+                sessionID: `${SID}_ack`,
                 request: req(UP_URL, {
                     model: "claude-x",
                     messages: [
@@ -224,14 +257,24 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
-            const two = [
-                { id: "msg_v2r00000000001", role: "user" },
-                { id: "msg_v2r00000000002", role: "assistant" },
-            ];
+            const reSid = `${SID}_reanchor`;
+            // Real-build shape: harvest the host ids via the context hook before
+            // each turn (the http.request seam carries NO ids — event.messages is
+            // undefined on real builds). Each turn re-fires the context hook with
+            // the full {id,role,content}[] list.
+            const ctxMsgs = (n: number) =>
+                [
+                    { id: "msg_v2r00000000001", role: "user", text: "hello" },
+                    { id: "msg_v2r00000000002", role: "assistant", text: "hi there" },
+                    { id: "msg_v2r00000000003", role: "user", text: "next" },
+                    { id: "msg_v2r00000000004", role: "assistant", text: "ok" },
+                ]
+                    .slice(0, n)
+                    .map((m) => ({ id: m.id, role: m.role, content: [{ type: "text", text: m.text }] }));
             // turn 1: create — the server acks the tail (anchor = last entry).
+            await h.fireContext({ sessionID: reSid, messages: ctxMsgs(2) });
             const e1 = {
-                sessionID: `${SID}_reanchor`,
-                messages: two,
+                sessionID: reSid,
                 request: req(UP_URL, {
                     model: "claude-x",
                     messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
@@ -244,9 +287,9 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             });
             // turn 2: append from the anchor — the server rejects it with a hard
             // 400 + env fault (no x-bili-ack header on a failure response).
+            await h.fireContext({ sessionID: reSid, messages: ctxMsgs(3) });
             const e2 = {
-                sessionID: `${SID}_reanchor`,
-                messages: [...two, { id: "msg_v2r00000000003", role: "user" }],
+                sessionID: reSid,
                 request: req(UP_URL, {
                     model: "claude-x",
                     messages: [
@@ -267,13 +310,9 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             // contract: any failure → create is the ONLY recovery path). A
             // stale anchor here would re-append into the same envelope_reanchor
             // and loop forever — the exact bug the ack-header gate caused.
+            await h.fireContext({ sessionID: reSid, messages: ctxMsgs(4) });
             const e3 = {
-                sessionID: `${SID}_reanchor`,
-                messages: [
-                    ...two,
-                    { id: "msg_v2r00000000003", role: "user" },
-                    { id: "msg_v2r00000000004", role: "assistant" },
-                ],
+                sessionID: reSid,
                 request: req(UP_URL, {
                     model: "claude-x",
                     messages: [
@@ -377,6 +416,137 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             const body = await readSwapped(e);
             assert.ok(Array.isArray(body.messages), "vendor body untouched");
             assert.ok(!("x_bili_env" in body));
+        });
+    });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// #19 scenario coverage (owner review 2026-12-12): the REAL-build shape on
+// EVERY detectable wire. Real opencode V2 http.request carries NO ids
+// (event.messages undefined) — the host ids live on the `context` hook. These
+// cases fire the context hook (harvest) then http.request with NO e.messages,
+// proving the harvested msgids lower onto each wire's conversation carrier and
+// stamp the x_bili_env envelope: anthropic (`messages` + top-level `system`),
+// openai (`messages`, default detection), google (`contents` +
+// `systemInstruction` — the #19 fix), responses (`input` + `instructions`,
+// token-proven). The per-wire id lowering lives in alignedMsgIdsForWireAuto;
+// these wire it exactly like a live turn, which is the "构造场景 case" the
+// owner asked for on top of the per-wire unit lowering tests.
+// ───────────────────────────────────────────────────────────────────────────
+describe("scenario: real-build harvest stamps x_bili_env on all 4 wires (#19)", () => {
+    // Host conversation as the V2 `context` hook delivers it: AI-SDK parts, no
+    // system entry (system rides a dedicated carrier on every wire).
+    const harvest = (ids: readonly string[]) =>
+        ids.map((id, i) => ({
+            id,
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: [{ type: "text", text: i % 2 === 0 ? "hello" : "hi there" }],
+        }));
+    const envIds = (body: Record<string, unknown>): string[] | undefined => {
+        const env = body.x_bili_env as { entries?: Array<{ id: string }> } | undefined;
+        return env?.entries?.map((x) => x.id);
+    };
+
+    it("anthropic: top-level system carrier, conversation in messages", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_ant`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_sca00000000001", "msg_sca00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    max_tokens: 1024,
+                    system: "you are terse",
+                    messages: [
+                        { role: "user", content: [{ type: "text", text: "hello" }] },
+                        { role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "anthropic envelope stamped from harvest");
+            assert.equal(body.x_bili_system, "you are terse", "system rides the top-level carrier");
+            assert.equal("messages" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_sca00000000001", "msg_sca00000000002"]);
+        });
+    });
+
+    it("openai: messages wire (default detection), no system carrier", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_oai`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_sco00000000001", "msg_sco00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "gpt-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "openai envelope stamped from harvest");
+            assert.equal("messages" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_sco00000000001", "msg_sco00000000002"]);
+        });
+    });
+
+    it("google: contents + systemInstruction carrier (the #19 fix)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_gg`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_scg00000000001", "msg_scg00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "gemini-x",
+                    contents: [
+                        { role: "user", parts: [{ text: "hello" }] },
+                        { role: "model", parts: [{ text: "hi there" }] },
+                    ],
+                    systemInstruction: { parts: [{ text: "be brief" }] },
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "google envelope stamped from harvest (the #19 fix)");
+            assert.equal(body.x_bili_system, "be brief", "system rides systemInstruction");
+            assert.equal("contents" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_scg00000000001", "msg_scg00000000002"]);
+        });
+    });
+
+    it("responses: input + instructions carrier (token-proven)", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_sc_rsq`;
+            await h.fireContext({ sessionID: sid, messages: harvest(["msg_scr00000000001", "msg_scr00000000002"]) });
+            const e = {
+                sessionID: sid,
+                request: req(UP_URL_RESP, {
+                    model: "gpt-r",
+                    instructions: "stay focused",
+                    input: [
+                        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+                        { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] },
+                    ],
+                }),
+            };
+            await h.fire(e);
+            const body = await readSwapped(e);
+            assert.ok(body.x_bili_env !== undefined, "responses envelope stamped from harvest");
+            assert.equal(body.x_bili_system, "stay focused", "system rides instructions");
+            assert.equal("input" in body, false, "vendor conversation stripped");
+            assert.deepEqual(envIds(body), ["msg_scr00000000001", "msg_scr00000000002"]);
         });
     });
 });
