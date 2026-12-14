@@ -1,4 +1,4 @@
-export interface BoundedReadOpts {
+interface BoundedReadOpts {
     chunkBytes?: number;
 }
 
