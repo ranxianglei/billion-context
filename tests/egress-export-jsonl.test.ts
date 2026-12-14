@@ -94,6 +94,9 @@ test("#8453: an egress-only session exports its conversation from the op log (no
     const dir = mkdtempSync(join(tmpdir(), "eg-export-"));
     const store = openStore(dir);
     const sid = "eg-export-1";
+    // The fresh read handle opened below must be visible to the finally block
+    // so it can be closed before rmSync (Windows refuses to unlink open files).
+    let unified: UnifiedStore | undefined;
     try {
         const st = store.egressOpLogStore()!;
         st.ensureEgressIdentity({
@@ -112,7 +115,7 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         // handle, then read through a fresh UnifiedStore + SqliteBackend.
         await store.flushAll();
         store.cancelAll();
-        const unified = UnifiedStore.open(join(dir, "index.db"));
+        unified = UnifiedStore.open(join(dir, "index.db"));
         const backend = new SqliteBackend(unified);
         // Precondition: egress-only — the legacy messages table is absent.
         assert.deepEqual(await backend.getMessages(sid, { includeRetired: true }), [],
@@ -136,8 +139,13 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         assert.equal(typeof msgs[0]!.seq, "number", "seq carries the op-log message number");
     } finally {
         _resetStoreForTest();
-        // cancelAll() above already closed the unified handle (flushed first);
-        // a second closeQuietly() would double-close ("database is not open").
+        // cancelAll() above already closed the live store's handle (a second
+        // closeQuietly() would double-close — "database is not open"), but the
+        // fresh read handle is still open. Windows refuses to unlink a file
+        // with an open handle (EBUSY after the retry budget — the windows-only
+        // ci:full red); POSIX lets the unlink succeed with the fd still open.
+        // Close it before rmSync.
+        try { unified?.close(); } catch { /* already closed */ }
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
