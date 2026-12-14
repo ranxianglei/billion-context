@@ -251,3 +251,17 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 **暂不在范围内。** body 侧断言——egress-on 下 plugin-lane 请求必须真的带 `x_bili_env` envelope(而非 legacy `biliMsgIds` body)——另行跟踪;本 guard 是 header 面这一半。仍在 envelope 轮上 stamp legacy 载体的 host(如 opencode V2 那个惰性的 `x-bili-msg-ids`)会在这里被拒,必须去掉那个 stamp;这正是预期的退役压力。
 
 **测试。** `tests/protocol-guard.test.ts`(owner 的真实 opencode title-sidecar header 集被点名恰好四个注入垃圾名;每个 legacy `x-bili-*` 载体都被拒;全 on-protocol 集合通过;大小写不敏感;guard 只对 plugin-lane + egress-on 生效;被消费的身份 / plugin 面保持在白名单上)。
+
+## 16. 身份要求——plane 开启时匿名请求被拒绝(2026-12-14)
+
+**裁定。** Owner 裁定 2026-12-14:egress plane 开启时,不带任何客户端提供会话身份的请求被**拒绝**(400),不再走 #309 匿名 prefix-affinity lane。匿名 lane 的内容派生 `pfa-*` id 不记录 lineage、也无法在代理重启后存活——每次重启都把会话静默重新登记为一个**新的**匿名会话(depth 清零、fold 账本孤儿化;gate-local lane B 的 fork-bug 证据)。plane 的身份模型(服务端派发 rid,§14)容不下一个每次冷启动都用内容重新铸名的会话,所以 plane 开启期间该 lane 关闭。
+
+**机制(`src/server/handle.ts`)。** gate 位于匿名分支**最顶部**、任何 prefix-affinity 解析之前:被拒流量完全不碰 affinity 索引、也从不到达上游。400 body 以 `Missing stable conversation identity` 开头,并给出两条出路——带一个会话身份(下面阶梯的任意一级),或关掉 plane(`BILI_ROLLOUT_EGRESS_PLANE=0`,或 `rollout.features.egressPlane: false`)。anthropic wire 用 `{type:"error",…}` 形态,其余 wire 用 `{error:{…}}` 形态。
+
+**什么算客户端提供的身份。** 现有阶梯原样:会话身份 header(`session-id` / `x-claude-code-session-id` / `x-opencode-session-id` / `x-mavis-session-id` / `thread-id` / …)、body `session_id`、`metadata.session_id`,或 `prompt_cache_key`(被提升为客户端提供身份,按原值登记)。`previous_response_id` **不是**身份——它是 egress 链锚(裁定 ae1e95d,2026-12-10),不是会话身份;只带它的请求与其它匿名请求一样被拒。
+
+**豁免——恰好是 egress seam 自身跳过的零会话态请求。** 侧请求(title / one-shot sidecar,`sideRequestLike`)、`count_tokens` 工具、`/responses/compact`,以及 #6548 单发 server-tool 中继(字符串输入的 server-tool 调用,根本不可能带身份)。plane 之下其余一切匿名请求都被拒。
+
+**egress OFF 时 legacy lane 原样不动。** 对显式关闭 plane 的部署,#309 匿名 prefix-affinity lane 依然存在——拒绝是 egress-plane 的裁定,不是删除匿名 lane。`scripts/release-gate-local.mjs` 相应地为其基线 lane **显式**写入 `rollout.features.egressPlane: false`:该 knob 自 2026-12-09 裁定起就是 DEFAULT-ON,key 缺席不再意味着「plane 关」。
+
+**测试。** `tests/egress-identity-required.test.ts`(eg ON + 带历史的匿名请求 → 400、上游零命中、不登记会话;anthropic 错误形态;`prompt_cache_key` 按原值放行——不过度触发;eg OFF → legacy lane 照常服务且续接;`count_tokens` 与 #6548 单发保持豁免)。
