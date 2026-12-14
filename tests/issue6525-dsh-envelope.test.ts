@@ -93,7 +93,7 @@ test("openai: host entry with a different byte stream → stamps positionally (#
     assert.deepStrictEqual(resolve(wire, host), ["u1", "u2"]);
 });
 
-test("duplicate host ids → bail (reject-class parity with hostMsgIdsOf / validateMsgIds)", () => {
+test("duplicate host ids → bail (format floor: the client's own responses-lane walkers fabricate duplicates — assistant text + N tool calls stamp the owner id N+1 times — and a duplicate entry id is a guaranteed server 400; bail so the turn rides full-resend and the SERVER assigns identity instead of bricking the session)", () => {
     const wire = oai([{ role: "user", content: "a" }, { role: "user", content: "b" }]);
     const host = [user("dup", "a"), user("dup", "b")];
     assert.strictEqual(resolve(wire, host), undefined);
@@ -250,6 +250,45 @@ test("responses: shorthand message item {role,content} (no type) → stamped (#8
     // Only message items ever bear `role` (function_call/reasoning are type-tagged).
     const wire = { model: "fake-model", input: [{ role: "user", content: "hi" }] };
     assert.deepStrictEqual(resolve(wire, [user("u1", "hi")]), ["u1"]);
+});
+
+// #IR-CB: server-side opaque items (web_search_call, computer_call, …) carry no
+// journal source. The old classifier bailed the WHOLE turn on them (null slot),
+// degrading every host id to content-hash h_ — which the #8452 egress gate then
+// rejects, and the next turn's anchor fails (IR-CB dsh-IC-IC-S0-CA crash). The
+// classifier now stamps a derived stable id for them, so the turn stays stamped.
+test("responses: server-side opaque item (web_search_call) → derived bilisrv id, turn NOT degraded (#IR-CB)", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+        { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "x" } },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "42" }] },
+    ]};
+    const host = [user("u1", "hi"), asst("a1", [text("42")])];
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade to undefined");
+    assert.strictEqual(ids!.length, 3, "1:1 with the wire");
+    assert.strictEqual(ids![0], "u1");
+    assert.match(ids![1], /^bilisrv-[0-9a-f]{24}$/, "web_search_call gets a derived id");
+    assert.strictEqual(ids![2], "a1");
+});
+
+test("responses: byte-identical opaque items get distinct ids (-N suffix) (#IR-CB)", () => {
+    // coreAlignEnvelopeIds refuses duplicate ids, so two byte-identical opaque
+    // items (same action/query, only the provider-minted `id` differs — stripped
+    // before hashing) must disambiguate via an occurrence suffix, or the turn
+    // would bail on the dedup check.
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "same" } },
+        { type: "web_search_call", id: "ws_2", status: "completed", action: { type: "search", query: "same" } },
+    ]};
+    const ids = resolve(wire, [user("u1", "hi")]);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade");
+    assert.strictEqual(ids!.length, 3);
+    assert.strictEqual(ids![0], "u1");
+    assert.match(ids![1], /^bilisrv-[0-9a-f]{24}$/);
+    assert.match(ids![2], /^bilisrv-[0-9a-f]{24}-1$/, "identical item gets -N suffix");
+    assert.notStrictEqual(ids![1], ids![2]);
 });
 
 test("degenerate inputs → undefined (never throws)", () => {

@@ -129,6 +129,15 @@ export async function prepareResponses(
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
     let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    // envelope append hands the short [anchor,…tail] id list via
+    // handoff.incomingTailIds (NOT incomingMsgIds). Keep it in a separate
+    // variable so the shared stage-0 incremental-pin branch
+    // (pluginMode && incomingTailIds) fires exactly as in the openai lane —
+    // collapsing it into incomingMsgIds (the old `??`) left BOTH stage-0 pin
+    // branches unreachable for append, so the tail ids were recorded empty and
+    // the next turn's anchor (a previous tail id) never resolved →
+    // envelope_reanchor 400.
+    let incomingTailIds: string[] | undefined;
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
@@ -354,7 +363,8 @@ export async function prepareResponses(
             // a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId);
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            incomingMsgIds = handoff.incomingMsgIds;
+            incomingTailIds = handoff.incomingTailIds;
             log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
         }
         // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
@@ -367,7 +377,7 @@ export async function prepareResponses(
         // pluginMode — a proxy codex turn has no other identity channel, and
         // dropping the lift would send every egress-on turn to h_ → 400.
         let wireNative = false;
-        if (incomingMsgIds === undefined && featureEnabled("responsesWireIds")) {
+        if (incomingMsgIds === undefined && incomingTailIds === undefined && featureEnabled("responsesWireIds")) {
             const wireIds = extractResponsesWireIds(parsed.input, msgs);
             if (wireIds !== undefined) {
                 incomingMsgIds = wireIds;
@@ -396,6 +406,7 @@ export async function prepareResponses(
             lane: "responses",
             msgs,
             incomingMsgIds,
+            incomingTailIds,
             incomingSeqs,
             pluginMode,
             wireNative,

@@ -233,3 +233,94 @@ test("#8402 P5: the stale-skips-ledger direction — a ledger continuation keeps
     const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);
     assert.equal(dupes.length, 0, `no id may be stamped twice (pre-third-clause z1 and u2 both got "u2")`);
 });
+
+// ---------------------------------------------------------------------------
+// Fold-retired anchor/id (the fold-retired-anchor t5a shape): a fold retires the client's
+// anchor into a block, so the next incremental turn's tail list carries NO id
+// the ledger knows (matched=0 → REANCHOR_NOW). The server-reconstructed view
+// still holds the healthy ledger prefix (host ids) at rank 0..N. The hoisted
+// identity-at-rank guard (stage0.ts idFor) must keep that prefix's ledger ids —
+// NOT clobber them with the short client tail list — and only the genuinely new
+// tail element takes the client's id. P4 above pins that a view whose elements
+// are NOT the ledger's still re-anchors wholesale (the guard must not over-fire).
+// ---------------------------------------------------------------------------
+
+test("fold-retired-anchor hoist: a healthy post-fold prefix keeps its ledger ids under REANCHOR_NOW (matched=0)", (t: test.TestContext) => {
+    const { store } = harness(t);
+    const db = (store as unknown as { db: DbLike }).db;
+    const sid = "ir-cb-hoist";
+    // Healthy ledger [m1, m2, m3] (host ids). A fold retired the client's tail.
+    seedEgress(db, sid, [["m1", null, "user"], ["m2", null, "user"], ["m3", null, "user"]]);
+    // The server view still carries the ledger prefix (m1,m2,m3) plus ONE new
+    // element. The client's incremental tail is [retired-anchor, new1] — the
+    // retired anchor is in NO ledger row, new1 is fresh → matched=0 → d=0 →
+    // anchored=false → REANCHOR_NOW.
+    const msgs = [v("m1", "user"), v("m2", "user"), v("m3", "user"), v("new1", "assistant")];
+    const r = tryIncrementalPin(sid, "openai", msgs, ["retired-anchor", "new1"], quietLog);
+    assert.notEqual(r, null);
+    const ids = r!.map((m) => m.id);
+    // The hoisted guard keeps the healthy prefix at its ledger ids; only the
+    // genuinely new tail element (k >= ledgerEls.length) takes the client id.
+    // WITHOUT the hoist, REANCHOR_NOW would stamp tailIds[0]="retired-anchor"
+    // over m1, tailIds[1]="new1" over m2 — clobbering the healthy prefix.
+    assert.deepEqual(ids, ["m1", "m2", "m3", "new1"], "the healthy post-fold prefix keeps its ledger ids; only the new tail takes the client id");
+});
+
+test("fold-retired-anchor hoist: an h_-poisoned view prefix is NOT preserved — REANCHOR_NOW still heals it", (t: test.TestContext) => {
+    const { store } = harness(t);
+    const db = (store as unknown as { db: DbLike }).db;
+    const sid = "ir-cb-hoist-poison";
+    // A genuinely h_-poisoned ledger (content-hash ids). The MINTED_ROW_RE guard
+    // must keep the hoist from "preserving" h_===h_ — REANCHOR_NOW re-anchors to
+    // the client's real ids (the治愈 path the hoist must not break).
+    seedEgress(db, sid, [["h_1234567890abcdef", null, "user"], ["h_abcdef1234567890", null, "user"]]);
+    const msgs = [v("h_1234567890abcdef", "user"), v("h_abcdef1234567890", "user"), v("new1", "assistant")];
+    const r = tryIncrementalPin(sid, "openai", msgs, ["c1", "c2", "new1"], quietLog);
+    assert.notEqual(r, null);
+    const ids = r!.map((m) => m.id);
+    // viewElem (h_) === ledgerEls[k] (h_) would match, but MINTED_ROW_RE.test
+    // (h_) is true → the guard skips → REANCHOR_NOW stamps the client ids.
+    assert.deepEqual(ids, ["c1", "c2", "new1"], "an h_-poisoned prefix is re-anchored to the client's ids, never preserved as h_");
+});
+
+// ---------------------------------------------------------------------------
+// Fold-retired anchor + SHORT tail (the IR-CB envelope_reanchor shape, the
+// end-alignment half): when a fold retires the client's anchor, the next
+// incremental append's tail list is [retired-anchor, ...fresh] — matched=0 (the
+// anchor is in NO ledger row) AND the list is SHORTER than the view (L<V, the
+// tail form). The matched-based offset is unavailable; the OLD d=0 is only
+// correct for the FULL form (L==V). For a short tail the fresh increments past
+// the ledger read tailIds[k] with k>=L → undefined → the re-stamp kept the view
+// element's placeholder id → the ledger recorded EMPTY msgids → the next turn
+// anchored on an empty id → envelope_reanchor 400 bricked the session. The fix
+// end-aligns the list to the view: d = L - V, so the last list id (the client's
+// newest message) lands on the last view element. This test pins that alignment:
+// the tail view element carries NO id of its own (the pin assigns it); with the
+// fix it takes the client's fresh id, with d=0 it would stay empty.
+// (The hoist-guard tests above pass under BOTH d=0 and d=L-V because their tail
+// element's own id already equals the expected client id — this one makes the
+// tail id distinct so it locks the end-alignment specifically.)
+// ---------------------------------------------------------------------------
+
+test("fold-retired anchor + short tail (L<V): d=L-V end-aligns so the fresh tail takes the client id, not an empty msgid (IR-CB envelope_reanchor)", (t: test.TestContext) => {
+    const { store } = harness(t);
+    const db = (store as unknown as { db: DbLike }).db;
+    const sid = "ir-cb-dalign";
+    // Healthy ledger [m1, m2, m3] (host ids). A fold retired the client's anchor.
+    seedEgress(db, sid, [["m1", null, "user"], ["m2", null, "user"], ["m3", null, "user"]]);
+    // The server view carries the ledger prefix (m1,m2,m3) plus the fresh tail.
+    // The tail view element has NO id of its own yet (the pin assigns it) — id "".
+    // The client's incremental tail is [retired-anchor, client-new-id]: matched=0
+    // (the anchor is in no ledger row, client-new-id is fresh) AND L(2) < V(4) →
+    // the tail form, so d must be L-V = -2 (end-aligned), NOT 0.
+    const msgs = [v("m1", "user"), v("m2", "user"), v("m3", "user"), v("", "assistant")];
+    const r = tryIncrementalPin(sid, "openai", msgs, ["retired-anchor", "client-new-id"], quietLog);
+    assert.notEqual(r, null);
+    const ids = r!.map((m) => m.id);
+    // The healthy prefix keeps its ledger ids (the hoist guard); the fresh tail
+    // takes the client's id via END alignment (d=L-V → tailIds[L-V+3]=tailIds[1]
+    // ="client-new-id"). With the old d=0 this read tailIds[3] (out of range) →
+    // undefined → the tail kept its empty id → the empty-msgid brick the next
+    // turn's anchor hit (envelope_reanchor).
+    assert.deepEqual(ids, ["m1", "m2", "m3", "client-new-id"], "the short tail is end-aligned (d=L-V); the fresh element takes the client id, never stays empty");
+});
