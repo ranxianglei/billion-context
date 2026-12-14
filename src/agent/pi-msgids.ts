@@ -294,6 +294,7 @@ type SlotSpec =
     | { kind: "skip" } // no journal source → null slot → bail
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
+    | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
     | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
@@ -338,6 +339,27 @@ function walkSlots(
             const n = srvCounts.get(base) ?? 0;
             srvCounts.set(base, n + 1);
             slots.push(n === 0 ? base : `${base}-${n}`);
+            continue;
+        }
+        if (spec.kind === "inj") {
+            // Injected <system-reminder> user item. A DURABLE carrier (skill-catalog
+            // #2419 / instruction-baseline #2447) IS a store message, so a user
+            // candidate sits at the walk head — consume it. A WIRE-ONLY injection
+            // (the dsh runtime-context snapshot, absent from options.messages) has no
+            // candidate: stamp a derived stable id instead of bailing, or the whole
+            // turn degrades to h_ and the #8452 egress gate rejects it. Candidate-aware
+            // on purpose — a blind srv would leave a durable carrier's candidate
+            // unconsumed and trip the leftover bail below.
+            if (p < cands.length && cands[p].cls === "user") {
+                slots.push(cands[p].id);
+                p += 1;
+                fcBudget = 0;
+            } else {
+                const base = serverItemWireId(wire[i]);
+                const n = srvCounts.get(base) ?? 0;
+                srvCounts.set(base, n + 1);
+                slots.push(n === 0 ? base : `${base}-${n}`);
+            }
             continue;
         }
         if (spec.kind === "skip") {
@@ -521,6 +543,30 @@ export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[
  *  carries the thinking signature (`hasSig` — structural, not bytes).
  *  local_shell_call / file_search_call and other server-side items have
  *  no journal source → bail. */
+/** Extract the text content of a responses-wire message item (content as a
+ *  string, or an array of parts carrying `text`). Used ONLY to recognise an
+ *  injected <system-reminder> frame — never for pairing (pairing stays
+ *  structural/positional). */
+function wireItemText(it: Record<string, unknown>): string {
+    const c = it.content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+        let out = "";
+        for (const part of c) if (isObj(part) && typeof part.text === "string") out += part.text;
+        return out;
+    }
+    return "";
+}
+
+/** True when a user-role message item OPENS the injected <system-reminder>
+ *  frame (dsh runtime-context / skill-catalog / instruction-baseline). These
+ *  ride the wire as user items but are injected context, not necessarily
+ *  conversation messages — the resolver must not hard-require a store
+ *  candidate for them. Mirrors durable-message-guards.ts opensSystemReminderFrame. */
+function isInjectedSystemReminderItem(it: Record<string, unknown>): boolean {
+    return wireItemText(it).trimStart().startsWith("<system-reminder>");
+}
+
 export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
     if (!Array.isArray(input) || input.length === 0) return undefined;
     // #8098 (T1 review finding 6): non-object items are structurally
@@ -558,7 +604,13 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
                 }
                 return lead ? { kind: "ps" } : { kind: "skip" };
             }
-            if (role === "user") return { kind: "norm", cls: "user", k: 1 };
+            if (role === "user") {
+                // Injected <system-reminder> user item (runtime-context /
+                // skill-catalog / instruction-baseline): candidate-aware "inj"
+                // slot, so a wire-only injection never bails the turn to h_.
+                if (isInjectedSystemReminderItem(it)) return { kind: "inj" };
+                return { kind: "norm", cls: "user", k: 1 };
+            }
             if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
             return { kind: "skip" };
         }
