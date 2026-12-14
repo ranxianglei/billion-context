@@ -174,17 +174,18 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
         const e = entries[i] as Record<string, unknown> | null;
         if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
         const id = e.id;
-        // P1: no content-hash fallback in this protocol — a missing/bad id
-        // fails the turn instead of minting an h_ the client can never
-        // align to.
-        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the host
+        // never gave an id to (opencode V2 tool-result) rides as "" and the server
+        // records it under its dispatched rid. A missing/non-string id is still
+        // malformed; an EMPTY id is allowed (only this lane opts in).
+        if (typeof id !== "string") reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
         const msg = e.msg;
         if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
         assertWireEntry(msg as Record<string, unknown>, i, sessionId);
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
 }
 
@@ -404,14 +405,14 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         const e = entries[i] as Record<string, unknown> | null;
         if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
         const id = e.id;
-        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        if (typeof id !== "string") reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
         const msg = e.msg;
         if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
         assertLaneWireEntry(msg as Record<string, unknown>, lane, i, sessionId);
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
 }
 

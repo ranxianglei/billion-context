@@ -19,7 +19,7 @@ process.env.NODE_TEST_CONTEXT = "1";
 
 const { maybeIncrementalOpencode, opencodeIncrementalOnResponse, __resetOpencodeIncrementalForTests, createV1ServerHooks } = await import("../src/agent/opencode-native.ts");
 const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
-const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
+const { __resetOpencodeMsgIdsForTests, harvestOpencodeMsgIds, deriveOpencodeEntry, alignedMsgIdsForOpenAiWire, alignedMsgIdsForGoogleWire, alignedMsgIdsForResponsesWire, alignedMsgIdsForWireAuto } = await import("../src/agent/opencode-msgids.ts");
 const { envelopeWireEntries } = await import("../src/agent/envelope-attach.ts");
 import type { V2HttpRequestEvent, V2State } from "../src/agent/opencode-v2.ts";
 
@@ -175,7 +175,7 @@ test("opencode msgids: V2 shape (no V1 hook fired) carries no msgIds — degrade
     assert.equal("msgIds" in body2, false, "V2-shaped delta carries no msgIds either");
 });
 
-test("opencode msgids: content drift between harvest and wire degrades instead of mis-aligning", async () => {
+test("opencode msgids: content drift between harvest still rides its positionally-harvested id (JUST SEND)", async () => {
     __resetIncrementalClientForTests();
     __resetOpencodeIncrementalForTests();
     __resetOpencodeMsgIdsForTests();
@@ -191,7 +191,7 @@ test("opencode msgids: content drift between harvest and wire degrades instead o
     await maybeIncrementalOpencode(t1.e, s);
     const body1 = await plannedBody(t1.e);
     assert.equal((body1.messages as unknown[]).length, 1, "seed swap happened");
-    assert.equal("msgIds" in body1, false, "drifted content never inherits an id it cannot prove");
+    assert.deepEqual(body1.msgIds, ["msg_u1"], "JUST SEND: drifted content still rides its positionally-harvested id (same count/order) — the server validates");
     opencodeIncrementalOnResponse(t1.url, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "1" } }), headersOf(t1.e.request as Request));
 
     // cache_control on the wire is transport-only — alignment must survive it
@@ -435,7 +435,7 @@ test("opencode msgids: deriveOpencodeEntry unit-level normalization", () => {
     assert.deepEqual(e2.shape?.toks, [`t\u0000hi`, `c\u0000call_7\u0000bash`], "v1 bookkeeping parts (step-start/snapshot) skip; tool part anchors by callID+name");
 
     assert.equal(deriveOpencodeEntry({ info: { role: "system" }, parts: [] }).shape, null, "non-conversation roles poison the entry only");
-    assert.equal(deriveOpencodeEntry({ id: "not-a-host-id", role: "user", content: [] }).id, "", "foreign-shaped ids stay unusable");
+    assert.equal(deriveOpencodeEntry({ id: "not-a-host-id", role: "user", content: [] }).id, "not-a-host-id", "a foreign-shaped id rides verbatim (JUST SEND — the client does not filter id shape; the SERVER decides)");
 });
 
 // ── openai-wire alignment (envelope seam — opencode-v2.ts maybeAttachEnvelope).
@@ -468,35 +468,66 @@ test("opencode msgids: openai wire proves harvested ids (system skipped, tool se
         "leading system skipped; assistant tool_calls anchored by id+name; tool message pairs with the tool→user harvest entry via the call-id anchor");
 });
 
-test("opencode msgids: openai wire drift / count / duplicate degrade to undefined", () => {
+test("opencode msgids: openai wire — drift, count mismatch, and duplicate ids all ride (JUST SEND — the client sends the ids it harvested as-is; pairing and validity are the server's call)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_oai_2";
     fireContext(sid, [ctxMessage("msg_ou1", "user", [{ type: "text", text: "hello" }])]);
-    // wire text differs from the harvest → no proof
-    assert.equal(alignedMsgIdsForOpenAiWire(sid, [{ role: "user", content: [{ type: "text", text: "hello EDITED" }] }]), undefined);
-    // count mismatch → no proof
-    assert.equal(alignedMsgIdsForOpenAiWire(sid, [
+    // wire text differs from the harvest → still rides its positionally-harvested id (no content proof)
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [{ role: "user", content: [{ type: "text", text: "hello EDITED" }] }]), ["msg_ou1"]);
+    // count mismatch rides too — the client sends the ids it harvested; it does
+    // not pre-validate that the two lists line up (owner principle: just send).
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [
         { role: "user", content: "hello" },
         { role: "assistant", content: "extra" },
-    ]), undefined);
-    // duplicate ids → no proof even when every position aligns
+    ]), ["msg_ou1"], "count mismatch rides — the client does not pre-validate pairing");
+    // duplicate ids ride verbatim — the server validates (no client-side duplicate rejection)
     fireContext(sid, [
         ctxMessage("msg_dup", "user", [{ type: "text", text: "a" }]),
         ctxMessage("msg_dup", "assistant", [{ type: "text", text: "b" }]),
     ]);
-    assert.equal(alignedMsgIdsForOpenAiWire(sid, [
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [
         { role: "user", content: "a" },
         { role: "assistant", content: "b" },
-    ]), undefined, "duplicate ids never ride");
+    ]), ["msg_dup", "msg_dup"], "duplicate ids ride verbatim — the server validates");
 });
 
-test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai payload + non-messages)", () => {
+test("opencode msgids: alignedMsgIdsForWireAuto entry point (openai + google payloads)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_auto_1";
     fireContext(sid, [ctxMessage("msg_au1", "user", [{ type: "text", text: "hi" }])]);
     assert.deepEqual(alignedMsgIdsForWireAuto(sid, { messages: [{ role: "user", content: "hi" }] }), ["msg_au1"],
         "an openai-shaped payload proves its harvested ids through the auto entry point");
-    assert.equal(alignedMsgIdsForWireAuto(sid, { contents: [] }), undefined, "a non-messages/non-input payload (google) rides without ids");
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, { contents: [{ role: "user", parts: [{ text: "hi" }] }] }), ["msg_au1"],
+        "a google-shaped payload (contents) lowers its harvested ids through the auto entry point (JUST SEND)");
+    assert.equal(alignedMsgIdsForWireAuto(sid, { model: "x" }), undefined, "a payload with no conversation array rides without ids");
+});
+
+test("opencode msgids: google wire lowers harvested ids onto contents (JUST SEND — system rides systemInstruction, never contents)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_google_1";
+    fireContext(sid, [
+        ctxMessage("msg_gu1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_ga1", "assistant", [
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+    ]);
+    // google wire: `contents` carries the conversation; the system prompt rides
+    // the top-level `systemInstruction` and NEVER appears in `contents`.
+    const contents = [
+        { role: "user", parts: [{ text: "read README" }] },
+        { role: "model", parts: [{ text: "Reading." }] },
+    ];
+    assert.deepEqual(alignedMsgIdsForGoogleWire(sid, contents), ["msg_gu1", "msg_ga1"],
+        "google contents lowers to the harvested ids verbatim — no content/role/count proof (JUST SEND)");
+    // the auto entry point reaches the same lowering for a full google body
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, {
+        contents,
+        systemInstruction: { parts: [{ text: "be terse" }] },
+        generationConfig: { temperature: 0.2 },
+    }), ["msg_gu1", "msg_ga1"], "a full google body lowers through the auto entry point");
+    // no harvest for this sid → degrade safe
+    assert.equal(alignedMsgIdsForGoogleWire("ses_google_missing", contents), undefined, "no harvest → undefined (degrade safe)");
 });
 
 // ── responses-wire alignment (envelope seam — opencode2's /v1/responses lane).

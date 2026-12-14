@@ -81,11 +81,19 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
-function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation {
+function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     const seen = new Set<string>();
     for (const v of raw) {
-        if (typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the
+            // host never gave an id to (opencode V2 tool-result) rides as "" and
+            // the server records it under its dispatched rid. Only the envelope
+            // lane opts in (allowEmpty); the legacy stamp lanes keep rejecting "".
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue; // empty id: no prefix/dup checks — repeats of "" are fine
+        }
         if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
         // SIBMARK is the server-side encoded-element namespace — a host id in it
         // would collide with a derived core id (see renderCoreId).
@@ -98,9 +106,9 @@ function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation
     return { ok: true, ids: raw as string[] };
 }
 
-export function validateMsgIds(raw: unknown, expectedLen: number): MsgIdValidation {
+export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, expectedLen);
+    return validateIdEntries(raw, expectedLen, allowEmpty);
 }
 
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {
