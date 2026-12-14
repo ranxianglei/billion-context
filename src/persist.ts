@@ -3763,7 +3763,8 @@ export class SessionStore {
             // Errors are logged inside the kernel write chain; swallowing here
             // keeps a failed timer write from becoming an unhandledRejection.
             this.saveWritesInFlight.add(id);
-            void this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, armed.build)).then(() => {
+            void this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, armed.build)).then(async () => {
+                await this.shadow?.flushAsync();
                 this.stampOwnWrite(id); // #3406: the write LANDED — prove our bytes are on disk
                 if (armed.rec) this.noteMetaFp(id, armed.rec.metadata ?? {}); // #5506: debounced save landed
                 this.noteDurable(id, proofRevision);
@@ -3804,6 +3805,17 @@ export class SessionStore {
      *  row has landed" signal without paying for a synchronous writeNow, and by
      *  the #4788 between-turns spill gate which must never thin resident state
      *  behind a missing/failed write. */
+    async drainWriterOffForTest(sessionId: string): Promise<boolean> {
+        const run = this.writerOffPending.get(sessionId);
+        if (run === undefined) return true;
+        this.writerOffPending.delete(sessionId);
+        let ok = true;
+        const waiter = this.afterNextFlush(sessionId).then((landed) => { ok = ok && landed; });
+        await run();
+        await waiter;
+        return ok;
+    }
+
     async afterNextFlush(sessionId: string): Promise<boolean> {
         if (!this.saveTimers.has(sessionId)
             && !this.writerOffPending.has(sessionId)
@@ -3977,6 +3989,7 @@ export class SessionStore {
         const rec: { v: PersistedSession | null } = { v: null };
         try {
             await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
+            await this.shadow?.flushAsync();
         } catch (err) {
             this.saveWritesInFlight.delete(session.id);
             throw err;
@@ -4280,6 +4293,7 @@ export class SessionStore {
             this.maybeCutForkBase(session);
             if (rec) this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only flush landed
             if (!this.egressProjectionFrozen(session)) {
+                this.shadow?.flushSync();
                 this.noteDurable(session.id, proofRevision); // #4788 D2: index-only flush landed
                 this.lastSaveLanded.set(session.id, true);
                 this.foldResidentTail(session);
@@ -4399,7 +4413,8 @@ export class SessionStore {
             this.saveBuilders.delete(id);
         }
         await Promise.all([...armed.entries()].map(([id, slot]) =>
-            this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, slot.build)).then(() => {
+            this.withPreoomSnapshot(id, peekSession(id)?.meta, () => this.store.writeNow(id, slot.build)).then(async () => {
+                await this.shadow?.flushAsync();
                 this.stampOwnWrite(id);
                 if (slot.rec) this.noteMetaFp(id, slot.rec.metadata ?? {}); // #5506: shutdown flush landed
             }).catch((e) => {

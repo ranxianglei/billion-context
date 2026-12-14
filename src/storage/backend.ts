@@ -1,4 +1,4 @@
-import type { SqliteEngineName } from "./driver.ts";
+import { assertSqliteEngineAvailable, type SqliteEngineName } from "./driver.ts";
 import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
@@ -185,6 +185,7 @@ export class SqliteBackend implements StorageBackend {
     }
 
     static open(indexPath: string, engine?: SqliteEngineName, options: WorkerSqliteOptions = {}): SqliteBackend {
+        assertSqliteEngineAvailable(engine);
         if (options.testDisableWorker) return new SqliteBackend(UnifiedStore.open(indexPath, engine, options));
         const { store, client, reader } = openWorkerBackedStore(indexPath, engine, options);
         return new SqliteBackend(store, client, reader);

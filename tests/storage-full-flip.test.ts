@@ -272,14 +272,16 @@ test("#4323 4b drifted session serves the richer side — a stale envelope loses
         }
         (session.state as { messageRefs: { byRef: Record<string, string>; byRaw: Record<string, string> } }).messageRefs = { byRaw, byRef };
         store.scheduleSave(session);
-        await settle(300);
-        const sh = (store as unknown as { shadow?: { record(r: unknown): void; driftedSessions?: Set<string> } }).shadow;
+        assert.ok(await store.afterNextFlush(session.id), "rich index generation must settle before the stale envelope write");
+        const sh = (store as unknown as { shadow?: { record(r: unknown): void; recordAsync(r: unknown): Promise<void>; driftedSessions?: Set<string> } }).shadow;
         assert.ok(sh, "full mode opens a sidecar");
 
         // Freeze the index at the RICH v1, then let a stale writer commit a
         // SMALLER v2 to the envelope only — the #4323 multi-writer shape.
         const realRecord = sh.record.bind(sh);
+        const realRecordAsync = sh.recordAsync.bind(sh);
         sh.record = () => {};
+        sh.recordAsync = async () => {};
         if (!sh.driftedSessions) sh.driftedSessions = new Set();
         sh.driftedSessions.add("drift-rich-session");
         const stale = makeSession("drift-rich-session");
@@ -289,6 +291,7 @@ test("#4323 4b drifted session serves the richer side — a stale envelope loses
         assert.ok(store.flushSync(stale), "smaller (stale envelope) committed");
         await settle();
         sh.record = realRecord;
+        sh.recordAsync = realRecordAsync;
 
         const reloaded = store.loadSync("drift-rich-session");
         assert.ok(reloaded, "session loads");
@@ -346,19 +349,29 @@ test("#3818 ⑥ writerOff mid-build disable no longer writes an envelope: index-
         // 2026-10-30): jsonWriter=off accepts index-only persistence and failed
         // index writes are retried on every save — so this stub now proves
         // nothing changes: no envelope appears, and the data lands in the index.
-        const sh = (store as unknown as { shadow?: { record(r: unknown): void; stats: { disabled: boolean } } }).shadow;
+        const sh = (store as unknown as { shadow?: { record(r: unknown): void; recordAsync(r: unknown): Promise<void>; stats: { disabled: boolean } } }).shadow;
         assert.ok(sh, "full mode opens a sidecar");
         const realRecord = sh.record.bind(sh);
+        const realRecordAsync = sh.recordAsync.bind(sh);
         let calls = 0;
-        sh.record = (...args: Parameters<typeof realRecord>) => {
-            void realRecord(...args);
+        const landed = (): void => {
             calls += 1;
             sh.stats.disabled = true;
         };
+        sh.record = (...args: Parameters<typeof realRecord>) => {
+            void realRecord(...args);
+            landed();
+        };
+        sh.recordAsync = async (...args: Parameters<typeof realRecordAsync>) => {
+            await realRecordAsync(...args);
+            landed();
+        };
         store.scheduleSave(session);
+        await (store as unknown as { drainWriterOffForTest(id: string): Promise<boolean> }).drainWriterOffForTest(session.id);
         // Short poll window: the envelope must STAY absent under writerOff.
         const appeared = await pollFor(() => findStateFile(dir, "threestrike-session") !== null, 1500);
         sh.record = realRecord;
+        sh.recordAsync = realRecordAsync;
         assert.ok(calls >= 1, "the writerOff build reached the sidecar");
         assert.equal(appeared, false, "no JSON envelope under writerOff — the removed breaker's same-tick valve stays gone");
         const served = store.loadSync("threestrike-session", { protocol: "openai", upstreamOrigin: "https://api.openai.com" });

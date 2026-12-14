@@ -476,6 +476,11 @@ export function setSqliteEnginesUnavailableForTests(unavailable: boolean): void 
     enginesUnavailableForTests = unavailable;
 }
 
+export function assertSqliteEngineAvailable(engine?: SqliteEngineName): void {
+    if (enginesUnavailableForTests) throw new SqliteDriverError("no SQLite engine available", "node:sqlite");
+    if (engine === undefined) detectEngine();
+}
+
 function loadHostBetterSqlite3(): BetterSqlite3Ctor {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     return require("better-sqlite3") as unknown as BetterSqlite3Ctor;
