@@ -417,12 +417,12 @@ entries:
     desc_ja: "起動ウォームセットのデコードバイト予算（#2803）。予算を超える単一ファイルはウォームされません。"
   - key: sessions.residentMaxBytes
     type: number
-    default: "4294967296 (4 GiB)"
+    default: "4294967296 (4 GiB); inline lane, unconfigured: 25% of V8 heap limit clamped to [64 MiB, 4 GiB]"
     env: BILI_SESSION_RESIDENT_MAX_BYTES
     group: process
-    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779."
-    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。"
-    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。"
+    desc_en: "Soft target for estimated resident session bytes (#2803); active/in-flight state stays pinned. Default raised from 512 MiB in #5779. When UNCONFIGURED, the in-process inline lane (host-embedded engine) defaults to 25% of the V8 heap-size limit clamped to [64 MiB, 4 GiB], so the pool cannot outgrow the host heap (#8649); standalone server mode keeps 4 GiB. Explicit key/env values keep full precedence in every lane."
+    desc_zh: "常驻会话字节的软目标（#2803）；活动/在途状态保持钉住。默认值在 #5779 中从 512 MiB 上调。未配置时，内联车道（宿主进程内引擎）的默认值为 V8 堆上限的 25%，并夹在 [64 MiB, 4 GiB] 区间内，使会话池不会长过宿主堆（#8649）；独立服务模式仍为 4 GiB。显式配置键/环境变量在所有车道均保持完全优先。"
+    desc_ja: "推定レジデントセッションバイト数のソフト目標（#2803）。アクティブ/実行中の状態はピン留めされます。デフォルトは #5779 で 512 MiB から引き上げられました。未設定の場合、インラインレーン（ホストプロセス内エンジン）のデフォルトは V8 ヒープ上限の 25% を [64 MiB, 4 GiB] にクランプした値となり、プールがホストヒープを超過できなくなります（#8649）。スタンドアロンサーバーモードは 4 GiB のままです。明示的なキー/環境変数の値はすべてのレーンで完全に優先されます。"
   - key: sessions.hardMaxBytes
     type: number
     default: "= sessions.residentMaxBytes (0 disables)"
