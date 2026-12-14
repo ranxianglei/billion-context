@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -940,6 +940,10 @@ export async function prepareOpenai(
                     // client forgets its ack and reanchors next turn; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
+                        // #8552: refine to envelope_required when this turn carried NO
+                        // client id channel (no envelope, no biliMsgIds) — the host id
+                        // seam bailed. A turn that DID offer a channel keeps egress_identity.
+                        assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
@@ -1217,6 +1221,10 @@ export async function prepareOpenai(
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
+                // #8552: refine to envelope_required when this turn carried NO client
+                // id channel (no envelope, no biliMsgIds); a turn that offered one keeps
+                // egress_identity (the id was lost, not absent).
+                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {

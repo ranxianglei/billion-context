@@ -14,6 +14,18 @@
 // envelope's envelopePinHandoff is the sole transport. Removal is deferred
 // because deleting them now would yank identity out from under every default
 // (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
+//
+// RETIRE POINTER (#8552 envelope_required rebuild, 2026-12-14): the
+// envelope_required refinement (src/server/envelope.ts
+// assertEnvelopeRequiredForRecord + src/server/egress-lane-io.ts) exempts a
+// turn from the 400 when it carries ANY client id channel — the envelope
+// (`hasEnvelope`) OR `biliMsgIds` (`hasMsgIds`). `biliMsgIds` is therefore a
+// LIVE input to that exemption while the legacy carrier exists. When this
+// carrier is retired, drop the `hasMsgIds` input (and its lane wiring in
+// prepare-*.ts) so the exemption keys on the envelope alone — do NOT delete
+// the refinement itself, and do NOT let the retirement silently turn the
+// exemption into "must have envelope" for the transitional installs that still
+// stamp biliMsgIds (that would 400 every incremental-lane re-entry turn).
 
 import type { BiliMessage } from "acp-kernel/wire";
 
