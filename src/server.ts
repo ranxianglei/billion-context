@@ -4388,23 +4388,26 @@ export async function preflightCompressIfNeeded(
         // continuation turn then forwards as-is and the host kills it with
         // CONTEXT_WINDOW_EXCEEDED (dsh-specific: pi folds on its own). Re-arm:
         // let such a session fold AGAIN, bounded by OVER_WINDOW_REARM_BUDGET.
-        // "Provably overflows" = NO trusted upstream reality says the payload
-        // fits: either we hold no usage/overflow-arm evidence at all (restart
-        // cold-load, baseline absent), or the measured lastInputTokens is itself
-        // at/over the window. A session whose trusted usage FITS (only the
-        // estimate says over) is NOT re-armed — that is the #2313 estimate-only
-        // case the gate deliberately forwards. Falling through here re-enters
-        // the normal path below, which still runs #2313/#2490 arbitration and
-        // the fit judgment before any fold; the reset fires when the payload
-        // fits again (the trigger stops firing), so a healthy session never
-        // accumulates re-arms and a fold that cannot shrink the payload stops
-        // after BUDGET attempts instead of looping the #726 abort class.
-        const trustedSaysFits = hasUpstreamReality && session.stats.lastInputTokens < limit;
+        // "Provably overflows" = the restart cold-load case ONLY: we hold NO
+        // trusted upstream reality at all (the usage evidence was lost across the
+        // kill), so the over-window estimate stands uncontradicted. This is the
+        // dsh restart-continuation stranding this re-arm exists to fix. A session
+        // that DOES carry trusted usage is NOT re-armed in either direction:
+        // usage that FITS (only the estimate says over) is the #2313 estimate-only
+        // case the gate deliberately forwards, and usage already AT/OVER the window
+        // is the #1195 in-request-refold + egress-fuse case — re-arming it here
+        // re-enters a preflight fold whose re-prepare can mint a self-generated
+        // content-hash id and trip the #8452 egress_identity gate (hard 400; this
+        // is what crashed dsh-IR-IR-S0-CB t5a). Falling through re-enters the
+        // normal path below (#2313/#2490 arbitration + fit judgment before any
+        // fold); the reset fires when the payload fits again (the trigger stops
+        // firing), so a healthy session never accumulates re-arms and a fold that
+        // cannot shrink the payload stops after BUDGET attempts (#726 abort class).
         const rearms = session.stats.overflowRearms ?? 0;
-        if (!trustedSaysFits && rearms < OVER_WINDOW_REARM_BUDGET) {
+        if (!hasUpstreamReality && rearms < OVER_WINDOW_REARM_BUDGET) {
             session.stats.overflowRearms = rearms + 1;
             markDirty(session);
-            log("warn", `[${session.id}] preflight trigger fired and the one-shot fold is spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted"}) — payload over window ${limit} (trusted reality ${hasUpstreamReality ? `~${session.stats.lastInputTokens} tok` : "absent (restart cold-load)"}): re-arming the fold (${rearms + 1}/${OVER_WINDOW_REARM_BUDGET}, dsh restart continuation)`);
+            log("warn", `[${session.id}] preflight trigger fired and the one-shot fold is spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted"}) — payload over window ${limit}, trusted reality absent (restart cold-load): re-arming the fold (${rearms + 1}/${OVER_WINDOW_REARM_BUDGET}, dsh restart continuation)`);
         } else {
             if (!preflightGateBlockedLogged.has(session.id)) {
                 preflightGateBlockedLogged.add(session.id);
