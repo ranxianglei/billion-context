@@ -3101,8 +3101,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
-        if (coreAligned === undefined) return;
+        const __dbgStore = dispatchScope.getStore();
+        const __dbgHost = __dbgStore?.messages;
+        if (process.env.BILI_ENVELOPE_DEBUG !== undefined) {
+            const __shape = Array.isArray(__dbgHost)
+                ? `len=${__dbgHost.length} first=${JSON.stringify((__dbgHost[0] as Record<string, unknown> | undefined) ?? null).slice(0, 400)}`
+                : `hostMessages=${typeof __dbgHost}`;
+            persistClientEvent(`[envelope-debug] scope=${__dbgStore === undefined ? "none" : "set"} ${__shape} fmt=${detectWireFormat(parsed)}`);
+        }
+        const coreAligned = resolveEnvelopeMsgIds(parsed, __dbgHost);
+        if (coreAligned === undefined) {
+            if (process.env.BILI_ENVELOPE_DEBUG !== undefined) {
+                persistClientEvent(`[envelope-debug] resolveEnvelopeMsgIds BAIL — hostMessages=${Array.isArray(__dbgHost) ? __dbgHost.length : typeof __dbgHost} fmt=${detectWireFormat(parsed)} wireLen=${Array.isArray(parsed.input) ? parsed.input.length : Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : "?"}`);
+            }
+            return;
+        }
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
