@@ -68,6 +68,22 @@ export function hashId(s: string): string {
     return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
+/** Match the leading instruction hoist in openaiToCore. A child can have a
+ *  different system prompt; mid-history instructions are conversation data. */
+export function forkReplayProof(messages: unknown[], count?: number): { count: number; digest: string } | undefined {
+    let start = 0;
+    while (start < messages.length) {
+        const role = (messages[start] as { role?: unknown } | null)?.role;
+        if (role !== "system" && role !== "developer") break;
+        start++;
+    }
+    const size = count ?? messages.length - start;
+    if (size <= 0 || start + size > messages.length) return undefined;
+    const hash = createHash("sha256");
+    for (let i = start; i < start + size; i++) hash.update(JSON.stringify(messages[i])).update("\n");
+    return { count: size, digest: hash.digest("hex") };
+}
+
 /**
  * #1954 safety signal. bili's Responses adapter replays `input` as the FULL
  * conversation and strips `previous_response_id`, so it CANNOT materialize the

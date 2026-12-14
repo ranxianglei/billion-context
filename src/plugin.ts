@@ -75,7 +75,7 @@ import { describeUpdateReady, getUpdateVisibility } from "./update-notes.js";
 import { warnCacheCollapse } from "./cache-warn.js";
 import { currentContextObservation, recordContextObservation, settleUsageReport } from "./cache-ledger.js";
 import { billOutputUsage } from "./billing.js";
-import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
+import { forkReplayProof, promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
@@ -617,14 +617,27 @@ export function recordPluginSession(conversationId: string, sessionId: string): 
     scheduleSaveConversations();
 }
 
-interface PluginWireMetadata {
+type ReplayProof = NonNullable<ReturnType<typeof forkReplayProof>>;
+const replayProofs = new WeakMap<Session, ReplayProof & { snapshot: WeakRef<CoreMessage[]>; length: number }>();
+
+export interface PluginWireMetadata {
     wireHash: string;
     textComparable: boolean;
+    replay?: ReplayProof;
+}
+
+export function captureDshReplay(evidence: PluginWireMetadata, messages: unknown): void {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    try {
+        if (!comparableHistory(messages) && comparableHistory(messages, true)) evidence.replay = forkReplayProof(messages);
+    } catch {
+        evidence.textComparable = false;
+    }
 }
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, dsh = false): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
@@ -634,7 +647,9 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
     } catch {
         textComparable = false;
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    const evidence = { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    if (dsh && !textComparable) captureDshReplay(evidence, (parsedWire as { messages?: unknown } | null)?.messages);
+    return evidence;
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
@@ -759,6 +774,12 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 }),
             ])];
             snapshotRefsEvaluatedStore.set(session, session.contentStore);
+        }
+        const proof = rawWire && !Buffer.isBuffer(rawWire) ? rawWire.replay : undefined;
+        if (proof && session.pluginSnapshot && session.metadata.pluginAgent === "dsh") {
+            replayProofs.set(session, { ...proof, snapshot: new WeakRef(session.pluginSnapshot), length: session.pluginSnapshot.length });
+        } else {
+            replayProofs.delete(session);
         }
         if (rawWire !== undefined) {
             // The handler captures this evidence before forwarding so it need
@@ -1299,11 +1320,19 @@ export function resolveConversation(conversationId: string): { session: Session 
 type ForkIdentity = { rawId: string; ref: string | null; identityHash: string };
 
 // Only inspect message content, not arbitrary tool arguments containing a `type` key.
-function comparableHistory(value: unknown): boolean {
+function comparableHistory(value: unknown, inlineImages = false): boolean {
     if (value === null || typeof value === "string") return true;
-    if (Array.isArray(value)) return value.every(comparableHistory);
+    if (Array.isArray(value)) return value.every((part) => comparableHistory(part, inlineImages));
     if (!value || typeof value !== "object") return false;
     const part = value as Record<string, unknown>;
+    if (inlineImages && part.type === "image_url") {
+        const url = (part.image_url as { url?: unknown } | undefined)?.url;
+        return typeof url === "string" && /^data:image\/[^;,]+;base64,.+/.test(url);
+    }
+    if (inlineImages && part.type === "image") {
+        const source = part.source as { type?: unknown; data?: unknown } | undefined;
+        return source?.type === "base64" && typeof source.data === "string" && source.data.length > 0;
+    }
     if (part.type !== undefined && !["message", "text", "input_text", "output_text", "thinking", "redacted_thinking", "reasoning", "tool_use", "tool_result", "function_call", "function_call_output"].includes(String(part.type))) return false;
     if (part.type === "tool_use" || part.type === "function_call") return true;
     // #4266: thinking-family blocks project to a named reasoning message and
@@ -1318,13 +1347,14 @@ function comparableHistory(value: unknown): boolean {
     if (part.type === "redacted_thinking") return typeof part.data === "string";
     if (part.type === "reasoning") return true;
     if (part.audio !== undefined && part.audio !== null) return false;
-    if (part.content !== undefined) return comparableHistory(part.content);
-    if (part.output !== undefined) return comparableHistory(part.output);
-    if (part.parts !== undefined) return comparableHistory(part.parts);
+    if (part.content !== undefined) return comparableHistory(part.content, inlineImages);
+    if (part.output !== undefined) return comparableHistory(part.output, inlineImages);
+    if (part.parts !== undefined) return comparableHistory(part.parts, inlineImages);
     return typeof part.text === "string" || Array.isArray(part.tool_calls);
 }
 type ForkRequest = {
     protocolVersion: 1 | 2;
+    replayDigest?: string;
     parentConversationId: string;
     childConversationId: string;
     parentRevision: string;
@@ -1597,7 +1627,7 @@ function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMess
     return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
 }
 
-function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
+function forkSnapshot(session: Session, source?: CoreMessage[] | null, exactReplay = false) {
     const messages = forkSourceOf(session, source);
     if (!messages) {
         const capped = session.metadata.publicSnapshotCapped === true;
@@ -1617,7 +1647,8 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // Signed content rides thinkingSignature/googleThoughtSignature inside the
     // identity hash, so only genuinely uncomparable content (images, audio,
     // publicSnapshotTextComparable === false) still refuses.
-    if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
+    const proof = exactReplay ? replayProofs.get(session) : undefined;
+    if (session.metadata.publicSnapshotTextComparable === false && (!proof || proof.snapshot.deref() !== messages || proof.length !== messages.length)) throw new Error("multimodal or opaque content cannot be compared by text");
     const store = contentStoreOf(session);
     const expectedStoredRefs = session.metadata.publicSnapshotStoredRefs;
     if (Array.isArray(expectedStoredRefs) && expectedStoredRefs.some((ref) => typeof ref !== "string" || !store.byRef[ref])) throw new Error("CCR original index unavailable");
@@ -1807,14 +1838,18 @@ function forkReply(res: ServerResponse, status: number, body: unknown): void {
     res.end(JSON.stringify(body));
 }
 
-export async function handlePluginSnapshot(conversationId: string, res: ServerResponse): Promise<void> {
+export async function handlePluginSnapshot(conversationId: string, res: ServerResponse, exactReplay = false): Promise<void> {
     if (!conversationId) return forkReply(res, 400, { ok: false, code: "INVALID_REQUEST", error: "conversationId is required" });
     const session = await resolveForkConversation(conversationId);
     if (!session) return forkReply(res, 404, { ok: false, code: "PARENT_NOT_FOUND", error: "unknown plugin conversation" });
     acquireInFlight(session);
     try {
         await waitForReconstructionReplicas(session); // #5188 round 3: don't race self-recovery into a 409
-        await withSessionLock(session, () => forkReply(res, 200, { ok: true, conversationId, ...forkSnapshot(session) }));
+        await withSessionLock(session, () => {
+            const snapshot = forkSnapshot(session, undefined, exactReplay);
+            const replayCount = exactReplay && session.metadata.publicSnapshotTextComparable === false ? replayProofs.get(session)?.count : undefined;
+            forkReply(res, 200, { ok: true, conversationId, ...snapshot, replayCount });
+        });
     } catch (err) {
         forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
     } finally {
@@ -1829,6 +1864,7 @@ function parseForkRequest(payload: string): ForkRequest {
     const identifier = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && v.trim() === v && !/[\x00-\x1f\x7f]/.test(v);
     const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
     if (b.protocolVersion !== 1 && b.protocolVersion !== 2) throw new Error("unsupported fork protocolVersion (expected 1 or 2)");
+    if (b.replayDigest !== undefined && (b.protocolVersion !== 2 || !hash(b.replayDigest) || b.driftFrom !== undefined)) throw new Error("invalid replayDigest or drift claim");
     if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey) || !hash(b.parentRevision)) throw new Error("invalid fork identity/revision");
     if (b.parentConversationId === b.childConversationId) throw new Error("parent and child must differ");
     const point = b.branchPoint as Record<string, unknown> | null;
@@ -1852,7 +1888,7 @@ function parseForkRequest(payload: string): ForkRequest {
         if (prefixMsgIds === undefined || !Number.isSafeInteger(b.driftFrom) || (b.driftFrom as number) < 0 || (b.driftFrom as number) > (point.messageCount as number)) throw new Error("invalid driftFrom");
         driftFrom = (b.driftFrom as number) < (point.messageCount as number) ? (b.driftFrom as number) : undefined;
     }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
+    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}), ...(b.replayDigest !== undefined ? { replayDigest: b.replayDigest } : {}) };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -1900,7 +1936,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // stand in with the verified unified raw tail (no fresh model call).
             const source = forkSourceOf(parent);
             let snapshot: ReturnType<typeof forkSnapshot>;
-            try { snapshot = forkSnapshot(parent, source); }
+            const proof = replayProofs.get(parent);
+            const exactReplay = request.replayDigest !== undefined;
+            if (exactReplay && (!proof || parent.metadata.publicSnapshotTextComparable !== false || proof.digest !== request.replayDigest || request.branchPoint.messageCount !== source?.length)) {
+                return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "full wire replay does not match parent" });
+            }
+            try { snapshot = forkSnapshot(parent, source, exactReplay); }
             catch (err) { return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) }); }
             if (snapshot.parentRevision !== request.parentRevision) {
                 // #2671 Phase 2b: accept a stale v1 revision (whole-store hash) from
@@ -2017,7 +2058,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
             }
             child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
-            child.metadata.publicSnapshotTextComparable = true;
+            child.metadata.publicSnapshotTextComparable = !exactReplay;
+            if (exactReplay && proof) replayProofs.set(child, { ...proof, snapshot: new WeakRef(child.pluginSnapshot), length: child.pluginSnapshot.length });
             child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
@@ -2050,7 +2092,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
                 child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
             }
-            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
+            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child, undefined, exactReplay).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
             recordPluginSession(request.childConversationId, child.id);

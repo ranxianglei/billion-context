@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { CoreMessage } from "acp-kernel";
 import { preparePluginWireMetadata, rememberPluginMessages } from "../src/plugin.ts";
+import { forkReplayProof } from "../src/util.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, getSession } from "../src/session.ts";
 
@@ -25,6 +26,24 @@ function pluginSession(id: string) {
     session.metadata.pluginAgent = "codex";
     return session;
 }
+
+test("only live DSH inline image history gets full replay evidence", () => {
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } };
+    const metadata = (part: unknown, dsh = true) => {
+        const wire = { messages: [{ role: "user", content: [part] }] };
+        return preparePluginWireMetadata(Buffer.from(JSON.stringify(wire)), wire, dsh);
+    };
+    const row = { role: "user", content: [image] };
+    const proof = metadata(image).replay;
+    assert.deepEqual(proof, { count: 1, digest: createHash("sha256").update(JSON.stringify(row) + "\n").digest("hex") });
+    assert.deepEqual(forkReplayProof([{ role: "developer", content: "instructions" }, row, { role: "user", content: "task" }], 1), proof);
+    assert.notDeepEqual(forkReplayProof([row, { role: "system", content: "history" }]), proof);
+    assert.equal(metadata(image, false).replay, undefined);
+    assert.equal(metadata({ type: "image_url", image_url: { url: "https://example.org/a.png" } }).replay, undefined);
+    assert.equal(metadata({ type: "image", source: {} }).replay, undefined);
+    assert.equal(metadata({ type: "input_audio" }).replay, undefined);
+    assert.equal(metadata({ type: "text", text: "ordinary" }).replay, undefined);
+});
 
 test("precomputed wire metadata matches raw-buffer snapshot evidence across wire shapes", () => {
     const cases: { wire: unknown; comparable: boolean; raw?: string }[] = [
