@@ -908,8 +908,14 @@ export async function prepareAnthropic(
     // The pass only re-voices illegal systems in place (never reorders), so the
     // trailing-user tail #5604 established stays last.
     const healedMessages = healAnthropicSystemPositions(dedupedMessages);
-    warnAnthropicThinkingPairs(parsed.messages, healedMessages, log, sessionId);
-    const rebuilt: AnthropicRequestBody = { ...parsed, messages: healedMessages, system: systemOut, tools: toolsOut };
+    // #8625: a client-authored assistant tail (prefill) whose content ends
+    // with trailing whitespace — leftover newline or the single-space
+    // placeholder marker stripping degrades a blanked slot to — is a hard
+    // Anthropic 400. Trim at egress only: inbound bytes keep their
+    // identity, so refs and cache-stable history are untouched.
+    const egressMessages = trimFinalAssistantTail(healedMessages);
+    warnAnthropicThinkingPairs(parsed.messages, egressMessages, log, sessionId);
+    const rebuilt: AnthropicRequestBody = { ...parsed, messages: egressMessages, system: systemOut, tools: toolsOut };
     // prompt_cache_key is the omp plugin's session id stamped for the proxy's
     // identity chain (#268), not part of the Anthropic Messages API — strip it
     // so the real upstream never sees a field it doesn't know.
@@ -954,6 +960,49 @@ export async function prepareAnthropic(
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";
 
 const lastNonSystemRole = (messages: readonly AnthropicWireMessage[]): string | undefined => messages.findLast((m) => m.role !== "system")?.role;
+
+// #8625: trim trailing whitespace from a final assistant message at
+// egress. Only the last non-system message is touched, and only when it
+// is an assistant turn; text blocks that empty out are dropped, and the
+// message itself goes when nothing remains. A non-text tail block
+// (tool_use, signed thinking) stops the walk untouched. Returns the
+// input array unchanged when there is nothing to trim.
+export function trimFinalAssistantTail(messages: AnthropicWireMessage[]): AnthropicWireMessage[] {
+    let idx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]!.role !== "system") { idx = i; break; }
+    }
+    if (idx < 0) return messages;
+    const last = messages[idx]!;
+    if (last.role !== "assistant") return messages;
+    if (typeof last.content === "string") {
+        const trimmed = last.content.trimEnd();
+        if (trimmed === last.content) return messages;
+        const out = [...messages];
+        if (trimmed.length === 0) out.splice(idx, 1);
+        else out[idx] = { ...last, content: trimmed };
+        return out;
+    }
+    if (!Array.isArray(last.content)) return messages;
+    const blocks = [...last.content] as Array<Record<string, unknown>>;
+    let changed = false;
+    for (let k = blocks.length - 1; k >= 0; k--) {
+        const part = blocks[k]!;
+        if (typeof part.text !== "string" || (part.type !== undefined && part.type !== "text")) break;
+        const trimmed = part.text.trimEnd();
+        if (trimmed.length > 0) {
+            if (trimmed !== part.text) { blocks[k] = { ...part, text: trimmed }; changed = true; }
+            break;
+        }
+        blocks.splice(k, 1);
+        changed = true;
+    }
+    if (!changed) return messages;
+    const out = [...messages];
+    if (blocks.length === 0) out.splice(idx, 1);
+    else out[idx] = { ...last, content: blocks as AnthropicWireMessage["content"] };
+    return out;
+}
 
 export function ensureUserTail(messages: AnthropicWireMessage[], clientMessages: readonly AnthropicWireMessage[]): AnthropicWireMessage[] {
     if (lastNonSystemRole(messages) !== "assistant" || lastNonSystemRole(clientMessages) === "assistant") return messages;

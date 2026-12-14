@@ -96,42 +96,6 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-// #8625: Anthropic rejects a request whose final assistant content ends
-// with trailing whitespace. Marker stripping can leave exactly that: a
-// leftover newline after the last prose, or the single-space placeholder a
-// blanked slot degrades to. Trim the trailing text of the final assistant
-// message, dropping text blocks that empty out and the message itself when
-// nothing remains. Non-text tail blocks (tool_use, signed thinking) stop
-// the walk untouched, and a message carrying tool_calls is never dropped:
-// its placeholder keeps the calls from being orphaned.
-function trimFinalAssistantTail(messages: unknown[]): void {
-    const last = messages[messages.length - 1];
-    if (!isPlainRecord(last) || last.role !== "assistant") return;
-    const hasToolCalls = Array.isArray(last.tool_calls) && last.tool_calls.length > 0;
-    if (typeof last.content === "string") {
-        const trimmed = last.content.trimEnd();
-        if (trimmed.length > 0) {
-            last.content = trimmed;
-        } else if (!hasToolCalls) {
-            messages.pop();
-        }
-        return;
-    }
-    if (!Array.isArray(last.content)) return;
-    for (let k = last.content.length - 1; k >= 0; k--) {
-        const part = last.content[k];
-        if (!isPlainRecord(part) || typeof part.text !== "string") break;
-        if (part.type !== undefined && part.type !== "text") break;
-        const trimmed = part.text.trimEnd();
-        if (trimmed.length > 0) {
-            part.text = trimmed;
-            break;
-        }
-        last.content.splice(k, 1);
-    }
-    if (last.content.length === 0 && !hasToolCalls) messages.pop();
-}
-
 // anthropic / openai chat `messages` walk.
 function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(messages)) return;
@@ -177,7 +141,6 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
             }
         }
     }
-    trimFinalAssistantTail(messages);
 }
 
 // google `contents` walk (#2798 fix): text parts live at content.parts[].text.
