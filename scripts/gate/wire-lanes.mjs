@@ -51,6 +51,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readLines } from "./bounded-read.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const log = (...a) => process.stdout.write(a.join(" ") + "\n");
@@ -155,7 +156,7 @@ function buildCorpus(tokens) {
 // its resp line counted instead, "2 new upstream line(s)"). Filter empties.
 function readRecLines(p) {
   if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, "utf8").split("\n").filter((l) => l.trim() !== "");
+  return readLines(p).filter((l) => l.trim() !== "");
 }
 
 // Anti-fake gate assertion: how many of the 12 markers appear in the REQUEST
