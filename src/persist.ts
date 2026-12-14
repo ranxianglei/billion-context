@@ -3805,17 +3805,6 @@ export class SessionStore {
      *  row has landed" signal without paying for a synchronous writeNow, and by
      *  the #4788 between-turns spill gate which must never thin resident state
      *  behind a missing/failed write. */
-    async drainWriterOffForTest(sessionId: string): Promise<boolean> {
-        const run = this.writerOffPending.get(sessionId);
-        if (run === undefined) return true;
-        this.writerOffPending.delete(sessionId);
-        let ok = true;
-        const waiter = this.afterNextFlush(sessionId).then((landed) => { ok = ok && landed; });
-        await run();
-        await waiter;
-        return ok;
-    }
-
     async afterNextFlush(sessionId: string): Promise<boolean> {
         if (!this.saveTimers.has(sessionId)
             && !this.writerOffPending.has(sessionId)

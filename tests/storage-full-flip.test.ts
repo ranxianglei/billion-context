@@ -367,7 +367,7 @@ test("#3818 ⑥ writerOff mid-build disable no longer writes an envelope: index-
             landed();
         };
         store.scheduleSave(session);
-        await (store as unknown as { drainWriterOffForTest(id: string): Promise<boolean> }).drainWriterOffForTest(session.id);
+        await (store as unknown as { drainWriterOffPending(): Promise<void> }).drainWriterOffPending();
         // Short poll window: the envelope must STAY absent under writerOff.
         const appeared = await pollFor(() => findStateFile(dir, "threestrike-session") !== null, 1500);
         sh.record = realRecord;
