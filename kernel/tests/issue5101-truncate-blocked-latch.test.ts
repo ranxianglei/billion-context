@@ -11,6 +11,12 @@ import type { CoreMessage } from "../src/types.js";
 const toolName = "mcp__bili__acp_rule";
 const originalArgs = '{"action":"remove","id":"rule1"}';
 const longResult = "OLD_RECEIPT_BEGIN " + "long result content ".repeat(1000);
+// A replayable latch entry must be a clip of the text it lands on.
+const validClip = `${longResult.slice(0, 64)}
+
+...[truncated for context space] — original ~5000 tokens]...
+
+${longResult.slice(-64)}`;
 const config = {
   ...defaultConfig(10000),
   preserveRecentMessages: 3,
@@ -159,7 +165,7 @@ test("#5101: clean old BLOCKED entries while retaining a valid unique-ref clip",
   const ref = initial.state.messageRefs.byRaw["ordinary-large"]!;
   assert.notEqual(ref, BLOCKED_REF);
   initial.state.emergencyTruncateLatch = [
-    { ref, text: "valid unique clip" },
+    { ref, text: validClip },
     { ref: BLOCKED_REF, text: "wrong shared clip" },
   ];
   const turn = core.processTurn({
@@ -171,10 +177,10 @@ test("#5101: clean old BLOCKED entries while retaining a valid unique-ref clip",
   });
   assert.equal(
     turn.messages.find((m) => m.id === "ordinary-large")!.text,
-    "valid unique clip",
+    validClip,
   );
   assert.equal(turn.messages.find((m) => m.id === "call2")!.text, originalArgs);
   assert.deepEqual(turn.state.emergencyTruncateLatch, [
-    { ref, text: "valid unique clip" },
+    { ref, text: validClip },
   ]);
 });
