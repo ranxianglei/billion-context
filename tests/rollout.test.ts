@@ -33,6 +33,16 @@ function withEnv(vars: Record<string, string>, fn: () => void): void {
     }
 }
 
+/** withEnv can only SET values; the default-tier cases need the var absent. */
+function withoutEnvVar(name: string, fn: () => void): void {
+    const saved = process.env[name];
+    delete process.env[name];
+    try { fn(); } finally {
+        if (saved === undefined) delete process.env[name];
+        else process.env[name] = saved;
+    }
+}
+
 function decide(feature: string, id: string, file?: RolloutCtx["file"], env?: RolloutCtx["env"]): RolloutDecision {
     return rollout.resolveRollout(feature, { id, env, file });
 }
@@ -208,6 +218,43 @@ test("rolloutDecisions: sorted, one per registered feature, real install id", ()
         // percent-0 still flows through the bucketing tier (bucket < 0bp is
         // never true) — "off" is reserved for features with no percent at all.
         for (const d of ds) assert.equal(d.source, "bucket", d.feature);
+    });
+});
+
+// egressPlane's registry percent is structurally inert (the plane's single
+// gate egressPlaneGateOn ignores bucketing and is default-ON), so the startup
+// line's segment must report the EFFECTIVE gate — a bucket-based segment
+// would read "off" while the plane runs (dog/billion-context#3).
+test("formatRolloutDecision: egressPlane reports the effective gate, not the inert bucket", () => {
+    setConfig({});
+    withoutEnvVar("BILI_ROLLOUT_EGRESS_PLANE", () => {
+        const d = decide("egressPlane", ids[0]);
+        assert.equal(d.enabled, false);
+        assert.equal(d.source, "bucket");
+        assert.equal(rollout.formatRolloutDecision(d), "egressPlane=on(effective, default-on)");
+    });
+    withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "1" }, () => {
+        assert.equal(rollout.formatRolloutDecision(decide("egressPlane", ids[0])), "egressPlane=on(effective, env)");
+    });
+    withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "0" }, () => {
+        assert.equal(rollout.formatRolloutDecision(decide("egressPlane", ids[0])), "egressPlane=off(effective, env)");
+    });
+    setConfig({ rollout: { features: { egressPlane: false } } });
+    withoutEnvVar("BILI_ROLLOUT_EGRESS_PLANE", () => {
+        assert.equal(rollout.formatRolloutDecision(decide("egressPlane", ids[0])), "egressPlane=off(effective, config)");
+    });
+    setConfig({ rollout: { features: { egressPlane: true } } });
+    withoutEnvVar("BILI_ROLLOUT_EGRESS_PLANE", () => {
+        assert.equal(rollout.formatRolloutDecision(decide("egressPlane", ids[0])), "egressPlane=on(effective, config)");
+    });
+    setConfig({});
+});
+
+test("formatRolloutDecision: features with live percents keep the bucket form", () => {
+    setConfig({});
+    withFeatures({ t: { percent: 0 } }, () => {
+        const d = decide("t", ids[0]);
+        assert.equal(rollout.formatRolloutDecision(d), `t=off(bucket, ${d.bucket}/10000 vs 0bp)`);
     });
 });
 

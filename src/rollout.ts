@@ -33,6 +33,7 @@ import { stateDir } from "./paths.js";
 import { loadConfigFile, type RolloutFeatureOverride, type RolloutFileConfig } from "./config.js";
 import { log as loggerLog } from "./logger.js";
 import { kvStore } from "./persist.js";
+import { egressPlaneGateInfo } from "./knobs.js";
 
 /** One feature's baked-in rollout plan (version-owned, set at release time). */
 export interface RolloutPlan {
@@ -340,6 +341,19 @@ export function resolveRollout(feature: string, ctx: RolloutCtx): RolloutDecisio
 /** Decisions for every registered feature (startup log / diagnostics). */
 export function rolloutDecisions(id: string): RolloutDecision[] {
     return Object.keys(ROLLOUT_FEATURES).sort().map((f) => resolveRollout(f, { id }));
+}
+
+/** One feature's segment in the startup `[rollout] install` line. egressPlane
+ *  is the one registered feature whose percent is structurally inert (see its
+ *  registry entry) — its bucket decision reads "off" while the plane's single
+ *  gate (egressPlaneGateInfo) runs default-ON — so its segment reports the
+ *  gate's effective value instead of the meaningless bucket numbers. */
+export function formatRolloutDecision(d: RolloutDecision): string {
+    if (d.feature === "egressPlane") {
+        const gate = egressPlaneGateInfo();
+        return `egressPlane=${gate.on ? "on" : "off"}(effective, ${gate.source === "default" ? (gate.on ? "default-on" : "default-off") : gate.source})`;
+    }
+    return `${d.feature}=${d.enabled ? "on" : "off"}(${d.source}, ${d.bucket}/${BP_MAX} vs ${d.percentBp}bp${d.base ? `, base ${d.base}` : ""})`;
 }
 
 // --- stable per-install identity --------------------------------------------
