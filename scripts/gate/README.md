@@ -228,9 +228,10 @@ Two known facts:
 
 Not in the default GATE_AGENTS set — runs only when explicitly listed (e.g.
 `GATE_AGENTS=dsh,dsh-responses,dsh-anthropic,dsh-proxy`): `dsh-responses`,
-`dsh-anthropic`, `dsh-proxy`. `dsh-google` IS in the default set — it degrades
-to CLIENT-BLOCKED and is excluded from the tally when the client can't express
-the protocol, so listing it there costs nothing.
+`dsh-anthropic`, `dsh-proxy`. `dsh-google` left the default set on 2026-12-14
+(temporarily, owner decision): the lane is env-blocked unless the upstream
+exposes a `/v1beta` google door, so it degrades to CLIENT-BLOCKED and tests
+nothing — re-add it explicitly once one exists.
 
 ## Lane flow
 
@@ -260,7 +261,7 @@ TGZ=/path/to/billion-context-x.y.z.tgz \
 REPO=/path/to/billion-context-checkout \
 MODEL1_BASE_URL=<primary model base url> \
 MODEL1_MODEL=<model-id> \
-GATE_AGENTS=dsh,pi,codex,opencode,claude,dsh-google \
+GATE_AGENTS=dsh,pi,codex,opencode,claude \
 node scripts/gate/plugin-lanes.mjs
 ```
 
