@@ -509,7 +509,7 @@ export interface EngineContext {
     watcherLastSeen: Map<number, number>;
     initialWatcherPid: number | null;
     /** #3544: shutdown seam wired by startServer (admin POST /__bili/shutdown → rotation). */
-    lifecycleHooks: { requestShutdown?: (reason: string) => void };
+    lifecycleHooks: { requestShutdown?: (reason: string) => void; isShuttingDown?: () => boolean };
     /** #2941 health gate — the owning lane flips this once ITS announce step is done. */
     markBootReady(): void;
     bootReady(): boolean;
@@ -589,7 +589,7 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     const watcherLastSeen = new Map<number, number>();
     // #3544: wired to startServer's graceful shutdown after context creation,
     // so the admin route can trigger a supervised exit (stale-proxy rotation).
-    const lifecycleHooks: { requestShutdown?: (reason: string) => void } = {};
+    const lifecycleHooks: { requestShutdown?: (reason: string) => void; isShuttingDown?: () => boolean } = {};
     // Reload persisted compression state before accepting traffic so sessions
     // that survived a restart keep their folded view (otherwise long sessions
     // re-send oversized raw history and hang).
@@ -675,6 +675,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         // #3544: indirect so the route can be built before startServer wires
         // the real shutdown (which lives in its closure).
         requestShutdown: (reason: string) => { lifecycleHooks.requestShutdown?.(reason); },
+        // #18: watcher heartbeats must not pin the graceful drain once shutdown
+        // has begun — same indirect seam so the route sees the live flag.
+        isShuttingDown: () => lifecycleHooks.isShuttingDown?.() ?? false,
         bootReady: () => bootReady,
     };
     return {
@@ -1920,6 +1923,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // #3544: POST /__bili/shutdown (stale-proxy rotation from a newer
     // generation's bring-up) takes this exact graceful path.
     engine.lifecycleHooks.requestShutdown = (reason) => shutdown(reason);
+    // #18: expose the live shutdown flag so the admin watcher route can stop
+    // accepting keep-alive heartbeats mid-drain (they would pin server.close).
+    engine.lifecycleHooks.isShuttingDown = () => shuttingDown;
     const onSigterm = () => shutdown("SIGTERM");
     const onSigint = () => shutdown("SIGINT");
     const onSigbreak = () => shutdown("SIGBREAK");
