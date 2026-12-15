@@ -248,7 +248,7 @@ export async function prepareResponses(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -301,7 +301,7 @@ export async function prepareResponses(
         // (the lane's native system carrier). Legacy bodies (input present)
         // flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the

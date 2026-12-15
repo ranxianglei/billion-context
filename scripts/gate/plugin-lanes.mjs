@@ -118,7 +118,7 @@ const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
 if (AGENTS.includes("opencode2review"))
-  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R6, checkpointed every 5 new messages). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation assertions are host-side DB checks and always run.");
+  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R6, checkpointed every 5 new messages) + inbound envelope wire-contract verdict (wire-contract-assert.mjs W1..W5). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation + wire-contract assertions are host-side checks and always run.");
 if (AGENTS.includes("dsh-responses"))
   console.log("[dsh-responses] NOTE env-blocked when the upstream has no healthy /v1/responses door (self-hosted servers: 404, or a broken Responses->chat mapping answering 400 — same failure class as opencode2/#3461). bili forwards the responses wire as responses; the door must be real. Wire shape + traffic stay hard-asserted; turn/nudge/fold degrade to env-blocked.");
 if (AGENTS.includes("dsh-anthropic"))
@@ -1117,8 +1117,13 @@ async function runLane(agent, recipe) {
 //   - every `checkpointEvery` (5) new messages: strict deduped msgid
 //     reconciliation via scripts/gate/review-db-assert.mjs (R1).
 // The final verdict re-runs review-db-assert.mjs (R1..R6) after both kernels'
-// WALs settle. Turn failures (e.g. the 400 envelope_required seam bail) do
-// NOT abort the loop — the divergence they create IS the measurement.
+// WALs settle, then runs wire-contract-assert.mjs (W1..W5) on bili's own
+// egress_debug capture: the inbound envelope protocol (first=create, every
+// later turn=append, anchorRid chains to the previous ack base_rid). W5 is the
+// measured form of the seam bug — 0 appends against a multi-turn session means
+// the host id seam bailed and every later turn was rejected 400
+// envelope_required (ledger frozen). Turn failures do NOT abort the loop — the
+// divergence they create IS the measurement.
 // ---------------------------------------------------------------------------
 async function runReviewLane(agent, recipe) {
   const { ctx, rec, laneDir } = await setupLane(agent, recipe);
@@ -1198,6 +1203,24 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R6)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+    // ---- wire-contract verdict (W1..W5) ---------------------------------------
+    // The inbound x-bili-env envelope protocol: first=create, every later turn
+    // =append, and each append's anchorRid chains to the previous ack base_rid.
+    // This is the assertion that MEASURES the host id-seam bail as a contract
+    // break (0 appends against a multi-turn session) instead of only seeing it
+    // as failed turns upstream.
+    if (sid.v) {
+      const wireJson = path.join(laneDir, "wire-contract-verdict.json");
+      const w = spawnSync("node", [path.join(HERE, "wire-contract-assert.mjs"), "--bili-db", biliDb, "--session", sid.v, "--oc-db", ocDb, "--turns", String(turns.length), "--json", wireJson], { encoding: "utf8", timeout: 60_000 });
+      let wire = null;
+      try { wire = JSON.parse(fs.readFileSync(wireJson, "utf8")); } catch {}
+      if (wire && Array.isArray(wire.results)) {
+        for (const res of wire.results) record(agent, res.name, res.ok, res.note);
+      } else {
+        record(agent, "wire-contract verdict (W1..W5)", false,
+          `wire-contract-assert produced no verdict (exit ${w.status}): ${String(w.stdout || w.stderr || "").slice(0, 200)}`);
+      }
     }
   } catch (e) {
     record(agent, "review lane driver", false, String(e).slice(0, 400));
