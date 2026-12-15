@@ -116,7 +116,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
 | H1 | server restart mid-session | client's next request (on its persisted acked boundary) appends over the folded ledger; rid numbering continues; state/flow twin stays exact | all 4 | `egress-restart-e2e.test.ts`, `egress-rid-restart-e2e.test.ts`, `egress-verbatim-restart.test.ts` ✅ |
-| H2 | client restart into a stale branch | stale anchor → `envelope_reanchor` — terminal since the 2026-12-15 fence (the `create` recovery is gone; new sid) | all 4 | `incremental-client-recovery.test.ts`, `egress-lazy-restart.test.ts` ✅ |
+| H2 | client restart into a stale branch | stale anchor → `envelope_reanchor` — terminal since the 2026-12-15 fence (the `create` recovery is gone; new sid) | all 4 | `incremental-client-recovery.test.ts`, `issue7474-egress-lazy-restart.test.ts` ✅ |
 | H3 | fold-retired anchor after restart | recovered via flow log (re-create no longer exists — 2026-12-15 fence) | all 4 | `egress-fold-atomic.test.ts`, `egress-switch-fold-db.test.ts` ✅ |
 
 ### I. Per-host seam conformance (the two seams, per client)
