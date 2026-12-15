@@ -742,23 +742,10 @@ test("M3.2: the admin unlatch routes exist and are gated (501 in legacy mode, 40
     );
 });
 
-test("B3: a plugin chained round with EMPTY input is a pure continuation — the raw body passes through verbatim (no dev injection, id kept)", async () => {
-    await withProxyT(
-        () => ({ status: 200, payload: sseDone() }),
-        async (url, bodies) => {
-            const reqBody = { model: "gpt-e2e", stream: true, previous_response_id: "resp_b3", input: [] };
-            const res = await fetch(url, { method: "POST", headers: PLUGIN_HEADERS, body: JSON.stringify(reqBody) });
-            assert.equal(res.status, 200);
-            await res.text();
-            assert.equal(bodies.length, 1);
-            const fwd = JSON.parse(bodies[0]!) as Record<string, unknown>;
-            assert.equal(fwd.previous_response_id, "resp_b3", "the chain id is forwarded intact");
-            assert.deepEqual(fwd.input, [], "the empty input passes through (NOT rebuilt, NOT dropped)");
-            assert.ok(!JSON.stringify(fwd).includes("You are bili"), "no developer-message injection on the pure continuation (the B3 blind-response fix)");
-        },
-        {},
-    );
-});
+// NOTE: the #6181 B3 chain-continuation protocol (verbatim passthrough for plugin-lane
+// previous_response_id rounds) was removed; such requests now flow through prepareResponses
+// (strip previous_response_id + full-history replay). Covered by
+// tests/responses-previous-response-id.test.ts.
 
 // ---------------------------------------------------------------------------
 // D2/D3 — the #7064 lane-level contracts (runStage0, both-wire shared)

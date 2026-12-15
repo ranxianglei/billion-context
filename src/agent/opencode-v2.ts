@@ -54,7 +54,7 @@
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
-import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, postPluginPrepare, postPluginUsage, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { applyPrepareResultToOpencodeContext, extractOpencodeSystemText, opencodeMessagesToPluginMessages, shouldUseDirectPrepare, type OpencodeContextEvent, type OpencodeSystemItem } from "./opencode-direct.js";
@@ -65,6 +65,14 @@ import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
+
+// Server-side SIDE-request agents whose dispatches must NOT carry the turn envelope.
+// The server's side lane (resolveSideLane, x-bili-plugin-agent) strips x_bili_env from
+// these requests and re-serializes the stripped minimal body; a body left without any
+// vendor conversation is rejected upstream and the turn ack is then dropped (the anchor
+// silently vanishes from every later forward). opencode's session-title dispatch runs as
+// agent "title" — skipping it here mirrors dsh-native's side-dispatch skip.
+const TITLE_SIDE_AGENTS = new Set(["title"]);
 
 // OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
 // length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
@@ -426,6 +434,26 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
         };
 
+        /** Diagnostic for the envelope "entries unavailable" bail: was the
+         *  harvest missing, or did the harvested id count diverge from the wire
+         *  conversation? attach()'s bail message conflates the two; this pins
+         *  down which so the h_ re-anchor root cause can be fixed. Logged per
+         *  occurrence (not deduped) — a bail that fires every turn is itself the
+         *  signal (systemic vs sporadic). */
+        const logEnvelopeBailDiag = (sid: string, body: Record<string, unknown>, ids: string[] | undefined): void => {
+            const hs = harvestState(sid);
+            const conv = Array.isArray(body.messages) ? body.messages
+                : Array.isArray(body.contents) ? body.contents
+                : Array.isArray(body.input) ? body.input
+                : null;
+            let firstRole = "?";
+            if (conv !== null && conv.length > 0) {
+                const first = conv[0] as Record<string, unknown> | undefined;
+                if (first !== undefined && typeof first.role === "string") firstRole = first.role;
+            }
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope-bail-diag — sid=${sid} — harvest=${hs.exists ? "yes" : "NO"} harvestCount=${hs.count} harvestAgeMs=${hs.ageMs} idsLen=${ids === undefined ? "undef" : ids.length} wireConvLen=${conv === null ? "none" : conv.length} firstRole=${firstRole}`);
+        };
+
         /** The envelope stamp for one http.request turn. Runs LAST in the
          *  hook (see the call site): routing/stamping/fork/incremental all
          *  had their say first. The gate mirror is checked BEFORE any body
@@ -437,6 +465,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
             const sid = typeof e.sessionID === "string" ? e.sessionID : "";
             if (sid.length === 0) return;
+            // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
+            // "title" → resolveSideLane "agent=title" → the side lane strips x_bili_env from the
+            // forwarded body). Attaching the envelope here is useless AND destructive: the server's
+            // side-body rewrite re-serializes the stripped minimal body, the upstream rejects the
+            // now-conversation-less dispatch, and noteEnvelopeResponse then forgets the turn ack —
+            // the anchor silently vanishes from every later forward of this session. Skip, the same
+            // way dsh-native skips side dispatches.
+            const agentId = typeof e.agent === "string" ? e.agent.trim() : "";
+            if (agentId.length > 0 && TITLE_SIDE_AGENTS.has(agentId)) return;
             // The structural type cannot know the runtime shape; opencode
             // hands the hook a real fetch Request (probed on 2.0.x, same
             // finding as the fork adoption above).
@@ -459,14 +496,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
             const body = payload as Record<string, unknown>;
             // The entries: the SDK zip (wire detection + conversation key +
-            // length/role hard checks) over the harvested host id list. The
-            // context hook stored the ids (the http.request event carries none
-            // on real 2.x builds), alignedMsgIdsForWireAuto proves them 1:1
-            // onto THIS wire (anthropic or openai lowering, token-proof).
-            // Builds that DO surface ids on the event fall back to the legacy
-            // #5825 list (count/role-checked by the zip). undefined ids =
-            // whole-turn degrade (the legacy header lane carries the pin).
-            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body) ?? opencodeV2MsgIdList(e.messages)));
+            // length hard check) over the harvested host id list. The context
+            // hook stored the ids (the http.request event carries none on real
+            // 2.x builds). §14 / JUST SEND: with the gate on the envelope is the
+            // ONLY id channel — no legacy #5825 event.messages fallback; the
+            // server pins from the envelope and adjudicates (empty ids ride as
+            // "" under their dispatched rid).
+            const env = envelopeAttach.attach(body, sid, () => {
+                const ids = alignedMsgIdsForWireAuto(sid, body);
+                const entries = envelopeWireEntries(body, ids);
+                if (entries === undefined) logEnvelopeBailDiag(sid, body, ids);
+                return entries;
+            });
             if (env === undefined) {
                 if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
                 return;

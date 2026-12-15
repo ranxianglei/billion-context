@@ -394,3 +394,63 @@ test("13: a REAL client msgid still proves the session and a fold cannot demote 
         "a proven session's degraded h_ still faults (carrier exclusion does not weaken the floor)",
     );
 });
+
+// 2026-12-16 (opencodeeg egress_identity fault): the tool-continuation
+// exemption only covered a CONTIGUOUS TAIL, but a full re-send (create /
+// re-anchor) of a tool-use session echoes the WHOLE conversation — the tool
+// RESULTS legitimately carry no client msgid (the host never assigns one, so
+// they ride as kernel h_) and INTERLEAVE with the id-bearing assistants/users.
+// They are NOT a contiguous tail, yet every h_ is a legitimate id-less tool
+// result. Condition (c) exempts them (demote to ""+rid); a tool CALL (assistant)
+// or TEXT h_ off the tail is still a lost id and faults (tests 9/10/11 hold).
+test("14: interleaved tool RESULTS in a full re-send are exempt — id-bearing assistants interleave (NOT a contiguous tail) but every h_ is a legit id-less tool result", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-14";
+    // A host/client-id turn proves the session.
+    turn(st, sid, [M("host-u1", "read the file", "user")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "the session is proven");
+    // Full re-send of a tool-use session: the tool RESULTS (role=tool) carry
+    // kernel h_ and interleave with the id-bearing assistants — NOT a contiguous
+    // tail. Every h_ is a legitimate id-less tool result → exempt and demote to
+    // ""+rid instead of 400. (The id-bearing assistants keep their client msgid.)
+    const view = turn(st, sid, [
+        M("host-u1", "read the file", "user"),
+        M("host-a1", "calling the tool", "assistant"),
+        M(H(1), "tool result one", "tool", "tool-result"),
+        M(H(2), "tool result two", "tool", "tool-result"),
+        M("host-a2", "calling again", "assistant"),
+        M(H(3), "tool result three", "tool", "tool-result"),
+    ]);
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+    const demoted = view.filter((r) => r.msgid === "");
+    assert.equal(demoted.length, 3, "all three interleaved tool results demoted to \"\"");
+    assert.ok(
+        demoted.every((r) => typeof r.rid === "number" && r.rid > 0),
+        "each demoted tool result carries a server-issued rid",
+    );
+    assert.ok(
+        view.some((r) => r.msgid === "host-a1") && view.some((r) => r.msgid === "host-a2"),
+        "the id-bearing assistants keep their client msgid",
+    );
+});
+
+test("15: NEG — an interleaved tool CALL (assistant) h_ off the tail is still a lost id and faults (condition (c) exempts tool RESULTS only, not calls)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-floor-15";
+    turn(st, sid, [M("host-u1", "q", "user")]);
+    // H(2) is an ASSISTANT tool-call h_ sitting mid-history (an id-bearing user
+    // row follows it). It is NOT a tool result (role=assistant), so condition (c)
+    // does not exempt it and it is off the contiguous tail → lost id → fault.
+    assert.throws(
+        () =>
+            turn(st, sid, [
+                M("host-u1", "q", "user"),
+                M(H(1), "a tool result", "tool", "tool-result"),
+                M("host-u2", "a later recorded turn", "user"),
+                M(H(2), "call", "assistant", "tool-call"),
+                M(H(3), "another result", "tool", "tool-result"),
+            ]),
+        EgressIdentityFaultError,
+        "an interleaved tool CALL h_ (not a tool result) is a lost id → fault",
+    );
+});

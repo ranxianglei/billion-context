@@ -128,6 +128,12 @@ export async function prepareGoogle(
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltContents: GoogleContent[] = Array.isArray(parsed.contents) ? parsed.contents : [];
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log — a swallowed record failure (concurrent write /
+    // corrupt log) must NOT advance the client's tail boundary past unrecorded
+    // elements (silent permanent context loss). No ack → client re-creates
+    // (full resend) → self-heal, same path as every other record fault.
+    let egressRecordOk = false;
     let toolsOut: GoogleTool[] | undefined = parsed.tools;
 
     const genConfig = parsed.generationConfig;
@@ -191,7 +197,7 @@ export async function prepareGoogle(
             if (env.cmd === "create") {
                 parsed.contents = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
@@ -262,9 +268,17 @@ export async function prepareGoogle(
                 // element count < core count, no ambiguity).
                 const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
                 const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
+                // §14 (f93c3ad94): envelope create/re-anchor rides this lane
+                // too — a "" tool-result element is legitimate and reaches
+                // BOTH arms; allowEmpty opts in exactly like stage0's and the
+                // anthropic twin's do (#8692). The stamped-header channel
+                // filters empty entries upstream; the biliMsgIds BODY field
+                // does not — under §14 "" is a legal id there too, so both id
+                // channels ride this relaxation (an old client simply never
+                // sends "").
                 const v = wireHit
-                    ? validateWireMsgIds(incomingMsgIds, wireG!)
-                    : validateMsgIds(incomingMsgIds, msgs.length);
+                    ? validateWireMsgIds(incomingMsgIds, wireG!, true)
+                    : validateMsgIds(incomingMsgIds, msgs.length, true);
                 if (v.ok) {
                     msgs = wireHit
                         ? applyWireMsgIdPin(msgs, wireG!, v.ids)
@@ -559,7 +573,11 @@ export async function prepareGoogle(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8552: pass the client-identity channel state so the record catch can
+                    // refine egress_identity → envelope_required when this turn had NO channel.
+                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) {
@@ -670,9 +688,9 @@ export async function prepareGoogle(
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>) — unparseable/absent → it re-creates.
     let googleResponseHeaders: Record<string, string> | undefined;
-    if (envRaw !== undefined) {
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }

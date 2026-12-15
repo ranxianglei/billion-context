@@ -184,7 +184,14 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             // accepted row with a different structural key, the host reused an
             // identity rather than reshaping the element (#8098 collision).
             const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
-            if (candidates && candidates.length > 0) {
+            // "" is the SERVER-ISSUED placeholder identity, not a client-supplied
+            // wire id: several messages legitimately share it (every distinct tool
+            // result of an idless lane carries it; the real identity is the
+            // dispatched rid + structural key). The #8098 gate only speaks to a
+            // host REUSING ITS OWN id, so it must not fire on "" rows — otherwise
+            // the second tool result of any multi-tool turn 400s. The diff's
+            // structural-key + occurrence matching records those rows correctly.
+            if (row.msgid !== "" && candidates && candidates.length > 0) {
                 // Before faulting: is this a LEGITIMATE RESHAPE of the element?
                 // The host's converter drops volatile parts on re-send (pi sends
                 // reasoning_content only for the LATEST assistant turn — the
@@ -890,6 +897,15 @@ export interface EgressOpLogStore {
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
     egressStateMaxRid?(sessionId: string): number;
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  is durable even after a fold retires the row from the live view. Lets
+     *  the envelope's rid anchor resolve through a fold: rid → msgid → the
+     *  block's summary carrier. Returns null when the rid was never issued.
+     *  Optional: a shim without it keeps the rid anchor resolving against the
+     *  live view only (a retired rid then re-anchors — safe, never a false
+     *  resolution); the production UnifiedStore implements it. */
+    egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
     /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists (corruption reaching the floor).
@@ -1135,9 +1151,22 @@ export function recordEgressTurn(args: {
             let toolContinuation = false;
             if (hasUnreconciledHash && unreconciledHashMsgs.every(isToolForm)) {
                 const firstIdx = conversation.findIndex(isUnreconciledHash);
-                toolContinuation = conversation
+                const contiguousTail = conversation
                     .slice(firstIdx)
                     .every((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
+                // (c) interleaved tool RESULTS: a full re-send (create / re-anchor)
+                // of a tool-use session echoes the WHOLE conversation, and the tool
+                // RESULTS legitimately carry no client msgid — the host never
+                // assigns one, so they ride as kernel h_ — INTERLEAVED with the
+                // id-bearing assistants/users. They are therefore NOT a contiguous
+                // tail, yet every h_ is a legitimate id-less tool result (the same
+                // #8514 idless treatment). Exempt them and demote to the server-
+                // issued rid. Condition (a) still holds (EVERY unreconciled h_ is
+                // tool-form), and a tool CALL (assistant) or TEXT h_ that is not a
+                // tail is still a lost id and faults — the contiguous-tail branch
+                // above is what catches a genuine tail continuation.
+                const allToolResults = unreconciledHashMsgs.every((m) => m.role === "tool");
+                toolContinuation = contiguousTail || allToolResults;
             }
             if (hasUnreconciledHash && !toolContinuation) {
                 throw new EgressIdentityFaultError(
