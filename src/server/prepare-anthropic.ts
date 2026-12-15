@@ -197,6 +197,15 @@ export async function prepareAnthropic(
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltMessages = parsed.messages;
+    // #8718 (Review B major): the envelope ack must only be stamped when THIS
+    // turn's rows actually landed in the op-log. recordEgressTurnSafely swallows
+    // a concurrent-write / corrupt-log failure (returns null, warns) and the
+    // turn keeps its default outbound — stamping an ack anyway would advance the
+    // client's tail boundary past elements the server never recorded, silently
+    // losing that turn's context for the rest of the session (the old server-count
+    // ack happened to self-heal by resending). No ack → client forgets its ack →
+    // re-creates (full resend) → self-heal, same path as every other record fault.
+    let egressRecordOk = false;
     let anthropicCacheMarks: Map<string, { type: "ephemeral" }> | undefined;
     let clientCacheControls: Map<string, unknown> | undefined;
     let systemOut = parsed.system;
@@ -282,7 +291,7 @@ export async function prepareAnthropic(
             if (env.cmd === "create") {
                 parsed.messages = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
@@ -749,6 +758,7 @@ export async function prepareAnthropic(
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) {
@@ -953,9 +963,9 @@ export async function prepareAnthropic(
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>) — unparseable/absent → it re-creates.
     let ackHeaders = msgidModeHeaders;
-    if (envRaw !== undefined) {
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

@@ -99,6 +99,9 @@ async function harness(lane: "anthropic" | "google") {
         assert.equal(await race(store.afterNextFlush(sessionId), 10_000), true, "second flush settled");
     };
     const close = async (): Promise<void> => {
+        // Close the store before removing the temp dir: it pins sessions/index.db,
+        // and Windows cannot delete a file a live handle holds. The store is on a
+        // private path here (temp dir), so closing releases the handle (#2771/#4347).
         store.closeQuietly();
         srv.closeAllConnections?.();
         await new Promise<void>((resolve) => { srv.close(() => resolve()); });

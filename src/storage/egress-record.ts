@@ -184,7 +184,14 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             // accepted row with a different structural key, the host reused an
             // identity rather than reshaping the element (#8098 collision).
             const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
-            if (candidates && candidates.length > 0) {
+            // "" is the SERVER-ISSUED placeholder identity, not a client-supplied
+            // wire id: several messages legitimately share it (every distinct tool
+            // result of an idless lane carries it; the real identity is the
+            // dispatched rid + structural key). The #8098 gate only speaks to a
+            // host REUSING ITS OWN id, so it must not fire on "" rows — otherwise
+            // the second tool result of any multi-tool turn 400s. The diff's
+            // structural-key + occurrence matching records those rows correctly.
+            if (row.msgid !== "" && candidates && candidates.length > 0) {
                 // Before faulting: is this a LEGITIMATE RESHAPE of the element?
                 // The host's converter drops volatile parts on re-send (pi sends
                 // reasoning_content only for the LATEST assistant turn — the
@@ -890,6 +897,15 @@ export interface EgressOpLogStore {
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
     egressStateMaxRid?(sessionId: string): number;
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  is durable even after a fold retires the row from the live view. Lets
+     *  the envelope's rid anchor resolve through a fold: rid → msgid → the
+     *  block's summary carrier. Returns null when the rid was never issued.
+     *  Optional: a shim without it keeps the rid anchor resolving against the
+     *  live view only (a retired rid then re-anchors — safe, never a false
+     *  resolution); the production UnifiedStore implements it. */
+    egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
     /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists (corruption reaching the floor).

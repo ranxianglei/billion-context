@@ -122,7 +122,7 @@ test("parseEnvelope: malformed shapes are faults (P1 — never degrade)", () => 
     }
 });
 
-function fakeEgressStore(maxSeq: number, view: { msgid: string }[]): () => void {
+function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[]): () => void {
     const fake = {
         egressStateMaxSeq: (sid: string) => (sid === SID ? maxSeq : 0),
         egressStateView: (sid: string) => (sid === SID ? view : []),
@@ -188,14 +188,18 @@ test("checkAppendReplay: full replay re-anchors, partial drift and create pass",
     } finally { restore(); _resetStoreForTest(); }
 });
 
-test("buildAck: '<seq>,<non-system count>' — system rows excluded", () => {
-    const restore = fakeEgressStore(12, [
-        { msgid: "egress-system" },
-        { msgid: "u1" },
-        { msgid: "a1" },
-        { msgid: "u2" },
+test("buildAck: '<base_rid>,<non-system count>' — system rows excluded (#8716: the anchor is the server-issued rid)", () => {
+    // maxSeq is 99 (≠ any rid) so this proves the anchor is the rid, not the
+    // op_seq page cursor: master's buildAck (which echoed egressStateMaxSeq)
+    // would answer "99,3" here, the rid anchor answers "12,3".
+    const restore = fakeEgressStore(99, [
+        { msgid: "egress-system", rid: 9 },
+        { msgid: "u1", rid: 10 },
+        { msgid: "a1", rid: 11 },
+        { msgid: "u2", rid: 12 },
     ]);
     try {
+        // base_rid = the last view row's rid (u2 = 12); egress-system excluded
         assert.equal(buildAck(SID), "12,3");
     } finally {
         restore();
@@ -205,13 +209,45 @@ test("buildAck: '<seq>,<non-system count>' — system rows excluded", () => {
 
 test("buildAck: v5 element count — Path A part rows (one element msgid across cores) count once", () => {
     const restore = fakeEgressStore(7, [
-        { msgid: "egress-system" },
-        { msgid: "u1" },
-        { msgid: "u1" }, // the kernel split the element into cores — same element msgid
-        { msgid: "a1" },
+        { msgid: "egress-system", rid: 4 },
+        { msgid: "u1", rid: 5 },
+        { msgid: "u1", rid: 6 }, // the kernel split the element into cores — same element msgid, own rid each
+        { msgid: "a1", rid: 7 },
     ]);
     try {
+        // base_rid = 7 (the last part row); count collapses the split element's two rows to one
         assert.equal(buildAck(SID), "7,2");
+    } finally {
+        restore();
+        _resetStoreForTest();
+    }
+});
+
+test("buildAck: the anchor is the LAST view row's rid, not the max rid — a fold carrier holds the max but sits at the front (#8718)", () => {
+    // A fold retired u1..u4 into the carrier (acp_summary_b1). The carrier was
+    // dispatched LAST (max rid 13) but inserted where the run was — at the FRONT
+    // of the view; the live rows u5..u12 follow. The anchor must be the last view
+    // row's rid (u12 = 12) so the next append's rebuilt prefix spans the whole
+    // view. Anchoring on the max rid (the carrier) would resolve to index 1 and
+    // truncate the prefix to the carrier alone, silently dropping u5..u12.
+    // maxSeq is set to 99 (≠ any rid) so this also proves the anchor is the rid,
+    // not the op_seq page cursor (master's buildAck would answer "99,...").
+    const restore = fakeEgressStore(99, [
+        { msgid: "egress-system", rid: 0 },
+        { msgid: "acp_summary_b1", rid: 13 }, // carrier: max rid, but FIRST in view order
+        { msgid: "u5", rid: 5 },
+        { msgid: "u6", rid: 6 },
+        { msgid: "u7", rid: 7 },
+        { msgid: "u8", rid: 8 },
+        { msgid: "u9", rid: 9 },
+        { msgid: "u10", rid: 10 },
+        { msgid: "u11", rid: 11 },
+        { msgid: "u12", rid: 12 }, // last view row → the anchor
+    ]);
+    try {
+        // base_rid = 12 (the last view row u12), NOT 13 (the carrier's max rid);
+        // count = 9 (carrier + u5..u12, all distinct elements)
+        assert.equal(buildAck(SID), "12,9");
     } finally {
         restore();
         _resetStoreForTest();
@@ -274,11 +310,13 @@ test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {
 // ---------------------------------------------------------------------------
 
 /** A fake egress store whose op-log view also carries a block snapshot map
- *  (egressBlockView), so resolveAnchorIndex can resolve a folded anchor. */
+ *  (egressBlockView), so resolveAnchorIndex can resolve a folded anchor.
+ *  `flowMsgidByRid` backs the #8716 rid→msgid recovery (the append-only flow
+ *  log) so a folded anchor's RID resolves to its original msgid → carrier. */
 function fakeEgressStoreWithBlocks(
-    view: { msgid: string }[],
+    view: { msgid: string; rid?: number }[],
     blocks: Map<string, { effectiveMessageIds?: string[] }>,
-    opts: { blockViewThrows?: boolean } = {},
+    opts: { blockViewThrows?: boolean; flowMsgidByRid?: Map<number, string> } = {},
 ): () => void {
     const fake = {
         egressStateMaxSeq: (sid: string) => (sid === SID ? view.length : 0),
@@ -287,6 +325,7 @@ function fakeEgressStoreWithBlocks(
             if (opts.blockViewThrows) throw new Error("corrupt block store");
             return sid === SID ? blocks : new Map();
         },
+        egressFlowMsgidByRid: (_sid: string, rid: number) => opts.flowMsgidByRid?.get(rid) ?? null,
         closeQuietly: () => undefined,
     };
     _setStoreForTest({
@@ -315,6 +354,58 @@ test("checkAppendAnchor: a folded anchor resolves to its block's summary carrier
     try {
         checkAppendAnchor(appendEnv("folded-anchor"), SID); // must NOT throw
     } finally { restore(); }
+});
+
+test("checkAppendAnchor: a folded anchor resolves via its RID → flow-log msgid → block carrier (#8716)", () => {
+    // The client anchors on the SERVER-ISSUED rid of a row a fold has retired —
+    // the rid is NOT in the live view. resolveAnchorIndexByRid: direct rid
+    // lookup misses → egressFlowMsgidByRid recovers the original msgid from the
+    // append-only flow log → resolveAnchorIndex maps it → block b1's carrier.
+    const view = [{ msgid: "egress-system" }, { msgid: "u1", rid: 2 }, { msgid: "acp_summary_b1", rid: 9 }];
+    const blocks = new Map([["b1", { effectiveMessageIds: ["folded-anchor", "u1", "more"] }]]);
+    const restore = fakeEgressStoreWithBlocks(view, blocks, { flowMsgidByRid: new Map([[5, "folded-anchor"]]) });
+    try {
+        const env: Envelope = {
+            cmd: "append",
+            anchorRid: 5, // the folded row's rid — absent from the live view
+            ids: ["u-new"],
+            entries: [{ id: "u-new", msg: { role: "user", content: "the next turn" } }],
+        };
+        checkAppendAnchor(env, SID); // must NOT throw — resolves to the carrier
+    } finally { restore(); }
+});
+
+test("checkAppendAnchor: a live anchor RID resolves directly (no fold, no flow-log lookup)", () => {
+    const view = [{ msgid: "egress-system" }, { msgid: "u1", rid: 2 }, { msgid: "a1", rid: 3 }];
+    const blocks = new Map<string, { effectiveMessageIds?: string[] }>();
+    const restore = fakeEgressStoreWithBlocks(view, blocks, { flowMsgidByRid: new Map() });
+    try {
+        const env: Envelope = {
+            cmd: "append",
+            anchorRid: 3, // live row a1
+            ids: ["u2"],
+            entries: [{ id: "u2", msg: { role: "user", content: "next" } }],
+        };
+        checkAppendAnchor(env, SID); // must NOT throw
+    } finally { restore(); }
+});
+
+test("checkAppendAnchor: an anchor RID that is neither live nor in the flow log faults envelope_reanchor", () => {
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1", rid: 9 }];
+    const blocks = new Map([["b1", { effectiveMessageIds: ["some-other"] }]]);
+    const restore = fakeEgressStoreWithBlocks(view, blocks, { flowMsgidByRid: new Map() });
+    try {
+        const env: Envelope = {
+            cmd: "append",
+            anchorRid: 77, // never recorded
+            ids: ["u-new"],
+            entries: [{ id: "u-new", msg: { role: "user", content: "x" } }],
+        };
+        assert.throws(
+            () => checkAppendAnchor(env, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
+        );
+    } finally { restore(); _resetStoreForTest(); }
 });
 
 test("checkAppendAnchor: a genuinely absent anchor (not live, not in any block) still faults envelope_reanchor", () => {

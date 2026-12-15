@@ -307,6 +307,28 @@ test("#8098-8 (2026-12-10 amendment — server-issued identity): a HOST-id ledge
     assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
+test("#8098-amendment (server-issued identity): distinct \"\" tool results must NOT trip the collision gate — \"\" is the server placeholder, the dispatched rid is the identity", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-tool-reuse";
+    const tool = (n: number, callId: string, text: string) =>
+        ({ id: H(n), role: "tool", contentType: "tool-result", text, toolCallId: callId }) as unknown as EgressSourceMsg;
+    // Turn 1: the first tool result records under the server-issued "" identity
+    // (an idless ledger takes h_ sources as server-issued rows — #8098-7).
+    turn(st, sid, [tool(1, "callA", "result A")], { armed: true });
+    // Turn 2: a SECOND tool result (fresh toolCallId) joins. Its structural key
+    // (tc:callB) differs from the ledger's (tc:callA), but BOTH carry the
+    // server-issued "" wire id at the same position. Pre-fix the #8098
+    // collision gate read the shared "" as "a wire id reused for a different
+    // message" → 400 on the session's second tool result. But "" is not a
+    // client-supplied identity — the dispatched rid + structural key is — so
+    // distinct tool results must record, not fault.
+    const view = turn(st, sid, [tool(1, "callA", "result A"), tool(2, "callB", "result B")], { armed: true });
+    const toolRows = view.filter((r) => r.role === "tool");
+    assert.equal(toolRows.length, 2, `both tool results recorded (got ${toolRows.length})`);
+    assert.ok(toolRows.some((r) => r.bytes.includes("callA")), "tool A is in the ledger");
+    assert.ok(toolRows.some((r) => r.bytes.includes("callB")), "tool B is in the ledger");
+});
+
 test("#8098-9: the system row is the one designed U (cache-anchor refresh — owner-confirmed)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-system";

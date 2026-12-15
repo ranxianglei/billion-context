@@ -169,7 +169,23 @@ async function runLane() {
   // decision; the proxy re-reads config only on restart (Lane P rule).
   const biliProviders = { [recUrl]: { models: Object.fromEntries(MODEL_IDS.map((m) => [m, { context: BIG_WINDOW, output: 4096 }])) } };
   const biliJson = path.join(xdgConfig, "billion-context", "billion-context.json");
-  const laneCfg = () => ({ providers: biliProviders, compress: { preserveRecentTokens: 0 }, ...gateRolloutCfg() });
+  // Ruling c83607bbb (PR #8674): the egress plane refuses ANONYMOUS requests.
+  // This lane IS the anonymous prefix-affinity lane (#309) — its pi host
+  // deliberately loads no bili plugin, so no identity header can ever exist
+  // and the lane cannot opt into the plane by sending one. Pin the ruling's
+  // own escape hatch (rollout.features.egressPlane=false) at the CONFIG tier —
+  // the env tier never reaches the lane proxies (cleanEnv strips BILI_* by
+  // design, 2026-11-16 gate run 3) — so the lane keeps measuring what it
+  // exists for: folded-steady-state cache stability. The egress-gated features
+  // gateRolloutCfg() may have forced on (envelope, msgid plane) go inert with
+  // the plane off; snapshotRender/msgid rollouts stay as the gate set them.
+  const rc = gateRolloutCfg();
+  const laneCfg = () => ({
+    providers: biliProviders,
+    compress: { preserveRecentTokens: 0 },
+    ...rc,
+    rollout: { features: { ...(rc.rollout?.features ?? {}), egressPlane: false } },
+  });
   fs.mkdirSync(path.dirname(biliJson), { recursive: true });
   fs.writeFileSync(biliJson, JSON.stringify(laneCfg(), null, 2));
   fs.writeFileSync(path.join(laneDir, "work", "corpus.md"), buildCorpus(CORPUS_TOKENS));
