@@ -737,6 +737,9 @@ export async function prepareAnthropic(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8552: pass the client-identity channel state so the record catch can
+                    // refine egress_identity → envelope_required when this turn had NO channel.
+                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);

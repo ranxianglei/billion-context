@@ -52,7 +52,7 @@
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
-import { EnvelopeRejectError } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -508,6 +508,14 @@ export function recordEgressTurnSafely(
           *  chainDeclared. An unverifiable chain declaration whose record would
           *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
         chainDeclared?: boolean;
+        /** #8552 (owner ruling 2026-12-14): the client-identity channel state of
+          *  THIS turn, so the record catch can refine an egress_identity fault to
+          *  the clear `envelope_required` when the turn carried NO id channel
+          *  (no x_bili_env envelope, no biliMsgIds). `pluginMode` is the lane's
+          *  plugin flag (proxy mode is exempt); hasEnvelope/hasMsgIds are computed
+          *  by the lane from its envRaw/incomingMsgIds. Undefined = the caller did
+          *  not provide it → keep egress_identity (backward compatible). */
+        idChannel?: { pluginMode: boolean; hasEnvelope: boolean; hasMsgIds: boolean };
     },
 ): EgressViewRow[] | null {
     try {
@@ -531,6 +539,12 @@ export function recordEgressTurnSafely(
         // so the envelope client forgets its ack and reanchors next turn. An
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
+            // #8552: refine to envelope_required when this turn carried NO client
+            // id channel (no envelope, no biliMsgIds) — the host id seam bailed. A
+            // turn that offered a channel keeps egress_identity (id lost, not absent).
+            if (args.idChannel) {
+                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode: args.idChannel.pluginMode, hasEnvelope: args.idChannel.hasEnvelope, hasMsgIds: args.idChannel.hasMsgIds }, err.message);
+            }
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
         }
         // 2026-12-10 (owner ruling — previous_response_id as anchor): the chain
