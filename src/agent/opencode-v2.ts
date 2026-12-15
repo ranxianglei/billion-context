@@ -58,7 +58,7 @@ import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportEgressReplyId, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportEgressReplyIntent, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries, type EnvelopePersist } from "./envelope-attach.js";
@@ -1009,27 +1009,29 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             if (data !== undefined && sid && parent && parent !== sid) derivedParent.set(sid, { parent, boundary: normalizeForkBoundary(data.boundary) });
                             continue;
                         }
-                        if (evt?.type === "session.step.ended") {
+                        if (evt?.type === "session.step.started") {
                             // #8732: the host now KNOWS the message id it
-                            // persisted for this assistant step. Report it so
-                            // the proxy records the reply under the host id
-                            // NOW (review lane R6 + the per-turn reply check
-                            // read the reply row within ~1.5s of the response,
-                            // before the next request's resend carries it).
-                            // The server pairs by responseId and no-ops on
-                            // anything unpaired — a stray report is harmless.
-                            const data = evt.data as { sessionID?: unknown; assistantMessageID?: unknown; native?: { responseId?: unknown } } | undefined;
+                            // persists for this assistant step — and opencode
+                            // fires session.step.started at the step's FIRST
+                            // provider event, while the response is still
+                            // generating. Report the intent so the proxy
+                            // pairs it at response-capture time (inside the
+                            // relay pipeline, before the response is
+                            // delivered) and records the reply under the host
+                            // id (review lane R6 + the per-turn reply check).
+                            // This replaces a session.step.ended report: the
+                            // host CLI exits as execution completes and the
+                            // server treats the stdin EOF as the end of its
+                            // lease and hard-exits — an end-of-step report
+                            // races that exit. The intent has the whole
+                            // generation time as head start and the recording
+                            // has no post-response dependency at all.
+                            const data = evt.data as { sessionID?: unknown; assistantMessageID?: unknown } | undefined;
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
-                            const diagRid = data?.native && typeof data.native.responseId === "string" ? data.native.responseId : undefined;
-                            const diagBase = state.proxyBase ?? proxyBaseFromEnv();
-                            logHostEvent("warn", "[native-client]", `[bili-opencode] DIAG step.ended sid="${sid}" mid="${mid}" rid=${diagRid ?? "-"} base=${diagBase ? "yes" : "NO"} gate=${egressPlaneGateOn()} env=${featureEnabled("pluginEnvelope")}`);
                             if (sid && mid && egressPlaneGateOn() && featureEnabled("pluginEnvelope")) {
                                 const base = state.proxyBase ?? proxyBaseFromEnv();
-                                if (base) {
-                                    const rid = data?.native && typeof data.native.responseId === "string" ? data.native.responseId : undefined;
-                                    reportEgressReplyId(base, sid, mid, rid).catch((e) => { logHostEvent("warn", "[native-client]", `[bili-opencode] DIAG reportEgressReplyId FAILED sid=${sid} mid=${mid} err=${e instanceof Error ? e.message : String(e)}`); });
-                                }
+                                if (base) reportEgressReplyIntent(base, sid, mid).catch(() => {});
                             }
                             continue;
                         }

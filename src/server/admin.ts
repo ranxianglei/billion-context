@@ -17,7 +17,7 @@ import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
 import { getBlindTunnelStats } from "../mitm.js";
 import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
-import { handleEgressReplyIdReport } from "./egress-lane-io.js";
+import { handleEgressReplyIntent } from "./egress-lane-io.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
@@ -1057,11 +1057,16 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         }
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/reply-id") {
-        // #8732 reply-time record: the host reports the assistant message id
-        // it persisted for a just-finished step (session.step.ended); the
-        // proxy records the reply cores stashed at response-capture time
-        // under that host id, so the reply is in the flow ledger before the
-        // next request's resend carries it (review lane R6 + reply check).
+        // #8732 reply-time record: the host plugin reports the assistant
+        // message id it persisted for a step that JUST STARTED (opencode
+        // session.step.started fires at the step's first provider event,
+        // while the response is still generating). The proxy pairs that
+        // intent at response-capture time (inside the relay pipeline, before
+        // the response is delivered) and records the reply cores under the
+        // host id — so the reply is in the flow ledger before the next
+        // request's resend carries it (review lane R6 + reply check), with
+        // no dependency on a post-response host report racing the host
+        // process's exit (stdin EOF → process.exit kills in-flight reports).
         try {
             const body = await readBody(req);
             let parsed: unknown;
@@ -1070,7 +1075,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             } catch {
                 parsed = undefined;
             }
-            const result = handleEgressReplyIdReport(parsed);
+            const result = handleEgressReplyIntent(parsed);
             res.writeHead(result.status, { "content-type": "application/json" });
             res.end(JSON.stringify(result.body));
         } catch (err) {

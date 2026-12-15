@@ -45,8 +45,9 @@ import {
 } from "../src/msgid-pin.ts";
 import { parseEnvelopeForLane } from "../src/server/envelope.ts";
 import {
-    stampEgressCitations, stashEgressPendingReply, handleEgressReplyIdReport,
+    stampEgressCitations, handleEgressReplyIntent, recordEgressReplyWithIntent,
 } from "../src/server/egress-lane-io.ts";
+import { captureHandoffJson } from "../src/server/handoff-response.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 // KDD #25: force the full table set so UnifiedStore.open creates the egress
@@ -336,7 +337,7 @@ function recordedRows(db: DbLike, sid: string): { rid: number; msgid: string; pa
     ).all(sid) as { rid: number; msgid: string; partNum: number | null; bytes: string }[];
 }
 
-test("#8732 reply-time: a reported host id records the stashed reply under the HOST msgid with citation tags", (t: test.TestContext) => {
+test("#8732 reply-time: the step-started intent + capture record the reply under the HOST msgid with citation tags", (t: test.TestContext) => {
     const { store } = harness(t);
     const db = (store as unknown as { db: DbLike }).db;
     const sid = "seam-reply";
@@ -349,15 +350,18 @@ test("#8732 reply-time: a reported host id records the stashed reply under the H
         systemText: "be terse",
         nowMs: Date.now(),
     });
-    // The server captured the reply at response time (captureHandoffJson
-    // stash): two assistant cores from the response output.
-    stashEgressPendingReply(sid, "resp_1", [
+    // The plugin observed session.step.started (the step's FIRST provider
+    // event — the response is still generating) and reported the host id as
+    // the reply intent.
+    const intent = handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A9" });
+    assert.equal(intent.status, 200, JSON.stringify(intent.body));
+    // The response completed: captureHandoffJson records the reply cores
+    // under the intent — inside the relay pipeline, before the response is
+    // delivered, so the row exists without racing the CLI's exit.
+    recordEgressReplyWithIntent(sid, [
         { id: "d1", role: "assistant", contentType: "reasoning", text: "think" },
         { id: "d2", role: "assistant", contentType: "text", text: "LGTM" },
     ] as unknown as BiliMessage[]);
-    // The plugin observed session.step.ended and reports the host id.
-    const result = handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A9", responseId: "resp_1" });
-    assert.equal(result.status, 200, JSON.stringify(result.body));
     const rows = recordedRows(db, sid);
     // system + U + the two reply rows under A9.
     assert.deepEqual(rows.map((r) => r.msgid), ["egress-system", "U", "A9", "A9"]);
@@ -381,7 +385,7 @@ test("#8732 reply-time: a reported host id records the stashed reply under the H
     assert.ok(rows.some((r) => r.msgid === "A9" && r.rid > 0));
 });
 
-test("#8732 reply-time: replayed report is idempotent; no pending → 404; bad body → 400; idless ledger skips", (t: test.TestContext) => {
+test("#8732 reply-time: intents overwrite, consumed captures skip, bad bodies 400, idless and empty ledgers skip", (t: test.TestContext) => {
     const { store } = harness(t);
     const db = (store as unknown as { db: DbLike }).db;
     const sid = "seam-reply-2";
@@ -390,31 +394,34 @@ test("#8732 reply-time: replayed report is idempotent; no pending → 404; bad b
         conversation: [{ id: "U", role: "user", contentType: "text", text: "go" } as unknown as BiliMessage],
         systemText: "s", nowMs: Date.now(),
     });
-    stashEgressPendingReply(sid, "resp_x", [{ id: "d1", role: "assistant", contentType: "text", text: "hi" } as unknown as BiliMessage]);
-    assert.equal(handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A1", responseId: "resp_x" }).status, 200);
-    // replay: the element is live → skipped, no duplicate rows
-    const replay = handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A1" });
-    assert.equal(replay.status, 200);
-    assert.equal((replay.body as { skipped?: string }).skipped, "already-recorded");
-    assert.equal(recordedRows(db, sid).filter((r) => r.msgid === "A1").length, 1);
-    // FIFO fallback pairs a report without responseId to the head pending
-    stashEgressPendingReply(sid, "resp_y", [{ id: "d2", role: "assistant", contentType: "text", text: "again" } as unknown as BiliMessage]);
-    const fifo = handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A2" });
-    assert.equal(fifo.status, 200);
-    // nothing pending anymore → 404
-    assert.equal(handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A3" }).status, 404);
-    // bad bodies
-    assert.equal(handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "" }).status, 400);
-    assert.equal(handleEgressReplyIdReport({ conversationId: "", assistantMessageId: "A4" }).status, 400);
-    assert.equal(handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "a b" }).status, 400);
-    // an IDLESS ledger keeps its response-time path — the report skips it
+    // A step that registered an intent but never captured (the client died
+    // mid-stream) leaves a stale intent; the NEXT step's start overwrites it.
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A1" }).status, 200);
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A2" }).status, 200);
+    recordEgressReplyWithIntent(sid, [{ id: "d1", role: "assistant", contentType: "text", text: "hi" } as unknown as BiliMessage]);
+    assert.equal(recordedRows(db, sid).filter((r) => r.msgid === "A2").length, 1, "the live step's intent wins");
+    assert.equal(recordedRows(db, sid).filter((r) => r.msgid === "A1").length, 0, "the stale intent was overwritten");
+    // The intent is consumed: a duplicate capture records nothing.
+    recordEgressReplyWithIntent(sid, [{ id: "d2", role: "assistant", contentType: "text", text: "again" } as unknown as BiliMessage]);
+    assert.equal(recordedRows(db, sid).filter((r) => r.msgid === "A2").length, 1);
+    // An already-recorded element is never re-recorded, even with a fresh intent.
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A2" }).status, 200);
+    recordEgressReplyWithIntent(sid, [{ id: "d3", role: "assistant", contentType: "text", text: "x" } as unknown as BiliMessage]);
+    assert.equal(recordedRows(db, sid).filter((r) => r.msgid === "A2").length, 1);
+    // Bad bodies.
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "" }).status, 400);
+    assert.equal(handleEgressReplyIntent({ conversationId: "", assistantMessageId: "A4" }).status, 400);
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "a b" }).status, 400);
+    // An IDLESS ledger keeps its response-time path — the capture skips it.
     const sid2 = "seam-reply-idless";
     seedEgress(db, sid2, [["", null, "user"]]);
-    const idless = handleEgressReplyIdReport({ conversationId: sid2, assistantMessageId: "A9" });
-    assert.equal(idless.status, 200);
-    assert.equal((idless.body as { skipped?: string }).skipped, "idless");
-    // empty ledger (nothing recorded yet) → 409
-    assert.equal(handleEgressReplyIdReport({ conversationId: "seam-nothing", assistantMessageId: "A9" }).status, 409);
+    assert.equal(handleEgressReplyIntent({ conversationId: sid2, assistantMessageId: "A9" }).status, 200);
+    recordEgressReplyWithIntent(sid2, [{ id: "d9", role: "assistant", contentType: "text", text: "hi" } as unknown as BiliMessage]);
+    assert.equal(recordedRows(db, sid2).filter((r) => r.msgid === "A9").length, 0);
+    // An empty ledger (nothing recorded yet) skips too.
+    assert.equal(handleEgressReplyIntent({ conversationId: "seam-nothing", assistantMessageId: "A9" }).status, 200);
+    recordEgressReplyWithIntent("seam-nothing", [{ id: "d9", role: "assistant", contentType: "text", text: "hi" } as unknown as BiliMessage]);
+    assert.equal(recordedRows(db, "seam-nothing").length, 0);
 });
 
 test("#8732 reply-time convergence: the next request's resend pairs with the reply rows (no duplicate content)", (t: test.TestContext) => {
@@ -426,11 +433,11 @@ test("#8732 reply-time convergence: the next request's resend pairs with the rep
         conversation: [{ id: "U", role: "user", contentType: "text", text: "go" } as unknown as BiliMessage],
         systemText: "s", nowMs: Date.now(),
     });
-    stashEgressPendingReply(sid, "resp_c", [
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A1" }).status, 200);
+    recordEgressReplyWithIntent(sid, [
         { id: "d1", role: "assistant", contentType: "text", text: "answer" },
         { id: "d2", role: "assistant", contentType: "tool-call", text: "{}", toolCallId: "tc1", toolName: "f" },
     ] as unknown as BiliMessage[]);
-    assert.equal(handleEgressReplyIdReport({ conversationId: sid, assistantMessageId: "A1", responseId: "resp_c" }).status, 200);
     const afterReply = recordedRows(db, sid);
     // Turn 2: the host resends the conversation INCLUDING the reply (merged
     // element: message core + tool-call core under A1). The diff must pair
@@ -459,4 +466,40 @@ test("#8732 reply-time convergence: the next request's resend pairs with the rep
         const after = afterResend.find((r) => r.rid === before.rid);
         assert.ok(after, `rid ${before.rid} survives the resend diff`);
     }
+});
+
+test("#8732 reply-time: captureHandoffJson records the passthrough-path reply under the intent; error/incomplete responses never do", (t: test.TestContext) => {
+    const { store } = harness(t);
+    const db = (store as unknown as { db: DbLike }).db;
+    const sid = "seam-capture";
+    recordEgressTurn({
+        store, sessionId: sid, prev: undefined, baseSeq: 0,
+        conversation: [{ id: "U", role: "user", contentType: "text", text: "go" } as unknown as BiliMessage],
+        systemText: "s", nowMs: Date.now(),
+    });
+    // The plugin's passthrough path (no handoff reply object) still records:
+    // a completed responses-wire body with the real item shapes.
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A7" }).status, 200);
+    captureHandoffJson(undefined, "responses", {
+        id: "resp_1", status: "completed",
+        output: [
+            { type: "reasoning", id: "rs_1", summary: [] },
+            { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "LGTM" }] },
+        ],
+    }, sid);
+    const rows = recordedRows(db, sid);
+    assert.deepEqual(rows.map((r) => r.msgid), ["egress-system", "U", "A7", "A7"],
+        "the response's assistant cores recorded under the host id");
+    // An error response never records (no partial row under its intent).
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A8" }).status, 200);
+    captureHandoffJson(undefined, "responses", { id: "resp_2", status: "completed", error: { message: "boom" } }, sid);
+    // An incomplete response never records either.
+    assert.equal(handleEgressReplyIntent({ conversationId: sid, assistantMessageId: "A9" }).status, 200);
+    captureHandoffJson(undefined, "responses", {
+        id: "resp_3", status: "incomplete",
+        output: [{ type: "message", id: "msg_3", role: "assistant", content: [{ type: "output_text", text: "partial" }] }],
+    }, sid);
+    const after = recordedRows(db, sid);
+    assert.equal(after.length, rows.length, "error/incomplete responses add no rows");
+    assert.equal(after.filter((r) => r.msgid === "A8" || r.msgid === "A9").length, 0);
 });
