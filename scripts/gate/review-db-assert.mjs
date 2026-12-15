@@ -123,8 +123,15 @@ if (proxy) {
   // not asserted equal: wire parts and tool rows do not map 1:1 onto host
   // messages, so only the leak direction is a hard failure.
   const nonSentinel = flowI.filter((r) => !sysSentinel(r));
-  const carriers = nonSentinel.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_"));
-  const leaked = nonSentinel.filter((r) => r.msgid !== "" && !String(r.msgid).startsWith("acp_summary_"));
+  // Server-issued carriers are NOT host identity: the fold's acp_summary_<blockId>
+  // summary carrier AND the Responses ordering repair's acp_turn_sep_<n> separator
+  // (turn-separator.ts, #2627) are both minted by the kernel, never carried by the
+  // idless proxy host. Counting either as a leak would false-FAIL the moment an
+  // ordering repair fires (run4 proxy rv4: rid=147 msgid=acp_turn_sep_1). Only a
+  // real host msgid (e.g. a self-minted h_ hash) is a leak.
+  const isCarrier = (r) => typeof r.msgid === "string" && (r.msgid.startsWith("acp_summary_") || r.msgid.startsWith("acp_turn_sep_"));
+  const carriers = nonSentinel.filter(isCarrier);
+  const leaked = nonSentinel.filter((r) => r.msgid !== "" && !isCarrier(r));
   record(
     "R1 proxy identity discipline: plane rows carry no host msgid ('' / carriers only)",
     leaked.length === 0 && nonSentinel.length > 0,
