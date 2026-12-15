@@ -103,6 +103,10 @@ async function harness(lane: "anthropic" | "google") {
         upstream.closeAllConnections?.();
         srv.close();
         upstream.close();
+        // Close the store before removing the temp dir: it pins sessions/index.db,
+        // and Windows cannot delete a file a live handle holds. The store is on a
+        // private path here (temp dir), so closing releases the handle (#2771/#4347).
+        store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
     };
     return { post, settle, store, logs, close };
