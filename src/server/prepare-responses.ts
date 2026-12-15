@@ -1083,7 +1083,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
-        // this ack (op_seq + element count) — unparseable/absent → re-create.
+        // this ack (<base_rid>,<count>) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {
             const ack = envRaw !== undefined && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;

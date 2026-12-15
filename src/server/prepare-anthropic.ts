@@ -963,7 +963,7 @@ export async function prepareAnthropic(
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>) — unparseable/absent → it re-creates.
     let ackHeaders = msgidModeHeaders;
     if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);

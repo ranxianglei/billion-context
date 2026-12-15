@@ -688,7 +688,7 @@ export async function prepareGoogle(
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>) — unparseable/absent → it re-creates.
     let googleResponseHeaders: Record<string, string> | undefined;
     if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
