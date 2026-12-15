@@ -68,6 +68,11 @@ interface AdminCtx {
     /** #3544: triggers the server's graceful shutdown (stale-proxy rotation);
      *  optional — absent on contexts built before #3544. */
     requestShutdown?: (reason: string) => void;
+    /** #18: true once graceful shutdown (SIGTERM/rotation) has begun — the
+     *  watcher heartbeat route uses this to refuse + close keep-alive conns so
+     *  a live watcher cannot pin server.close()'s drain. Optional — absent on
+     *  contexts built before #18. */
+    isShuttingDown?: () => boolean;
     /** #2941: false until startup registration (pointer + registry entry) has
      *  completed — the bind precedes it, so health must not claim readiness
      *  before discovery can find this instance. */
@@ -201,7 +206,7 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
-    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
+    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen, isShuttingDown } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
     // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
@@ -564,6 +569,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // proxy outlives the first spawner's exit. Only proxies started in
         // parent-watch mode (BILI_PARENT_PID) take watchers — daemons stay
         // daemons, and a rejected registration leaves behavior unchanged.
+        // #18: once graceful shutdown has begun the proxy is leaving — a
+        // keep-alive watcher heartbeat would otherwise pin server.close()'s
+        // drain forever (the host re-pings every 5s). Refuse and close the
+        // connection so the drain completes and sessions flush.
+        if (isShuttingDown?.()) {
+            res.writeHead(503, { "content-type": "application/json", connection: "close" });
+            res.end(JSON.stringify({ ok: false, error: "proxy is shutting down" }));
+            return;
+        }
         try {
             const body = await readBody(req);
             // #3544: hb:true opts the registration into heartbeat liveness —

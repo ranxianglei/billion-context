@@ -7,6 +7,25 @@
 // with colliding or unstable keys. Reserved prefixes stay out: `acp_summary_`
 // is the kernel's synthetic-anchor namespace (rendered fold anchors carry
 // those ids; a client id claiming one would misattribute decompress lookups).
+//
+// RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
+// pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
+// envelope is the id protocol (eg-on GA), these carriers are removed and the
+// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// because deleting them now would yank identity out from under every default
+// (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
+//
+// RETIRE POINTER (#8552 envelope_required rebuild, 2026-12-14): the
+// envelope_required refinement (src/server/envelope.ts
+// assertEnvelopeRequiredForRecord + src/server/egress-lane-io.ts) exempts a
+// turn from the 400 when it carries ANY client id channel — the envelope
+// (`hasEnvelope`) OR `biliMsgIds` (`hasMsgIds`). `biliMsgIds` is therefore a
+// LIVE input to that exemption while the legacy carrier exists. When this
+// carrier is retired, drop the `hasMsgIds` input (and its lane wiring in
+// prepare-*.ts) so the exemption keys on the envelope alone — do NOT delete
+// the refinement itself, and do NOT let the retirement silently turn the
+// exemption into "must have envelope" for the transitional installs that still
+// stamp biliMsgIds (that would 400 every incremental-lane re-entry turn).
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -74,11 +93,19 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
-function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation {
+function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     const seen = new Set<string>();
     for (const v of raw) {
-        if (typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the
+            // host never gave an id to (opencode V2 tool-result) rides as "" and
+            // the server records it under its dispatched rid. Only the envelope
+            // lane opts in (allowEmpty); the legacy stamp lanes keep rejecting "".
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue; // empty id: no prefix/dup checks — repeats of "" are fine
+        }
         if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
         // SIBMARK is the server-side encoded-element namespace — a host id in it
         // would collide with a derived core id (see renderCoreId).
@@ -91,9 +118,9 @@ function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation
     return { ok: true, ids: raw as string[] };
 }
 
-export function validateMsgIds(raw: unknown, expectedLen: number): MsgIdValidation {
+export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, expectedLen);
+    return validateIdEntries(raw, expectedLen, allowEmpty);
 }
 
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {
@@ -182,10 +209,20 @@ export function wireElementIds(ledgerIds: readonly string[]): string[] {
 }
 
 /** Wire-form validation: same entry rules as the per-core path, length
- *  against the GROUP count (wire elements), not the core count. */
-export function validateWireMsgIds(raw: unknown, groups: WirePinGroups): MsgIdValidation {
+ *  against the GROUP count (wire elements), not the core count.
+ *  `allowEmpty` mirrors the per-core path's third parameter (§14: the
+ *  envelope lane rides id-less entries — opencode V2 tool-results — as "";
+ *  the legacy stamp lanes keep rejecting ""). f93c3ad94 wired the opt-in
+ *  through the per-core path and the envelope parser but missed THIS
+ *  wire-form path: a split element (an agentic assistant with
+ *  reasoning+tool_calls → 2+ cores sharing one wireIndex) carrying any ""
+ *  entry rejected the whole pin, the turn degraded to content-derived h_
+ *  ids and the egress gate 400'd it (egress_identity — the exact
+ *  degradation the stage0 §14 comment warns about, 2026-12-15 eg-profile
+ *  field repro). */
+export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, groups.size);
+    return validateIdEntries(raw, groups.size, allowEmpty);
 }
 
 /** Wire-form pinning: each group's head core takes the host id for its

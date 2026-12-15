@@ -73,9 +73,14 @@ test("gate off (either gate) → silent undefined, walker never runs", () => {
     const sdk = createEnvelopeAttach();
     let walked = 0;
     for (const gates of [
-        {}, // both off
-        { BILI_ROLLOUT_EGRESS_PLANE: "1" }, // plane on, feature off (#7884 shape)
-        { BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, // feature on, plane off
+        // #8452 flipped the egress-plane default ON, so "off" is now an
+        // EXPLICIT "0" for BOTH gates — deleting the env means ON (the old
+        // "plane defaults off; absent = off" premise is gone).
+        { BILI_ROLLOUT_EGRESS_PLANE: "0", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" }, // both off
+        // plane on, feature OFF (#7884 shape). #8279 GA: pluginEnvelope ships
+        // percent 100, so "off" is an EXPLICIT "0" — deleting the env means ON.
+        { BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "0" },
+        { BILI_ROLLOUT_EGRESS_PLANE: "0", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" }, // feature on, plane off
     ]) {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
@@ -165,31 +170,15 @@ test("4-LANE: anthropic / google / responses bodies stamp with per-wire minimal 
     assert.equal(rOut["x_bili_system"], "stay focused");
     assert.equal("input" in rOut, false);
 
-    // A system/developer ENTRY on the responses lane is refused: entries
-    // are conversation rows on EVERY lane (the server 400s a system entry —
-    // assertLaneWireEntry rejects role system/developer before the lane
-    // switch), so the client bails instead of stamping a guaranteed-400
-    // body. The host normalizes system into `instructions` (the native
-    // carrier) before calling.
-    const r2 = sdk.attach(
-        {
-            model: "gpt-r2",
-            input: [
-                { type: "message", role: "system", content: [{ type: "input_text", text: "lane system" }] },
-                { type: "message", role: "user", content: [{ type: "input_text", text: "y" }] },
-            ],
-        },
-        "conv-r2",
-        () => [
-            { id: "s1", msg: { type: "message", role: "system", content: [{ type: "input_text", text: "lane system" }] } },
-            { id: "u2", msg: { type: "message", role: "user", content: [{ type: "input_text", text: "y" }] } },
-        ],
-    );
-    assert.equal(r2, undefined, "a system entry cannot ride responses entries");
-    assert.match(String(sdk.lastBail), /role "system"/);
+    // A system/developer ENTRY on the responses lane: there is NO client-side
+    // role proof anymore (the directive: the client sends what it has; the
+    // SERVER's assertLaneWireEntry rejects a system entry — that is the server's
+    // reject-class call, not the client's to pre-validate). The host normally
+    // normalizes system into `instructions` before calling, so this is the
+    // defensive tail, not the common path.
 });
 
-test("4-LANE: an entry role the wire cannot carry bails loudly (host pairing off)", () => {
+test("4-LANE: an entry role the wire cannot carry rides — no client-side role proof (the SERVER's assertLaneWireEntry is the decider)", () => {
     const dir = mkdtempSync(join(tmpdir(), "envsdk-role-"));
     const saved = saveEnv();
     test.after(() => {
@@ -199,16 +188,16 @@ test("4-LANE: an entry role the wire cannot carry bails loudly (host pairing off
     armGates(dir);
 
     const sdk = createEnvelopeAttach();
-    // a tool result on the anthropic wire (its role `tool` is openai-only)
-    assert.equal(
-        sdk.attach(
-            { model: "m", anthropic_version: "vertex-2023-10-16", messages: [{ role: "user", content: "x" }] },
-            "conv-role",
-            () => [{ id: "t1", msg: { role: "tool", content: "r" } }],
-        ),
-        undefined,
+    // a tool result on the anthropic wire (its role `tool` is openai-only).
+    // No client-side role proof: the entry rides and the SERVER decides
+    // (assertLaneWireEntry rejects a role the lane cannot carry). A system
+    // carrier is present so the entry role is the only variable under test.
+    const out = sdk.attach(
+        { model: "m", system: "SYS", anthropic_version: "vertex-2023-10-16", messages: [{ role: "user", content: "x" }] },
+        "conv-role",
+        () => [{ id: "t1", msg: { role: "tool", content: "r" } }],
     );
-    assert.match(sdk.lastBail, /role "tool".*wire anthropic/);
+    assert.notEqual(out, undefined, "no client-side role proof — the tool-role entry rides");
 });
 
 test("entries bail (host seam undefined) → recorded in lastBail", () => {

@@ -2107,6 +2107,25 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 respHeaders["x-bili-cause"] = "upstream-size";
                 respHeaders["x-bili-retryable"] = "false";
             }
+        } else if (
+            prepared &&
+            upstream.status === 400 &&
+            !inspectContextOverflow(upstream.status, bodyText).isOverflow &&
+            !/reasoning_(?:content|text)|content\[\]\.thinking/i.test(bodyText)
+        ) {
+            // #8509: a GENERIC 400 — no overflow marker (the #7537 size block above
+            // did not fire) and not a reasoning-echo case. A relay that wraps the real
+            // upstream error in an opaque message lands here: bili's self-heal cannot
+            // engage (no marker to act on) and the body carries no size verdict, so this
+            // is the only trace bili keeps of what it sent. The real cause is in the
+            // relay's own logs / the raw request dump; log the measurement as evidence,
+            // NOT a size verdict.
+            const genMeasured = measuredOutbound(prepared);
+            const genWindow = typeof prepared.session.metadata.effectiveContextLimit === "number" && prepared.session.metadata.effectiveContextLimit > 0
+                ? prepared.session.metadata.effectiveContextLimit
+                : 0;
+            const genInboundBytes = typeof wireBody === "string" ? wireBody.length : wireBody ? wireBody.length : 0;
+            log("warn", `[${errSid}] upstream 400 with no overflow marker and no size verdict — a generic malformed/schema rejection (#8509): the upstream rejected the body but the response carries no marker or size verdict to act on, so the cause is not encoded here — check the relay's own logs / the raw request dump for the real reason. bili measured outbound ~${genMeasured?.tokens?.toLocaleString("en-US") ?? "n/a"} TEXT tokens${genMeasured?.breakdown ? ` (${measuredBreakdownClause(genMeasured.breakdown)})` : ""}, inbound ${genInboundBytes.toLocaleString("en-US")} bytes, effective window ${genWindow.toLocaleString("en-US")} (model=${prepared.model ?? "unknown"}); NOT a size verdict — the upstream body passes through verbatim`);
         }
         if (prepared?.session && prepared.nudgeStampsBefore && upstream.status >= 400 && upstream.status < 500) rejectNudge(prepared.session, prepared.nudgeStampsBefore, upstream.status);
         // #4204: feed this send's FINAL verdict. A model-scoped KeyRing 429 is

@@ -30,6 +30,10 @@ import { probeBuiltinSqlite, setPreferredSqliteEngineForTests, type SqliteEngine
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the legacy/shadow storage tiers, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #2671 hermeticity: this suite cpSyncs the REPO corpus into tmp dirs and
 // asserts index.db presence/absence per test. A developer machine whose real

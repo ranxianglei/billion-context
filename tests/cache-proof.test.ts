@@ -1225,7 +1225,7 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         // one-line lever the gate pin above used).
         if (wire === "chat") hist.push({ role: "system", content: "You are a coding agent operating in a sandbox." });
         for (let t = 0; t < 12; t++) {
-            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, t === 0 ? 4 : 6));
+            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, t === 0 ? 3 : 6));
             await send(t, false);
         }
         assert.ok(trigger.calls() >= 1, `${wire}: seed must land >=1 fold (got ${trigger.calls()})`);

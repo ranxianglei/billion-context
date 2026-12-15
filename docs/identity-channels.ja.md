@@ -39,7 +39,7 @@ stamped inbound ids (body fields / turn envelope)   ──▶  same consumer pat
 | zcode | `x-zcode-*` 帰属セット（今日は memory aux レーン用に認識） | 証明されたメッセージ毎ワイヤ半分はまだない | — | アダプト前にログイン済み計測ラン 1 回が必要 |
 | grok-shell / kiro | 認識済み | モデルワイヤ上に使えるメッセージ毎エンティティなし（ソース証明） | n/a | セッション半分のみ——クローズノート付きでクローズ |
 | aider / jcode / kimi | 安定のものなし | 使えるものなし | n/a | コンテンツハッシュフォールバックこそ最適解——クローズ |
-| codex | セッション既知 | item.id はプロバイダネームスペース；自己発行 ID は本番で 2 度拒否（#242/#1474） | n/a | #5643 裁定待ちで保留 |
+| codex | thread-id / x-codex-turn-metadata（0.147.0） | responses wire `input[].id`：`msg_`/`fco_` は codex が自己発行（uuidv7、ターンをまたぎ resume をまたいで安定——実測）、`rs_`/`fc_` はプロバイダ発行——要素ごとに安定；bili の履歴 ID 書き換え（#242/#1474）は修正済み（プロバイダ/クライアント ID は現在バイト単位で透過） | `src/identity-codex.ts`（mode 2 wire-native：投影に整合する全か無かのリフト、ゲート `responsesWireIds`） | 配線済み（responses wire：安定 host ID をリフト → stage0 pin；#8279） |
 | trae / amp | — | — | n/a | ブロック：外部から成果物を取得できない |
 
 ## 3. 信頼境界

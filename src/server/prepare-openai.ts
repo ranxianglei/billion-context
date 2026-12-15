@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -118,6 +118,7 @@ export async function prepareOpenai(
     decide?: DecideConfig,
     bodyText?: string,
     bodyParseDeferred = false,
+    isReprepare = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -201,6 +202,13 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log. The record paths below swallow a concurrent-write /
+    // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
+    // anyway would advance the client's tail boundary past elements the server
+    // never recorded, silently losing that turn's context for the session. No
+    // ack → client forgets its ack → re-creates (full resend) → self-heal.
+    let egressRecordOk = false;
     // The EXACT array fed to the outbound chain (post reasoning-drop / ccr /
     // image-rescale) — segment 3 records this, not processedMessages, so the
     // log view is position-for-position what outbound saw.
@@ -343,7 +351,7 @@ export async function prepareOpenai(
                 // range (P4 field failure 2026-12-01: summary carrier
                 // wi=None + gap at the dropped ids — without it a healthy
                 // append mis-faulted malformed = permanent client disable).
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 // The spliced wire is the MODEL-facing payload: coreToOpenai
                 // merges a consecutive assistant run (the model's text reply
@@ -407,7 +415,11 @@ export async function prepareOpenai(
         // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
-            checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
+            // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
+            // re-injects the SAME envelope whose tail the first prepare already
+            // recorded, so the replay fence would wrongly 400. Skip it for the
+            // internal re-prepare only; a genuine client replay stays fenced.
+            if (!isReprepare) checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
             const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
             incomingMsgIds = handoff.incomingMsgIds;
             incomingTailIds = handoff.incomingTailIds;
@@ -924,6 +936,7 @@ export async function prepareOpenai(
                         armed: egressArmed,
                         reanchor: envDebug?.cmd === "create",
                     });
+                    egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
                     if (reb !== null) {
                         rebuiltMessages = reb.elements;
@@ -935,6 +948,10 @@ export async function prepareOpenai(
                     // client forgets its ack and reanchors next turn; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
+                        // #8552: refine to envelope_required when this turn carried NO
+                        // client id channel (no envelope, no biliMsgIds) — the host id
+                        // seam bailed. A turn that DID offer a channel keeps egress_identity.
+                        assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
@@ -1207,11 +1224,16 @@ export async function prepareOpenai(
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
                 });
+                egressRecordOk = true;
             }
         } catch (err) {
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
+                // #8552: refine to envelope_required when this turn carried NO client
+                // id channel (no envelope, no biliMsgIds); a turn that offered one keeps
+                // egress_identity (the id was lost, not absent).
+                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {
@@ -1252,11 +1274,13 @@ export async function prepareOpenai(
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
     }
-    // Envelope ack (discussions/7978): `<op_seq>,<branch count>` — the
-    // fence + slice offset for the client's next append. Stamped only when
-    // the gate acted on the field; the watermark headers (if any) ride
-    // alongside.
-    if (envRaw !== undefined) {
+    // Envelope ack (discussions/7978, #8718): `<base_rid>,<server element count>`
+    // — base_rid (the last view row's server-issued message number) is the anchor
+    // for the client's next append. Stamped only when the gate acted on the field
+    // AND this turn's rows actually landed in the op-log (egressRecordOk): a
+    // swallowed record failure must not advance the client's tail boundary past
+    // unrecorded elements. The watermark headers (if any) ride alongside.
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

@@ -322,19 +322,36 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
     if (extraCcr) for (const [k, v] of extraCcr) if (!ccr.has(k)) ccr.set(k, v);
     // #4664: historian read — include retired (tombstoned) rows so a rewound
     // session exports its full history; live rows omit `retiredAt`.
-    for (const m of await backend.getMessages(sessionId, { includeRetired: true })) {
-        let message: unknown;
-        try {
-            message = JSON.parse(m.content);
-        } catch {
-            message = { raw: m.content };
+    const legacyRows = await backend.getMessages(sessionId, { includeRetired: true });
+    if (legacyRows.length > 0) {
+        for (const m of legacyRows) {
+            let message: unknown;
+            try {
+                message = JSON.parse(m.content);
+            } catch {
+                message = { raw: m.content };
+            }
+            if (full && message !== null && typeof message === "object" && "text" in message && typeof message.text === "string") {
+                const ph = parseStoredPlaceholder(message.text);
+                const payload = ph ? ccr.get(ph.ref) : undefined;
+                if (payload !== undefined) message = { ...message, text: payload, dereferencedFrom: ph!.ref };
+            }
+            lines.push(JSON.stringify({ type: "message", seq: m.seq, rawId: m.msgId, ref: m.ref, refNum: m.refNum ?? undefined, role: m.role, kind: m.kind ?? undefined, ...(m.retiredAt != null ? { retiredAt: m.retiredAt } : {}), message }));
         }
-        if (full && message !== null && typeof message === "object" && "text" in message && typeof message.text === "string") {
-            const ph = parseStoredPlaceholder(message.text);
-            const payload = ph ? ccr.get(ph.ref) : undefined;
-            if (payload !== undefined) message = { ...message, text: payload, dereferencedFrom: ph!.ref };
+    } else {
+        // #8453: an egress-only session keeps its conversation in the op log
+        // (egress_flow), not the legacy `messages` table — KDD #25 leaves the
+        // table absent, so getMessages returns [] and the dump would be a
+        // header-only stub. Materialize the core messages from the op log (the
+        // same rebuild the wire lanes serve) so the export carries the history.
+        // Egress bytes are the final core JSON with no content table, so there
+        // is no CCR to dereference and no ref/kind/retiredAt to project.
+        const egress = await backend.getEgressExportMessages?.(sessionId);
+        if (egress) {
+            for (const e of egress) {
+                lines.push(JSON.stringify({ type: "message", seq: e.rid, rawId: e.msgid, role: e.role, message: e.message }));
+            }
         }
-        lines.push(JSON.stringify({ type: "message", seq: m.seq, rawId: m.msgId, ref: m.ref, refNum: m.refNum ?? undefined, role: m.role, kind: m.kind ?? undefined, ...(m.retiredAt != null ? { retiredAt: m.retiredAt } : {}), message }));
     }
     for (const b of await backend.getBlocks(sessionId)) {
         // #5765: lifecycle flags ride the verbatim payload blob (the table

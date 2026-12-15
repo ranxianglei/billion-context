@@ -47,6 +47,18 @@
 
 > **Cache health at a glance:** a healthy session keeps a **96–99%** prefix-cache hit rate — compression itself costs ≤2%. Sustained lower? Check attribution with `/acp` or `/acp-cache` (see [FAQ](#faq)); usual causes, in order: upstream cache TTL expiry · model switch · a bili bug (please report) · other/unknown.
 
+---
+
+## Sponsors
+
+<p align="center">
+<a href="https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme" title="ModelGo"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/e2b1b7f5-38ea-485a-ac4f-fb0a20b695ff"><img src="https://github.com/user-attachments/assets/853c4008-36e2-4d4e-a3a0-97dbe2cde667" height="32" alt="ModelGo"></picture></a>
+</p>
+
+Special thanks to [ModelGo](https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme) for providing the models used in the testing and development of this project.
+
+---
+
 ## Community
 
 QQ Group:

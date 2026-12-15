@@ -530,6 +530,32 @@ test("diff: move = D+I (no M op), msgid survives both ops — and the move CONSU
     assert.equal(moved.find((r) => r.msgid === "a")!.rid, 3, "2026-11-28: the D+I move lands on a FRESH rid (= number); the retired one (1) stays spent forever");
 });
 
+test("diff: mid-conversation insertion in an idless session keeps stable rids (server-issued identity C1)", () => {
+    // idless rows (msgid="") share ONE structural key (`\0single\0ct:text` —
+    // the "" msgid groups them; role is not part of the key). Before the
+    // two-pass spine, a message first appearing mid-conversation shifted the
+    // positional consumption and re-bound every rid after the insertion point
+    // onto DIFFERENT content — silent permanent corruption (the damaged state
+    // is self-consistent, and idless record-only turns are unarmed, so
+    // assertEgressOpsInvariants never ran to catch it). The fix: pass 1 pins
+    // bytes-equal occurrences positionally; pass 2 refuses to let a new/edited
+    // row steal an occurrence whose bytes a stable row will claim. Stable rows
+    // keep their rids; the inserted row takes a fresh one.
+    const prev = stamped([V("", "u1"), V("", "a1"), V("", "u2")]); // rids 1, 2, 3
+    const next = [prev[0], V("", "u_new"), prev[1], prev[2]];       // u1, u_new, a1, u2
+    const ops = diffEgressView(prev, next);
+    // exactly one insertion — no D, and crucially no U re-binding a stable rid
+    assert.deepEqual(ops, [
+        { type: "I", rid: 4, msgid: "", after: 1, tokens: 3, typeTag: "text", bytes: "u_new" },
+    ]);
+    const replayed = egressReplay(prev, ops);
+    assert.deepEqual(norm(replayed), norm(next));
+    assert.equal(replayed.find((r) => r.bytes === "u1")!.rid, 1, "u1 keeps rid 1");
+    assert.equal(replayed.find((r) => r.bytes === "a1")!.rid, 2, "a1 keeps rid 2 — NOT re-bound to u_new's bytes");
+    assert.equal(replayed.find((r) => r.bytes === "u2")!.rid, 3, "u2 keeps rid 3 — NOT deleted + re-inserted");
+    assert.equal(replayed.find((r) => r.bytes === "u_new")!.rid, 4, "the inserted row takes a fresh rid");
+});
+
 test("diff: empty views and empty diff (both directions)", () => {
     assert.deepEqual(diffEgressView([], []), []);
     assert.deepEqual(diffEgressView(stamped([V("a"), V("b")]), [V("a"), V("b")]), []);
