@@ -221,9 +221,11 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             // (incomingMsgIdsHeader/incomingMsgIdsOf), so they never arrive
             // here with an empty entry — allowEmpty is envelope-only in
             // practice. Without it the whole turn degrades to content-derived
-            // h_ ids and the egress gate 400s on non-tool h_ rows.
+            // h_ ids and the egress gate 400s on non-tool h_ rows. BOTH pin
+            // forms opt in: the wire form missed it in f93c3ad94 and hit
+            // exactly that degradation on split elements (2026-12-15).
             const v = wireHit
-                ? validateWireMsgIds(declaredIds, wireG!)
+                ? validateWireMsgIds(declaredIds, wireG!, true)
                 : validateMsgIds(declaredIds, msgs.length, true);
             if (v.ok) {
                 pinned = wireHit
