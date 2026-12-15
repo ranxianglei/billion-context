@@ -14,6 +14,18 @@
 // envelope's envelopePinHandoff is the sole transport. Removal is deferred
 // because deleting them now would yank identity out from under every default
 // (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
+//
+// RETIRE POINTER (#8552 envelope_required rebuild, 2026-12-14): the
+// envelope_required refinement (src/server/envelope.ts
+// assertEnvelopeRequiredForRecord + src/server/egress-lane-io.ts) exempts a
+// turn from the 400 when it carries ANY client id channel — the envelope
+// (`hasEnvelope`) OR `biliMsgIds` (`hasMsgIds`). `biliMsgIds` is therefore a
+// LIVE input to that exemption while the legacy carrier exists. When this
+// carrier is retired, drop the `hasMsgIds` input (and its lane wiring in
+// prepare-*.ts) so the exemption keys on the envelope alone — do NOT delete
+// the refinement itself, and do NOT let the retirement silently turn the
+// exemption into "must have envelope" for the transitional installs that still
+// stamp biliMsgIds (that would 400 every incremental-lane re-entry turn).
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -197,10 +209,20 @@ export function wireElementIds(ledgerIds: readonly string[]): string[] {
 }
 
 /** Wire-form validation: same entry rules as the per-core path, length
- *  against the GROUP count (wire elements), not the core count. */
-export function validateWireMsgIds(raw: unknown, groups: WirePinGroups): MsgIdValidation {
+ *  against the GROUP count (wire elements), not the core count.
+ *  `allowEmpty` mirrors the per-core path's third parameter (§14: the
+ *  envelope lane rides id-less entries — opencode V2 tool-results — as "";
+ *  the legacy stamp lanes keep rejecting ""). f93c3ad94 wired the opt-in
+ *  through the per-core path and the envelope parser but missed THIS
+ *  wire-form path: a split element (an agentic assistant with
+ *  reasoning+tool_calls → 2+ cores sharing one wireIndex) carrying any ""
+ *  entry rejected the whole pin, the turn degraded to content-derived h_
+ *  ids and the egress gate 400'd it (egress_identity — the exact
+ *  degradation the stage0 §14 comment warns about, 2026-12-15 eg-profile
+ *  field repro). */
+export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, groups.size);
+    return validateIdEntries(raw, groups.size, allowEmpty);
 }
 
 /** Wire-form pinning: each group's head core takes the host id for its

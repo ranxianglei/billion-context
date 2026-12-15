@@ -51,6 +51,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { logFirstMatch, logHas, logSize, readLines, readLogFrom } from "./bounded-read.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const log = (...a) => process.stdout.write(a.join(" ") + "\n");
@@ -93,7 +94,8 @@ for (const d of ["home", "xdg/config", "xdg/state", "xdg/cache", "xdg/data", "wo
 const xdgConfig = path.join(LANE_DIR, "xdg/config");
 const xdgState = path.join(LANE_DIR, "xdg/state");
 const biliLog = path.join(xdgState, "billion-context", "bili.log");
-const readLog = () => { try { return fs.readFileSync(biliLog, "utf8"); } catch { return ""; } };
+// #30: the whole-file readLog() closure is gone — log probes stream via the
+// bounded-read log helpers (byte marks via logSize, deltas via readLogFrom).
 
 const results = [];
 const record = (name, pass, evidence = "") => {
@@ -155,7 +157,7 @@ function buildCorpus(tokens) {
 // its resp line counted instead, "2 new upstream line(s)"). Filter empties.
 function readRecLines(p) {
   if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, "utf8").split("\n").filter((l) => l.trim() !== "");
+  return readLines(p).filter((l) => l.trim() !== "");
 }
 
 // Anti-fake gate assertion: how many of the 12 markers appear in the REQUEST
@@ -317,8 +319,16 @@ async function main() {
     // Anti-vacuous guard: if a turn's wire shape was wrong, the kernel catch
     // forwards the client bytes unchanged and bili.log says so — a 200 alone
     // proves nothing then (the C7 vacuous-green trap).
-    const noKernelBypass = (label, sinceLogLen) =>
-    record(`${label} no kernel-transform bypass in bili.log`, !/kernel transform failed/.test(readLog().slice(sinceLogLen)), readLog().slice(sinceLogLen).match(/kernel transform failed[^\n(]*\(/)?.[0]?.slice(0, 120) ?? "");
+    // #30: streamed probes; sinceByte is a BYTE mark (logSize) — for ASCII
+    // logs identical to the old char-length marks. Both patterns are
+    // line-local ([^\n(] cannot span a newline) so per-line scanning is
+    // exact; the two-step test keeps the original edge exact where the bare
+    // phrase matches but the evidence pattern (needing a later "(") does not.
+    const noKernelBypass = (label, sinceByte) => {
+      const hit = logHas(biliLog, /kernel transform failed/, sinceByte);
+      const m = hit ? logFirstMatch(biliLog, /kernel transform failed[^\n(]*\(/, sinceByte) : null;
+      record(`${label} no kernel-transform bypass in bili.log`, !hit, m ? m[0].slice(0, 120) : "");
+    };
 
     const corpus = buildCorpus(CORPUS_TOKENS);
     const t1q = `A long document follows. Which GATE-MARK-Sxx markers does it contain? List every marker you find, nothing else.\n\n${corpus}`;
@@ -338,7 +348,7 @@ async function main() {
     noKernelBypass("t2", 0);
     if (t2.status !== 200) { finish(); return; }
 
-    const logBefore3 = readLog();
+    const logBefore3 = logSize(biliLog);
     const recBefore3 = readRecLines(recOut).length;
 
     // ---- t3: SWITCH to anthropic wire, same session, small window --------
@@ -360,14 +370,18 @@ async function main() {
     const t3bodyMarkers = bodyMarkerCount(rec3, "/v1/messages");
     record("t3 markers present in the /v1/messages REQUEST BODY (op-log-served, not client re-sent)", t3bodyMarkers >= 3, `saw ${t3bodyMarkers} of 12 in the recorded body`);
     record("t3 markers recalled THROUGH the switch", MARKERS.filter((m) => t3.out.includes(m)).length >= 3, `"${t3.out.slice(0, 160)}"`);
-    const log3 = readLog();
-    record("t3 [lane-switch] line fired (openai -> anthropic)", /\[lane-switch\][^\n]*openai\s*->\s*anthropic/.test(log3.slice(logBefore3.length)), log3.slice(logBefore3.length).match(/\[lane-switch\][^\n]*/)?.[0]?.slice(0, 160) ?? "no lane-switch line");
-    record("t3 no pin rejection / unreadable", !/pin rejected|unreadable/.test(log3), "");
-    noKernelBypass("t3", logBefore3.length);
+    // #30: delta since the byte mark. The lane-switch pattern contains \s*
+    // which CAN span newlines (not line-local), so the delta string keeps
+    // the original whole-string regex semantics verbatim; the pin check was
+    // whole-file in the original → logHas full scan.
+    const log3 = readLogFrom(biliLog, logBefore3);
+    record("t3 [lane-switch] line fired (openai -> anthropic)", /\[lane-switch\][^\n]*openai\s*->\s*anthropic/.test(log3), log3.match(/\[lane-switch\][^\n]*/)?.[0]?.slice(0, 160) ?? "no lane-switch line");
+    record("t3 no pin rejection / unreadable", !logHas(biliLog, /pin rejected|unreadable/), "");
+    noKernelBypass("t3", logBefore3);
 
     // ---- t4: SWITCH to responses wire (switch #2) -------------------------
     const recBefore4 = readRecLines(recOut).length;
-    const logBefore4 = readLog();
+    const logBefore4 = logSize(biliLog);
     const t4 = await turn("responses", () => buildResponses(q3), SMALL_WINDOW);
     // A missing /v1/responses door upstream (404/405/model-404) is an
     // ENVIRONMENT limit, not a plane failure: the switch itself — render,
@@ -388,10 +402,10 @@ async function main() {
       record("t4 ENV-BLOCKED: upstream has no /v1/responses door — wire shape + op-log render verified above, recall skipped", true,
         `status ${t4.status} ${t4.body.slice(0, 120)}`);
     }
-    const log4 = readLog();
-    record("t4 [lane-switch] line fired (anthropic -> responses, switch #2)", /\[lane-switch\][^\n]*anthropic\s*->\s*responses/.test(log4.slice(logBefore4.length)), log4.slice(logBefore4.length).match(/\[lane-switch\][^\n]*/)?.[0]?.slice(0, 160) ?? "no lane-switch line");
-    record("t4 no pin rejection / unreadable", !/pin rejected|unreadable/.test(log4), "");
-    noKernelBypass("t4", logBefore4.length);
+    const log4 = readLogFrom(biliLog, logBefore4);
+    record("t4 [lane-switch] line fired (anthropic -> responses, switch #2)", /\[lane-switch\][^\n]*anthropic\s*->\s*responses/.test(log4), log4.match(/\[lane-switch\][^\n]*/)?.[0]?.slice(0, 160) ?? "no lane-switch line");
+    record("t4 no pin rejection / unreadable", !logHas(biliLog, /pin rejected|unreadable/), "");
+    noKernelBypass("t4", logBefore4);
 
     finish();
   } finally {

@@ -490,6 +490,20 @@ export type Session = {
          *  (nudge path). Persisted; cleared on compression reset.
          *  Absent on legacy session files → treated as fresh. */
         preflightRuns?: number;
+        /** dsh restart continuation (kill→respawn): bounded re-arm count for the preflight
+         *  one-shot gate. The gate normally folds at most once per session
+         *  life (preflightRuns/compressionCount) and leaves steady growth to
+         *  the model's compress tool — but a kill→respawn (restart-lanes) can
+         *  strand a session whose payload provably overflows the effective
+         *  window with the fold shot already spent, so every continuation turn
+         *  is forwarded as-is and the host kills it with CONTEXT_WINDOW_EXCEEDED
+         *  (dsh-specific: pi folds on its own). Each time the gate lets such an
+         *  over-window session fold AGAIN it increments this counter; the reset
+         *  fires when the payload fits again (trigger stops firing). Bounded by
+         *  OVER_WINDOW_REARM_BUDGET so a fold that cannot shrink the payload
+         *  (the #726 abort-loop class) still stops after a few attempts.
+         *  Persisted; absent on legacy session files → treated as fresh. */
+        overflowRearms?: number;
         /** #3450: completion-channel reservation PROVEN by an upstream-stated
          *  overflow ("N in the completion" billed against the same wall) —
          *  preflight folds against window − reserve because the foldable

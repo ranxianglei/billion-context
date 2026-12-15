@@ -2,6 +2,12 @@
 // (model id / contextWindow / maxOutput) to the proxy — via per-request
 // headers and a bootstrap POST — and the proxy prefers that truth over
 // registry/table guessing in the native-window chain.
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";

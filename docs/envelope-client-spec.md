@@ -148,7 +148,20 @@ Headers:
 ledger, or the whole tail already landed — it was retired by a fold, the
 client restarted into a stale branch, or it never landed),
 `envelope_malformed` (shape violations above, gate-off drift, non-openai
-lane, version skew).
+lane, version skew),
+`envelope_required` (#8552, owner ruling 2026-12-14 — the CLEAR form of an
+egress identity fault: a recordable plugin-mode turn reached the egress record
+with NO client id channel (neither an `x_bili_env` envelope nor the legacy
+`biliMsgIds` carrier), so the host id seam bailed and the kernel would fall
+back to a content hash; the turn is refused with this code instead of the
+generic `egress_identity` so the client knows the recovery is "attach an id
+channel". Exemption key is "has ANY id channel", so incremental-lane re-entry
+(server self-stamped `biliMsgIds`) and envelope-bail fallback turns keep
+recording — they never 400 here. Proxy-mode clients (no `x-bili-plugin`) and
+gate-off deployments are exempt. A turn that DID offer a channel but still
+faults keeps `egress_identity` (the harder root-cause case). Like
+`envelope_reanchor`, this does NOT disable the session — the next request with
+an id channel heals it).
 
 ## 3. State machine invariants (MUST — do not reinvent)
 

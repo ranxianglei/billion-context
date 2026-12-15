@@ -160,11 +160,12 @@ const post = async (port, urlPath, body, extraHeaders = {}) => {
   // bili only serves model traffic under the /bili/<provider-key>/
   // prefix (bare /v1/… is 403 "Request not allowed" — the same routing
   // every real host rides).
-  // extraHeaders: the minimal-body legs (D/E/F) carry NO vendor conversation
-  // field, so there is no content-prefix-affinity history signal — the
-  // session-resolution gate (#309) needs an explicit stable identity, which
-  // every real host (pi/dsh) sends. Leg B's openai body has `messages`, so it
-  // resolves by affinity and needs none.
+  // extraHeaders: EVERY leg carries an explicit stable identity (x-session-id)
+  // — owner ruling 2026-12-14: with the egress plane ON (pinned below for
+  // every instance) an anonymous request is refused 400 before the envelope
+  // logic ever runs, so each probe must ride the identified lane like every
+  // real host (pi/dsh) does. The minimal-body legs (D/E/F) additionally have
+  // NO vendor conversation field, so affinity cannot resolve them either.
   const r = await fetch(`http://127.0.0.1:${port}/bili/${upUrl}${urlPath}`, {
     method: "POST",
     headers: { "content-type": "application/json", ...extraHeaders },
@@ -236,9 +237,10 @@ try {
     // #8452: the egress plane is on for every instance (egress_debug needs it),
     // so a plain request needs a host msgid or the universal h_ gate 400s it.
     // Stamp one body id (parallel to the single message) + the plugin marker —
-    // this is what every real client sends; the control still proves the
-    // NO-ENVELOPE path passes.
-    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], biliMsgIds: ["e0-probe-1"] }, { "x-bili-plugin": "probe" });
+    // this is what every real client sends. Owner ruling 2026-12-14 (plane ON +
+    // no stable identity → 400): the probe also carries x-session-id, like
+    // every real host. The control still proves the NO-ENVELOPE path passes.
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], biliMsgIds: ["e0-probe-1"] }, { "x-bili-plugin": "probe", "x-session-id": "env-gate-e0" });
     check("E0 plain request → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
   }
   await killBili(bili);
@@ -248,7 +250,9 @@ try {
   bili = await startBili(false);
   let logA;
   {
-    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED });
+    // Owner ruling 2026-12-14: plane ON + anonymous → 400, so the probe rides
+    // x-session-id; the envelope gate (OFF here) then does the loud reject.
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED }, { "x-session-id": "env-gate-a" });
     const fault = r.headers.get("x-bili-env-fault");
     check("A1 gate-off → 400", r.status === 400, `status=${r.status}`);
     check("A2 x-bili-env-fault header", fault === "envelope_malformed", `fault=${fault}`);
@@ -273,10 +277,11 @@ try {
   {
     // #8452: the envelope's entry ids are host identity, but they are only
     // CONSUMED by a plugin-lane turn (the stage-0 pin gate needs pluginMode);
-    // without the marker the conversation falls back to content-hash ids and
-    // the universal egress gate 400s it. Real envelope hosts (e.g. pi) send the
-    // marker — the probe must too.
-    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED }, { "x-bili-plugin": "probe" });
+    // real envelope hosts (e.g. pi) send the marker — the probe must too.
+    // Owner ruling 2026-12-14 (plane ON + no stable identity → 400): x-session-id
+    // carries the identity (the openai body's messages resolve by affinity,
+    // which no longer rides under the plane).
+    const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED }, { "x-bili-plugin": "probe", "x-session-id": "env-gate-b" });
     check("B1 accepted → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
     check("B2 x-bili-ack header", typeof r.headers.get("x-bili-ack") === "string" && r.headers.get("x-bili-ack").length > 0, `ack=${r.headers.get("x-bili-ack")}`);
     await new Promise((res) => setTimeout(res, 300)); // log flush
@@ -297,10 +302,12 @@ try {
   console.log("== leg C: malformed envelope (system in entries), gate ON ==");
   bili = await startBili(true);
   {
+    // Owner ruling 2026-12-14: plane ON + anonymous → 400, so the probe rides
+    // x-session-id; the envelope gate then does the malformed reject it tests.
     const r = await post(bili.port, "/v1/chat/completions", {
       model: "probe", messages: [{ role: "user", content: "hi" }],
       x_bili_env: { v: 2, cmd: "create", entries: [{ id: "env-probe-c1", msg: { role: "user", content: "x" } }] },
-    });
+    }, { "x-session-id": "env-gate-c" });
     const fault = r.headers.get("x-bili-env-fault");
     check("C1 malformed → 400", r.status === 400, `status=${r.status}`);
     check("C2 fault=malformed", fault === "envelope_malformed", `fault=${fault}`);
