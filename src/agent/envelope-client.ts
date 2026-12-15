@@ -65,12 +65,20 @@ export class EnvelopeClientState {
      * append when the last-acked id is still in the branch and is NOT the
      * last entry (anchorId + only the newer entries); create otherwise
      * (fresh session, branch shrank — compaction/fork — no ack yet, or the
-     * acked id vanished from the branch). */
+     * acked id vanished from the branch).
+     *
+     * #8695: a "" ack anchor can never append. §14 makes "" a legal ENTRY id
+     * (a tool result with no host id), but "" is a class, not an identity —
+     * the server requires a non-empty anchorId, so an append anchored on ""
+     * is a guaranteed 400 `envelope_malformed` (and re-anchoring on an older
+     * real id would re-send "" rows the ledger already owns → replay fence).
+     * When the last-acked entry is "" — a turn that ended on a tool result —
+     * fall through to create, the by-design convergence path. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
         const ack = this.acks.get(sid);
         const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
-        if (ack !== undefined && at > 0 && at < entries.length - 1) {
+        if (ack !== undefined && ack.lastId !== "" && at > 0 && at < entries.length - 1) {
             const tail = entries.slice(at + 1);
             this.rememberLastSent(sid, tail[tail.length - 1].id);
             this.sent.add(sid);
