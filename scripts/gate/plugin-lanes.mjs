@@ -1156,6 +1156,10 @@ async function runReviewLane(agent, recipe) {
   // the host's own store: opencode names its data dir per product — fall back
   // to a scan if the canonical path is absent.
   let ocDb = path.join(laneDir, "xdg/data/opencode/opencode.db");
+  // Declared OUTSIDE the try: the verdict section runs after the catch (F10
+  // post-kill) — an in-try declaration is out of scope there (run3: the lane
+  // died with "ReferenceError: verdictDue is not defined").
+  let verdictDue = false; // set when the turn loop completed; verdict runs post-kill (F10)
   try {
     await recipe.setup(ctx);
     if (!fs.existsSync(ocDb)) {
@@ -1176,7 +1180,6 @@ async function runReviewLane(agent, recipe) {
     let lastAsstSeq = 0;
     let lastFlowSeq = 0; // proxy mode: egress_flow watermark for per-turn reply checks
     let lastMaxRid = 0; // proxy mode: highest rid issued so far (F2 freshness check)
-    let verdictDue = false; // set when the turn loop completed; verdict runs post-kill (F10)
     let ckpt = 0;
     for (let i = 0; i < turns.length; i++) {
       const tag = `rv${i + 1}`;
@@ -1866,7 +1869,10 @@ const RECIPES = {
     type: "native", pluginAgent: "opencode",
     hostEphemeral: true,
     reviewLane: true,
-    wireApi: "openai-completions",
+    // opencode2 with transport=http speaks the Responses wire (#3461): the
+    // upstream hop is POST /v1/responses — run3 proved the completions
+    // expectation matched zero requests ("paths seen: POST /v1/responses").
+    wireApi: "openai-responses",
     reviewTask: REVIEW_TASK_PR8728,
     async setup(ctx) {
       const shim = path.join(ctx.laneDir, "native-plugin");
@@ -1901,7 +1907,9 @@ const RECIPES = {
     type: "prefix", pluginAgent: "opencode",
     hostEphemeral: true,
     reviewLane: true,
-    wireApi: "openai-completions",
+    // Responses wire (transport=http, #3461) — same as opencode2review; the
+    // recorder witnesses POST /v1/responses at the upstream hop.
+    wireApi: "openai-responses",
     reviewTask: REVIEW_TASK_PR8728,
     async setup(ctx) {
       ctx.ocCfgFile = path.join(ctx.laneDir, "xdg/config/opencode/opencode.json");

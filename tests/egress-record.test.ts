@@ -236,6 +236,66 @@ test("record-only: wire id re-minted onto a different (role,type) → ledger ide
     }
 });
 
+test("record-only: freeze/diff pairing divergence on an idless key drops the stray U — batch survives, U==0, converges (run3 vector)", () => {
+    const H = open();
+    try {
+        const S = "sess-u-drop";
+        const store = H.store;
+        // h_-root ids demote to msgid "" (server-issued identity, #8514) —
+        // every non-tool row then shares ONE structural key (role is not part
+        // of the key), the shape where the freeze's arrival-order cursor and
+        // the diff's two-pass spine can diverge (run3: 17× in one lane).
+        const textA = { id: "h_000000000000000a", role: "assistant", contentType: "text", text: "aaa" };
+        const textB = { id: "h_000000000000000b", role: "assistant", contentType: "text", text: "bbb" };
+        const toolCall = { id: "h_000000000000000c", role: "assistant", contentType: "tool-call", toolCallId: "tc1", text: "call-args" };
+        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB, toolCall], systemText: "SYS", nowMs: 1000 });
+        assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "turn-1 rids: sys 0, textA 1, textB 2, tool 3");
+        // The echo drops textB and moves the tool row ahead of the text rows:
+        // PASS 1 pins the tool row to ledger index 3 (the global pointer jumps
+        // past textA), so textA's byte-equal occurrence sits behind the
+        // pointer; PASS 2 then steals textB's occurrence (its bytes are not in
+        // unmatchedBytes) → a U op is born that the freeze never saw. The drop
+        // must remove the U; the paired D and the rest of the batch survive
+        // (the throw version of this guard killed the WHOLE batch → run3 lost
+        // every user/tool I row after its first hit).
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA], systemText: "SYS", nowMs: 2000 });
+        const flow = H.db.prepare("SELECT row_type, rid, payload FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string; rid: number | null; payload: string }[];
+        const uRows = flow.filter((r) => r.row_type === "U");
+        assert.equal(uRows.length, 0, "the stray U was dropped — no U row in the table (no-U contract)");
+        const dRows = flow.filter((r) => r.row_type === "D");
+        assert.equal(dRows.length, 1, "the batch survived: the paired D op was recorded");
+        const d = JSON.parse(dRows[0]!.payload) as { start: number; end: number };
+        assert.equal(d.start, 1);
+        assert.equal(d.end, 1, "the D retires textA's original rid (the pairing artifact is visible, not hidden)");
+        const state = egressStateView(H.db, S);
+        assert.ok(state.some((r) => r.rid === 2 && r.bytes.includes("bbb")), "the ledger's surviving row is untouched");
+        assert.ok(!state.some((r) => r.rid === 1), "the retired rid left the state");
+        // The NEXT echo re-enters the survivor: the freeze rewrites its bytes
+        // to the ledger's (the survivor keeps the server's byte identity), the
+        // diff retires the stale occurrence (D) and appends the frozen row (I)
+        // — two ops, still no U. The divergence turn's pairing artifact is
+        // visible here and stays contained.
+        const seqBefore = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA], systemText: "SYS", nowMs: 3000 });
+        const newOps = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(S, seqBefore) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
+        assert.equal(newOps.length, 2, "the repeated echo re-enters as exactly D + I");
+        assert.deepEqual(JSON.parse(newOps[0]!.payload), { start: 2, end: 2 }, "the stale occurrence is retired");
+        assert.equal(newOps[1]!.row_type, "I");
+        assert.equal(newOps[1]!.rid, 4, "the frozen survivor re-enters under a fresh rid");
+        assert.ok(newOps[1]!.bytes!.includes("h_000000000000000b"), "the re-entered row carries the LEDGER's bytes (server identity wins)");
+        assert.ok(!newOps[1]!.bytes!.includes("aaa"), "the survivor's own text never entered — the freeze held");
+        // And then it goes quiet: the echo after re-entry is stable.
+        const seq2 = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA], systemText: "SYS", nowMs: 4000 });
+        const added = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > ?").get(S, seq2) as { c: number }).c;
+        assert.equal(added, 0, "the echo after re-entry is stable: zero ops");
+        const uFinal = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
+        assert.equal(uFinal, 0, "still zero U rows");
+    } finally {
+        close(H);
+    }
+});
+
 test("recording: nudge-shaped churn is EXCLUDED (ephemeral rows never recorded)", () => {
     const H = open();
     try {

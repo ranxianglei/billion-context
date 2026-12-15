@@ -286,6 +286,9 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
 // One warn per (session, wire id) — a chronically drifting client must not
 // log-spam; the SET is the signal that drift happened at all.
 const EGRESS_DRIFT_LOGGED = new Set<string>();
+// One warn per session for the record-only U drop (the freeze/diff pairing
+// divergence tripwire) — the drop is per-turn, the signal is per-session.
+const EGRESS_U_DROP_LOGGED = new Set<string>();
 // One warn per (session, element) for the D-gate's part-trim exemption
 // (T1 review finding 9).
 const EGRESS_PARTTRIM_LOGGED = new Set<string>();
@@ -1239,23 +1242,35 @@ export function recordEgressTurn(args: {
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
         );
     }
-    // Record-only U tripwire (2026-12-16 owner ruling: a U row in the egress
-    // table is an error). The freeze above drops EVERY non-system byte drift
-    // before the diff, so a non-system U here can only be a freeze/diff
-    // structural-key mismatch — a kernel-internal bug, never client behavior.
-    // Fail fast (atomically: nothing is written) instead of recording a
-    // forbidden row; the recordEgressReply path downgrades any throw to a
-    // warn, so generation-time recording can never break the response. The
-    // system row is exempt: its U is the designed cache-anchor refresh.
+    // Record-only U handling (2026-12-16 owner ruling: a U row in the egress
+    // table is an error). The freeze above is SUPPOSED to drop every
+    // non-system byte drift before the diff, but the freeze pairs rows by
+    // structural-key arrival cursor while the diff pairs by its own two-pass
+    // spine (global monotone pointer + unmatched-bytes exclusion); on an
+    // idless session — where every non-tool row shares one structural key —
+    // the two pairings can diverge and a U survives (run3: 17 such turns).
+    // The old tripwire THREW here, and run3 measured the cost: the whole
+    // record batch died, the request failed open ("forwarding unchanged"),
+    // and every user / tool-result I row of the turn was silently lost while
+    // the reply path kept recording. Under the no-U contract a surviving
+    // non-system U is spurious by definition (the ledger's bytes win), so
+    // DROP the U ops, keep the rest of the batch, warn once per session.
+    // The system row is exempt: its U is the designed cache-anchor refresh.
     if (args.armed !== true) {
-        const strayU = ops.find(
-            (op): op is Extract<EgressOp, { type: "U" }> =>
-                op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID,
-        );
-        if (strayU) {
-            throw new EgressInvariantFaultError(
-                `record-only turn produced a non-system U op (rid ${strayU.rid}, msgid "${strayU.msgid}") — the record-only freeze must drop every non-system byte drift before the diff; this is a kernel-internal freeze/diff key mismatch, nothing was recorded`,
-            );
+        const isStrayU = (op: EgressOp): op is Extract<EgressOp, { type: "U" }> =>
+            op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID;
+        const strayUs = ops.filter(isStrayU);
+        if (strayUs.length > 0) {
+            const firstRid = strayUs[0]!.rid;
+            ops.splice(0, ops.length, ...ops.filter((op) => !isStrayU(op)));
+            if (!EGRESS_U_DROP_LOGGED.has(sessionId)) {
+                if (EGRESS_U_DROP_LOGGED.size >= 4096) EGRESS_U_DROP_LOGGED.clear();
+                EGRESS_U_DROP_LOGGED.add(sessionId);
+                loggerLog(
+                    "warn",
+                    `[storage] egress session=${sessionId}: record-only diff produced ${strayUs.length} non-system U op(s) (first rid ${firstRid}) — the freeze/diff structural pairing diverged on an idless key; the U row(s) were DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
+                );
+            }
         }
     }
     // #8098: armed turns hard-assert the op batch BEFORE anything is written
