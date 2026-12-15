@@ -152,7 +152,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         // as recordEgressReply).
                         const view = egressStore.egressStateView(session.id);
                         const ledgerIsHost =
-                            view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
+                            view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
                             || (egressStore.egressHasHostMsgid?.(session.id) ?? false);
                         if (view.length > 0 && !ledgerIsHost) {
                             const nowMs = Date.now();

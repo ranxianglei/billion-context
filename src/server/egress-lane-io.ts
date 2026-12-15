@@ -759,13 +759,18 @@ export function recordEgressReply(
         // copies the op log verbatim and tail-drops by msgid, and fold
         // coordinates index rows positionally, so extra "" rows break both
         // (every turn's reply would shift lengths and re-light dropped tails).
-        // A ledger holding any host-id row IS a host session; skip it.
+        // A ledger holding any host-id row IS a host session; skip it. The
+        // server-issued carriers (acp_summary_ fold carrier, acp_turn_sep_
+        // ordering separator) are NOT host ids — a record-only / idless lane
+        // that has had an ordering repair mint a separator must still record its
+        // reply (run4 proxy rv4-rv6: the separator flipped ledgerIsHost and the
+        // assistant reply was never appended).
         // #8514 defense: sticky — a session that EVER held a real msgid is a
         // host session even if a fold retired those rows from the view (the
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
