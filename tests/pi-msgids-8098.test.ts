@@ -117,7 +117,12 @@ test("#8098 responses: one entry splits into message + K function_call items →
         { type: "function_call_output", call_id: "c2", output: "b" },
         { type: "message", role: "user", content: [{ type: "input_text", text: "n" }] },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2", "t3", "t4", "u5"]);
+    const ids = laneMsgIdsForResponsesWire(wire, branch)!;
+    assert.deepEqual(ids.slice(0, 2), ["u1", "a2"]);
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/);
+    assert.match(ids[3], /^bilisrv-[0-9a-f]{24}$/);
+    assert.deepEqual(ids.slice(4), ["t3", "t4", "u5"]);
+    assert.equal(new Set(ids).size, ids.length);
 });
 
 test("#8098 responses: call-only assistant entry → first function_call consumes the entry", () => {
@@ -274,7 +279,11 @@ test("#8452-restart responses: orphaned toolCall → function_call_output rides 
         { type: "function_call", name: "read", call_id: "c1" },
         { type: "function_call_output", call_id: "c1", output: "No result provided" },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2-sr0"]);
+    const ids = laneMsgIdsForResponsesWire(wire, branch)!;
+    assert.deepEqual(ids.slice(0, 2), ["u1", "a2"]);
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/);
+    assert.match(ids[3], /^a2-sr0$/);
+    assert.equal(new Set(ids).size, ids.length);
 });
 
 test("#8452-restart anthropic: orphaned toolCall → merged tool_result element stamps the derived synthetic id", () => {

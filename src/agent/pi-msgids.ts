@@ -364,7 +364,21 @@ function walkSlots(
         }
         if (spec.kind === "fc") {
             if (fcBudget > 0) {
-                slots.push(fcOwnerId); // null when the owner had no id
+                // issue-26 / #8558-followup: the owner's id is ALREADY stamped —
+                // either by the reasoning item that consumed the asst candidate
+                // (qwen4-35b-a3b emits unsigned thinking → a reasoning item even
+                // when the entry also carries tool calls), or by an earlier fc in
+                // this same budget. Re-stamping fcOwnerId here duplicates the id
+                // and coreAlignEnvelopeIds' uniqueness floor refuses the whole
+                // envelope → the turn degrades to h_ → the #8452 egress gate
+                // rejects it (the dsh-responses red). Each continuation fc is a
+                // distinct wire element with no journal source of its own, so it
+                // gets a derived stable id (the #IR-CB srv contract) instead of
+                // colliding with the owner's stamp.
+                const base = serverItemWireId(wire[i]);
+                const n = srvCounts.get(base) ?? 0;
+                srvCounts.set(base, n + 1);
+                slots.push(n === 0 ? base : `${base}-${n}`);
                 fcBudget -= 1;
             } else if (p < cands.length && cands[p].cls === "asst") {
                 const c = cands[p];

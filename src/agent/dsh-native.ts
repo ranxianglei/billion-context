@@ -3077,17 +3077,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
     async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
-        const __dbgEnv = process.env.GATE_ENVELOPE_DEBUG !== undefined;
-        if (__dbgEnv) persistClientEvent(`[envelope-debug] ENTER toolsReady=${register.toolsReady} init=${init === undefined ? "undef" : "set"}`);
-        if (!register.toolsReady || init === undefined) {
-            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN toolsReady/init");
-            return;
-        }
+        if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
-        if (attr.state !== "ok") {
-            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN attr.state=${attr.state}`);
-            return;
-        } // non-plugin traffic carries no msgid channel
+        if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
         // #6880 side dispatches (declared auxiliary purpose — title-gen,
         // auto-review, single-shot aux) ride the server's SIDE LANE:
         // passthrough + tag strip only, kernel state untouched — and that
@@ -3098,75 +3090,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // calls were never part of the id-seam population either. Main
         // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
         // is applied only at header-stamp time), so this can't false-fire.
-        if (attr.purpose !== undefined) {
-            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN purpose=${attr.purpose}`);
-            return;
-        }
+        if (attr.purpose !== undefined) return;
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
-        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) {
-            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN incremental-marker");
-            return;
-        }
+        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) return;
         const body = init.body;
-        if (typeof body !== "string" || body.length === 0) {
-            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN body=${typeof body}:${typeof body === "string" ? body.length : "n/a"}`);
-            return;
-        } // stream/Request bodies ride content-derived
+        if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
-        const __dbgStore = dispatchScope.getStore();
-        const __dbgHost = __dbgStore?.messages;
-        if (__dbgEnv) {
-            const __fmt = detectWireFormat(parsed);
-            const __shape = Array.isArray(__dbgHost)
-                ? `len=${__dbgHost.length}`
-                : `hostMessages=${typeof __dbgHost}`;
-            persistClientEvent(`[envelope-debug] scope=${__dbgStore === undefined ? "none" : "set"} ${__shape} fmt=${__fmt}`);
-            // Wire dump: role/type per item + reminder flag, so a bail is traceable.
-            const __wire = __fmt === "responses" ? parsed.input : parsed.messages;
-            if (Array.isArray(__wire)) {
-                const __desc = __wire.slice(0, 60).map((it, idx) => {
-                    if (it === null || typeof it !== "object") return `${idx}:?`;
-                    const o = it as Record<string, unknown>;
-                    const role = typeof o.role === "string" ? o.role : "?";
-                    const typ = typeof o.type === "string" ? o.type : "-";
-                    let txt = "";
-                    const c = o.content;
-                    if (typeof c === "string") {
-                        txt = c;
-                    } else if (Array.isArray(c)) {
-                        for (const p of c) {
-                            if (p !== null && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string") {
-                                txt += (p as Record<string, unknown>).text as string;
-                            }
-                        }
-                    }
-                    const rem = txt.trimStart().startsWith("<system-reminder>") ? "/REM" : "";
-                    return `${idx}:${role}/${typ}${rem}`;
-                });
-                persistClientEvent(`[envelope-debug] wire[${__wire.length}] ${__desc.join(" ")}`);
-            }
-            // Store dump: role per message.
-            if (Array.isArray(__dbgHost)) {
-                const __roles = __dbgHost.slice(0, 60).map((m, idx) => {
-                    if (m === null || typeof m !== "object") return `${idx}:?`;
-                    const mm = m as Record<string, unknown>;
-                    return `${idx}:${typeof mm.role === "string" ? mm.role : "?"}`;
-                });
-                persistClientEvent(`[envelope-debug] store[${__dbgHost.length}] ${__roles.join(" ")}`);
-            }
-        }
-        const coreAligned = resolveEnvelopeMsgIds(parsed, __dbgHost);
-        if (coreAligned === undefined) {
-            if (process.env.GATE_ENVELOPE_DEBUG !== undefined) {
-                persistClientEvent(`[envelope-debug] resolveEnvelopeMsgIds BAIL — hostMessages=${Array.isArray(__dbgHost) ? __dbgHost.length : typeof __dbgHost} fmt=${detectWireFormat(parsed)} wireLen=${Array.isArray(parsed.input) ? parsed.input.length : Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : "?"}`);
-            }
-            return;
-        }
+        const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
+        if (coreAligned === undefined) return;
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
