@@ -80,24 +80,45 @@ export function egressAuthorityProbe(
     sessionId: string,
     log: (level: string, msg: string) => void,
 ): boolean {
-    const baseIndex = new Map<string, number>();
+    // id -> every base index carrying it, in order. A server-issued identity lane
+    // (#8514/#8716) records tool results and idless conversations with the
+    // placeholder id "" — several rows legitimately share one id, so a single
+    // first-index map cannot key them (opencodeeg 2026-12-15).
+    const basePositions = new Map<string, number[]>();
     base.forEach((m, i) => {
-        if (!baseIndex.has(m.id)) baseIndex.set(m.id, i);
+        const positions = basePositions.get(m.id);
+        if (positions) positions.push(i);
+        else basePositions.set(m.id, [i]);
     });
+    // Part 1 ORDER: all client ids that exist in the server view must appear in
+    // server-view order (append-only + client-side fold contract; reordering
+    // means the client is not echoing the server's conversation → that turn
+    // degrades to legacy). Match the Nth client row of an id against the Nth base
+    // row of that id (occurrence-aware, like the #8351 structural pass below): a
+    // first-wins index collapses every "" row onto the FIRST base index, so an
+    // in-order echo of two "" rows matches the same index twice and reads as a
+    // reorder (i <= cursor) — the probe fails and the flow freezes forever. A
+    // client row beyond the base's occurrence count for that id is fresh content,
+    // not an echo, and passes through unchecked.
+    const nextOccurrence = new Map<string, number>();
     let cursor = -1;
     for (const c of client) {
-        const i = baseIndex.get(c.id);
-        if (i === undefined) continue;
+        const positions = basePositions.get(c.id);
+        if (!positions) continue;
+        const occurrence = nextOccurrence.get(c.id) ?? 0;
+        if (occurrence >= positions.length) continue;
+        const i = positions[occurrence];
         if (i <= cursor) return false;
+        nextOccurrence.set(c.id, occurrence + 1);
         cursor = i;
     }
     let diverged = 0;
     const step = Math.max(1, Math.floor(client.length / 8));
     for (let i = 0; i < client.length; i += step) {
         const c = client[i];
-        const bi = baseIndex.get(c.id);
-        if (bi === undefined) continue;
-        const b = base[bi];
+        const positions = basePositions.get(c.id);
+        if (!positions) continue;
+        const b = base[positions[0]];
         const ct = typeof c.text === "string" ? c.text : "";
         const bt = typeof b.text === "string" ? b.text : "";
         if (c.contentType !== b.contentType || ct.length !== bt.length || (ct.length <= 32768 && ct !== bt)) diverged++;
