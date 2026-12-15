@@ -1046,8 +1046,9 @@ type ToolsOwner = {
     definitions: Map<string, ToolDefinition>;
     /** Names whose registration this owner has confirmed (register ok or adopted). */
     registered: Set<string>;
-    /** Disposers returned by register(); invoked on owner teardown. */
-    disposers: Set<() => void>;
+    /** Disposers returned by register(), keyed by tool name so a re-register
+     * replaces the stale handle instead of accumulating one per restore. */
+    disposers: Map<string, () => void>;
 };
 let toolsOwner: ToolsOwner | undefined;
 
@@ -1069,9 +1070,14 @@ function restoreTools(owner: ToolsOwner): void {
     register.toolsReady = false;
     try {
         let adopted = 0;
+        let firstError: unknown;
         owner.registered.clear();
+        // Re-resolve the surface per restore: a service rebind since the
+        // owner began must not strand restores on a dead snapshot.
+        const reg = registrationTools(owner.ctx);
+        owner.reg = reg;
         for (const [name, definition] of owner.definitions) {
-            if (owner.reg.get?.(name) !== undefined) {
+            if (reg.get?.(name) !== undefined) {
                 adopted++;
                 owner.registered.add(name);
                 continue;
@@ -1082,11 +1088,18 @@ function restoreTools(owner: ToolsOwner): void {
                 // a restart or dispose removes it and tools/change lets the next
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
-                const dispose = owner.reg.register(definition);
-                if (typeof dispose === "function") owner.disposers.add(dispose as () => void);
+                const dispose = reg.register(definition);
+                if (typeof dispose === "function") owner.disposers.set(name, dispose as () => void);
+                else owner.disposers.delete(name);
                 owner.registered.add(name);
             } catch (err) {
-                if (!errMessage(err).includes("already registered")) throw err;
+                if (!errMessage(err).includes("already registered")) {
+                    // Keep mounting the rest: one hard failure must not leave
+                    // every later tool unregistered on every retry. The first
+                    // error still fails the restore (readiness stays false).
+                    firstError ??= err;
+                    continue;
+                }
                 adopted++;
                 owner.registered.add(name);
             }
@@ -1095,6 +1108,7 @@ function restoreTools(owner: ToolsOwner): void {
             regAdoptLogged = true;
             persistClientEvent(`tool registration adopted ${adopted} pre-existing registration(s) from this process — continuing`);
         }
+        if (firstError !== undefined) throw firstError;
         register.toolsReady = owner.definitions.size > 0;
         if (!toolsAreReady()) {
             // Keep the confirmed subset: has() alone would keep this same
@@ -1120,15 +1134,22 @@ const CORDIS_ROOT = Symbol.for("cordis.root");
  * older builds) -- same object, so adoption/lifetime semantics are unchanged.
  */
 function registrationTools(ctx: PluginContext): PluginContext["tools"] {
-    const root = (ctx as unknown as Record<symbol, unknown>)[CORDIS_ROOT] as PluginContext | undefined;
+    // cordis 4.2 keys the root ctx by Symbol.for("cordis.root"); cordis 4.1
+    // (the dev/test build) used a plain `root` string property instead.
+    // Accept either shape so the lookup is not version-fragile — falling
+    // back to the scoped ctx on a host that HAS a root would silently
+    // re-confine the tools to one scope.
+    const holder = ctx as unknown as Record<symbol, unknown> & { root?: unknown };
+    const root = holder[CORDIS_ROOT] as PluginContext | undefined
+        ?? holder.root as PluginContext | undefined;
     return root?.tools ?? ctx.tools;
 }
 
-/** Invoke held registration disposers once; the set is cleared first so a
+/** Invoke held registration disposers once; the map is cleared first so a
  * re-entrant emit cannot double-invoke. Swallows errors: teardown must not
  * throw (the owner is closing either way). */
 function disposeRegistrations(owner: ToolsOwner): void {
-    const pending = [...owner.disposers];
+    const pending = [...owner.disposers.values()];
     owner.disposers.clear();
     for (const dispose of pending) {
         try { dispose(); } catch { /* owner is closing; a failing disposer must not block teardown */ }
@@ -1142,7 +1163,7 @@ function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     // the active owner restore). Disposing here would delete the very
     // definitions the new owner is about to adopt.
     if (toolsOwner !== undefined) toolsOwner.closed = true;
-    const owner: ToolsOwner = { ctx, reg: registrationTools(ctx), closed: false, restoring: false, definitions: new Map(), registered: new Set(), disposers: new Set() };
+    const owner: ToolsOwner = { ctx, reg: registrationTools(ctx), closed: false, restoring: false, definitions: new Map(), registered: new Set(), disposers: new Map() };
     toolsOwner = owner;
     register.toolsReady = false;
     register.pending = undefined;
@@ -1153,6 +1174,19 @@ function beginToolsOwner(ctx: PluginContext): ToolsOwner {
         if (toolsOwner === owner) {
             register.toolsReady = false;
             register.pending = undefined;
+        } else if (toolsOwner !== undefined && !toolsOwner.closed && toolsOwner.definitions.size > 0) {
+            // A superseded owner's teardown may have just removed
+            // registrations the active owner adopted (its registered set
+            // still claims them). Heal synchronously here instead of
+            // trusting a tools/change emit to reach the active owner's
+            // listener — readiness must never paper over a registry gap.
+            try {
+                restoreTools(toolsOwner);
+            } catch (err) {
+                register.toolsReady = false;
+                register.lastRegistrationError = errMessage(err);
+                armRecoveryTimer();
+            }
         }
     }, "bili: tool registration lifetime");
     ctx.on?.("tools/change", () => {
