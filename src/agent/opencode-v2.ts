@@ -525,10 +525,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  noteResponse records the fault through `lastError`, which this
          *  handler logs, so a stuck session stays visible instead of failing
          *  silently. The old self-heal (drop the ack on any failure → the
-         *  next turn re-creates) was REMOVED — the ack is kept now, so a hard
-         *  fault no longer triggers a silent create-resend. A host without
-         *  the seam never records acks — every turn re-creates (the universal
-         *  path, still correct, just no append anchors). */
+         *  next turn re-creates) was REMOVED (#8738) — the ack is kept now, so
+         *  a hard fault no longer triggers a silent create-resend, and cannot:
+         *  with create FENCED on a non-empty ledger (2026-12-15) a forgotten
+         *  ack would make the next create reject and spend the session. A host
+         *  without the seam never records acks — every turn degrades to
+         *  create, which is allowed for the FIRST message only and fenced
+         *  after. */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
             if (response === undefined) return;
@@ -653,8 +656,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (respReg) registrations.push(respReg);
         } catch {
             // hosts without an http.response seam keep the 30s pending TTL
-            // fallback (incremental); the envelope re-creates every turn
-            // (the universal recovery — still correct, just no append anchors)
+            // fallback (incremental); the envelope degrades to a `create` every
+            // turn, which the fence allows for the FIRST message only (a later
+            // create is rejected — the session is spent), so the seam is
+            // mandatory for any envelope session that outlives its first turn.
         }
 
         try {

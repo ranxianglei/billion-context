@@ -47,7 +47,7 @@
 // manual /compact is rare and auto mode is off).
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,7 +71,8 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
-import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+import { createEnvelopeAttach, zipWireEntries, type EnvelopePersist } from "./envelope-attach.js";
+import { stateDir } from "../paths.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2932,7 +2933,32 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // x-bili-msg-ids stamp below, byte-identical to before — and log once
     // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
     // silent steady-state; see the scoping note at the stamp site).
-    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-15 create fence: dsh runs one-shot per turn (`dsh headless
+    // --session-id`), so the envelope client's in-memory ack boundary dies with
+    // the process — a restarted turn would shape a `create`, which the fence
+    // rejects on a live ledger (session spent). Persist the boundary per sid
+    // under the billion-context state dir so the next turn hydrates and appends.
+    const envAckDir = path.join(stateDir(), "dsh-envelope-acks");
+    const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
+    const dshEnvelopePersist: EnvelopePersist = {
+        load(sid) {
+            try {
+                const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
+                if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
+                    typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
+                return undefined;
+            } catch { return undefined; }
+        },
+        save(sid, boundary) {
+            // best-effort: a failed save only costs the NEXT turn its append
+            // (a visible 400), never corrupts a live session.
+            try {
+                mkdirSync(envAckDir, { recursive: true });
+                writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
+            } catch { /* best-effort */ }
+        },
+    };
+    const dshEnvelope = createEnvelopeAttach(dshEnvelopePersist);
     // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
     // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
     // pairing for a turn full-resent with zero signal in any log (the same
@@ -3013,10 +3039,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // records the fault through `lastError`, so a stuck session stays
         // visible instead of failing silently. The old self-heal (drop the ack
         // on any failure → the next turn re-creates) was REMOVED — the ack is
-        // kept now, so a hard fault no longer triggers a silent create-resend.
-        // The conversation header is stamped by the client on every envelope
-        // turn, and the SDK's own `sent` set filters to envelope dispatches —
-        // so it alone is the gate (pi precedent, pi.ts noteEnvelopeResponse).
+        // kept now, so a hard fault no longer triggers a silent create-resend
+        // (and could not: with create FENCED on a non-empty ledger, 2026-12-15,
+        // a forgotten ack would make the next create reject and spend the
+        // session — this seam is mandatory). The conversation header is stamped
+        // by the client on every envelope turn, and the SDK's own `sent` set
+        // filters to envelope dispatches — so it alone is the gate (pi
+        // precedent, pi.ts noteEnvelopeResponse).
         const conversationId = headers?.["x-bili-plugin-conversation"];
         if (conversationId !== undefined) {
             dshEnvelope.noteResponse(conversationId, response.status, response.headers);

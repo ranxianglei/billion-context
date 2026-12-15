@@ -286,9 +286,25 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
-export function createEnvelopeAttach(): EnvelopeAttach {
+/** Host-owned persistence of the ack boundary (2026-12-15 create fence): a host
+ *  that restarts its process per turn (dsh one-shot `dsh headless --session-id`)
+ *  must restore the last-acked boundary or its next request shapes a `create`,
+ *  which the fence rejects on a live ledger (session spent). The SDK stays
+ *  storage-agnostic — the host supplies load/save (file, DB, ...). Absent this
+ *  the state is purely in-memory (a long-lived host that never restarts needs
+ *  nothing); a host that restarts and passes nothing spends its session on the
+ *  first post-restart turn (the fence's designed consequence). */
+export interface EnvelopePersist {
+    load(sid: string): { base: number; count: number } | undefined;
+    save(sid: string, boundary: { base: number; count: number }): void;
+}
+
+export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach {
     const client = new EnvelopeClientState();
     let lastBail = "";
+    /** sids already seeded from `persist` this process — a live ack always wins,
+     *  so this only skips the (cheap) re-read after the first hydrate. */
+    const hydrated = new Set<string>();
     return {
         get lastBail() { return lastBail; },
         client,
@@ -326,6 +342,13 @@ export function createEnvelopeAttach(): EnvelopeAttach {
             // entry's role is the SERVER's call — assertLaneWireEntry rejects a
             // malformed entry (visible 400 by the 2026-12-04 ruling). The client
             // never pre-judges a server 400.
+            // Seed the boundary from host persistence ONCE per sid, before
+            // shaping (2026-12-15 fence: a restarted per-turn process must
+            // append from its restored boundary, not fall back to create).
+            if (persist !== undefined && !hydrated.has(sid)) {
+                hydrated.add(sid);
+                client.hydrate(sid, persist.load(sid));
+            }
             const env = client.shape(sid, entries);
             if (env === undefined) {
                 lastBail = "client state refused (empty branch)";
@@ -363,6 +386,15 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 }
             }
             client.noteResponse(sid, status, rec);
+            // Persist the boundary so a restarted per-turn process (dsh) resumes
+            // with an append instead of a fenced create. Only a LIVE boundary is
+            // saved; a fault that dropped it leaves the last good file — a
+            // re-hydrate then re-tries the append and a dead anchor faults
+            // visibly (reanchor), never silently.
+            if (persist !== undefined) {
+                const b = client.boundary(sid);
+                if (b !== undefined) persist.save(sid, b);
+            }
         },
     };
 }
