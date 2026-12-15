@@ -459,7 +459,14 @@ async function main() {
   // only for Lane E (pass ENVELOPE_ROLLOUT explicitly) so Lanes A/B keep
   // measuring the baseline (plane-off) behavior.
   const ENVELOPE_ROLLOUT = { egressPlane: true, pluginEnvelope: true };
-  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : null) =>
+  // Default (no --snapbase-full): EXPLICIT egressPlane:false. The knob
+  // flipped to DEFAULT-ON with the 2026-12-09 ruling (unset config key =
+  // ON), and the 2026-12-14 identity ruling refuses anonymous requests
+  // under the plane — so "key absent" is no longer the plane-off baseline
+  // Lanes A/B measure. Writing false explicitly keeps the documented
+  // default-gate semantics (plane-off baseline, byte-comparable to
+  // pre-plane runs) instead of silently inheriting the ON default.
+  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : { egressPlane: false }) =>
     fs.writeFileSync(
       biliConfig,
       JSON.stringify(
@@ -479,8 +486,9 @@ async function main() {
           // --snapbase-full: run the egress op-log plane fully ON for the
           // WHOLE invocation (rollout.features.egressPlane — the retired
           // snapBase v2 key would be a silent no-op now). Absent flag =
-          // plane off (the shipped default), so a normal gate run stays
-          // byte-identical to pre-plane. --envelope alone keeps Lanes A/B
+          // EXPLICIT egressPlane:false — the knob is DEFAULT-ON since the
+          // 2026-12-09 ruling, so the baseline must be written out, not
+          // implied by an absent key. --envelope alone keeps Lanes A/B
           // plane-off too (baseline-comparable): Lane E rewrites this file
           // with egressPlane+pluginEnvelope ON and restarts the proxy for
           // its own legs (the envelope is gated under egressPlane by

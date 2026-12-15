@@ -262,9 +262,17 @@ export async function prepareGoogle(
                 // element count < core count, no ambiguity).
                 const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
                 const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
+                // §14 (f93c3ad94): envelope create/re-anchor rides this lane
+                // too — a "" tool-result element is legitimate and reaches
+                // BOTH arms; allowEmpty opts in exactly like stage0's and the
+                // anthropic twin's do (#8692). The stamped-header channel
+                // filters empty entries upstream; the biliMsgIds BODY field
+                // does not — under §14 "" is a legal id there too, so both id
+                // channels ride this relaxation (an old client simply never
+                // sends "").
                 const v = wireHit
-                    ? validateWireMsgIds(incomingMsgIds, wireG!)
-                    : validateMsgIds(incomingMsgIds, msgs.length);
+                    ? validateWireMsgIds(incomingMsgIds, wireG!, true)
+                    : validateMsgIds(incomingMsgIds, msgs.length, true);
                 if (v.ok) {
                     msgs = wireHit
                         ? applyWireMsgIdPin(msgs, wireG!, v.ids)
@@ -559,6 +567,9 @@ export async function prepareGoogle(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8552: pass the client-identity channel state so the record catch can
+                    // refine egress_identity → envelope_required when this turn had NO channel.
+                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);

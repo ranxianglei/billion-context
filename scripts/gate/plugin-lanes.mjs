@@ -66,6 +66,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
+import { logFirstMatch, logHas, logLastMatch, logMatches, logSize, logUnknownTools, readJsonl } from "./bounded-read.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -178,12 +179,6 @@ async function freePort() {
     s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
   });
 }
-function readJsonl(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-}
-
 function dbAll(dbPath, sql, params = []) {
   if (!fs.existsSync(dbPath)) return [];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -448,9 +443,8 @@ async function runLane(agent, recipe) {
     agent, laneDir, workDir: path.join(laneDir, "work"), cand, candV: candPkg.version,
     recUrl, recPort, recOut, baseEnv, writeWindow, biliLog, biliJson, TMO,
     xdgState, proxy: null, proxyPort: null, extraModels,
-    readLog: () => { try { return fs.readFileSync(biliLog, "utf8"); } catch { return ""; } },
     harvestWireModels: () => {
-      for (const m of (fs.existsSync(biliLog) ? fs.readFileSync(biliLog, "utf8") : "").matchAll(/\[window\] model=([^\s]+) source=/g)) {
+      for (const m of logMatches(biliLog, /\[window\] model=([^\s]+) source=/g)) {
         if (m[1] !== MODEL1.model && !extraModels.includes(m[1])) extraModels.push(m[1]);
       }
     },
@@ -538,9 +532,11 @@ async function runLane(agent, recipe) {
     // Do NOT slice at the first [window-change]: source flips (configured→
     // runtime-info, #2283) land mid-t1 and truncate the phase before the
     // payload-bearing idle lines, zeroing p1 and mis-seeding mid.
-    const log1 = ctx.readLog();
-    const usageMatches = [...log1.matchAll(/nudge idle: usage=\d+% \((\d+)\//g)];
-    const p1idle = usageMatches.length ? Math.max(...usageMatches.map((m) => Number(m[1]))) : 0;
+    // #30 log hygiene: stream the bili log line-by-line instead of
+    // materializing the whole file (pattern is line-local; Math.max over ALL
+    // matches kept — NOT last-match semantics).
+    let p1idle = 0;
+    for (const m of logMatches(biliLog, /nudge idle: usage=\d+% \((\d+)\//g)) p1idle = Math.max(p1idle, Number(m[1]));
     // wire seed: the biggest t1 request body ≈ the real live payload
     // (scaffolding included). Idle log lines lag the final corpus read —
     // a container run seeded mid from a stale idle line (9.3k) while the
@@ -569,7 +565,10 @@ async function runLane(agent, recipe) {
       if (recipe.setWindow) await recipe.setWindow(ctx, mid);
       await restartLaneProxy(ctx, recipe);
       await new Promise((r) => setTimeout(r, 1000));
-      const mark = ctx.readLog().length;
+      // #30: byte mark via stat (the old code read the whole file just for
+      // .length). Marks are byte offsets now — for ASCII logs identical to
+      // the old char marks; see bounded-read.mjs header.
+      const mark = logSize(biliLog);
       // dsh: a leading cheap tool call guarantees ≥2 LLM requests — the
       // boot-time model-info resolve races adapter registration and only
       // request #2+ carries the window header after the 1s retry (see
@@ -577,8 +576,9 @@ async function runLane(agent, recipe) {
       const warm = recipe.warmupPrefix || "";
       t2 = await recipe.turn(ctx, warm + `Without reading any file again, and WITHOUT calling any tool (no search_context, no file reads, no commands — tool use invalidates the measurement): reply with ONLY the TITLE line of section S07.`, sid, "t2");
       fs.writeFileSync(path.join(ctx.laneDir, `turn-t2.txt`), t2.out || "");
-      const after = ctx.readLog().slice(mark);
-      const um = [...after.matchAll(/usage=(\d+)% \((\d+)\//g)].pop();
+      // #30: delta since `mark`, streamed from the byte offset; last-match
+      // semantics (.pop()) kept via logLastMatch.
+      const um = logLastMatch(biliLog, /usage=(\d+)% \((\d+)\//g, mark);
       const usagePct = um ? Number(um[1]) : -1;
       const payload = um ? Number(um[2]) : 0;
       // in-band AND a real S07 answer — a wrong-marker reply (model echoes
@@ -604,7 +604,8 @@ async function runLane(agent, recipe) {
     // claude-code retries forever when usage sits knife-edge (~100%) — fold
     // deeper so the turn lands WITH margin instead of riding the limit.
     // last payload seen in the log (t2's) feeds adaptive small-window recipes
-    const lastUsage = [...ctx.readLog().matchAll(/usage=\d+% \((\d+)\//g)].pop();
+    // #30: last-match over the streamed log (whole-file semantics kept).
+    const lastUsage = logLastMatch(biliLog, /usage=\d+% \((\d+)\//g);
     const lastP = lastUsage ? Number(lastUsage[1]) : 0;
     const smallWin = recipe.smallWindow ? recipe.smallWindow(ctx, lastP) : SMALL_WINDOW;
     writeWindow(smallWin);
@@ -631,7 +632,7 @@ async function runLane(agent, recipe) {
       // Direct evidence = the last preflight trigger line's raw wire estimate.
       // Without one (clean t3, no over-window request ran yet) assume the
       // WORST CASE: the fold removed nothing net, floor ≈ the t2-end payload.
-      const floorM = [...ctx.readLog().matchAll(/local-est=[\d.]+ raw=(\d+)/g)].pop();
+      const floorM = logLastMatch(biliLog, /local-est=[\d.]+ raw=(\d+)/g);
       const floor = floorM ? Number(floorM[1]) : lastP;
       const headroom = (w) => Math.min(OUTPUT_TOKENS, Math.floor(w / 4));
       if (floor > 0 && floor >= smallWin - headroom(smallWin)) {
@@ -783,7 +784,7 @@ async function runLane(agent, recipe) {
           `before sha256=${baselineHash} after sha256=${nowHash}${nowSystem !== null && baselineSystem !== null && nowSystem !== baselineSystem ? " — SYSTEM PROMPT CHANGED" : ""}`);
         const systemUs = systemUCount(dbFile, nowSession);
         record(agent, `cycle ${cycle}: no system U rows`, systemUs === 0, `${systemUs} system U row(s)`);
-        const boundaryLog = /acp-gen-boundary|Generation boundary:/.test(ctx.readLog());
+        const boundaryLog = logHas(biliLog, /acp-gen-boundary|Generation boundary:/);
         record(agent, `cycle ${cycle}: no generation-boundary false positive`, !boundaryLog,
           boundaryLog ? "bili log contains acp-gen-boundary / Generation boundary evidence" : "no boundary log evidence");
       }
@@ -801,7 +802,10 @@ async function runLane(agent, recipe) {
   const reqs = allLines.filter((r) => r.tag === "req");
   const respBySeq = new Map(allLines.filter((r) => r.tag === "resp").map((r) => [r.seq, r]));
   const errSeqs = new Set(allLines.filter((r) => r.tag === "error").map((r) => r.seq));
-  const log = ctx.readLog();
+  // #30: the whole-file `log` snapshot is gone — every probe below streams
+  // the bili log through the bounded-read log helpers (all of their patterns
+  // are line-local; the unknown-tool scan keeps cross-line-quote spans via
+  // the carry state machine, pinned by tests/gate-bounded-log-read.test.ts).
   record(agent, "upstream saw traffic", reqs.length > 0, `${reqs.length} requests`);
 
   // #3475 protocol matrix: hard wire-shape assertion — every door POST at the
@@ -864,7 +868,7 @@ async function runLane(agent, recipe) {
         `${blocked.kind}-blocked: ${blocked.reason} — ${blocked.kind === "env" ? "turn-dependent records below are excluded from the gate tally (opencode2/#3461 rule); rerun against an endpoint exposing a real " + expect.door + " door for the full verdict" : "nothing ran (client cannot express this api yet); the whole lane is excluded from the tally and auto-promotes when the client ships the protocol"}`);
     }
   }
-  const fold = /acp-compress-obs\] shrink (\d+)%/.exec(log);
+  const fold = logFirstMatch(biliLog, /acp-compress-obs\] shrink (\d+)%/);
   record(agent, "fold fired (preflight or model-side)", !!fold, fold ? `shrink ${fold[1]}%` : "no acp-compress-obs line");
   const t4txt = fs.existsSync(path.join(ctx.laneDir, "turn-t4.txt")) ? fs.readFileSync(path.join(ctx.laneDir, "turn-t4.txt"), "utf8") : "";
   record(agent, "S07 recalled post-fold (t4)", MARK_RE(6).test(t4txt), `"${t4txt.trim().slice(0, 80)}"`);
@@ -889,7 +893,7 @@ async function runLane(agent, recipe) {
   // claude lane, 0 compress tool-calls over 78 wire requests, 0 compress-exchange
   // deletions in egress_flow, egress_block_state empty). Removed; the b-range
   // consumption line is the real-model signal, carrier removal stays CI-asserted.
-  const distill = /tier-(\d+)->(\d+) distillation merged b-range (\S+)/.exec(log);
+  const distill = logFirstMatch(biliLog, /tier-(\d+)->(\d+) distillation merged b-range (\S+)/);
   if (distill) {
     record(agent, "t2 distill consumed tier-1 b-range on real model", true,
       `tier-${distill[1]}→tier-${distill[2]} merged b-range ${distill[3]}; carrier removal kernel-asserted by tests/t1t2-distill-e2e.test.ts (eg-on≡eg-off)`);
@@ -948,7 +952,7 @@ async function runLane(agent, recipe) {
       }
     }
     record(agent, "plugin lane claimed (x-bili-plugin)", claim === recipe.pluginAgent,
-      claim ? `session metadata.pluginAgent=${claim} (${claimSrc})` : `no pluginAgent in index.db or session files; log source=plugin=${/source=plugin/.test(log)}`);
+      claim ? `session metadata.pluginAgent=${claim} (${claimSrc})` : `no pluginAgent in index.db or session files; log source=plugin=${logHas(biliLog, /source=plugin/)}`);
   } else {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
@@ -1031,9 +1035,9 @@ async function runLane(agent, recipe) {
   }
 
   const wireNudge = reqs.some((r) => NUDGE_WIRE_RE.test(JSON.stringify(r.body || {})));
-  const logNudge = /nudge INJECT T/.test(log);
-  const logSuppressed = /nudge ARMED-SUPPRESSED/.test(log);
-  const logIdle = /nudge idle:/.test(log);
+  const logNudge = logHas(biliLog, /nudge INJECT T/);
+  const logSuppressed = logHas(biliLog, /nudge ARMED-SUPPRESSED/);
+  const logIdle = logHas(biliLog, /nudge idle:/);
   const nudgeGuaranteed = wireNudge || (marathonFast && logIdle);
   record(agent, marathonFast ? "nudge evidence (fast subset: not guaranteed)" : "nudge reached the model (hard)", nudgeGuaranteed,
     `${wireNudge ? "wire:seen" : "wire:MISSING"} / ${logNudge ? "log:INJECT" : "log:none"}${logSuppressed ? " / log:ARMED-SUPPRESSED(#3401 shape)" : ""}${logIdle ? " / log:idle" : ""}${logNudge && !wireNudge && !logSuppressed ? " / INJECT-but-never-forwarded: nudge text never reached upstream (check preflight fail-fast loops)" : ""}${marathonFast && !wireNudge && logIdle ? " / fast subset did not cross the 50K pending threshold; full 36-chunk gate keeps this hard" : ""}`);
@@ -1061,9 +1065,9 @@ async function runLane(agent, recipe) {
       anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
   }
 
-  const noise = (log.match(/unknown tool "[^"]+"/gi) || []).slice(0, 3);
+  const noise = logUnknownTools(biliLog, 3);
   record(agent, "no unknown-tool loops", noise.length === 0, noise.join(" | "));
-  const exec = /\[plugin\] tool (compress|acp_status) executed via plugin/.exec(log);
+  const exec = logFirstMatch(biliLog, /\[plugin\] tool (compress|acp_status) executed via plugin/);
   if (exec) record(agent, "model invoked plugin tool", true, exec[0].slice(0, 120));
 
   ctx.killInstances();

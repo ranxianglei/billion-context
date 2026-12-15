@@ -133,9 +133,16 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  `chain_anchor_unresolved` (2026-12-10 owner ruling — previous_response_id
  *  as identity anchor: a declared chain turn whose record would rewrite or
  *  retire ledger rows) recovery = resend the full input without
- *  previous_response_id — the ledger is untouched. */
+ *  previous_response_id — the ledger is untouched.
+ *  `envelope_required` (#8552): a recordable plugin-mode turn reached the
+ *  egress record with NEITHER an x_bili_env envelope NOR the legacy biliMsgIds
+ *  carrier — the host id seam bailed and the kernel fell back to a content
+ *  hash. This is the CLEAR form of an egress_identity fault whose cause is a
+ *  missing id channel (vs. an id that was sent and lost). recovery = the
+ *  client must attach an id channel (envelope or biliMsgIds); the ledger is
+ *  untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -148,8 +155,50 @@ export function envelopeGateOn(sessionId: string): boolean {
     return egressPlaneGateOn() && featureEnabled("pluginEnvelope");
 }
 
-function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved", detail: string): never {
+function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required", detail: string): never {
     throw new EnvelopeRejectError(sessionId, fault, detail);
+}
+
+/** #8552 (owner ruling 2026-12-14, "开工"): the egress record's identity
+ *  assertion. When a turn FAULTS the host-id gate (EgressIdentityFaultError →
+ *  the lane catch maps it to x-bili-env-fault:egress_identity), the fault has
+ *  two very different causes and the client's recovery differs:
+ *
+ *   (a) the turn carried NO client id channel at all — neither an x_bili_env
+ *       envelope nor the legacy biliMsgIds carrier. The host id seam bailed and
+ *       the kernel fell back to a content hash. This is a MISSING-CHANNEL
+ *       problem → 400 `envelope_required` (the clear, actionable form: attach
+ *       an id channel). This is the "逼迫出来" forcing function — a client that
+ *       silently drops its ids gets a loud, specific fault instead of a generic
+ *       identity one.
+ *   (b) the turn DID offer a channel (envelope or biliMsgIds) but the id still
+ *       did not land → keep `egress_identity` (the harder root-cause case: the
+ *       id was lost between client and storage, #8552's open investigation).
+ *
+ *  The exemption key is "has a client id channel" (envelope OR biliMsgIds), NOT
+ *  "must have envelope": the incremental lane re-entry (the server self-stamps
+ *  biliMsgIds, src/incremental-lane.ts) and envelope-bail fallback turns (dsh/pi
+ *  legacy) therefore keep recording — and keep the egress_identity fault — and
+ *  are never 400'd by this assertion. proxy mode (pluginMode:false) is exempt:
+ *  an idless proxy client is the legitimate #8514 target (it records under the
+ *  server-issued rid), not a contract violation. gate off is exempt: no envelope
+ *  contract exists.
+ *
+ *  Returns silently when the turn is exempt (any channel present, proxy mode,
+ *  or gate off) — the caller then throws its original egress_identity fault.
+ *  Throws EnvelopeRejectError("envelope_required") ONLY for the missing-channel
+ *  plugin-mode case. */
+export function assertEnvelopeRequiredForRecord(
+    sessionId: string,
+    s: { gateOn: boolean; pluginMode: boolean; hasEnvelope: boolean; hasMsgIds: boolean },
+    originalDetail: string,
+): void {
+    if (!s.gateOn) return;
+    if (!s.pluginMode) return;
+    if (s.hasEnvelope) return;
+    if (s.hasMsgIds) return;
+    loggerLog("warn", `[envelope][${sessionId}] recordable plugin-mode turn carried NO id channel (no x_bili_env, no biliMsgIds) — 400 envelope_required (host id seam bailed; original egress fault: ${originalDetail})`);
+    reject(sessionId, "envelope_required", `recordable plugin-mode turn carried no client id channel (no x_bili_env envelope, no biliMsgIds) — the host id seam bailed and the kernel fell back to a content hash; attach an id channel (original egress fault: ${originalDetail})`);
 }
 
 /** Parse + validate the body field. Throws EnvelopeRejectError on any
@@ -174,17 +223,18 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
         const e = entries[i] as Record<string, unknown> | null;
         if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
         const id = e.id;
-        // P1: no content-hash fallback in this protocol — a missing/bad id
-        // fails the turn instead of minting an h_ the client can never
-        // align to.
-        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the host
+        // never gave an id to (opencode V2 tool-result) rides as "" and the server
+        // records it under its dispatched rid. A missing/non-string id is still
+        // malformed; an EMPTY id is allowed (only this lane opts in).
+        if (typeof id !== "string") reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
         const msg = e.msg;
         if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
         assertWireEntry(msg as Record<string, unknown>, i, sessionId);
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
 }
 
@@ -404,14 +454,14 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         const e = entries[i] as Record<string, unknown> | null;
         if (typeof e !== "object" || e === null) reject(sessionId, "envelope_malformed", `entry ${i} is not an object`);
         const id = e.id;
-        if (typeof id !== "string" || id.length === 0) reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
+        if (typeof id !== "string") reject(sessionId, "envelope_malformed", `entry ${i} has no id`);
         const msg = e.msg;
         if (typeof msg !== "object" || msg === null || Array.isArray(msg)) reject(sessionId, "envelope_malformed", `entry ${i}.msg is not an object`);
         assertLaneWireEntry(msg as Record<string, unknown>, lane, i, sessionId);
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
     return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
 }
 
