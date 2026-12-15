@@ -85,7 +85,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
 | E1 | record succeeds | ack stamped `<base_rid>,<count>` | all 4 | `envelope-e2e.test.ts` ✅ |
-| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client forgets anchor → next request `create` → self-heal (the element is NOT permanently lost) | all 4 | ⚠️ **no direct test** (GAP-3, §5) — `egressRecordOk` stays false, ack gate `envRaw!==undefined && egressRecordOk` holds |
+| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client forgets anchor → next request `create` → self-heal (the element is NOT permanently lost) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails with `got 1,1`) |
 | E3 | identity / chain anchor fault | rethrow → `400` (self-heal via `envelope_required` / chain path), no ack | all 4 | `envelope-required.test.ts`, `egress-authority-rethrow.test.ts` ✅ |
 | E4 | invariant fault | rethrow → `500`, no ack | all 4 | `egress-authority-ladder.test.ts` ✅ |
 | E5 | empty-diff no-op record | returns non-null (the previous view) → ack STILL stamped → no "create storm" | all 4 | `egress-record.test.ts`, `envelope-e2e.test.ts` ✅ |
@@ -166,7 +166,7 @@ node --test-concurrency=1 tests/envelope-client.test.ts \
     tests/envelope-unit.test.ts tests/envelope-wire-roundtrip.test.ts \
     tests/envelope-attach-sdk.test.ts
 
-# the full envelope suite (47 tests as of #8718)
+# the full envelope suite (48 tests as of #8718 — includes envelope-ack-gating.test.ts)
 node --test-concurrency=1 tests/envelope-*.test.ts \
     tests/crosslane-wire-pin.test.ts \
     tests/stage0-wire-pin-empty-envelope.test.ts \
@@ -226,7 +226,7 @@ closed to `create`), but each is worth closing.
 |---|---|---|---|
 | **GAP-1** | rid anchor has no **end-to-end** e2e (`envelope-e2e.test.ts` appends all use `anchorId`, 0 use `anchorRid`) | client-side `""`-id + rid tests exist; the server resolver is unit-tested | add an e2e leg that appends by `anchorRid` only (no `anchorId`), assert the ledger aligns |
 | **GAP-2** | `egressFlowMsgidByRid` real SQL is only exercised against a fake Map, never a real DB | the query is trivial and the index exists (`schema.ts` `(session_id, rid)`) | add a test that opens a real `sessions/index.db`, folds a rid, and recovers it via the real SQL path |
-| **GAP-3** | the **ack gate** (record swallowed → no ack) has no direct test, yet the PR body claims "单测覆盖 envelope 套件" (inaccurate) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | borrow the race-flag seam from `tests/issue7574-egress-seam.test.ts:36` (`MemStore.race=true` → append throws `EgressConcurrentWriteError`) and assert the response carries NO `x-bili-ack`; OR fix the PR body claim |
+| **GAP-3** | ~~the **ack gate** (record swallowed → no ack) has no direct test~~ **CLOSED** by `tests/envelope-ack-gating.test.ts` (commit 55df2c600) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | ✅ **done** — race-flag seam from `tests/issue7574-egress-seam.test.ts:36` lifted to HTTP (`EgressConcurrentWriteError` on the op-log store's append); asserts the swallowed-record turn carries NO `x-bili-ack` + records nothing + the next create converges. Red-green verified: removing the gate fails with `must NOT stamp the ack (got 1,1)` |
 | **GAP-4** | the **google lane** ack has no e2e assertion (`:generateContent` is not in `envelope-e2e.test.ts`) | google's gate is structurally identical to the covered lanes | add a google-lane leg to `envelope-e2e.test.ts` asserting the ack |
 
 ---
