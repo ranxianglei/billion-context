@@ -148,7 +148,7 @@ export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[]
  *  grouping can't express the envelope: any core lacks a non-negative
  *  integer wireIndex, or the index range has a gap (a vanished wire element
  *  has no group head to carry its host id → safe degrade to content-derived). */
-type WirePinGroups = {
+export type WirePinGroups = {
     /** Lowest wireIndex present (openai/responses hoist the leading
      *  system/developer run, so the first surviving core may start past 0). */
     min: number;
@@ -237,6 +237,78 @@ export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, id
         const pos = g.indexOf(i);
         return { ...m, id: renderCoreId(ids[w - groups.min]!, pos) };
     });
+}
+
+// #8631: pin-time identity-claim screen. The ledger keys identity by
+// (msg_id, role, kind) — ingest appends a second LIVE row when the SAME
+// msg_id arrives with a DIFFERENT (role, kind) at a different content_hash,
+// i.e. one msg_id starts speaking for two identities. The full-list pin is
+// the only pin form that can hand the ledger such a pair (every other form
+// refuses an id the ledger already holds), so it screens the reused ids
+// first: claimed pairs that ALL match the incoming core's (role,
+// contentType) are a legal repeat of one identity (ingest appends nothing
+// new for equal content, and same-identity repeats are the #7851 case); ANY
+// mismatching pair means the pin would mint a cross-identity reuse — the
+// caller then degrades the WHOLE field to content-derived ids (never a
+// partial pin, never a 400).
+//
+// Legacy `kind = 'message'`: rows written before CoreMessage carried
+// contentType (schema DEFAULT) have no kind to compare; such a pair matches
+// on role alone so an old install does not silently lose the pin.
+export function claimPairKey(role: string, contentType: string): string {
+    return `${role}\u0000${contentType}`;
+}
+
+export interface PinClaimConflict {
+    /** The incoming id whose ledger claim(s) do not match this turn's core. */
+    id: string;
+    /** Pairs the ledger already has for this id (claimPairKey form). */
+    claimed: string[];
+    /** The pair this turn would add. */
+    wanted: string;
+}
+
+/** #8631: conflicts between the incoming id↔core pairing and the ledger's
+ *  live claims. \`wire !== null\` = wire-element form (each id binds the
+ *  GROUP head core, the same convention as applyWireMsgIdPin); null = per-core
+ *  form (ids[i] binds msgs[i]). Unknown/absent claim = the id is free. An
+ *  empty result = the pin is safe to apply; non-empty = degrade the field. */
+export function screenPinClaims(
+    msgs: readonly BiliMessage[],
+    ids: readonly string[],
+    wire: WirePinGroups | null,
+    claims: ReadonlyMap<string, ReadonlySet<string>>,
+): PinClaimConflict[] {
+    const conflicts: PinClaimConflict[] = [];
+    const check = (id: string, role: string, contentType: string): void => {
+        const claimed = claims.get(id);
+        if (claimed === undefined || claimed.size === 0) return;
+        const wanted = claimPairKey(role, contentType);
+        for (const pair of claimed) {
+            if (pair === wanted) continue;
+            const sep = pair.indexOf("\u0000");
+            const cRole = sep < 0 ? pair : pair.slice(0, sep);
+            const cKind = sep < 0 ? "" : pair.slice(sep + 1);
+            if (cRole === role && (cKind === contentType || cKind === "message")) continue;
+            conflicts.push({ id, claimed: [...claimed], wanted });
+            return;
+        }
+    };
+    if (wire === null) {
+        const n = Math.min(msgs.length, ids.length);
+        for (let i = 0; i < n; i++) {
+            const m = msgs[i]!;
+            check(ids[i]!, m.role, m.contentType);
+        }
+        return conflicts;
+    }
+    for (const [w, group] of wire.groups) {
+        const idx = w - wire.min;
+        const head = group[0] === undefined ? undefined : msgs[group[0]];
+        if (head === undefined || idx < 0 || idx >= ids.length) continue;
+        check(ids[idx]!, head.role, head.contentType);
+    }
+    return conflicts;
 }
 
 // #5719: the lane resolver's identity input — same degrade-over-mispair

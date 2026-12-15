@@ -50,6 +50,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
+import { claimConflictSummary, pinClaimConflicts } from "../pin-claims.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
@@ -341,10 +342,21 @@ export async function prepareAnthropic(
                 // never sends "").
                 const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true) : validateMsgIds(idsFullForm, msgs.length, true));
                 if (v !== undefined && v.ok) {
-                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
-                    originalMessages = msgs;
-                    noteMsgIdObservation(session, v.ids, msgs, log, sessionId);
-                    msgidPinMode = "incremental";
+                    // #8631: the full-list pin is the ONLY pin form that may
+                    // re-claim an id the ledger already holds; screen the
+                    // live identity claims first (a mismatching pair would
+                    // append a second row for one msg_id). Degrade the WHOLE
+                    // field, never a partial pin, never a 400.
+                    const claimConflicts = pinClaimConflicts(sessionId, msgs, v.ids, wireHit ? wireG : null);
+                    if (claimConflicts.length > 0) {
+                        log("warn", `[${sessionId}] [msgid] pin claim conflict (${claimConflictSummary(claimConflicts)}) — falling back to content-derived ids (#8631)`);
+                        msgidPinMode = "full";
+                    } else {
+                        msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+                        originalMessages = msgs;
+                        noteMsgIdObservation(session, v.ids, msgs, log, sessionId);
+                        msgidPinMode = "incremental";
+                    }
                 } else if (v !== undefined) {
                     log("warn", `[${sessionId}] [msgid] pin rejected (${v.reason}) — falling back to content-derived ids (#4491)`);
                     msgidPinMode = "full";
