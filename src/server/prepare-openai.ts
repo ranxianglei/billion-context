@@ -1090,7 +1090,7 @@ export async function prepareOpenai(
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;

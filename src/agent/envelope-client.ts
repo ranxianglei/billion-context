@@ -135,17 +135,20 @@ export class EnvelopeClientState {
     }
 
     /** The last response fault observed for a sid (status + fault header),
-     *  cleared on the next 200 — host observability: the no-fallback ruling
-     *  (2026-12-04) makes a stuck-400 session RECUR every turn, so the host
-     *  must see it once per fault instead of guessing. "" = none/healthy. */
+     *  cleared on the next 200 + well-formed ack — host observability: the
+     *  no-fallback ruling (2026-12-04) makes a stuck-400 session RECUR every
+     *  turn, so the host must see it once per fault instead of guessing.
+     *  "" = none/healthy. */
     lastError = "";
 
     /** Record the ack from a response. Only consulted for the sid that just
      *  sent an envelope — a concurrent legacy response never stamps the state.
      *  200 + well-formed ack → remember (base = the server-issued rid; count =
      *  the client's branch length at send time, the fold-immune tail boundary).
-     *  A non-200, or a malformed/missing ack, leaves the prior ack UNTOUCHED
-     *  and surfaces the fault via `lastError`. The silent create-resend
+     *  A non-200 surfaces the fault via `lastError`; a malformed/missing ack
+     *  (or a malformed base) on a 200 leaves the prior ack UNTOUCHED WITHOUT a
+     *  `lastError` (a swallowed write or concurrent response is not a fault).
+     *  The silent create-resend
      *  self-heal that used to forget the ack on failure was removed on
      *  purpose (#8738): a hard fault must surface to the host, not be papered
      *  over by a quiet full-branch re-send. Forgetting the ack is also no

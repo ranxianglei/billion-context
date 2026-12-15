@@ -394,6 +394,28 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+,\d+$/, `the lane acks its envelope turn (got ${resp.headers.get("x-bili-ack")})`);
         }
 
+        // 7b. 4-LANE FENCE — a create on the now-non-empty session is refused
+        //     with envelope_create_not_first on EVERY lane, not just openai
+        //     (step 5 above). The fence is one shared check
+        //     (checkCreateNotFirst, wired into all four prepare lanes); this
+        //     pins that the anthropic/responses envelope paths actually reach
+        //     it — a host that drifted into "create whenever" on those lanes
+        //     hits the same wall. (The google lane shares the identical check
+        //     but has no e2e harness here — its generateContent wire format is
+        //     a follow-up; the openai/anthropic/responses legs prove the shared
+        //     fence fires per-lane.)
+        for (const [path, cid] of [["/v1/messages", "fz1"], ["/v1/responses", "fz2"]] as const) {
+            const resp = await fetch(`${base}${path}`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID },
+                body: JSON.stringify(mbody({ v: 1, cmd: "create", entries: [{ id: cid, msg: { role: "user", content: "x" } }] })),
+                signal: AbortSignal.timeout(30_000),
+            });
+            const text = await resp.text();
+            assert.equal(resp.status, 400, `a create on a non-empty ledger must 400 on ${path} (got ${resp.status}: ${text.slice(0, 200)})`);
+            assert.equal(resp.headers.get("x-bili-env-fault"), "envelope_create_not_first", `the create fence fires on ${path} (got ${resp.headers.get("x-bili-env-fault")})`);
+        }
+
         // 8. MALFORMED — P1: a bad envelope is a 400 fault, never a degrade.
         const r5 = await post(mbody({ v: 1, cmd: "create", entries: [{ msg: { role: "user", content: "x" } }] }));
         assert.equal(r5.status, 400);
