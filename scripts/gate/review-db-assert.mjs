@@ -265,6 +265,23 @@ if (proxy) {
 {
   const ridSet = new Set(flowRows.map((x) => x.rid).filter((x) => x !== null && x !== undefined));
   const flowMsgs = new Set(flowRows.map((x) => x.msgid));
+  // Review round 2 (agent A, 2026-12-16): the msgid-bounds join must be
+  // idless-aware. In a record-only session every flow row's msgid column is
+  // "" (or a carrier sentinel), while the block bounds ARE bytes.id-space
+  // core ids (the citation-space keys of ruling 7439-2) — they could never
+  // be found in the msgid column, so ANY folded proxy session would fail
+  // R3b even with correct coords (and the lane consumes the gate exit
+  // status). Add the citation-space key of every empty/NULL-msgid row (the
+  // same extraction R5 uses; D rows included — the product's coord index
+  // keys retired rows too). Armed rows carry real msgids and never match.
+  for (const r of flowRows) {
+    if (r.msgid) continue;
+    const b = bytesJson(r.bytes);
+    if (b && typeof b.id === "string" && b.id.length > 0) {
+      flowMsgs.add(b.id);
+      flowMsgs.add(String(b.id).split("#")[0]);
+    }
+  }
   let checked = 0;
   const bad = [];
   for (const r of blockFlow) {

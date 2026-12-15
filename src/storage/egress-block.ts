@@ -210,9 +210,16 @@ export function buildEgressBlockSnapshots(
                 let coreId: unknown;
                 try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }
                 if (typeof coreId === "string" && coreId.length > 0) {
-                    numByKey.set(`${coreId}\u0000${r.partNum ?? 0}`, r.rid);
-                    const cagg = rangeByElement.get(coreId);
-                    if (cagg === undefined) rangeByElement.set(coreId, { lo: r.rid, hi: r.rid });
+                    // Review round 2 (agent A, 2026-12-16): key by the DECODED
+                    // element — the lookup side decodes coverage ids via
+                    // elementOfCore (elem#pN → element + ordinal), so a raw
+                    // suffixed key here would miss the exact entry and fall
+                    // back to the range (silently resolving to the element's
+                    // head part). For bare ids the decode is the identity.
+                    const { element } = elementOfCore(coreId);
+                    numByKey.set(`${element}\u0000${r.partNum ?? 0}`, r.rid);
+                    const cagg = rangeByElement.get(element);
+                    if (cagg === undefined) rangeByElement.set(element, { lo: r.rid, hi: r.rid });
                     else {
                         if (r.rid < cagg.lo) cagg.lo = r.rid;
                         if (r.rid > cagg.hi) cagg.hi = r.rid;
