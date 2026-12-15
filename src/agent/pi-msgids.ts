@@ -67,16 +67,14 @@ type CandidateCls = "user" | "asst" | "toolres";
 /** One stampable journal entry. `id` null = the entry produced a wire
  *  element but carries no usable host id → its slot stamps null → bail
  *  (alignment is preserved so the failure is caught HERE, not by a silent
- *  re-alignment of every later element). `calls`/`hasSig` are structural
- *  facts about an assistant entry (toolCall block count; a thinking block
- *  carrying a signature) — used ONLY to place the responses wire's
- *  function_call / reasoning items onto the entry they came from, never
- *  compared against bytes. */
+ *  re-alignment of every later element). `calls` is a structural fact
+ *  about an assistant entry (toolCall block count) — used ONLY to place the
+ *  responses wire's function_call items onto the entry they came from,
+ *  never compared against bytes. */
 interface Candidate {
     id: string | null;
     cls: CandidateCls;
     calls?: number;
-    hasSig?: boolean;
     /** #8452-restart orphaned-toolCall mirror (flushSyntheticToolResults).
      *  Derived, not a journal entry: the openai chat wire carries inline
      *  tool_calls with no separate tool element, so these go unconsumed
@@ -189,7 +187,6 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                 if (c == null) continue; // no content, no tool calls → dropped
                 if (typeof c === "string" && c.length === 0) continue;
                 let calls = 0;
-                let hasSig = false;
                 if (Array.isArray(c)) {
                     // #8098 (T1 field finding F-DEGEN): mirror each lane's
                     // converter element-emission rule for assistant entries
@@ -244,7 +241,7 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                             : degenerate === "keepSigned" ? hasSigBlock
                             : false;
                         if (!keep) continue; // no wire element → no candidate
-                        out.push({ id, cls: "asst", calls: 0, hasSig: hasSigBlock });
+                        out.push({ id, cls: "asst", calls: 0 });
                         continue;
                     }
                     let callOrdinal = 0;
@@ -255,11 +252,10 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                             pendingToolCalls.push({ id: b.id, ordinal: callOrdinal });
                             callOrdinal += 1;
                         }
-                        if (b.type === "thinking" && typeof b.thinkingSignature === "string" && b.thinkingSignature.length > 0) hasSig = true;
                     }
                     pendingOwner = id;
                 }
-                out.push({ id, cls: "asst", calls, hasSig });
+                out.push({ id, cls: "asst", calls });
             } else if (msg.role === "toolResult") {
                 // The converter always emits a tool element (empty output
                 // rides as "(no tool output)"), so the candidate exists even
@@ -295,7 +291,7 @@ type SlotSpec =
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
     | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
-    | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
+    | { kind: "norm"; cls: CandidateCls; k: number }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
  *  positional candidate pool. Returns the per-element id array (K-part
@@ -383,7 +379,7 @@ function walkSlots(
         }
         if (spec.k === 1) {
             const c = p < cands.length ? cands[p] : undefined;
-            if (c !== undefined && c.cls === spec.cls && (!spec.needSig || c.hasSig === true)) {
+            if (c !== undefined && c.cls === spec.cls) {
                 slots.push(c.id);
                 fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
                 fcOwnerId = spec.cls === "asst" ? c.id : fcOwnerId;
@@ -539,10 +535,11 @@ export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[
  *  per text block + one function_call item per toolCall block + one
  *  reasoning item per signed thinking block): the call items ride on the
  *  owning entry's id via the walk's fc budget (walkSlots), tool outputs
- *  consume toolres candidates, and a reasoning item stamps the entry that
- *  carries the thinking signature (`hasSig` — structural, not bytes).
- *  local_shell_call / file_search_call and other server-side items have
- *  no journal source → bail. */
+ *  consume toolres candidates, and a reasoning item pairs positionally with
+ *  the assistant entry that owns its thinking (no signature check — the old
+ *  one false-positived on models emitting unsigned thinking, #8552
+ *  follow-up). local_shell_call / file_search_call and other server-side
+ *  items have no journal source → bail. */
 /** Extract the text content of a responses-wire message item (content as a
  *  string, or an array of parts carrying `text`). Used ONLY to recognise an
  *  injected <system-reminder> frame — never for pairing (pairing stays
@@ -621,9 +618,9 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         // reasoning rides the assistant entry that owns its thinking. The old
         // needSig gate demanded a *signed* thinking block — a drift check that
         // false-positives on models emitting UNSIGNED thinking (qwen4-35b-a3b):
-        // the wire carries a reasoning item while the journal entry is hasSig=
-        // false, the slot bails to null, the whole turn degrades to h_ and the
-        // #8452 egress gate rejects it (the dsh-responses red). Drop the
+        // the wire carries a reasoning item while the journal entry carries no
+        // signature, the slot bails to null, the whole turn degrades to h_ and
+        // the #8452 egress gate rejects it (the dsh-responses red). Drop the
         // signature requirement — the positional asst candidate IS the thinking's
         // owner; signed models match identically.
         if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1 };
