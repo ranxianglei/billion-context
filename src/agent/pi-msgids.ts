@@ -585,16 +585,29 @@ function isInjectedSystemReminderItem(it: Record<string, unknown>): boolean {
     return wireItemText(it).trimStart().startsWith("<system-reminder>");
 }
 
-export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
+export function laneMsgIdsForResponsesWire(
+    input: unknown,
+    branch: unknown,
+    degenerate: "skip" | "keepSigned" | "keepAll" = "keepSigned",
+): string[] | undefined {
     if (!Array.isArray(input) || input.length === 0) return undefined;
     // #8098 (T1 review finding 6): non-object items are structurally
     // unalignable — bail instead of throwing out of the walker.
     for (const it of input) if (typeof it !== "object" || it === null) return undefined;
-    // Responses converter (openai-responses-shared.js): a thinkingSignature
-    // yields a reasoning item even for a thinking-only entry (the only block
-    // that can rescue an otherwise-empty entry) → keepSigned (T1 field
-    // finding F-DEGEN).
-    const cands = branchCandidates(branch, "keepSigned");
+    // Degenerate (thinking-only) assistant entries — the candidate pool must
+    // mirror the lane's CONVERTER element-emission rule, which differs per host:
+    //  - pi-stable responses converter (openai-responses-shared.js): a reasoning
+    //    item is pushed ONLY for a signature-bearing thinking block, so an
+    //    unsigned thinking-only entry produces NO wire element → keepSigned
+    //    (T1 field finding F-DEGEN). Keeping it would leave an unexplained
+    //    candidate and trip the leftover bail. This is the default (pi lane).
+    //  - dsh lane: its wire carries a reasoning item even for an UNSIGNED
+    //    thinking-only entry (qwen4-35b-a3b emits unsigned thinking; the entry
+    //    is a real wire element). Under keepSigned the pool drops it, the
+    //    reasoning slot nulls, the whole turn degrades to h_ and the #8452
+    //    egress gate rejects it — the dsh-responses red. The dsh lane therefore
+    //    passes "keepAll".
+    const cands = branchCandidates(branch, degenerate);
     if (cands === undefined) return undefined;
     const items = input as Record<string, unknown>[];
     const classify = (it: Record<string, unknown>, i: number): SlotSpec => {

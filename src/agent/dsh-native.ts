@@ -1463,7 +1463,10 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     const wireAligned = fmt === "anthropic"
         ? laneMsgIdsForWire(wire, entries, { elementAligned: true })
         : fmt === "responses"
-        ? laneMsgIdsForResponsesWire(wire, entries)
+        // dsh's responses wire carries a reasoning item even for an UNSIGNED
+        // thinking-only entry (qwen4 emits unsigned thinking) — the candidate
+        // pool must keep it or the turn bails to h_ (#8452 rejects).
+        ? laneMsgIdsForResponsesWire(wire, entries, "keepAll")
         : laneMsgIdsForOpenAiWire(wire, entries);
     if (wireAligned === undefined) return undefined; // pairing not provable — degrade
     // Shared element-alignment (pi-msgids.ts) — the SAME function the pi/omp
