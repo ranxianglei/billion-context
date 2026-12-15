@@ -129,7 +129,12 @@ test("#8098 responses: call-only assistant entry → first function_call consume
     assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["a1", "t2"]);
 });
 
-test("#8098 responses: reasoning item rides ONLY a signature-bearing entry", () => {
+// #8552 follow-up: pairing is positional now (the needSig signature gate is
+// gone — it false-positived on models emitting unsigned thinking). The
+// unsigned case still bails, but STRUCTURALLY: an unsigned thinking-only
+// entry yields no candidate under keepSigned, so the pool is exhausted. The
+// assertions stand; the mechanism changed.
+test("#8098 responses: reasoning item stamps the positional candidate; unsigned thinking-only entry → no candidate (structural bail)", () => {
     const signed = mAsst("a1", [{ type: "thinking", thinking: "t", thinkingSignature: "sig" }]);
     const unsigned = mAsst("a2", [{ type: "thinking", thinking: "t" }]);
     assert.deepEqual(laneMsgIdsForResponsesWire([{ type: "reasoning", summary: [] }], [signed]), ["a1"]);
