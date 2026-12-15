@@ -56,6 +56,16 @@ QQ Group:
 
 ---
 
+## Sponsors
+
+<p align="center">
+<a href="https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme" title="ModelGo"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/e2b1b7f5-38ea-485a-ac4f-fb0a20b695ff"><img src="https://github.com/user-attachments/assets/853c4008-36e2-4d4e-a3a0-97dbe2cde667" height="32" alt="ModelGo"></picture></a>
+</p>
+
+Special thanks to [ModelGo](https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme) for providing the models used in the testing and development of this project.
+
+---
+
 ## 📄 Paper / Preprint
 
 - **[Model-Driven Incremental Hierarchical Compression: Training-Free Multi-Generational Context Management for Long-Lived Coding Agents](./paper/model-driven-incremental-hierarchical-compression-training-free-multi-generational-context-management-for-long-lived-coding-agents.md)** (English, v0.2)

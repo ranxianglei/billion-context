@@ -56,6 +56,16 @@ QQ群:
 
 ---
 
+## 赞助商
+
+<p align="center">
+<a href="https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme" title="ModelGo"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/e2b1b7f5-38ea-485a-ac4f-fb0a20b695ff"><img src="https://github.com/user-attachments/assets/853c4008-36e2-4d4e-a3a0-97dbe2cde667" height="32" alt="ModelGo"></picture></a>
+</p>
+
+特别感谢 [ModelGo](https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme) 为本项目的测试与开发提供模型支持。
+
+---
+
 ## 📄 论文 / 预印本
 
 - **[模型驱动的分层增量压缩:面向长寿命编码 Agent 的免训练多代上下文管理](./paper/模型驱动的分层增量压缩-免训练多代上下文管理.md)**(中文版,v0.2)
