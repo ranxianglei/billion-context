@@ -117,6 +117,8 @@ const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
+if (AGENTS.includes("opencode2review"))
+  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R6, checkpointed every 5 new messages). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation assertions are host-side DB checks and always run.");
 if (AGENTS.includes("dsh-responses"))
   console.log("[dsh-responses] NOTE env-blocked when the upstream has no healthy /v1/responses door (self-hosted servers: 404, or a broken Responses->chat mapping answering 400 — same failure class as opencode2/#3461). bili forwards the responses wire as responses; the door must be real. Wire shape + traffic stay hard-asserted; turn/nudge/fold degrade to env-blocked.");
 if (AGENTS.includes("dsh-anthropic"))
@@ -361,7 +363,7 @@ function cleanEnv(extra = {}) {
   return env;
 }
 
-async function runLane(agent, recipe) {
+async function setupLane(agent, recipe) {
   const laneDir = path.join(WORK, agent);
   fs.rmSync(laneDir, { recursive: true, force: true });
   for (const d of ["home", "xdg/config", "xdg/state", "xdg/cache", "xdg/data", "work"]) {
@@ -468,6 +470,15 @@ async function runLane(agent, recipe) {
       return killed;
     },
   };
+
+  return {
+    ctx, rec, laneDir, xdgConfig, xdgState, biliLog, recOut, recPort, recUrl,
+    cand, prefix, biliJson, extraModels, writeWindow,
+  };
+}
+
+async function runLane(agent, recipe) {
+  const { ctx, rec, laneDir, biliLog, recOut, writeWindow } = await setupLane(agent, recipe);
 
   // Explicit fast subsets keep three restart cycles but cannot promise a
   // new fold after every single file. The default 36-chunk run stays strict.
@@ -1095,6 +1106,108 @@ async function runLane(agent, recipe) {
   activeRec.delete(agent);
 }
 
+// ---------------------------------------------------------------------------
+// review marathon (owner spec 2026-12-15): a real multi-turn code review on
+// opencode2 (target: PR #8728) that doubles as an egress-ledger
+// reconciliation harness. No restarts and no window changes — the host window
+// stays at BIG_WINDOW (256k) for the whole session. After EVERY turn:
+//   - growth: opencode.db must have gained user/assistant messages;
+//   - reply timing (owner spec 6): the turn's assistant reply must already
+//     sit in egress_flow with a rid before the next request leaves the host;
+//   - every `checkpointEvery` (5) new messages: strict deduped msgid
+//     reconciliation via scripts/gate/review-db-assert.mjs (R1).
+// The final verdict re-runs review-db-assert.mjs (R1..R6) after both kernels'
+// WALs settle. Turn failures (e.g. the 400 envelope_required seam bail) do
+// NOT abort the loop — the divergence they create IS the measurement.
+// ---------------------------------------------------------------------------
+async function runReviewLane(agent, recipe) {
+  const { ctx, rec, laneDir } = await setupLane(agent, recipe);
+  const task = recipe.reviewTask;
+  const ckptEvery = Number(task.checkpointEvery || 5);
+  console.log(`-- lane ${agent}: review marathon (${task.turns.length} turns, reconciliation checkpoint every ${ckptEvery} new messages)`);
+  // the host's own store: opencode names its data dir per product — fall back
+  // to a scan if the canonical path is absent.
+  let ocDb = path.join(laneDir, "xdg/data/opencode/opencode.db");
+  try {
+    await recipe.setup(ctx);
+    if (!fs.existsSync(ocDb)) {
+      const root = path.join(laneDir, "xdg/data");
+      for (const d of fs.existsSync(root) ? fs.readdirSync(root) : []) {
+        const p = path.join(root, d, "opencode.db");
+        if (fs.existsSync(p)) { ocDb = p; break; }
+      }
+    }
+    const biliDb = path.join(laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions/index.db");
+    const sid = { v: null };
+    const ocCount = (s) => {
+      const rows = dbAll(ocDb, "SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND type IN ('user','assistant')", [s]);
+      return rows.length ? Number(rows[0].n) : 0;
+    };
+    const turns = task.turns;
+    let lastOcN = 0;
+    let lastAsstSeq = 0;
+    let ckpt = 0;
+    for (let i = 0; i < turns.length; i++) {
+      const tag = `rv${i + 1}`;
+      const r = await recipe.turn(ctx, turns[i], sid, tag);
+      fs.writeFileSync(path.join(laneDir, `turn-${tag}.txt`), r.out || "");
+      record(agent, `review turn ${tag} completes`, r.ok, r.why.slice(0, 200));
+      // let both kernels settle their WALs before reading either database
+      await new Promise((res) => setTimeout(res, 1500));
+      if (!sid.v) {
+        record(agent, "review session id captured", false, "no ses_ id in host output — reconciliation disabled for this lane");
+        continue;
+      }
+      const prevOcN = lastOcN;
+      const ocN = ocCount(sid.v);
+      record(agent, `review turn ${tag}: opencode.db message growth`, ocN > prevOcN,
+        `messages ${prevOcN} -> ${ocN} (+${ocN - prevOcN})${ocN > prevOcN ? "" : " — the host persisted NOTHING for this turn"}`);
+      lastOcN = ocN;
+      // reply-write timing (owner spec 6), per turn: this turn's reply must be
+      // in egress_flow BEFORE the next request leaves the host
+      const asst = dbAll(ocDb, "SELECT id, seq FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq ASC", [sid.v, lastAsstSeq]);
+      if (asst.length) {
+        const last = asst[asst.length - 1];
+        lastAsstSeq = last.seq;
+        const flowRow = dbAll(biliDb, "SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND msgid = ? ORDER BY op_seq ASC LIMIT 1", [sid.v, last.id]);
+        record(agent, `review turn ${tag}: reply in egress_flow before next request`,
+          flowRow.length > 0 && flowRow[0].rid !== null && flowRow[0].rid !== undefined,
+          flowRow.length
+            ? (flowRow[0].rid !== null && flowRow[0].rid !== undefined ? `reply ${last.id} at rid=${flowRow[0].rid}` : `reply ${last.id} in flow but rid NULL`)
+            : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow 1.5s after the server response — reply is not written at response time`);
+      }
+      // strict msgid reconciliation checkpoint every ckptEvery new messages
+      if (Math.floor(ocN / ckptEvery) > Math.floor(prevOcN / ckptEvery)) {
+        ckpt++;
+        const ckptJson = path.join(laneDir, `review-ckpt-${ckpt}.json`);
+        const a = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), "--oc-db", ocDb, "--bili-db", biliDb, "--session", sid.v, "--json", ckptJson], { encoding: "utf8", timeout: 60_000 });
+        let r1 = null;
+        try { r1 = JSON.parse(fs.readFileSync(ckptJson, "utf8")).results.find((x) => x.name.startsWith("R1 ")); } catch {}
+        record(agent, `R1 msgid reconciliation @ ${ocN} messages (ckpt ${ckpt})`, r1 ? r1.ok : false,
+          r1 ? r1.note : `review-db-assert produced no verdict (exit ${a.status}): ${String(a.stdout || a.stderr || "").slice(0, 160)}`);
+      }
+    }
+    // ---- final verdict (R1..R6) ------------------------------------------------
+    await new Promise((res) => setTimeout(res, 1500));
+    const verdictJson = path.join(laneDir, "review-verdict.json");
+    const v = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), "--oc-db", ocDb, "--bili-db", biliDb, ...(sid.v ? ["--session", sid.v] : []), "--json", verdictJson], { encoding: "utf8", timeout: 60_000 });
+    let verdict = null;
+    try { verdict = JSON.parse(fs.readFileSync(verdictJson, "utf8")); } catch {}
+    if (sid.v && verdict && Array.isArray(verdict.results)) {
+      for (const res of verdict.results) record(agent, res.name, res.ok, res.note);
+    } else {
+      record(agent, "review ledger verdict (R1..R6)", false,
+        sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+  } catch (e) {
+    record(agent, "review lane driver", false, String(e).slice(0, 400));
+  }
+  ctx.killInstances();
+  if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
+  try { process.kill(-rec.pid, "SIGKILL"); } catch {}
+  activeRec.delete(agent);
+}
+
 async function startManualProxy(ctx, args) {
   const entry = path.join(ctx.cand, "dist", "index.js");
   ctx.proxyPort = args.port;
@@ -1533,6 +1646,106 @@ const RECIPES = {
     },
   },
 
+  // ---- opencode2review: review marathon on opencode2 (owner spec 2026-12-15)
+  // A real multi-turn PR review (target: #8728) driven at the default 256k
+  // window, no restarts, doubling as an egress-ledger reconciliation harness
+  // (runReviewLane + scripts/gate/review-db-assert.mjs). Same #3461 upstream
+  // caveat as opencode2 applies to turn completion; the reconciliation
+  // assertions are host-side DB checks and always run.
+  opencode2review: {
+    type: "native", pluginAgent: "opencode",
+    hostEphemeral: true,
+    reviewLane: true,
+    reviewTask: {
+      checkpointEvery: 5,
+      // PR #8728 = commit 483415fa1 (merged in master as d8edb0d37). The lane
+      // materializes the diff from the read-only mirror (/gate/src-repo, full
+      // history) at setup; the lane repo /gate/repo is a depth-1 checkout.
+      prCommit: "483415fa1bde6044274a9ed1de1c972e70d596aa",
+      turns: [
+        `You are reviewing pull request #8728 on billion-context (commit 483415fa1, "fix(egress): make the authority probe occurrence-aware — duplicate server-issued ids ('') must not read as a reorder"). The full PR diff (with commit message) is at review/pr-8728.diff relative to your current directory — read it first. If that file is absent, review the current implementation in the repository at ${REPO} instead. Do all of this now, using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation src/server/egress-lane-io.ts (the egressAuthorityProbe function) and the tests in tests/egress-authority-ladder.test.ts from the repository at ${REPO}; (3) trace the occurrence-aware matching by hand: base rows [id:'', id:'', id:'x'] with client rows [id:'', id:'', id:'x', id:''] — which base index does each client row match and what does the probe return? cite line numbers; (4) produce a structured review: Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) with file:line citations.`,
+        `Follow-up 1: verify the fix against a THIRD duplicate. The base has three rows with id '' and the client echoes four rows with id ''. Walk the matching code line by line: which rows count as occurrences of '', which client row is "fresh content", and what does the probe return overall? Cite exact lines of src/server/egress-lane-io.ts.`,
+        `Follow-up 2: the commit message says divergence sampling now samples against the FIRST occurrence of each id. Find that part of the diff, explain what sampling observed for duplicate ids BEFORE the fix versus AFTER, and identify any case where a later occurrence could be sampled instead of the first. Cite lines.`,
+        `Follow-up 3: consider the interaction with the rid-anchor envelope protocol (the client anchors its incremental envelope on server-dispatched rids). Could a re-anchored client that replays rows interact badly with occurrence-aware matching — for example a replayed '' row consuming an occurrence the server already acknowledged? Walk the relevant code paths in src/server/egress-lane-io.ts and the envelope handling, and state whether you see a real risk or a safe interaction.`,
+        `Follow-up 4: draft the tests you would ADD to tests/egress-authority-ladder.test.ts for the gaps you found above. Write real test code in the existing style (not pseudocode), covering at least: in-order echo of three duplicate '' rows, a fourth '' row beyond the base occurrence count, and a true reorder that must still be caught.`,
+        `Final turn: produce the complete PR review as a single structured comment — Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) — with concrete file:line citations gathered across this session. This closes the review.`,
+      ],
+    },
+    async setup(ctx) {
+      const shim = path.join(ctx.laneDir, "native-plugin");
+      fs.mkdirSync(shim, { recursive: true });
+      fs.writeFileSync(path.join(shim, "index.js"),
+        `export { default } from ${JSON.stringify(pathToFileURL(path.join(ctx.cand, "dist/agent/opencode-native.js")).href)};\n`);
+      ctx.ocCfgFile = path.join(ctx.laneDir, "xdg/config/opencode/opencode.json");
+      fs.mkdirSync(path.dirname(ctx.ocCfgFile), { recursive: true });
+      // some 2.x builds read $XDG_CONFIG_HOME/opencode/opencode.json (CI e2e),
+      // the local dev build only honors ./opencode.json in cwd — write BOTH.
+      ctx.ocCfgCwd = path.join(ctx.workDir, "opencode.json");
+      const ocFor = (w) => {
+        const cfg = {
+          model: `openai/${MODEL_MAIN}`,
+          providers: {
+            openai: {
+              settings: { apiKey: "gate-local", baseURL: `${ctx.recUrl}/v1`, transport: "http" },
+              models: Object.fromEntries(MODEL_IDS.map((id) => [id, { name: "Gate Model", limit: { context: w, output: 4096 } }])),
+            },
+          },
+          plugins: [shim],
+          compaction: { auto: false },
+        };
+        fs.writeFileSync(ctx.ocCfgFile, JSON.stringify(cfg, null, 2));
+        fs.writeFileSync(ctx.ocCfgCwd, JSON.stringify(cfg, null, 2));
+      };
+      ocFor(BIG_WINDOW);
+      ctx.env = { ...ctx.baseEnv, ACP_AUTO_UPDATE: "0", BILLION_CONTEXT_NODE: process.execPath };
+      // review fixture: the PR diff from the read-only mirror (full history);
+      // the lane repo is a depth-1 checkout so `git show <sha>` there fails.
+      // Absent both -> the prompt tells the model to review the repo state.
+      const fixDir = path.join(ctx.workDir, "review");
+      fs.mkdirSync(fixDir, { recursive: true });
+      ctx.reviewDiffWritten = false;
+      const sha = this.reviewTask.prCommit;
+      const g1 = sh("git", ["-c", "safe.directory=*", "--git-dir=/gate/src-repo", "show", sha]);
+      if (g1.status === 0 && g1.stdout.includes("diff --git")) {
+        fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g1.stdout);
+        ctx.reviewDiffWritten = true;
+      }
+      if (!ctx.reviewDiffWritten) {
+        const f = sh("git", ["-C", REPO, "fetch", "-q", "origin", sha]);
+        if (f.status === 0) {
+          const g2 = sh("git", ["-C", REPO, "show", sha]);
+          if (g2.status === 0 && g2.stdout.includes("diff --git")) {
+            fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g2.stdout);
+            ctx.reviewDiffWritten = true;
+          }
+        }
+      }
+      console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "review-pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
+    },
+    setWindow(ctx, w) {
+      for (const f of [ctx.ocCfgFile, ctx.ocCfgCwd]) {
+        const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+        for (const id of MODEL_IDS) cfg.providers.openai.models[id].limit.context = w;
+        fs.writeFileSync(f, JSON.stringify(cfg, null, 2));
+      }
+    },
+    async turn(ctx, prompt, sid, tag) {
+      const oc2 = (process.env.GATE_OC2_BIN || "npx --yes @opencode/cli@2").trim().split(/\s+/);
+      const args = [...oc2.slice(1), "run", "--standalone", "--auto", "--format", "json", "-m", `openai/${MODEL_MAIN}`];
+      if (sid.v) args.push("-s", sid.v);
+      args.push(prompt);
+      const r = sh(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      ctx.lastHostPid = r.pid;
+      if (!sid.v) {
+        // --format json emits event lines; capture the session id either from
+        // the JSON events or the v1-style storage tree (both keyed ses_*).
+        const m = /ses_[A-Za-z0-9_]+/.exec(r.stdout + r.stderr);
+        if (m) sid.v = m[0];
+      }
+      return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
+    },
+  },
+
   // ---- claude: prefix lane, anthropic wire -------------------------------
   claude: {
     type: "prefix", pluginAgent: "claude",
@@ -1599,7 +1812,7 @@ async function main() {
       const recipe = RECIPES[agent];
       if (!recipe) { record(agent, "recipe", false, "unknown agent"); continue; }
       console.log(`\n===== plugin lane: ${agent} (${recipe.type}) =====`);
-      try { await runLane(agent, recipe); } catch (e) {
+      try { await (recipe.reviewLane ? runReviewLane(agent, recipe) : runLane(agent, recipe)); } catch (e) {
         record(agent, "lane", false, String(e).slice(0, 400));
         const r = activeRec.get(agent);
         try { if (r) process.kill(-r.pid, "SIGKILL"); } catch {}
