@@ -1151,9 +1151,22 @@ export function recordEgressTurn(args: {
             let toolContinuation = false;
             if (hasUnreconciledHash && unreconciledHashMsgs.every(isToolForm)) {
                 const firstIdx = conversation.findIndex(isUnreconciledHash);
-                toolContinuation = conversation
+                const contiguousTail = conversation
                     .slice(firstIdx)
                     .every((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
+                // (c) interleaved tool RESULTS: a full re-send (create / re-anchor)
+                // of a tool-use session echoes the WHOLE conversation, and the tool
+                // RESULTS legitimately carry no client msgid — the host never
+                // assigns one, so they ride as kernel h_ — INTERLEAVED with the
+                // id-bearing assistants/users. They are therefore NOT a contiguous
+                // tail, yet every h_ is a legitimate id-less tool result (the same
+                // #8514 idless treatment). Exempt them and demote to the server-
+                // issued rid. Condition (a) still holds (EVERY unreconciled h_ is
+                // tool-form), and a tool CALL (assistant) or TEXT h_ that is not a
+                // tail is still a lost id and faults — the contiguous-tail branch
+                // above is what catches a genuine tail continuation.
+                const allToolResults = unreconciledHashMsgs.every((m) => m.role === "tool");
+                toolContinuation = contiguousTail || allToolResults;
             }
             if (hasUnreconciledHash && !toolContinuation) {
                 throw new EgressIdentityFaultError(
