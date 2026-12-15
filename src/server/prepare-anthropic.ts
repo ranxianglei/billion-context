@@ -334,9 +334,11 @@ export async function prepareAnthropic(
                 // §14 (f93c3ad94): this lane consumes the ENVELOPE too (the
                 // handoff above) — a "" tool-result element is legitimate and
                 // reaches BOTH arms; allowEmpty opts in exactly like stage0's
-                // does (#8692). The legacy stamped-header channel filters
-                // empty entries upstream (incomingMsgIdsHeader), so this only
-                // widens the envelope lane.
+                // does (#8692). The stamped-header channel filters empty
+                // entries upstream (incomingMsgIdsHeader); the biliMsgIds BODY
+                // field does not — under §14 "" is a legal id there too, so
+                // both id channels ride this relaxation (an old client simply
+                // never sends "").
                 const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true) : validateMsgIds(idsFullForm, msgs.length, true));
                 if (v !== undefined && v.ok) {
                     msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);

@@ -265,9 +265,11 @@ export async function prepareGoogle(
                 // §14 (f93c3ad94): envelope create/re-anchor rides this lane
                 // too — a "" tool-result element is legitimate and reaches
                 // BOTH arms; allowEmpty opts in exactly like stage0's and the
-                // anthropic twin's do (#8692). The legacy stamped-header
-                // channel filters empty entries upstream, so this only
-                // widens the envelope lane.
+                // anthropic twin's do (#8692). The stamped-header channel
+                // filters empty entries upstream; the biliMsgIds BODY field
+                // does not — under §14 "" is a legal id there too, so both id
+                // channels ride this relaxation (an old client simply never
+                // sends "").
                 const v = wireHit
                     ? validateWireMsgIds(incomingMsgIds, wireG!, true)
                     : validateMsgIds(incomingMsgIds, msgs.length, true);
