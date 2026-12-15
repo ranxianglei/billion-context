@@ -1289,12 +1289,14 @@ state.onResponse = (url, response, headers) => {
     // noteResponse records the fault through `lastError` (logged below), so a
     // stuck session stays visible instead of failing silently. The old
     // self-heal (drop the ack on any failure → the next turn re-creates) was
-    // REMOVED — the ack is kept now, so a hard fault no longer triggers a
-    // silent create-resend. The conversation header is stamped by the client
-    // on every envelope turn and the SDK's `sent` set filters to envelope
-    // dispatches, so it alone is the gate (pi precedent). The incremental
-    // collector below keeps its own turn-id attribution; the two never read
-    // each other's state.
+    // REMOVED (#8738) — the ack is kept now, so a hard fault no longer
+    // triggers a silent create-resend, and cannot: with create FENCED on a
+    // non-empty ledger (2026-12-15) a forgotten ack would make the next create
+    // reject and spend the session. The conversation header is stamped by the
+    // client on every envelope turn and the SDK's `sent` set filters to
+    // envelope dispatches, so it alone is the gate (pi precedent). The
+    // incremental collector below keeps its own turn-id attribution; the two
+    // never read each other's state.
     const conversationId = headers?.["x-bili-plugin-conversation"];
     if (conversationId !== undefined) {
         try {

@@ -3,8 +3,10 @@
 // point) must NOT carry `x-bili-ack`. The ack is the client's tail boundary:
 // stamping it when this turn's rows never landed would push the boundary past
 // unrecorded elements, silently dropping a turn of context (the client would
-// never re-send them). With no ack the client forgets its boundary and
-// re-creates next turn — the universal recovery — which converges.
+// never re-send them). With no ack the client KEEPS its boundary (2026-12-15
+// create-fence ruling) and re-ships the same tail as an APPEND next turn —
+// the only convergence path left; a create on a live ledger dies with 400
+// envelope_create_not_first.
 //
 // Seam: the race-flag pattern of issue7574-egress-seam.test.ts (MemStore.race
 // throws EgressConcurrentWriteError), lifted to the HTTP level. The op-log
@@ -41,7 +43,7 @@ function listen(server: http.Server): Promise<void> {
 const mbody = (env: Record<string, unknown>) => ({ model: MODEL, stream: false, x_bili_env: env });
 const entry = (id: string, role: "user" | "assistant", text: string) => ({ id, msg: { role, content: text } });
 
-test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next create converges", async () => {
+test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next append converges (a create on the live ledger is fenced)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "envelope-ack-gating-"));
     test.after(() => {
         _resetStoreForTest(); // close the index.db handle BEFORE rmSync
@@ -157,19 +159,31 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
             `the swallowed turn records nothing (got ${JSON.stringify(stateMsgids())})`,
         );
 
-        // 4. RESTORE + RECOVERY — with the store healthy again, the client's next
-        //    turn is a full CREATE (it never got an ack, so it re-sends everything)
-        //    and the ledger converges in one turn — the universal recovery the gate
-        //    exists to fall back on.
+        // 4. RESTORE + FENCE — with the store healthy again, the OLD recovery
+        //    (a full CREATE re-sending everything) is FENCED (owner ruling
+        //    2026-12-15): create is the first-message bootstrap only, so a
+        //    create on the live ledger dies 400 envelope_create_not_first and
+        //    records nothing. The convergence path is an APPEND carrying the
+        //    unrecorded tail — exactly what a client that kept its ack re-ships.
         store.egressOpLogStore = origEgOls;
         const r3 = await post(
             mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
         );
-        assert.equal(r3.status, 200, `the recovery create must succeed (got ${r3.status}: ${r3.body.slice(0, 200)})`);
-        assert.match(r3.header("x-bili-ack") ?? "", /^\d+,4$/, `the recovery create acks the full branch (got ${String(r3.header("x-bili-ack"))})`);
+        assert.equal(r3.status, 400, `a create on the live ledger must be fenced (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.equal(r3.header("x-bili-env-fault"), "envelope_create_not_first");
+        await settle();
+        const afterFence = stateMsgids();
+        assert.ok(afterFence.includes("u1") && !afterFence.includes("a1") && !afterFence.includes("u2") && !afterFence.includes("u3"),
+            `the fenced create records nothing and retires nothing (got ${JSON.stringify(afterFence)})`);
+
+        const r4 = await post(
+            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
+        );
+        assert.equal(r4.status, 200, `the tail append must succeed (got ${r4.status}: ${r4.body.slice(0, 200)})`);
+        assert.match(r4.header("x-bili-ack") ?? "", /^\d+,4$/, `the tail append acks the converged branch (got ${String(r4.header("x-bili-ack"))})`);
         await settle();
         for (const id of ["u1", "a1", "u2", "u3"]) {
-            assert.ok(stateMsgids().includes(id), `recovery converges — ledger holds ${id} (got ${JSON.stringify(stateMsgids())})`);
+            assert.ok(stateMsgids().includes(id), `the append converges — ledger holds ${id} (got ${JSON.stringify(stateMsgids())})`);
         }
         // The swallow was logged (proves the failure path ran, not a silent skip).
         assert.ok(
