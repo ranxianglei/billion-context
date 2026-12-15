@@ -282,6 +282,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
 }
 
 export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>, sessionId?: string): void {
+    loggerLog("warn", `[DIAG captureHandoffJson] protocol=${protocol} sid=${sessionId ?? "undef"} id=${typeof json.id === "string" ? json.id : "-"} status=${String(json.status)} output=${Array.isArray(json.output) ? json.output.length : "na"} reply=${reply ? "def" : "undef"} err=${json.error ? "y" : "n"}`);
     if (!reply) {
         // No handoff reply to fill, but the egress stash (#8732 reply-time
         // recording) is independent of it — a host session with a plugin
@@ -307,6 +308,7 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         reply.replace(assistant);
         stashEgressReplyFromJson(protocol, json, sessionId, assistant);
     } catch (err) {
+        loggerLog("warn", `[DIAG captureHandoffJson] codec FAILED protocol=${protocol ?? "unknown"}: ${err instanceof Error ? err.message : String(err)}`);
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);
         reply.discard();
     }
