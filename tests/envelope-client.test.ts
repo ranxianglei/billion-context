@@ -244,9 +244,10 @@ test("a multi-round tool loop never produces an append with an empty anchorId (#
     const t3 = [...t2, E("a3", "assistant")];
     const env3 = send(t3); // round 3: last acked is "" again → create
     assert.equal(env3.cmd, "create");
-    // …and once a turn ends on a REAL id, incremental append resumes:
+    // …and once a turn ends on a REAL id, incremental append resumes.
+    // (send(t3)'s internal ack already covers t3 — it ends on a3, so the
+    // next shape() anchors there; no second noteResponse needed.)
     const t4 = [...t3, E("a4", "assistant"), E("u2")];
-    c.noteResponse("s1", 200, { "x-bili-ack": `${++seq},${t3.length}` }); // ack covers t3 (ends a3)
     const env4 = c.shape("s1", t4);
     assert.equal(env4?.cmd, "append", "a real-id anchor mid-branch still appends — incrementality is kept where it is safe");
     assert.equal(env4?.anchorId, "a3");
