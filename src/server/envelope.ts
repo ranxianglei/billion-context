@@ -144,8 +144,8 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  is still empty (2026-12-15 ruling: create is the first-message bootstrap
  *  — a diverged session with a non-empty ledger has no recovery, it is
  *  spent); `envelope_malformed` recovery
- *  = the client permanently disables the session (legacy lane) — see the v5
- *  header. `egress_identity` (#8098: a content-derived id minted into a
+ *  = the client keeps its ack (#8738) and the fault recurs visibly via
+ *  `lastError` — no disable, no legacy lane (retired 2026-12-04). `egress_identity` (#8098: a content-derived id minted into a
  *  host-id session, or a wire id reused for a different message) recovery =
  *  the client keeps its ack (#8738 — no longer forgotten) and re-anchors on a
  *  later turn; nothing is recorded so the ledger is untouched, but a mid-session

@@ -64,17 +64,17 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
 | C1 | `anchorRid` is authoritative | server resolves the rid in its live ledger (live row carries the rid) and rebuilds byte-exact | all 4 | `server-issued-identity.test.ts`, `envelope-unit.test.ts` ✅ |
-| C2 | rid not in live ledger (fold-retired / stale / never landed) | `400 envelope_reanchor` → client forgets anchor → next `create` is fenced `400 envelope_create_not_first` (session spent; new sid) | all 4 | `envelope-e2e.test.ts`, `issue8402-egress-pin-stale-anchor.test.ts` ✅ |
+| C2 | rid not in live ledger (fold-retired / stale / never landed) | `400 envelope_reanchor` → client KEEPS its ack (#8738), the re-append re-anchors the same rid and the fault recurs visibly via `lastError` — no `create` (fenced on a live ledger); a genuinely diverged session is spent, new sid | all 4 | `envelope-e2e.test.ts`, `issue8402-egress-pin-stale-anchor.test.ts` ✅ |
 | C3 | whole tail already landed | `envelope_reanchor` (not a duplicate append) | all 4 | `envelope-e2e.test.ts` ✅ |
 | C4 | legacy `anchorId` fallback (not-yet-upgraded server) | `anchorId` (msgid, `""` allowed) still works as the fallback anchor; stage-0 pin handoff is msgid-anchored | all 4 | `envelope-unit.test.ts`, `msgid-pin.test.ts` ✅ |
 | C5 | **rid anchor without any msgid** | a client with NO msgid of its own can still anchor via `anchorRid` (the #8716 universal case) | all 4 | `envelope-client.test.ts` ("" id test) ✅ client-side; ⚠️ **no end-to-end e2e** (GAP-1, §5) |
-| C6 | stale anchor after a 400 must NOT be kept | keeping it loops `envelope_reanchor` forever; forget → next `create` (fenced on a live ledger — the session is spent, the fault visible via `lastError`) | all 4 | `envelope-client.test.ts` ✅ (pinned 2026-11-30) |
+| C6 | stale anchor after a 400 IS kept (#8738) | the client re-appends from the retained boundary, so `envelope_reanchor` recurs visibly via `lastError` — no `create` (fenced on a live ledger); the session is spent, a new sid is the only way forward | all 4 | `envelope-client.test.ts` ✅ (keeps-ack; #8738) |
 
 ### D. Malformed / version skew (the one escape)
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| D1 | core-shaped entry (`{text}` without `content`) = v4 client | `400 envelope_malformed` → client disables session → legacy full-resend lane (one degraded session, never a livelock) | all 4 | `envelope-client.test.ts` (malformed-disable), `envelope-unit.test.ts` ✅ |
+| D1 | core-shaped entry (`{text}` without `content`) = v4 client | `400 envelope_malformed` → client KEEPS its ack (#8738), the fault recurs visibly via `lastError` — no disable, no legacy lane (retired 2026-12-04); a stuck session is spent, never a livelock | all 4 | `envelope-client.test.ts` (keeps-ack, no disable), `envelope-unit.test.ts` ✅ |
 | D2 | system/developer as an `entries` row | `400 envelope_malformed` on all four lanes (system rides `x_bili_system`) | all 4 | `envelope-unit.test.ts`, per-lane `assertLaneWireEntry` ✅ |
 | D3 | envelope present with gate OFF | hard `400 envelope_malformed` drift fault on every lane (field is stripped unconditionally; upstream never sees the bili key) | all 4 | `issue7884-egress-envelope-gate.test.ts` ✅ |
 | D4 | tail length ≠ wire elements produced | an entry that canonicalizes to nothing = `400 envelope_malformed` | all 4 | `envelope-unit.test.ts` ✅ |
