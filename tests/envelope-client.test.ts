@@ -124,6 +124,19 @@ test("200 without an ack (record skipped, #8718) keeps the ack — the next turn
     assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"], "the swallowed tail re-ships with the new entry (create mode is fenced on a live ledger since 2026-12-15)");
 });
 
+test("200 with a malformed base (base <= 0) keeps the ack — no silent create reset (#8738)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" }); // good ack: base=2, count=2
+    c.shape("s1", [...branch, E("u3")]);                // this turn's ack carries a malformed base
+    c.noteResponse("s1", 200, { "x-bili-ack": "0,3" }); // base=0 → malformed: KEEP the prior ack
+    const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
+    assert.equal(env?.cmd, "append", "a malformed base does not reset to create — the prior ack is kept");
+    assert.equal(env.anchorRid, 2, "the boundary is still the last good ack (base 2)");
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"]);
+});
+
 test("a concurrent no-ack 200 on the same sid does NOT consume the boundary — the acked response still records it (2026-12-16 dsh stub-cell fix)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
