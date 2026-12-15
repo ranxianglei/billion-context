@@ -169,7 +169,7 @@ google=`contents`),防止静默换线假绿;首个出站请求存
     + 每回合死于 ValidationError。整条车道不计入 gate,客户端放出该协议后
     自动转正,脚本不用改。
 
-其中 `dsh-responses`、`dsh-anthropic`、`dsh-proxy` 不进默认 GATE_AGENTS 集,显式加入才跑(如 `GATE_AGENTS=dsh,dsh-responses,dsh-anthropic,dsh-proxy`);`dsh-google` 在默认集内——客户端表达不了该协议时自动降级 CLIENT-BLOCKED 且不计入统计,所以默认列上它没有代价。
+其中 `dsh-responses`、`dsh-anthropic`、`dsh-proxy` 不进默认 GATE_AGENTS 集,显式加入才跑(如 `GATE_AGENTS=dsh,dsh-responses,dsh-anthropic,dsh-proxy`);`dsh-google` 也已于 2026-12-14 暂时移出默认集——上游没有 `/v1beta` google 门时该车道被 env 阻塞、自动降级 CLIENT-BLOCKED,测不到东西;等有了 google 门再显式加回。
 
 ## 车道流程
 
@@ -195,7 +195,7 @@ TGZ=/path/to/billion-context-x.y.z.tgz \
 REPO=/path/to/billion-context-checkout \
 MODEL1_BASE_URL=<主模型 base url> \
 MODEL1_MODEL=<model-id> \
-GATE_AGENTS=dsh,pi,codex,opencode,claude,dsh-google \
+GATE_AGENTS=dsh,pi,codex,opencode,claude \
 node scripts/gate/plugin-lanes.mjs
 ```
 
