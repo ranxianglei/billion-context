@@ -11,7 +11,11 @@ process.env.NODE_ENV = "test";
 // tests/egress-identity-required.test.ts).
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
-import { defaultConfig } from "acp-kernel";
+import { createCore, defaultConfig, defaultPrompts } from "acp-kernel";
+import { prepareGoogle } from "../src/server/prepare-google.ts";
+import { googleToCore, type GoogleRequestBody } from "acp-kernel/wire";
+import { getSession } from "../src/session.ts";
+import { validateAntigravitySignatures } from "./wire-contract-fakes.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -21,6 +25,7 @@ import { extractSummaryFromSse, extractSummaryText } from "../src/preflight.ts";
 import {
     extractConversationId,
     isV1BackgroundSideRequest,
+    isV1ContextSummary,
     isV1InternalRequest,
     unwrapV1Internal,
     wrapV1Internal,
@@ -101,6 +106,13 @@ function makeUpstream(calls: Call[], encodeFrame: (data: unknown) => string = ss
             const path = req.url ?? "";
             calls.push({ path, raw });
             if (path.includes(":streamGenerateContent") || path.includes(":generateContent")) {
+                const { model, request } = JSON.parse(raw);
+                const errors = model?.startsWith("gemini-4-") ? validateAntigravitySignatures(request) : [];
+                if (errors.length) {
+                    res.writeHead(400, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ error: { code: 400, message: errors.join(", ") } }));
+                    return;
+                }
                 res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
                 res.write(encodeFrame(envelope(gcr("hello from cloudcode"))));
                 res.end();
@@ -118,7 +130,11 @@ function makeUpstream(calls: Call[], encodeFrame: (data: unknown) => string = ss
 function startProxy(upstreamPort: number): Promise<http.Server> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
-    return startServer({
+    return startServer(proxyOptions(upstreamPort));
+}
+
+function proxyOptions(upstreamPort: number): ProxyOptions {
+    return {
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
@@ -139,13 +155,13 @@ function startProxy(upstreamPort: number): Promise<http.Server> {
         advisoryCheck: false,
         releaseNotesCheck: false,
         mitm: { enabled: false, domains: [] },
-    } as unknown as ProxyOptions);
+    } as unknown as ProxyOptions;
 }
 
-async function drive(proxyPort: number, upstreamPort: number, path: string, body: unknown): Promise<{ status: number; text: string }> {
+async function drive(proxyPort: number, upstreamPort: number, path: string, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
     const resp = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...headers },
         body: JSON.stringify(body),
     });
     return { status: resp.status, text: await resp.text() };
@@ -285,6 +301,108 @@ test("#3129 A: an enveloped Antigravity turn round-trips the envelope end-to-end
         proxy.close(); upstream.close();
     }
 });
+
+const summary = "\x3cCONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\nThis summary was generated at 12:00.\nEarlier work.\n\x3c/CONTEXT_SUMMARY>";
+
+test("Antigravity compact framing excludes ordinary prompts and standard Google endpoints", () => {
+    const path = "/v1internal:generateContent";
+    const first = { role: "user", text: summary };
+    assert.ok(isV1ContextSummary(path, { ...first, text: summary.replaceAll("\n", "\r\n") }));
+    assert.equal(isV1ContextSummary("/v1beta/models/m:generateContent", first), false);
+    assert.equal(isV1ContextSummary(path, { ...first, role: "assistant" }), false);
+    assert.equal(isV1ContextSummary(path, { ...first, text: "Quote: " + summary }), false);
+    assert.equal(isV1ContextSummary(path, { ...first, text: summary.slice(0, -1) }), false);
+    assert.equal(isV1ContextSummary(path, { ...first, text: "\x3cCONTEXT_SUMMARY>example\x3c/CONTEXT_SUMMARY>" }), false);
+});
+
+const compactCases = {
+    landing: "preserves the signed parallel batch after the two-message landing",
+    replay: "preserves the signed parallel batch on an eight-message replay",
+    plugin: "does not rebase a plugin session despite majority coverage loss",
+    title: "does not rebase a title request despite majority coverage loss",
+};
+for (const [scenario, description] of Object.entries(compactCases)) {
+    test("Antigravity compact " + description, async (t) => {
+        const calls: Call[] = [];
+        const upstream = makeUpstream(calls);
+        upstream.listen(0, "127.0.0.1");
+        await once(upstream, "listening");
+        t.after(() => { upstream.close(); });
+        const upstreamPort = (upstream.address() as { port: number }).port;
+        const proxy = await startProxy(upstreamPort);
+        await once(proxy, "listening");
+        t.after(() => { proxy.close(); });
+        const proxyPort = (proxy.address() as { port: number }).port;
+        const convId = crypto.randomUUID();
+        const body = v1Request({ convId, tools: true });
+        const inner = body.request as GoogleRequestBody;
+        const parts = ["update_focus", "read_file", "run_command"].map((name, i) => ({
+            functionCall: { name, args: { index: i } }, ...(i === 0 ? { thoughtSignature: "c2ln" } : {}),
+        }));
+        const results = parts.map(({ functionCall }) => ({ functionResponse: { name: functionCall.name, response: { ok: true } } }));
+        inner.contents = [
+            { role: "user", parts: [{ text: summary }] },
+            { role: "user", parts: [{ text: "\x3cUSER_REQUEST>\nContinue\n\x3c/USER_REQUEST>" }] },
+            { role: "model", parts },
+            { role: "user", parts: results },
+        ];
+        const { msgs } = googleToCore(inner);
+        assert.equal(msgs.length, 8);
+        const session = getSession(convId);
+        // A repeated call and result have the same content-derived ids as
+        // an old folded pair. All other covered history was compacted away.
+        const ids = [msgs[2].id, msgs[5].id, ...Array.from({ length: 20 }, (_, i) => "old-" + i)];
+        const stale = {
+            blockId: "b1", runId: "r1", tier: 1, summary: "stale summary",
+            directMessageIds: ids, effectiveMessageIds: ids, directBlockIds: [],
+            compressedTokens: 500, createdAt: Date.now(), survivedCount: 0, generation: "young", active: true,
+        } satisfies (typeof session.state.blocks)[number];
+        session.state.blocks.push(stale);
+        const send = () => drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", body);
+        if (scenario === "plugin" || scenario === "title") {
+            // Same two-message landing as the positive control. Change only
+            // the plugin headers or the output budget that marks a title.
+            inner.contents.splice(2);
+            if (scenario === "plugin") {
+                const response = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", body,
+                    { "x-bili-plugin": "omp", "x-bili-plugin-conversation": convId });
+                assert.equal(response.status, 200, response.text.slice(0, 300));
+                assert.equal(session.metadata.pluginAgent, "omp");
+            } else {
+                // HTTP side requests bypass the main session. Exercise the
+                // title guard in prepareGoogle itself against the seeded fold.
+                inner.generationConfig = { maxOutputTokens: 200 };
+                const req = { url: "/v1internal:streamGenerateContent?alt=sse", headers: {} } as http.IncomingMessage;
+                const opts = proxyOptions(upstreamPort);
+                await prepareGoogle(inner, opts, createCore(), opts.kernelConfig, defaultPrompts, {}, () => {},
+                    session, false, 10_000, MODEL, true, false, opts.upstream, req);
+            }
+            assert.equal(session.stats.requests, 1, "the seeded session reached prepareGoogle");
+            assert.equal(session.metadata.nativeCompactionAt, undefined);
+            assert.ok(session.state.blocks.some(b => b.blockId === "b1"));
+            return;
+        }
+        if (scenario === "landing") {
+            const tail = inner.contents.splice(2);
+            assert.equal((await send()).status, 200);
+            assert.equal(session.state.blocks.length, 0, "rebase before any repeated calls arrive");
+            inner.contents.push(...tail);
+        }
+        const response = await send();
+        assert.equal(response.status, 200, response.text.slice(0, 300));
+        const forwarded: GoogleRequestBody = JSON.parse(calls.at(-1)!.raw).request;
+        assert.deepEqual(forwarded.contents.flatMap(c => c.parts).filter(p => p.functionCall), parts);
+        assert.deepEqual(forwarded.contents.flatMap(c => c.parts).filter(p => p.functionResponse), results);
+        assert.equal(session.state.blocks.length, 0);
+
+        // The summary remains at the front for the rest of the conversation.
+        // A new fold whose coverage is still present must survive that resend.
+        const fresh = [msgs[1].id];
+        session.state.blocks.push({ ...stale, blockId: "b2", summary: "new fold", directMessageIds: fresh, effectiveMessageIds: fresh });
+        assert.equal((await send()).status, 200);
+        assert.ok(session.state.blocks.some(b => b.blockId === "b2" && b.active));
+    });
+}
 
 test("#3129 B: a CLI-style request with no Conversation ID still resolves identity", async () => {
     const calls: Call[] = [];
