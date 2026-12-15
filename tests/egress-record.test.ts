@@ -6,7 +6,9 @@
  *     edit → bytes change only; system block row present);
  *   - turn 1 = one +I per row; turn 2 tail append = exactly ONE +I op;
  *   - the four upper-layer shapes produce the expected op batches
- *     (append / nudge-excluded / fold = -D + +I summary / edit = +U);
+ *     (append / nudge-excluded / fold = -D + +I summary / edit = FROZEN:
+ *     zero ops, the ledger's bytes win — 2026-12-16 owner ruling: a U row
+ *     in the record-only table is an error, drift is dropped + logged);
  *   - a -D batch physically deletes the state rows (7773 materialized
  *     view — there is no compaction step, no base row; the flow keeps its
  *     full history and its letter alphabet is I/D/U);
@@ -187,20 +189,48 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     }
 });
 
-test("recording: content edit of one row = exactly one +U, no D/I churn", () => {
+test("recording: content edit of one row is FROZEN — zero ops, ledger bytes win (2026-12-16 owner ruling: a U row in the record-only table is an error)", () => {
     const H = open();
     try {
         const S = "sess-r3";
         const store = H.store;
         let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 1000 });
+        const bTurn1Bytes = view.find((r) => r.msgid === "b")!.bytes;
         view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 2000 });
         const rows = H.db.prepare("SELECT row_type, msgid FROM egress_flow WHERE session_id = ? AND op_seq > 4").all(S) as { row_type: string; msgid: string | null }[];
-        assert.equal(rows.length, 1, "exactly one op");
-        assert.equal(rows[0].row_type, "U", "it is a +U");
-        assert.equal(rows[0].msgid, "b", "targeting the edited row");
-        const expected = buildEgressViewRows([M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], "SYS");
-        const got = egressStateView(H.db, S);
-        assert.deepEqual(got.map((r) => [r.msgid, r.bytes]), expected.map((r) => [r.msgid, r.bytes]), "replayed view carries the edited bytes");
+        assert.equal(rows.length, 0, "the edit produced NO op — the row is frozen, not updated in place");
+        const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
+        assert.equal(uCount, 0, "no U row exists in the table");
+        const b = egressStateView(H.db, S).find((r) => r.msgid === "b")!;
+        assert.equal(b.bytes, bTurn1Bytes, `the frozen row keeps the turn-1 bytes exactly (got: ${b.bytes.slice(0, 120)})`);
+        assert.ok(!b.bytes.includes("2-edited"), "the client's edited bytes never entered the ledger");
+        // the next turn resending the same edited copy still records nothing —
+        // the freeze is stable across turns (this is the proxy echo-drift shape)
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 3000 });
+        const added = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 4").get(S) as { c: number }).c;
+        assert.equal(added, 0, "a repeated drifted resend stays op-free");
+        assert.ok(view.some((r) => r.msgid === "b" && r.bytes === bTurn1Bytes), "the returned view carries the frozen bytes");
+    } finally {
+        close(H);
+    }
+});
+
+test("record-only: wire id re-minted onto a different (role,type) → ledger identity wins, no fault, no U (2026-12-16; the armed twin 400s — #8098-2)", () => {
+    const H = open();
+    try {
+        const S = "sess-remint-ro";
+        const store = H.store;
+        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 });
+        // The same scenario on an armed turn throws EgressIdentityFaultError
+        // (#8098-2). Record-only must not brick the generic client (#8450):
+        // the row syncs to the ledger identity and the re-mint is logged once.
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 });
+        const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
+        assert.equal(uCount, 0, "no U row");
+        const a = egressStateView(H.db, S).find((r) => r.msgid === "a1")!;
+        assert.equal(a.role, "tool", "the live row kept its ledger identity");
+        assert.ok(a.bytes.includes("the tool result"), "the ledger's bytes win");
+        assert.ok(!a.bytes.includes("brand-new"), "the re-minted copy never entered the ledger");
     } finally {
         close(H);
     }

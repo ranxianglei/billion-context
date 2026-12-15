@@ -9,13 +9,15 @@
  * server-issued "" msgid, and the rid diffEgressView allocates IS the
  * message's stable number (the ACP tag "m"+rid). Matching never depends on
  * the hash: structural key + occurrence order pair a resend with its row,
- * so an edited message is a +U on the SAME rid, not a re-base.
+ * so an edit lands on the SAME rid — and since the 2026-12-16 no-U ruling
+ * the accepted row is FROZEN: the edit is dropped, never recorded as a U.
  *
  * Pinned here:
  *  1. first turn records: msgid "", rids dense from 1, system row 0;
  *  2. an identical resend is a no-op (zero ops, rids preserved);
- *  3. an EDIT on an idless row is a +U on the same rid (record-only
- *     permissive — no hash match involved);
+ *  3. an EDIT on an idless row is FROZEN — zero ops, the ledger's bytes win
+ *     (2026-12-16 owner ruling; the record-only "edit = +U" contract is
+ *     superseded);
  *  4. an append continues the rid sequence above the frontier;
  *  5. duplicate-content rows (ClusterCounter _N variants) stay distinct —
  *     occurrence matching, no collapse;
@@ -103,20 +105,26 @@ test("2: an identical idless resend is a no-op — zero ops, rids preserved", { 
     assert.deepEqual(view.map((r) => r.rid), [0, 1, 2], "rids preserved");
 });
 
-test("3: an EDIT on an idless row is a +U on the SAME rid — no hash match, no re-base", { timeout: 60_000 }, () => {
+test("3: an EDIT on an idless row is FROZEN — zero ops, the ledger's bytes win (2026-12-16 no-U ruling)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-idless-3";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
     // the client edits its own history: the content hash CHANGES (the kernel
     // re-mints), yet the row is matched by structure + occurrence order —
-    // the rid is the identity, not the fingerprint.
+    // the rid is the identity, not the fingerprint. Under the 2026-12-16
+    // no-U ruling the accepted row is FROZEN: the drift is dropped, never
+    // recorded as a U (the old permissive "edit = +U" contract is gone).
     const view = turn(st, sid, [M(H(1), "hello"), M(H(9), "the answer, corrected", "assistant")]);
     assert.deepEqual(view.map((r) => [r.msgid, r.rid]), [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2]], "same rids — no re-base");
     const u = flowOps(dbOf(st), sid).filter((o) => o.row_type === "U");
-    assert.equal(u.length, 1, "exactly one U — the edited row");
-    assert.equal(u[0]!.rid, 2, "the U lands on the row's issued rid");
+    assert.equal(u.length, 0, "zero U — the edited row is frozen to the ledger bytes");
     const row = view.find((r) => r.rid === 2)!;
-    assert.ok(row.bytes.includes("corrected"), "the edited bytes are live");
+    assert.ok(row.bytes.includes("the answer"), "the ledger's bytes are live");
+    assert.ok(!row.bytes.includes("corrected"), "the client's edit never lands");
+    // a repeated drifted resend stays op-free (the freeze is idempotent)
+    const before = flowCount(dbOf(st), sid);
+    turn(st, sid, [M(H(1), "hello"), M(H(9), "the answer, corrected", "assistant")]);
+    assert.equal(flowCount(dbOf(st), sid), before, "a repeated drifted resend records NOTHING");
 });
 
 test("4: an idless append continues the rid sequence above the frontier", { timeout: 60_000 }, () => {

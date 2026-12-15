@@ -188,3 +188,64 @@ test("a legitimate state change (full content) still diffs with carried coords",
     assert.equal(u[0]!.snapshot.startMsgid, "a");
     assert.equal(u[0]!.snapshot.endMsgid, "c");
 });
+
+// ---------------------------------------------------------------------------
+// 2026-12-16 (audit F8 / gate R3b): idless (record-only) sessions resolve the
+// coords through their citation-space core id (bytes.id). Every row carries
+// msgid "" — the msgid-keyed index missed every covered id and the coords
+// collapsed to the 0/0 unknown-bounds shape: the record-only variant of the
+// #8098 lost-join class ("the block plane lost its join to the flow clock").
+// ---------------------------------------------------------------------------
+
+/** An idless view row: msgid "" (the plane issued no host id); the element's
+ *  citation-space key lives in bytes.id (the kernel's content-hash mint). */
+function idlessRow(rid: number, coreId: string, partNum?: number): EgressViewRow {
+    return {
+        rid,
+        msgid: "",
+        partNum,
+        tokens: 10,
+        type: "user",
+        bytes: JSON.stringify({ id: coreId, role: "user", content: "x" }),
+    };
+}
+
+test("idless birth: covered ids resolve via bytes.id when every msgid is '' (R3b/F8)", () => {
+    const B = block({ blockId: "b9", effectiveMessageIds: ["h_aaa", "h_bbb", "h_ccc"], directMessageIds: ["h_aaa", "h_bbb", "h_ccc"] });
+    const view = [idlessRow(1, "h_aaa"), idlessRow(2, "h_bbb"), idlessRow(3, "h_ccc")];
+    const snap = buildEgressBlockSnapshots(ledgerWith(B), view).get("b9")!;
+    assert.equal(snap.startSeq, 1);
+    assert.equal(snap.endSeq, 3);
+    assert.equal(snap.startMsgid, "h_aaa");
+    assert.equal(snap.endMsgid, "h_ccc");
+});
+
+test("idless part rows: a bare element id spans the part rid range, #pN resolves exactly", () => {
+    // A split element: the part rows share the element's core id; the wire id
+    // renders as elem#pN (renderCoreId) and the coverage uses that form.
+    const B = block({ blockId: "b9", effectiveMessageIds: ["h_split", "h_split#p1"], directMessageIds: [] });
+    const view = [idlessRow(1, "h_split", 0), idlessRow(2, "h_split", 1), idlessRow(3, "h_other")];
+    const snap = buildEgressBlockSnapshots(ledgerWith(B), view).get("b9")!;
+    assert.equal(snap.startSeq, 1, "bare element id spans the part rid range");
+    assert.equal(snap.endSeq, 2);
+});
+
+test("idless fold birth: D-retired coverage still resolves against the retired view", () => {
+    // The fold shape: the covered rids D-retire in the SAME turn — they live
+    // in the pre-turn (retired) view, not the live one.
+    const B = block({ blockId: "b9", effectiveMessageIds: ["h_aaa", "h_bbb"], directMessageIds: [] });
+    const retired = [idlessRow(1, "h_aaa"), idlessRow(2, "h_bbb")];
+    const view = [idlessRow(3, "h_new")];
+    const snap = buildEgressBlockSnapshots(ledgerWith(B), view, retired).get("b9")!;
+    assert.equal(snap.startSeq, 1);
+    assert.equal(snap.endSeq, 2);
+});
+
+test("idless coverage absent from BOTH views honestly keeps 0/0 (msgid bounds survive)", () => {
+    const B = block({ blockId: "b9", effectiveMessageIds: ["h_gone"], directMessageIds: [] });
+    const view = [idlessRow(1, "h_aaa")];
+    const snap = buildEgressBlockSnapshots(ledgerWith(B), view, []).get("b9")!;
+    assert.equal(snap.startSeq, 0);
+    assert.equal(snap.endSeq, 0);
+    assert.equal(snap.startMsgid, "h_gone", "the msgid bound remains the self-contained key");
+});
