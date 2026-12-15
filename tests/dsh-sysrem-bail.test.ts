@@ -122,3 +122,42 @@ test("fix: reasoning + multiple function_calls → no duplicate ids, no bail (is
     assert.strictEqual(ids[8], "t3");
     assert.strictEqual(new Set(ids).size, ids.length, "no duplicate ids");
 });
+
+// issue-26 FINAL-ANSWER shape: the responses converter splits one assistant
+// entry's thinking+text into a `reasoning` item followed by a `message`
+// (role=assistant) item. The reasoning consumes the asst candidate; the
+// trailing text message used to classify norm:1:asst and demand a SECOND asst
+// candidate that does not exist → null slot → the whole turn bailed to h_ →
+// the #8452 egress gate rejected it (the dsh-responses red; diagnostics
+// nulls@=[13] on every request wire >= 15). Fix: a message item immediately
+// following a reasoning item is the SAME assistant entry → derived stable id.
+test("fix: final answer reasoning + assistant message → message gets derived id, no bail (issue-26)", () => {
+    const host = [
+        sys("SYS"),
+        user("u1", "task"),
+        {
+            id: "a1",
+            role: "assistant",
+            content: [
+                { type: "reasoning", text: "thinking" },
+                { type: "text", text: "final answer" },
+            ],
+            timestamp: 1,
+        },
+    ];
+    const wire = {
+        model: "fake-model",
+        input: [
+            { type: "message", role: "developer", content: "SYS" },
+            { type: "message", role: "user", content: [{ type: "input_text", text: "task" }] },
+            { type: "reasoning", id: "rs1", summary: [] },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "final answer" }] },
+        ],
+    };
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "must not bail on the final answer (reasoning + assistant message)");
+    assert.strictEqual(ids[0], "u1", "the real user message keeps its store id");
+    assert.strictEqual(ids[1], "a1", "the reasoning item stamps the assistant's store id");
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/, "the final-answer message gets a derived id (no second asst candidate demanded)");
+    assert.strictEqual(new Set(ids).size, ids.length, "no duplicate ids");
+});
