@@ -68,7 +68,7 @@ the server splices the ledger back to a full wire body at the model hop.
 `GATE_ENVELOPE=0` keeps a snapbase run on the pre-envelope egress behavior for
 contrast; `GATE_ENVELOPE=1` turns the envelope lane on even without snapbase
 (it forces `egressPlane=true` too — the envelope pins ids into the egress
-op-log ledger, so it requires the plane). `laneScript` (P lanes only: force a
+op-log ledger, so it requires the plane). The **C (cache)** lane is the exception: it is anonymous by design (#309 prefix-affinity — its pi host loads no bili plugin, so no identity header can exist), and ruling c83607bbb (#8674) refuses anonymous requests while the egress plane is ON, so `cache-lanes.mjs` pins `rollout.features.egressPlane=false` at the config tier regardless of `snapBase` (the egress-gated features go inert with the plane off; details in the script). `laneScript` (P lanes only: force a
 specific harness-script copy, e.g. the bundled `/gate-tools/plugin-lanes.mjs` —
 needed when the candidate checkout predates a harness fix; default is the
 candidate's OWN `scripts/gate/plugin-lanes.mjs`, bundled copy as fallback),
