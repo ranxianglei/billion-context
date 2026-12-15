@@ -1636,7 +1636,7 @@ function writeReviewFixture(ctx) {
   const sha = REVIEW_TASK_PR8728.prCommit;
   const g1 = sh("git", ["-c", "safe.directory=*", "--git-dir=/gate/src-repo", "show", sha]);
   if (g1.status === 0 && g1.stdout.includes("diff --git")) {
-    fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g1.stdout);
+    fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g1.stdout);
     ctx.reviewDiffWritten = true;
   }
   if (!ctx.reviewDiffWritten) {
@@ -1646,21 +1646,21 @@ function writeReviewFixture(ctx) {
     // still falls through to the fetch below.
     const g2 = sh("git", ["-C", REPO, "show", sha]);
     if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-      fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g2.stdout);
+      fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
       ctx.reviewDiffWritten = true;
     }
   }
   if (!ctx.reviewDiffWritten) {
     const f = sh("git", ["-C", REPO, "fetch", "-q", "origin", sha]);
     if (f.status === 0) {
-      const g3 = sh("git", ["-C", REPO, "show", sha]);
-      if (g3.status === 0 && g3.stdout.includes("diff --git")) {
-        fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g3.stdout);
+      const g2 = sh("git", ["-C", REPO, "show", sha]);
+      if (g2.status === 0 && g2.stdout.includes("diff --git")) {
+        fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
         ctx.reviewDiffWritten = true;
       }
     }
   }
-  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "review-pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
+  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
 }
 
 const RECIPES = {

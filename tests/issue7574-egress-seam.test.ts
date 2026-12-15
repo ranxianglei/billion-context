@@ -176,7 +176,9 @@ test("the side-request budget test for lanes without a title flag", () => {
 // it, an armed session whose create view structurally diverges from the
 // ledger hits EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault →
 // the client keeps its ack → the next create replays the same diff → a
-// permanent 500 loop on the protocol's own recovery path.
+// permanent 500 loop on the protocol's own recovery path. (The 2026-12-15
+// create fence removes that mid-session recovery; the seam stays as defense
+// in depth for first-message creates and concurrent-create races.)
 test("recordAuthorityTurn forwards reanchor: an armed create turn retires diverging rows instead of bricking the session", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
