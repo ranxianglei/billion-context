@@ -325,6 +325,7 @@ billion-context/
 │   ├── pck-notice.ts             # One-time notice for the prompt_cache.routing default flip (#5079)
 │   ├── pck-probe.ts              # Probe-and-remember ablation of prompt_cache_key-rejecting origins (#2645)
 │   ├── phantom-attachment.ts     # Detects fabricated attachment identifiers in model output (#3456)
+│   ├── pin-claims.ts             # Full-list pin identity screen: ledger (role, kind) claims vs incoming cores (#8631)
 │   ├── plugin-compress-salvage.ts # Rescues strict-JSON-failing compress args on the verbatim lane (#2580)
 │   ├── plugin-render.ts          # POST /__bili/plugin/render: outbound prefix from server transcript (#4491)
 │   ├── private-host.ts           # Private-upstream host detection shared by launcher + trust gates (#2984)
