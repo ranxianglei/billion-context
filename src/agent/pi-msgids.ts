@@ -618,11 +618,15 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         if (type === "function_call_output" || type === "custom_tool_call_output") {
             return { kind: "norm", cls: "toolres", k: 1 };
         }
-        // needSig: the reasoning item may only ride on an entry that
-        // actually carries the thinking signature — a reasoning item with
-        // no signed thinking in the journal means the wire was not produced
-        // from this branch (drift). Structural fact, never bytes.
-        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, needSig: true };
+        // reasoning rides the assistant entry that owns its thinking. The old
+        // needSig gate demanded a *signed* thinking block — a drift check that
+        // false-positives on models emitting UNSIGNED thinking (qwen4-35b-a3b):
+        // the wire carries a reasoning item while the journal entry is hasSig=
+        // false, the slot bails to null, the whole turn degrades to h_ and the
+        // #8452 egress gate rejects it (the dsh-responses red). Drop the
+        // signature requirement — the positional asst candidate IS the thinking's
+        // owner; signed models match identically.
+        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1 };
         // #IR-CB: server-side opaque items — no journal source, but real wire
         // elements the envelope must cover 1:1. Bail-on-them degraded the whole
         // turn to h_ (the #8452 gate then rejects, and the next turn's anchor
