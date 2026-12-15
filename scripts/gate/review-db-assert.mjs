@@ -35,7 +35,7 @@
 //   R7  the no-U contract (2026-12-16 owner ruling: a U row in the egress
 //       table is an error). Accepted rows are frozen — the ledger's bytes
 //       win and drift is dropped, never recorded as an update (the product
-//       enforces this in applyEgressFreeze + the record-only U tripwire in
+//       enforces this in applyEgressFreeze + the record-only U drop in
 //       recordEgressTurn; this check is the table-side assertion).
 //
 // --proxy (record-only, non-plugin lane): the host carries NO message
@@ -417,8 +417,8 @@ if (proxy) {
 {
   // A U row in egress_flow means accepted bytes changed after the fact. The
   // product forbids it on every turn (applyEgressFreeze runs on armed AND
-  // record-only turns; the record-only U tripwire throws before any write),
-  // so a U here is either a kernel regression or — historically — the
+  // record-only turns; the record-only U drop strips stray U ops before any
+  // write), so a U here is either a kernel regression or — historically — the
   // generation/echo shape drift the pre-fix record-only diff recorded.
   // PROXY: zero U of any kind (the review workload never refreshes the
   // standing prompt; even the system cache-anchor U is an error). NATIVE:

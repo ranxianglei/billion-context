@@ -1158,8 +1158,15 @@ async function runReviewLane(agent, recipe) {
   let ocDb = path.join(laneDir, "xdg/data/opencode/opencode.db");
   // Declared OUTSIDE the try: the verdict section runs after the catch (F10
   // post-kill) — an in-try declaration is out of scope there (run3: the lane
-  // died with "ReferenceError: verdictDue is not defined").
+  // died with "ReferenceError: verdictDue is not defined"). Round-4 review
+  // found the SAME trap in biliDb / sid / turns (the verdict reads them
+  // after the catch) — all three hoisted. biliDb keeps its in-try
+  // assignment: it is only read when verdictDue=true, i.e. the loop passed
+  // the assignment point.
   let verdictDue = false; // set when the turn loop completed; verdict runs post-kill (F10)
+  let biliDb = null;
+  const sid = { v: null };
+  const turns = task.turns;
   try {
     await recipe.setup(ctx);
     if (!fs.existsSync(ocDb)) {
@@ -1169,13 +1176,11 @@ async function runReviewLane(agent, recipe) {
         if (fs.existsSync(p)) { ocDb = p; break; }
       }
     }
-    const biliDb = path.join(laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions/index.db");
-    const sid = { v: null };
+    biliDb = path.join(laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions/index.db");
     const ocCount = (s) => {
       const rows = dbAll(ocDb, "SELECT COUNT(*) AS n FROM session_message WHERE session_id = ? AND type IN ('user','assistant')", [s]);
       return rows.length ? Number(rows[0].n) : 0;
     };
-    const turns = task.turns;
     let lastOcN = 0;
     let lastAsstSeq = 0;
     let lastFlowSeq = 0; // proxy mode: egress_flow watermark for per-turn reply checks
@@ -1635,11 +1640,22 @@ function writeReviewFixture(ctx) {
     ctx.reviewDiffWritten = true;
   }
   if (!ctx.reviewDiffWritten) {
+    // Local reachability first: on a full clone the sha may already be an
+    // ancestor (run3/run4: origin was a stale mirror — the fetch failed and
+    // the local copy was never tried). The container's depth-1 /gate/repo
+    // still falls through to the fetch below.
+    const g2 = sh("git", ["-C", REPO, "show", sha]);
+    if (g2.status === 0 && g2.stdout.includes("diff --git")) {
+      fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g2.stdout);
+      ctx.reviewDiffWritten = true;
+    }
+  }
+  if (!ctx.reviewDiffWritten) {
     const f = sh("git", ["-C", REPO, "fetch", "-q", "origin", sha]);
     if (f.status === 0) {
-      const g2 = sh("git", ["-C", REPO, "show", sha]);
-      if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-        fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g2.stdout);
+      const g3 = sh("git", ["-C", REPO, "show", sha]);
+      if (g3.status === 0 && g3.stdout.includes("diff --git")) {
+        fs.writeFileSync(path.join(fixDir, "review-pr-8728.diff"), g3.stdout);
         ctx.reviewDiffWritten = true;
       }
     }
