@@ -2960,7 +2960,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
-                captureHandoffJson(reply, prepared.protocol, json);
+                captureHandoffJson(reply, prepared.protocol, json, prepared.session.id);
                 reply?.save();
                 res.end(JSON.stringify(json));
             } catch {

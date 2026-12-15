@@ -52,14 +52,17 @@
 // available on all observed surfaces.
 
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportEgressReplyId, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
-import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { createEnvelopeAttach, envelopeWireEntries, type EnvelopePersist } from "./envelope-attach.js";
+import { stateDir } from "../paths.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
@@ -413,7 +416,34 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // instance state: the SDK's ack machine (create/append shaping), plus
         // once-per-(session,reason) log dedup sets (cap 64, same discipline
         // as the pi/dsh lanes).
-        const envelopeAttach = createEnvelopeAttach();
+        // 2026-12-15 create fence + #8732: opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the envelope client's
+        // in-memory ack boundary dies with the process — a post-restart turn
+        // would shape a `create`, which the fence rejects on a live ledger
+        // (session spent, every turn). Persist the boundary per sid under the
+        // billion-context state dir (same pattern as dsh-native) so the next
+        // turn hydrates and appends.
+        const envAckDir = path.join(stateDir(), "opencode-envelope-acks");
+        const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
+        const opencodeEnvelopePersist: EnvelopePersist = {
+            load(sid) {
+                try {
+                    const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
+                    if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
+                        typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
+                    return undefined;
+                } catch { return undefined; }
+            },
+            save(sid, boundary) {
+                // best-effort: a failed save only costs the NEXT turn its append
+                // (a visible 400), never corrupts a live session.
+                try {
+                    mkdirSync(envAckDir, { recursive: true });
+                    writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
+                } catch { /* best-effort */ }
+            },
+        };
+        const envelopeAttach = createEnvelopeAttach(opencodeEnvelopePersist);
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
         const envelopeStampedSids = new Set<string>();
@@ -960,6 +990,27 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const parent = data && typeof data.parentID === "string" ? data.parentID : "";
                             if (data !== undefined && sid && parent && parent !== sid) derivedParent.set(sid, { parent, boundary: normalizeForkBoundary(data.boundary) });
+                            continue;
+                        }
+                        if (evt?.type === "session.step.ended") {
+                            // #8732: the host now KNOWS the message id it
+                            // persisted for this assistant step. Report it so
+                            // the proxy records the reply under the host id
+                            // NOW (review lane R6 + the per-turn reply check
+                            // read the reply row within ~1.5s of the response,
+                            // before the next request's resend carries it).
+                            // The server pairs by responseId and no-ops on
+                            // anything unpaired — a stray report is harmless.
+                            const data = evt.data as { sessionID?: unknown; assistantMessageID?: unknown; native?: { responseId?: unknown } } | undefined;
+                            const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
+                            const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
+                            if (sid && mid && egressPlaneGateOn() && featureEnabled("pluginEnvelope")) {
+                                const base = state.proxyBase ?? proxyBaseFromEnv();
+                                if (base) {
+                                    const rid = data?.native && typeof data.native.responseId === "string" ? data.native.responseId : undefined;
+                                    reportEgressReplyId(base, sid, mid, rid).catch(() => {});
+                                }
+                            }
                             continue;
                         }
                         if (evt?.type !== "session.compaction.ended" || pluginDisabled()) continue;

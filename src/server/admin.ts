@@ -17,6 +17,7 @@ import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
 import { getBlindTunnelStats } from "../mitm.js";
 import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
+import { handleEgressReplyIdReport } from "./egress-lane-io.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
@@ -1054,6 +1055,29 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             res.end(JSON.stringify({ ok: false, error: String(err) }));
             return;
         }
+    }
+    if (req.method === "POST" && req.url === "/__bili/plugin/reply-id") {
+        // #8732 reply-time record: the host reports the assistant message id
+        // it persisted for a just-finished step (session.step.ended); the
+        // proxy records the reply cores stashed at response-capture time
+        // under that host id, so the reply is in the flow ledger before the
+        // next request's resend carries it (review lane R6 + reply check).
+        try {
+            const body = await readBody(req);
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(body.toString("utf8"));
+            } catch {
+                parsed = undefined;
+            }
+            const result = handleEgressReplyIdReport(parsed);
+            res.writeHead(result.status, { "content-type": "application/json" });
+            res.end(JSON.stringify(result.body));
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+        }
+        return;
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/session-name") {
         // #2322: host-provided conversation name (pi /name) — becomes the

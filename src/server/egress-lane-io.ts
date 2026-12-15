@@ -51,7 +51,7 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -59,7 +59,8 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { elementOfCore } from "../msgid-pin.js";
+import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
+import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
@@ -715,6 +716,52 @@ export function stampEgressRids(
     return touched ? out : (msgs as BiliMessage[]);
 }
 
+// #8732 native review lane (R5): the citation-tag stamper.
+//
+// The kernel's render strategies tag only the cores a lane asks for —
+// "text-plus-tool-result" covers contentType text + tool-result, so a
+// REASONING core and a TOOL-CALL core reach the ledger WITHOUT their
+// `<acp ...>ref</acp>` tag. The native review lane's R5 requires EVERY
+// recorded row's bytes text to carry its own row's ref tag; the stamper
+// closes that gap for exactly the cores the kernel skipped.
+//
+// Identity comes from stampEgressRids' prospective stamp: ledgerSeq IS the
+// rid this core's row will get (same diffEgressView the record runs —
+// "the number minted here IS the number recorded"), and indexToRef(ledgerSeq)
+// is the ref the kernel's own assignRefs ledgerSeq path would have minted
+// (refs.ts), so request rows and stamped rows stay consistent.
+//
+// Idless rows are exempt and stay byte-identical: "" and h_-root elements
+// never reach a pinned host lane, and the proxy/idless lanes golden-pin
+// their bytes (R5-proxy checks bytes.id, not tags).
+const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>([^<]*)<\/acp>/;
+
+export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
+    let touched = false;
+    const out = msgs.map((m) => {
+        const stamped = stampEgressCitation(m);
+        if (stamped !== m) touched = true;
+        return stamped;
+    });
+    return touched ? out : (msgs as BiliMessage[]);
+}
+
+function stampEgressCitation(m: BiliMessage): BiliMessage {
+    const seq = m.ledgerSeq;
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
+    const element = elementOfCore(m.id).element;
+    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
+    const ref = indexToRef(seq);
+    const text = m.text ?? "";
+    // Already tagged with this row's ref (the kernel tagged it, or an earlier
+    // stamp) → leave it. A foreign leading tag is left in place: the new tag
+    // prepends ahead of it, so the row's own ref stays the first match.
+    const leading = LEADING_ACP_TAG_RE.exec(text);
+    if (leading !== null && leading[1] === ref) return m;
+    const tokens = defaultCountTokens(text) + thinkingTokenValue(m.thinkingTokens);
+    return { ...m, text: `${acpTag(ref, tokens, classifyType(m))}\n${text}` };
+}
+
 /**
  * 2026-12-10 (server-issued identity): record the assistant REPLY into the
  * egress op log the moment it is captured, so the reply carries a
@@ -828,5 +875,117 @@ export function recordEgressReply(
     } catch (err) {
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
+    }
+}
+
+// #8732 native review lane (R6 + the per-turn reply check): REPLY-TIME
+// recording for HOST sessions. recordEgressReply above deliberately skips
+// host ledgers (a "" reply row would collide with the idless sentinel), so
+// without this mechanism a host session's reply enters the flow only on the
+// NEXT request's resend — after the reply check's 1.5s window and after the
+// final turn entirely. The host (opencode 2.x plugin) now observes the
+// assistant step end with its OWN message id (session.step.ended carries
+// assistantMessageID + the upstream responseId) and reports it here; the
+// stashed reply cores are recorded under that host id the moment the report
+// lands — before any resend. Pairing is by responseId (exact) with a FIFO
+// fallback; an unpaired or replayed report is a no-op (the next request's
+// resend converges the ledger through the structural-key diff regardless).
+type PendingEgressReply = {
+    responseId: string | undefined;
+    cores: BiliMessage[];
+    at: number;
+};
+const PENDING_REPLY_TTL_MS = 30 * 60 * 1000;
+const PENDING_REPLY_PER_SESSION = 8;
+const PENDING_REPLY_MAX_SESSIONS = 512;
+const pendingEgressReplies = new Map<string, PendingEgressReply[]>();
+
+export function stashEgressPendingReply(sessionId: string, responseId: string | undefined, cores: readonly BiliMessage[]): void {
+    if (!egressPlaneGateOn() || sessionId === "" || cores.length === 0) return;
+    const now = Date.now();
+    const list = pendingEgressReplies.get(sessionId) ?? [];
+    list.push({ responseId, cores: [...cores], at: now });
+    while (list.length > PENDING_REPLY_PER_SESSION) list.shift();
+    pendingEgressReplies.set(sessionId, list);
+    if (pendingEgressReplies.size > PENDING_REPLY_MAX_SESSIONS) {
+        for (const key of pendingEgressReplies.keys()) {
+            pendingEgressReplies.delete(key);
+            if (pendingEgressReplies.size <= PENDING_REPLY_MAX_SESSIONS) break;
+        }
+    }
+    for (const [key, entries] of pendingEgressReplies) {
+        const kept = entries.filter((p) => now - p.at < PENDING_REPLY_TTL_MS);
+        if (kept.length === 0) pendingEgressReplies.delete(key);
+        else if (kept.length !== entries.length) pendingEgressReplies.set(key, kept);
+    }
+}
+
+export function takeEgressPendingReply(sessionId: string, responseId: string | undefined): PendingEgressReply | undefined {
+    const list = pendingEgressReplies.get(sessionId);
+    if (list === undefined || list.length === 0) return undefined;
+    let picked: PendingEgressReply | undefined;
+    if (responseId !== undefined) {
+        const idx = list.findIndex((p) => p.responseId === responseId);
+        if (idx >= 0) picked = list.splice(idx, 1)[0];
+    }
+    if (picked === undefined) picked = list.shift();
+    if (list.length === 0) pendingEgressReplies.delete(sessionId);
+    return picked;
+}
+
+export interface EgressReplyIdReportResult {
+    status: number;
+    body: Record<string, unknown>;
+}
+
+export function handleEgressReplyIdReport(raw: unknown): EgressReplyIdReportResult {
+    if (!egressPlaneGateOn()) return { status: 404, body: { ok: false, error: "egress-plane-off" } };
+    const input = (raw !== null && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const sessionId = typeof input.conversationId === "string" ? input.conversationId : "";
+    const assistantMessageId = typeof input.assistantMessageId === "string" ? input.assistantMessageId : "";
+    const responseId = typeof input.responseId === "string" && input.responseId !== "" ? input.responseId : undefined;
+    if (sessionId === "" || assistantMessageId === "" || assistantMessageId.length > 512 || /[\s\p{C}]/u.test(assistantMessageId)) {
+        return { status: 400, body: { ok: false, error: "bad-report" } };
+    }
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return { status: 503, body: { ok: false, error: "store-unavailable" } };
+    let view: EgressViewRow[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch {
+        return { status: 503, body: { ok: false, error: "ledger-unreadable" } };
+    }
+    if (view.length === 0) return { status: 409, body: { ok: false, error: "no-recorded-request" } };
+    // The host-ledger gate mirrors recordEgressReply's ledgerIsHost (:773-775):
+    // this endpoint exists for HOST sessions; idless lanes keep their
+    // response-time recordEgressReply path untouched.
+    const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
+        || (st.egressHasHostMsgid?.(sessionId) ?? false);
+    if (!ledgerIsHost) return { status: 200, body: { ok: true, skipped: "idless" } };
+    if (view.some((r) => r.msgid === assistantMessageId)) return { status: 200, body: { ok: true, skipped: "already-recorded" } };
+    const pending = takeEgressPendingReply(sessionId, responseId);
+    if (pending === undefined) return { status: 404, body: { ok: false, error: "no-pending-reply" } };
+    try {
+        // wireIndex MUST be dropped: these rows were never part of a wire
+        // request, and a leftover wireIndex would join the NEXT turn's prefix
+        // restamp into a bogus group (element count collapse → the append
+        // count check 400s envelope_reanchor and bricks the session).
+        const stamped = pending.cores.map((c, i) => ({ ...c, id: renderCoreId(assistantMessageId, i), wireIndex: undefined }));
+        const requestCore = rebuildCoreFromLog(view);
+        if (requestCore === null) return { status: 500, body: { ok: false, error: "ledger-rebuild-failed" } };
+        const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
+        const conversation = stampEgressCitations(stampEgressRids(st, sessionId, [...requestCore, ...stamped], systemText));
+        recordEgressTurn({
+            store: st,
+            sessionId,
+            prev: view,
+            baseSeq: st.egressStateMaxSeq(sessionId),
+            conversation,
+            systemText,
+            nowMs: Date.now(),
+        });
+        return { status: 200, body: { ok: true } };
+    } catch (err) {
+        return { status: 500, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
     }
 }

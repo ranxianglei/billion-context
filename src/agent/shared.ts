@@ -225,6 +225,23 @@ export async function reportCompactionBoundary(proxyBase: string, conversationId
     }, COMPACT_TIMEOUT_MS);
 }
 
+/** #8732 reply-time report: the host observed an assistant step END with its
+ *  own persisted message id (opencode session.step.ended carries
+ *  assistantMessageID + the upstream responseId). The proxy pairs the report
+ *  with the reply cores stashed at response-capture time and records them
+ *  under the host id immediately — the review lane's R6 and the per-turn
+ *  reply check both read the reply row from the flow ledger within ~1.5s of
+ *  the response, before the next request's resend would carry it. Fire-and-
+ *  forget at call sites — a missed report degrades to next-turn resend
+ *  convergence, not a broken turn. */
+export async function reportEgressReplyId(proxyBase: string, conversationId: string, assistantMessageId: string, responseId: string | undefined): Promise<void> {
+    await fetchJson(`${proxyBase}/__bili/plugin/reply-id`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId, assistantMessageId, ...(responseId !== undefined ? { responseId } : {}) }),
+    }, COMPACT_TIMEOUT_MS);
+}
+
 /** Identity register (#162/#1333/#1362): tell the proxy which conversation
  *  this host session is (identity: true), optionally declaring the
  *  conversation it was derived from (parentConversationId). The proxy binds

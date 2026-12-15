@@ -37,7 +37,7 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
-import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { applyMsgIdPin, applyWireMsgIdPin, hasIdRuns, renderCoreId, runsOfIds, SIBMARK, elementOfCore, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
@@ -166,7 +166,12 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // matches the group count (not the core count) IS the wire form.
     const wireG = (() => {
         const g = wirePinGroups(msgs);
-        return g !== null && g.split ? g : null;
+        if (g === null) return null;
+        // #8732: a RUN (adjacent equal ids — the responses lane's fan-out
+        // signal) needs the wire grouping even when no single element is
+        // split: runs span MULTIPLE groups and the run-aware pin allocates
+        // part ordinals continuously across them.
+        return g.split || (declaredIds !== null && hasIdRuns(declaredIds)) ? g : null;
     })();
     const fullForm = declaredIds !== null && (declaredIds.length === msgs.length || (wireG !== null && declaredIds.length === wireG.size));
     const bodyTail = declaredIds !== null && !fullForm && declaredIds.length > 0 ? declaredIds : null;
@@ -214,7 +219,13 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             // Wire form when the declared length is the GROUP count (a split
             // group guarantees group count < core count, so the two modes
             // never overlap); per-core form byte-identical to before.
-            const wireHit = wireG !== null && declaredIds.length !== msgs.length;
+            // #8732: runs join the wire form even at length === core count —
+            // a no-split fan-out turn ([reasoning, message] both ids A) has
+            // equal lengths, and the per-core form cannot express one element
+            // over several items (it would pin the same id twice at ordinal 0
+            // and the run's part sequence would never materialize).
+            const hasRuns = declaredIds !== null && hasIdRuns(declaredIds);
+            const wireHit = wireG !== null && (declaredIds.length !== msgs.length || hasRuns);
             // §14: the envelope lane lets an entry ride as "" (opencode V2
             // tool-result has no host id; the server records it under its
             // dispatched rid). The legacy stamp lanes reject "" upstream
@@ -225,7 +236,7 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             // forms opt in: the wire form missed it in f93c3ad94 and hit
             // exactly that degradation on split elements (2026-12-15).
             const v = wireHit
-                ? validateWireMsgIds(declaredIds, wireG!, true)
+                ? validateWireMsgIds(declaredIds, wireG!, true, { runs: lane === "responses" })
                 : validateMsgIds(declaredIds, msgs.length, true);
             if (v.ok) {
                 pinned = wireHit
@@ -716,6 +727,103 @@ function tryEgressPin(
         }
     } else {
         for (let i = 0; i < msgs.length; i++) viewEls.push({ cores: [i], summary: msgs[i]!.id.startsWith(SUMMARY_PREFIX) });
+    }
+
+    // #8732 (opencode2 native review lane): a RUN-declared tail — adjacent
+    // equal ids are ONE host message fanned out across wire items (reasoning
+    // + message + function_call×N + function_call_output×M). Item-space
+    // matching below cannot express that: every repeated tail id reads as a
+    // fresh element, the offset never stays uniform, and the pin spuriously
+    // REANCHORs. Runs pin in ELEMENT space instead: the tail run-merges,
+    // consecutive view positions that declare the same element merge into one
+    // (part ordinals run continuously across the message's items), and
+    // matching / idFor / apply operate on merged elements. Prefix positions
+    // declare the ledger's canonical element (rebuilt cores carry ledger ids);
+    // tail positions declare the client's run ids. Groups are required (the
+    // append path restamps prefix+tail to contiguous wireIndex, so the
+    // responses lane always has them). Without groups or without runs, the
+    // legacy item-space path below runs byte-identically.
+    if (groups !== null && hasIdRuns(tailIds)) {
+        const tailEls = runsOfIds(tailIds);
+        const entryCount = tailIds.length - 1; // [anchor, ...entries]
+        const tailStart = viewEls.length - entryCount; // tail = view suffix
+        if (tailStart >= 0) {
+            // Declared element per view position: prefix → ledger canonical;
+            // tail → the client's run ids (each run occupies len positions).
+            const declared: string[] = new Array(viewEls.length);
+            let pos = tailStart;
+            for (const r of runsOfIds(tailIds.slice(1))) {
+                for (let q = r.from; q <= r.to; q++) declared[pos++] = r.id;
+            }
+            for (let k = 0; k < tailStart; k++) {
+                declared[k] = elementOfCore(msgs[viewEls[k]!.cores[0]!]!.id).element;
+            }
+            // Merge consecutive view positions declaring the same element.
+            const viewM: { cores: number[]; summary: boolean; declared: string }[] = [];
+            for (let k = 0; k < viewEls.length; k++) {
+                const ve = viewEls[k]!;
+                const last = viewM[viewM.length - 1];
+                if (last !== undefined && declared[k] !== "" && declared[k] === last.declared) {
+                    last.cores.push(...ve.cores);
+                } else {
+                    viewM.push({ cores: [...ve.cores], summary: ve.summary, declared: declared[k]! });
+                }
+            }
+            // Match tail elements against the ledger (element space).
+            const matched: { j: number; p: number }[] = [];
+            for (let j = 0; j < tailEls.length; j++) {
+                const id = tailEls[j]!.id;
+                if (!valid(id) || id.startsWith(SUMMARY_PREFIX)) continue;
+                const p = elRank.get(id);
+                if (p !== undefined) matched.push({ j, p });
+            }
+            let d = 0;
+            let anchored = false;
+            if (matched.length > 0) {
+                d = matched[0]!.j - matched[0]!.p;
+                if (matched.every((m) => m.j - m.p === d)) {
+                    anchored = true;
+                } else {
+                    log("info", `[${sessionId}] [2x2:${lane}] egress pin(runs): inconsistent client/ledger offset (matched=${matched.length}) — reanchor now`);
+                }
+            } else {
+                // Zero overlap — align to the END of the view (same contract
+                // as the legacy path: the last list id is the client's newest
+                // message = the last view element).
+                d = tailEls.length - viewM.length;
+            }
+            const matchedJ = new Set(matched.map((m) => m.j));
+            const idFor = (k: number): string | undefined => {
+                const el = viewM[k]!;
+                if (el.summary) return undefined; // fold summary keeps its content-derived id
+                const j = k + d;
+                const viewElem = el.declared;
+                // #8402 identity-at-rank: a merged view element whose own
+                // declared element EQUALS ledgerEls[k] IS that ledger message
+                // (ids are never reused) — canonical id, anchored or not,
+                // unless the view element is an h_ mint (a poisoned ledger
+                // must heal from the client's real ids).
+                if (k < ledgerEls.length && viewElem === ledgerEls[k] && !MINTED_ROW_RE.test(viewElem)) {
+                    return elHostId.get(ledgerEls[k]!) ?? undefined;
+                }
+                if (anchored && k < ledgerEls.length && (j < 0 || matchedJ.has(j) || viewElem === ledgerEls[k])) {
+                    return elHostId.get(ledgerEls[k]!) ?? undefined; // fold-summary rank → content-derived
+                }
+                // REANCHOR_NOW (no overlap) or a fresh increment past the ledger.
+                const t = j >= 0 ? tailEls[j]!.id : undefined;
+                return t !== undefined && valid(t) ? elementOfCore(t).element : undefined;
+            };
+            const out: BiliMessage[] = new Array(msgs.length);
+            for (let k = 0; k < viewM.length; k++) {
+                const el = viewM[k]!;
+                const id = idFor(k);
+                for (let ord = 0; ord < el.cores.length; ord++) {
+                    const ci = el.cores[ord]!;
+                    out[ci]! = id !== undefined ? { ...msgs[ci]!, id: renderCoreId(id, ord) } : msgs[ci]!;
+                }
+            }
+            return out;
+        }
     }
 
     // 3. Classify the client's list against the ledger.

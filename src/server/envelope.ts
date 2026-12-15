@@ -67,7 +67,7 @@
 
 import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { validateMsgIds, validateRunIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
@@ -603,7 +603,15 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    // #8732: the responses lane declares elements as RUNS of adjacent equal
+    // ids — one host message fans out into several wire items (reasoning /
+    // message / function_call×N / function_call_output×M all carry the
+    // assistant step's id). Per-entry format rules stand; uniqueness applies
+    // per DISTINCT run. Other lanes stay 1:1 per item — strict duplicate
+    // rejection unchanged.
+    if (!(lane === "responses" ? validateRunIds(ids, true) : validateMsgIds(ids, ids.length, true)).ok) {
+        reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    }
     return {
         cmd: o.cmd,
         anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,

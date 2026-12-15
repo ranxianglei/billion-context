@@ -4,7 +4,7 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
-import { recordEgressReply } from "./egress-lane-io.js";
+import { recordEgressReply, stashEgressPendingReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { recordEgressGenerationOrphan, EGRESS_SYSTEM_MSGID } from "../storage/egress-record.js";
@@ -281,8 +281,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     };
 }
 
-export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
-    if (!reply) return;
+export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>, sessionId?: string): void {
+    if (!reply) {
+        // No handoff reply to fill, but the egress stash (#8732 reply-time
+        // recording) is independent of it — a host session with a plugin
+        // that never builds a handoff reply still needs the reply recorded.
+        stashEgressReplyFromJson(protocol, json, sessionId);
+        return;
+    }
     try {
         if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
         let messages: CoreMessage[];
@@ -297,10 +303,26 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
             const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
-        reply.replace(messages.filter((m) => m.role === "assistant"));
+        const assistant = messages.filter((m) => m.role === "assistant");
+        reply.replace(assistant);
+        stashEgressReplyFromJson(protocol, json, sessionId, assistant);
     } catch (err) {
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);
         reply.discard();
     }
+}
+
+/** #8732: stash the response's assistant cores for the reply-time record
+ *  (handleEgressReplyIdReport pairs them with the host's step-end report by
+ *  responseId). Responses-wire only — the host-id report channel is keyed on
+ *  the responses API's own response id. Best-effort: a stash failure never
+ *  affects the response path. */
+function stashEgressReplyFromJson(protocol: string | undefined, json: Record<string, unknown>, sessionId: string | undefined, precomputed?: CoreMessage[]): void {
+    if (protocol !== "responses" || sessionId === undefined || sessionId === "") return;
+    try {
+        const cores = precomputed ?? responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
+        const responseId = typeof json.id === "string" ? json.id : undefined;
+        stashEgressPendingReply(sessionId, responseId, cores.filter((m) => m.role === "assistant"));
+    } catch { /* best-effort by contract */ }
 }
 
