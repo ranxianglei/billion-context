@@ -283,7 +283,7 @@ test("no system block in the body → no x_bili_system field (still envelope-sha
     assert.equal((out["x_bili_env"] as { cmd: string }).cmd, "create");
 });
 
-test("ack state machine through the SDK seam: create → append → 500-create → malformed loud-retry", () => {
+test("ack state machine through the SDK seam: create → append → 500/malformed keep the ack (loud fault, no silent create-resend)", () => {
     const dir = mkdtempSync(join(tmpdir(), "envsdk-ack-"));
     const saved = saveEnv();
     test.after(() => {
@@ -308,20 +308,23 @@ test("ack state machine through the SDK seam: create → append → 500-create �
     assert.equal(env.anchorId, "u2");
     assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
-    // non-200 (no malformed fault) → ack forgotten → next turn is a CREATE
-    // again (the only recovery path).
+    // non-200 (no malformed fault) → the self-heal is REMOVED: the ack is
+    // KEPT, so the next turn APPENDS from the retained anchor (no silent
+    // create-resend).
     sdk.noteResponse("conv-7", 500, new Headers());
     env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
-    assert.equal(env.cmd, "create");
+    assert.equal(env.cmd, "append", "the ack is kept — no silent create-resend");
+    assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
     // 400 + envelope_malformed (2026-12-04 ruling: NO fallback, NO disable)
-    // → the fault is surfaced through client.lastError for the host log,
-    // the ack stays forgotten, and the NEXT turn re-creates — the session
-    // never slips onto a legacy lane (there is none anymore).
+    // → the fault is surfaced through client.lastError for the host log, and
+    // the ack is KEPT (the self-heal was removed) — the NEXT turn appends from
+    // the retained anchor, never silently re-creating and never slipping onto
+    // a legacy lane (there is none anymore).
     sdk.noteResponse("conv-7", 400, new Headers({ "x-bili-env-fault": "envelope_malformed" }));
     assert.equal(sdk.client.lastError, "status=400 fault=envelope_malformed");
     env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
-    assert.equal(env.cmd, "create", "stuck-malformed sessions retry the protocol loudly, never silently");
+    assert.equal(env.cmd, "append", "stuck-malformed sessions keep the envelope, never silently re-create");
 });
 
 test("noteResponse without an ack header → create mode (gate-off/record-skipped responses)", () => {

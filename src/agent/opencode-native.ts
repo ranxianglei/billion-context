@@ -1286,14 +1286,15 @@ state.onResponse = (url, response, headers) => {
     // precedent, dsh-native.ts onResponse) — the proxy stamps x-bili-ack on
     // every envelope turn's 200; the conversation id rides in the request
     // headers (chat.headers hook). ANY non-200 must reach the SDK too: its
-    // contract (envelope-client.ts noteResponse) is "any failure → forget the
-    // ack — create is the ONLY recovery path", so gating on the ack header
-    // (stamped only on 200) kept a dead anchor after a hard 400 and looped
-    // envelope_reanchor forever. The conversation header is stamped by the
-    // client on every envelope turn and the SDK's `sent` set filters to
-    // envelope dispatches, so it alone is the gate (pi precedent). The
-    // incremental collector below keeps its own turn-id attribution; the two
-    // never read each other's state.
+    // noteResponse records the fault through `lastError` (logged below), so a
+    // stuck session stays visible instead of failing silently. The old
+    // self-heal (drop the ack on any failure → the next turn re-creates) was
+    // REMOVED — the ack is kept now, so a hard fault no longer triggers a
+    // silent create-resend. The conversation header is stamped by the client
+    // on every envelope turn and the SDK's `sent` set filters to envelope
+    // dispatches, so it alone is the gate (pi precedent). The incremental
+    // collector below keeps its own turn-id attribution; the two never read
+    // each other's state.
     const conversationId = headers?.["x-bili-plugin-conversation"];
     if (conversationId !== undefined) {
         try {
@@ -1304,7 +1305,7 @@ state.onResponse = (url, response, headers) => {
                 if (!v1EnvelopeFaultLogged.has(key)) {
                     if (v1EnvelopeFaultLogged.size > 64) v1EnvelopeFaultLogged.clear();
                     v1EnvelopeFaultLogged.add(key);
-                    logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${conversationId} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+                    logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${conversationId} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
                 }
             }
         } catch {
