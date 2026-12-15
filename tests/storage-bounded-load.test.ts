@@ -81,7 +81,7 @@ function assertHistory(view: LegacySessionLike | null): asserts view is LegacySe
 
 test("ordinary sync cold load reads only unique tail/snapshot seqs and bounded block pages", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-bounded-load-"));
-    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" });
+    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, undefined, undefined, undefined, undefined, undefined, { testDisableWorker: true });
     assert.ok(shadow);
     const store = (shadow as unknown as { sync: UnifiedStore }).sync;
     t.after(() => { shadow.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -116,7 +116,7 @@ test("ordinary sync cold load reads only unique tail/snapshot seqs and bounded b
 
 test("ordinary async cold load uses the snapshot reader for each bounded page", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-bounded-async-"));
-    const backend = SqliteBackend.open(join(dir, "index.db"));
+    const backend = SqliteBackend.open(join(dir, "index.db"), undefined, { testDisableWorker: true });
     t.after(async () => { await backend.close(); rmSync(dir, { recursive: true, force: true }); });
     seed(backend.store);
     const expected = loadLegacyView(allRows(backend.store), undefined, backend.store.getStateFields("bounded"), backend.store.getOrphanViews("bounded") ?? {});
@@ -154,7 +154,7 @@ test("ordinary async cold load uses the snapshot reader for each bounded page", 
 
 test("a failed block page falls back and releases the read snapshot for the next load", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-bounded-failure-"));
-    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" });
+    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, undefined, undefined, undefined, undefined, undefined, { testDisableWorker: true });
     assert.ok(shadow);
     const store = (shadow as unknown as { sync: UnifiedStore }).sync;
     t.after(() => { shadow.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -171,7 +171,7 @@ test("a failed block page falls back and releases the read snapshot for the next
 
 test("resident field reads avoid unrelated JSON, messages, refs, and block payloads", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-resident-fields-"));
-    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" });
+    const shadow = UnifiedShadow.maybeOpen(dir, { BILI_STORAGE_UNIFIED: "full" }, undefined, undefined, undefined, undefined, undefined, { testDisableWorker: true });
     assert.ok(shadow);
     const store = (shadow as unknown as { sync: UnifiedStore }).sync;
     t.after(() => { shadow.close(); rmSync(dir, { recursive: true, force: true }); });

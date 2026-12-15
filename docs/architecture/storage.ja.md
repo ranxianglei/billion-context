@@ -18,7 +18,7 @@
 
 ## 動作原理
 
-**書き込み側。** インジェストパスは統合ビューをバッチ書き込みする（安定した絶対 seq; `identityOfStoredContent` によるコンテンツハッシュ ID; バウンダリフレーム `boundaryMsgId` はバッチとともに格納される）。`persist.ts` はセッションファイルの保存/読み込みと EPERM アラート層を処理する。カーネルは、カーネルが提供する StateStore インターフェースを通じて圧縮状態（ブロック / 参照 / dead_refs / チェックポイント）を書き込む — ホストは実装を差し替える。
+**書き込み側。** インジェストパスは統合ビューをバッチ書き込みする（安定した絶対 seq; `identityOfStoredContent` によるコンテンツハッシュ ID; バウンダリフレーム `boundaryMsgId` はバッチとともに格納される）。SQLite 変更と egress の記録・復旧パイプラインは、`sqlite-worker-client.ts` を介して専用の `sqlite-worker.ts` スレッドで実行される。クライアントは単一の順序付き書き込みストリームを維持し、読み取りは先行する書き込みの後ろでバリアを形成する。`persist.ts` はセッションファイルの保存/読み込みと EPERM アラート層を処理する。カーネルは、カーネルが提供する StateStore インターフェースを通じて圧縮状態（ブロック / 参照 / dead_refs / チェックポイント）を書き込む — ホストは実装を差し替える。
 
 **kstate JSON は並列の第二の真実の源である（ペインポイント 1）。** 残存する `CompressionState` フィールドリストは `mergeState()` によってシリアライズされる（フィールドリストの単一の源 — `src/state-hydration.ts`）であり、テーブルとともに読み書きされる — 二重チャネルである。**egress-on の carve-out（#7581）：**導出可能な 3 フィールド（`tsStamps`、`tokenSnapshot`、`lastPassIds`）は保存時に `kstate_json` からトリムされる — kstate 残差は明示的な残留フィールドリスト。legacy セッションはバイト等価のまま。カーネル状態のテーブル統合はフォローアップ作業（#6858 が #6785 のスコープ外と明記）；#5874 v2 の基盤（content CAS、messages × blocks × refs、l1_world プレースホルダ — 劣化済み、上参照 — と egress_state/egress_flow op log — fold_journal/egress_snapshot はマージ前に退役済み、7439 裁定）がその収束の着地点である。
 

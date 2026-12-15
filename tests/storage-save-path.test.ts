@@ -76,8 +76,8 @@ function shadowStats(store: SessionStore): ShadowStatsView {
     return shadow.stats;
 }
 
-const flushMicrotasks = async (): Promise<void> => {
-    await new Promise<void>((resolve) => setImmediate(resolve));
+const drainWriterOff = async (store: SessionStore): Promise<void> => {
+    await (store as unknown as { drainWriterOffPending(): Promise<void> }).drainWriterOffPending();
 };
 
 test("fresh-object stability: re-parsed arrays produce a byte-identical plan", () => {
@@ -150,6 +150,27 @@ test("sampled verification: first ingest + every 20th read back; injected CAS dr
     }
 });
 
+test("writerOff flushSync is a synchronous worker write barrier", () => {
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
+    const session = loadCorpusCase("folded", "corpus-folded", "anthropic");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-delta-sync-barrier-"));
+    const store = new SessionStore({ dir, debounceMs: 1, enabled: true });
+    try {
+        assert.equal(store.flushSync(session), true);
+        const reloaded = store.loadSync("corpus-folded");
+        assert.ok(reloaded, "flushSync must make the worker commit readable before returning");
+        assert.equal(Object.keys(reloaded.state.messageRefs.byRaw).length, 40);
+    } finally {
+        store.cancelAll();
+        store.closeQuietly();
+        delete process.env.BILI_STORAGE_JSON_WRITER;
+        process.env.BILI_STORAGE_UNIFIED = prevMode;
+        rmBestEffort(dir);
+    }
+});
+
 test("writerOff coalescing: a same-tick markDirty storm builds once per tick", async () => {
     const prevMode = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "full";
@@ -163,13 +184,13 @@ test("writerOff coalescing: a same-tick markDirty storm builds once per tick", a
         for (let i = 0; i < 5; i++) markDirty(session);
         // Armed, not yet built — the coalesced build runs at end of tick.
         assert.ok(store.hasPending(session.id), "armed writerOff build must count as pending");
-        await flushMicrotasks();
+        await drainWriterOff(store);
         assert.equal(shadowStats(store).ingests - before, 1, "5 same-tick markDirty calls must build exactly once");
         assert.ok(!store.hasPending(session.id), "drained tick must leave nothing pending");
 
         // A second tick builds again — coalescing must not swallow future work.
         for (let i = 0; i < 5; i++) markDirty(session);
-        await flushMicrotasks();
+        await drainWriterOff(store);
         assert.equal(shadowStats(store).ingests - before, 2, "a later tick must build again");
     } finally {
         store.cancelAll();
