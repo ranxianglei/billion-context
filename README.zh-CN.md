@@ -47,13 +47,6 @@
 
 > **缓存健康速览：**健康会话的前缀缓存命中率在 **96–99%** 左右——压缩本身代价 ≤2%。持续低于这个数，用 `/acp` 或 `/acp-cache` 查归因（见[常见问题](#常见问题)）；常见原因依次：上游缓存 TTL 到期 · 切换模型 · bili 的 bug（欢迎提报）· 其他/未知。
 
-## 社区
-
-QQ群:
-1056132097(已满)
-1108730198(已满)
-1129868472(未满)
-
 ---
 
 ## 赞助商
@@ -63,6 +56,15 @@ QQ群:
 </p>
 
 特别感谢 [ModelGo](https://modelgo.ai/?utm_source=billion-context&utm_medium=sponsorship&utm_content=readme&campaign_id=billion-context&ad_group_id=readme) 为本项目的测试与开发提供模型支持。
+
+---
+
+## 社区
+
+QQ群:
+1056132097(已满)
+1108730198(已满)
+1129868472(未满)
 
 ---
 
