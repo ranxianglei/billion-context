@@ -191,9 +191,11 @@ channel". Exemption key is "has ANY id channel", so incremental-lane re-entry
 (server self-stamped `biliMsgIds`) and envelope-bail fallback turns keep
 recording — they never 400 here. Proxy-mode clients (no `x-bili-plugin`) and
 gate-off deployments are exempt. A turn that DID offer a channel but still
-faults keeps `egress_identity` (the harder root-cause case). Like
-`envelope_reanchor`, this does NOT disable the session — the next request with
-an id channel heals it).
+faults keeps `egress_identity` (the harder root-cause case). The fault itself does not spend the session — the
+turn is refused, the ledger is untouched — but recovery is NOT an unconditional
+heal: it depends on the ack class. An acked session appends on the next request
+and heals; a never-acked session sends `create`, which the create fence spends
+on a ledger that already has rows — new sid required).
 
 ## 3. State machine invariants (MUST — do not reinvent)
 
