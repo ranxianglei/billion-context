@@ -17,7 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync, writeSync, truncateSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -116,6 +116,36 @@ const GC_ZERO_REF_BATCH_SIZE = 2000;
  *  session's distinct released hashes exceed it only pathologically, and
  *  the loop simply continues with the next chunk. */
 const ZERO_REF_SWEEP_CHUNK = 500;
+
+/** #8597: keyset batch size for the retired-only CAS reclaim — see
+ *  collectRetiredOnlyContent. */
+const RETIRED_ONLY_SWEEP_BATCH = 500;
+
+/** #8597: archive JSON lines are streamed to disk in bounded parts — a whole
+ *  session's dump as ONE string exceeds V8's max string length on large
+ *  sessions (RangeError: Invalid string length) and aborts the sweep. */
+const ARCHIVE_WRITE_CHUNK_CHARS = 1 << 20;
+
+/** #8597: append one JSON line of unbounded length without ever materializing
+ *  it as a single string; the caller emits the document in parts. */
+function appendArchiveLine(path: string, emit: (write: (part: string) => void) => void): void {
+    const fd = openSync(path, "a");
+    let buffered = "";
+    const write = (part: string): void => {
+        buffered += part;
+        if (buffered.length >= ARCHIVE_WRITE_CHUNK_CHARS) {
+            writeSync(fd, buffered);
+            buffered = "";
+        }
+    };
+    try {
+        emit(write);
+        write("\n");
+        if (buffered.length > 0) writeSync(fd, buffered);
+    } finally {
+        closeSync(fd);
+    }
+}
 
 export function rewriteArchiveLog(file: string, text: string): void {
     const target = realpathSync(file);
@@ -1249,6 +1279,17 @@ export class UnifiedStore {
 
     /** Content CAS: insert-if-absent + refcount bump; returns hash. */
     private putContent(content: string | Buffer, precomputedHash?: string): string {
+        return this.putContentTracked(content, precomputedHash).hash;
+    }
+
+    /** #8597: putContent plus whether the CAS row already existed before the
+     *  bump. The retired-only sweep may reclaim a body while its retired
+     *  message rows keep pointing at the hash (orphans by design), so a
+     *  (re)created row must start at 1 + every surviving message reference —
+     *  otherwise those rows stay permanently uncounted and reactivation
+     *  cannot restore the body's true owner count. The message loop undoes
+     *  the one ref it claimed when its own row insert was a no-op. */
+    private putContentTracked(content: string | Buffer, precomputedHash?: string): { hash: string; existed: boolean } {
         const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
         // #3133: planner-produced rows carry the digest from their intern or
         // delta pass — skip the per-message re-hash here (same value: sha256
@@ -1260,12 +1301,22 @@ export class UnifiedStore {
             | undefined;
         if (existing) {
             this.db.prepare("UPDATE content SET refcount = refcount + 1 WHERE hash = ?").run(hash);
+        } else if (this.legacyTablesPresent) {
+            // #8597: a body can be missing while retired message rows still
+            // reference the hash (gc orphans them by design) — count them so
+            // the re-created row owns every surviving reference.
+            this.db
+                .prepare(
+                    "INSERT INTO content (hash, byte_len, refcount, algo, bytes) " +
+                        "SELECT ?, ?, 1 + (SELECT COUNT(*) FROM messages WHERE content_hash = ?), 'sha256', ?",
+                )
+                .run(hash, bytes.byteLength, hash, bytes);
         } else {
             this.db
                 .prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)")
                 .run(hash, bytes.byteLength, bytes);
         }
-        return hash;
+        return { hash, existed: existing !== undefined };
     }
 
     /** refcount-aware release; the CAS body itself never leaves. */
@@ -1777,15 +1828,16 @@ export class UnifiedStore {
                 // therefore opt out; they keep #3166-class orphans (bounded —
                 // the boot watermark reset still re-establishes delta trust).
                 if (opts?.completeLog === true && !this.hasLaneExt(s.sessionId)) {
-                    const incomingIds = new Set<string>();
+                    const incoming = new Map<string, (typeof messages)[number]>();
                     for (const m of messages) {
-                        incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
+                        incoming.set(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`, m);
                     }
                     const staleRows = this.db
-                        .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")
-                        .all(s.sessionId) as { seq: number; msg_id: string; identity: string; retired_at: number | null }[];
+                        .prepare("SELECT seq, msg_id, identity, content_hash, retired_at FROM messages WHERE session_id = ?")
+                        .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null }[];
                     for (const row of staleRows) {
-                        if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
+                        const back = incoming.get(`${row.msg_id}\u0000${row.identity}`);
+                        if (back !== undefined) {
                             // #4390 rewind-redo: the identity came back —
                             // reactivate the tombstone at its original seq.
                             if (row.retired_at !== null) {
@@ -1935,15 +1987,19 @@ export class UnifiedStore {
             //  per-message first-sight stamp all carry the same second.
             const batchTs = Date.now();
             for (const m of messages) {
-                const hash = this.putContent(m.content, m.contentHash);
+                const put = this.putContentTracked(m.content, m.contentHash);
+                const hash = put.hash;
                 const res = this.db
                     .prepare(
                         "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .run(s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs);
                 if (res.changes === 0) {
-                    // Idempotent re-receipt: the CAS row is still referenced
-                    // by the existing message row — undo our refcount bump.
+                    // Idempotent re-receipt: the existing message row already
+                    // owns a ref, so undo the one this put claimed. #8597: when
+                    // the body had been reclaimed, the re-created row was
+                    // initialized at 1 + every surviving reference (including
+                    // this reactivating row) — the same undo leaves it exact.
                     this.releaseContent(hash);
                     // #4506: an existing row may be a tombstone REACTIVATING
                     // (its message_media mappings were released at retire).
@@ -4187,59 +4243,77 @@ export class UnifiedStore {
         // #6785 step 7: the reaped-block journal rides the archive too.
         const orphans = (this.db.prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         const stateFields = (this.db.prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
+        // #8597: gc reclaims CAS bodies owned only by retired rows; a dump
+        // referencing a reclaimed hash would fail restore's strict
+        // "archive content missing" check, so those rows are omitted.
+        const archivedMessages = messages.filter((m) => m.retired_at === null || this.contentExists(m.content_hash as string));
+        const omittedRetiredRows = messages.length - archivedMessages.length;
         // --- collect the distinct CAS bodies referenced by those rows ---
         const wanted = new Set<string>();
-        for (const m of messages) wanted.add(m.content_hash as string);
+        for (const m of archivedMessages) wanted.add(m.content_hash as string);
         for (const mm of mediaMaps) wanted.add(mm.media_hash as string);
         for (const b of blocks) { wanted.add(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) wanted.add(b.one_hash as string); }
         for (const e of ccr) { wanted.add(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) wanted.add(e.orig_hash as string); }
         for (const cp of checkpoints) if (cp.pinned === 0) wanted.add(cp.state_hash as string);
-        const content: Record<string, string> = {};
-        for (const hash of wanted) {
-            const c = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as { bytes: Buffer | Uint8Array } | undefined;
-            if (c) content[hash as string] = Buffer.from(c.bytes).toString("utf8");
-        }
         mkdirSync(opts.archiveDir, { recursive: true });
+        const archivedAt = Date.now();
         // One JSONL line per archived session: append-only (cheap, crash =
         // at worst one truncated line which the reader skips), restore
         // rewrites the file without the restored session's lines.
-        // Serialized here, appended as the LAST step inside the sweep
-        // transaction below: a sweep that cannot start or fails midway
-        // (write lock held by another process, constraint error) must not
-        // leave a line behind for a session that is still active — that
-        // stale line would shadow the next successful archive on restore,
-        // and every failed attempt would add another full copy. The line
-        // still reaches the log before COMMIT, so a committed sweep always
-        // has its export.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
+        // #8597: the line is streamed in bounded parts (a whole-session
+        // dump as one string exceeds V8's max string length on big
+        // sessions). It is written FIRST inside the sweep transaction so
+        // the dump still carries the bodies the deletes below release; a
+        // failing sweep truncates the partial append back to its prior
+        // size, so a still-active session never keeps a shadowing line.
+        const emitArchiveLine = (write: (part: string) => void): void => {
+            write(`{"version":1,"sessionId":${JSON.stringify(sessionId)},"archivedAt":${archivedAt},"session":${JSON.stringify(row)},"content":{`);
+            let first = true;
+            for (const hash of wanted) {
+                const body = this.getContent(hash);
+                if (body === null) continue;
+                write(`${first ? "" : ","}${JSON.stringify(hash)}:${JSON.stringify(body)}`);
+                first = false;
+            }
+            write(`},"messages":${JSON.stringify(archivedMessages)},"mediaMaps":${JSON.stringify(mediaMaps)},"blocks":${JSON.stringify(blocks)},"refs":${JSON.stringify(refsRows)},"deadRefs":${JSON.stringify(deadRefs)},"ccrEntries":${JSON.stringify(ccr)},"sessionExt":${JSON.stringify(ext)},"checkpoints":${JSON.stringify(checkpoints)},"orphanBlocks":${JSON.stringify(orphans)},"stateFields":${JSON.stringify(stateFields)}}`);
+        };
+        const sizeBefore = existsSync(exportPath) ? statSync(exportPath).size : 0;
         // --- sweep the row bodies (refcount discipline; pinned checkpoints survive) ---
         let contentRowsDeleted = 0;
-        this.db.transaction(() => {
-            const rel: string[] = [];
-            for (const m of messages) rel.push(m.content_hash as string);
-            for (const mm of mediaMaps) rel.push(mm.media_hash as string);
-            for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
-            for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
-            for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
-            this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
-            this.stateFieldCache.delete(sessionId);
-            this.deleteEgressOps(sessionId);
-            this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
-            this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
-            for (const hash of rel) this.releaseContent(hash);
-            // #4796 follow-up: scoped collection (see collectZeroRefIn) —
-            // the reported count is what THIS archive collected.
-            contentRowsDeleted = this.collectZeroRefIn(rel);
-            appendFileSync(exportPath, archiveLine);
-        });
-        loggerLog("info", `[#3901] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
+        try {
+            this.db.transaction(() => {
+                appendArchiveLine(exportPath, emitArchiveLine);
+                const rel: string[] = [];
+                for (const m of archivedMessages) rel.push(m.content_hash as string);
+                for (const mm of mediaMaps) rel.push(mm.media_hash as string);
+                for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
+                for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
+                for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
+                this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.stateFieldCache.delete(sessionId);
+                this.deleteEgressOps(sessionId);
+                this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
+                this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
+                for (const hash of rel) this.releaseContent(hash);
+                // #4796 follow-up: scoped collection (see collectZeroRefIn) —
+                // the reported count is what THIS archive collected.
+                contentRowsDeleted = this.collectZeroRefIn(rel);
+            });
+        } catch (err) {
+            // #8597: drop the partially streamed line — see the rollback note
+            // above. The file is append-only, so truncating to the size read
+            // before this attempt restores the previous log byte-for-byte.
+            try { if (existsSync(exportPath)) truncateSync(exportPath, sizeBefore); } catch { /* best-effort */ }
+            throw err;
+        }
+        loggerLog("info", `[#3901] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)${omittedRetiredRows > 0 ? `; omitted ${omittedRetiredRows} retired row(s) already reclaimed by gc` : ""}`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
 
@@ -4516,7 +4590,7 @@ export class UnifiedStore {
      *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
      *  default 0-layout it is a no-op — reclamation there is the offline
      *  full rewrite only. */
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number; failed: { sessionId: string; error: string }[] } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
         // another live process is writing starves that process until its storage
@@ -4533,6 +4607,7 @@ export class UnifiedStore {
         const now = opts.now ?? Date.now();
         let archived = 0;
         let contentRowsDeleted = 0;
+        const failed: { sessionId: string; error: string }[] = [];
         if (opts.archiveAfterDays > 0) {
             const cutoff = now - opts.archiveAfterDays * 86_400_000;
             const stale = this.db.prepare("SELECT session_id, updated_at FROM sessions WHERE status = 'active' AND updated_at < ?").all(cutoff) as { session_id: string; updated_at: number }[];
@@ -4544,15 +4619,28 @@ export class UnifiedStore {
                 // the archive format carries it).
                 if (this.egressAwareFreshness(s.session_id, s.updated_at) >= cutoff) continue;
                 if (this.isEgressOnSession(s.session_id)) continue;
-                const r = this.archiveSession(s.session_id, { archiveDir: opts.archiveDir });
-                if (r.ok) archived++;
-                if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
+                // #8597: one session's archive failure (write error,
+                // constraint, disk full) must not abort the sweep for every
+                // later session — the failed session stays active and is
+                // retried on the next run.
+                try {
+                    const r = this.archiveSession(s.session_id, { archiveDir: opts.archiveDir });
+                    if (r.ok) archived++;
+                    if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
+                } catch (err) {
+                    const error = err instanceof Error ? err.message : String(err);
+                    failed.push({ sessionId: s.session_id, error });
+                    loggerLog("warn", `[#8597] gc: archive failed for ${s.session_id}: ${error}`);
+                }
             }
         }
         // KDD #25: the CAS lives in the legacy group — a 7-table instance
         // has no content table, so the sweep (the report below it) is
         // skipped, not a crash that aborts the whole gc run.
         if (this.legacyTablesPresent) {
+            // #8597: reclaimed retired-only bodies first — they are counted
+            // (refcount > 0), so the zero-ref sweep below cannot see them.
+            contentRowsDeleted += this.collectRetiredOnlyContent();
             const zero = this.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
             if (zero.n > 0) {
                 loggerLog("info", `[#4796] gc: collecting ${zero.n} zero-ref content rows in batches of ${GC_ZERO_REF_BATCH_SIZE}`);
@@ -4576,7 +4664,70 @@ export class UnifiedStore {
         } else if (opts.vacuum === "incremental") {
             this.vacuum("incremental");
         }
-        return { archived, contentRowsDeleted };
+        return { archived, contentRowsDeleted, failed };
+    }
+
+    /** #8597: reclaim CAS bodies whose every counted owner is a retired
+     *  message row (refcount === COUNT(retired rows referencing the hash)).
+     *  Historian retirement alone leaves the bytes counted forever, so a
+     *  session whose client only re-sends a sliding window keeps its whole
+     *  history pinned in content even though no reader can reach it (field:
+     *  883 rows / ~81% of the pool, growing every turn). Keyset-batched on
+     *  hash for bounded commits; the DELETE re-asserts the equality AND
+     *  requires no live row, so a reactivation that clears retired_at between
+     *  COUNT and DELETE is never reclaimed (that row stays for the next run). */
+    private collectRetiredOnlyContent(): number {
+        // #8597: the DELETEs orphan the retired message rows still pointing at
+        // the hash BY DESIGN (a rewound version re-puts its body on
+        // reactivation), which the schema's messages.content_hash FK rejects
+        // for the parent delete — so the pass suspends enforcement for its own
+        // statements and restores it afterwards. The refcount equality filter
+        // (rather than the FK scan) is what proves no live row/blocks/ccr/
+        // checkpoint/media reference survives.
+        return this.withoutForeignKeys(() => {
+            let deleted = 0;
+            let cursor = "";
+            for (;;) {
+                const rows = this.db
+                    .prepare(
+                        `SELECT content_hash AS hash, COUNT(*) AS n FROM messages
+                         WHERE retired_at IS NOT NULL AND content_hash > ?
+                         GROUP BY content_hash ORDER BY content_hash LIMIT ?`,
+                    )
+                    .all(cursor, RETIRED_ONLY_SWEEP_BATCH) as Array<{ hash: string; n: number }>;
+                if (rows.length === 0) break;
+                for (const row of rows) {
+                    deleted += Number(
+                        this.db
+                            .prepare(
+                                `DELETE FROM content WHERE hash = ? AND refcount = ?
+                                 AND NOT EXISTS (SELECT 1 FROM messages WHERE content_hash = ? AND retired_at IS NULL)`,
+                            )
+                            .run(row.hash, row.n, row.hash).changes,
+                    );
+                }
+                cursor = rows[rows.length - 1].hash;
+                if (rows.length < RETIRED_ONLY_SWEEP_BATCH) break;
+            }
+            return deleted;
+        });
+    }
+
+    /** #8597: per-connection pragma window for the one sweep that intentionally
+     *  orphans retired message rows. gc's reclaim runs synchronously in
+     *  autocommit (no yield point), so nothing else executes between the OFF and
+     *  the ON. A transaction would pin the pragma ON (SQLite ignores the
+     *  switch) — verified, not assumed, and turned into an error instead of a
+     *  silently re-leaked pool. */
+    private withoutForeignKeys<T>(fn: () => T): T {
+        this.db.exec("PRAGMA foreign_keys = OFF");
+        try {
+            const off = (this.db.prepare("PRAGMA foreign_keys").get() as { foreign_keys?: number }).foreign_keys === 0;
+            if (!off) throw new Error("gc cannot suspend foreign_keys (an open transaction is holding the constraint on)");
+            return fn();
+        } finally {
+            this.db.exec("PRAGMA foreign_keys = ON");
+        }
     }
 
     /** #4796: batched zero-ref CAS collection — the working half of the fix
@@ -4895,6 +5046,9 @@ export class UnifiedStore {
             }
         }
         for (const m of messages) {
+            // #8597: gc reclaims bodies owned only by retired rows; a reclaimed
+            // tombstone reads as "" and has no projection left to verify.
+            if (m.content === "" && m.retiredAt !== null) continue;
             checks++;
             const parsed = JSON.parse(m.content) as { id?: string; role?: string; contentType?: string };
             if (parsed.id !== m.msgId) return fail(`messages[${m.seq}].msg_id`, `${m.msgId} vs ${String(parsed.id)}`);
@@ -5208,6 +5362,13 @@ export class UnifiedStore {
         return Buffer.from(row.bytes).toString("utf8");
     }
 
+    /** #8597: does the CAS still own this hash? gc reclaims bodies whose
+     *  every counted owner is a retired message row; the sweep must not
+     *  bump a ref on a body that no longer exists. */
+    private contentExists(hash: string): boolean {
+        return this.db.prepare("SELECT 1 AS n FROM content WHERE hash = ?").get(hash) !== undefined;
+    }
+
     /** Scalar drift arbitration without reading or decoding block CAS views.
      *  Count rows even when the session header is absent, as getBlocks does. */
     activeBlockCount(sessionId: string): number {
@@ -5419,11 +5580,15 @@ export class UnifiedStore {
             // row still run: they are the real content authority for egress-on
             // and must always happen.
             if (this.legacyTablesPresent) {
+                // #8597: omit retired rows whose body gc reclaimed — copying
+                // them would insert a dangling FK child (the archive dump
+                // omits them for the same restorability reason).
                 this.db
                     .prepare(
                         `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
                          SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                         WHERE session_id = ? AND seq <= ?`,
+                         WHERE session_id = ? AND seq <= ?
+                           AND (retired_at IS NULL OR content_hash IN (SELECT hash FROM content))`,
                     )
                     .run(childId, parentId, throughSeq);
                 this.db
