@@ -286,8 +286,10 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
 // One warn per (session, wire id) — a chronically drifting client must not
 // log-spam; the SET is the signal that drift happened at all.
 const EGRESS_DRIFT_LOGGED = new Set<string>();
-// One warn per session for the record-only U drop (the freeze/diff pairing
-// divergence tripwire) — the drop is per-turn, the signal is per-session.
+// One warn per (session, rid) for the record-only U drop (the freeze/diff
+// pairing divergence) — round-4 review F4: a session-keyed warn hid a
+// recurrence (run3: 17 divergences collapsed into ONE line); per-rid keys
+// keep repeats visible while still bounding the log.
 const EGRESS_U_DROP_LOGGED = new Set<string>();
 // One warn per (session, element) for the D-gate's part-trim exemption
 // (T1 review finding 9).
@@ -1254,21 +1256,27 @@ export function recordEgressTurn(args: {
     // and every user / tool-result I row of the turn was silently lost while
     // the reply path kept recording. Under the no-U contract a surviving
     // non-system U is spurious by definition (the ledger's bytes win), so
-    // DROP the U ops, keep the rest of the batch, warn once per session.
+    // DROP the U ops, keep the rest of the batch, and warn per (session, rid)
+    // — round-4 review F4: a session-keyed warn hid the recurrence, and the
+    // batch op-shape counts let forensics tell a pairing divergence apart
+    // from a freeze-normalization bug.
     // The system row is exempt: its U is the designed cache-anchor refresh.
     if (args.armed !== true) {
         const isStrayU = (op: EgressOp): op is Extract<EgressOp, { type: "U" }> =>
             op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID;
         const strayUs = ops.filter(isStrayU);
         if (strayUs.length > 0) {
-            const firstRid = strayUs[0]!.rid;
+            const nD = ops.filter((op) => op.type === "D").length;
+            const nI = ops.filter((op) => op.type === "I").length;
             ops.splice(0, ops.length, ...ops.filter((op) => !isStrayU(op)));
-            if (!EGRESS_U_DROP_LOGGED.has(sessionId)) {
+            for (const u of strayUs) {
+                const key = `${sessionId}\u0000${u.rid}`;
+                if (EGRESS_U_DROP_LOGGED.has(key)) continue;
                 if (EGRESS_U_DROP_LOGGED.size >= 4096) EGRESS_U_DROP_LOGGED.clear();
-                EGRESS_U_DROP_LOGGED.add(sessionId);
+                EGRESS_U_DROP_LOGGED.add(key);
                 loggerLog(
                     "warn",
-                    `[storage] egress session=${sessionId}: record-only diff produced ${strayUs.length} non-system U op(s) (first rid ${firstRid}) — the freeze/diff structural pairing diverged on an idless key; the U row(s) were DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
+                    `[storage] egress session=${sessionId}: record-only diff produced a non-system U op (rid ${u.rid}) — the freeze/diff structural pairing diverged on an idless key; batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
                 );
             }
         }
