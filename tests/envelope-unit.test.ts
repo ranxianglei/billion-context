@@ -12,6 +12,7 @@ import {
     buildAck,
     checkAppendAnchor,
     checkAppendReplay,
+    checkCreateNotFirst,
     envelopeGateOn,
     EnvelopeRejectError,
     parseEnvelope,
@@ -148,7 +149,8 @@ test("checkAppendAnchor: the anchor must be a LIVE ledger row (id lookup, no byt
     } finally { restore(); }
     restore = ledger();
     try {
-        // never recorded → re-anchor (one create re-converges the ledger)
+        // never recorded → re-anchor (under the 2026-12-15 fence the create
+        // recovery is gone: terminal mid-session, new sid)
         assert.throws(() => checkAppendAnchor(mk("append", "u9", ["u2"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
     } finally { restore(); }
     restore = fakeEgressStore(99, []);
@@ -186,6 +188,101 @@ test("checkAppendReplay: full replay re-anchors, partial drift and create pass",
         // create never fences
         checkAppendReplay(mk("create", undefined, ["u1", "a1"]), SID);
     } finally { restore(); _resetStoreForTest(); }
+});
+
+test("parseEnvelope: an EMPTY tail is a valid append (no-growth re-ask, 2026-12-15 fence); create still requires entries", () => {
+    // append with entries:[] — the client's no-growth retry ships an empty tail;
+    // the server rebuilds the acked prefix, records nothing, re-acks. Must parse.
+    const env = parseEnvelope({ v: 1, cmd: "append", anchorRid: 2, anchorId: "u2", entries: [] }, SID);
+    assert.equal(env.cmd, "append");
+    assert.deepEqual(env.ids, []);
+    assert.equal(env.anchorRid, 2);
+    assert.equal(env.anchorId, "u2");
+    // create with entries:[] is still malformed — create must carry the branch.
+    assert.throws(
+        () => parseEnvelope({ v: 1, cmd: "create", entries: [] }, SID),
+        (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed",
+    );
+});
+
+test("checkAppendReplay: an EMPTY tail is a no-op, not a replay (2026-12-15 fence)", () => {
+    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
+        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
+    try {
+        // ids=[] — there is nothing to replay/fence; the anchor check still applies upstream.
+        checkAppendReplay(mk("append", "u1", []), SID);
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkCreateNotFirst: create is the first-message bootstrap only (owner ruling 2026-12-15 封死)", () => {
+    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
+        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    let restore = fakeEgressStore(0, []);
+    try {
+        // empty ledger = the session's first message: the bootstrap create passes
+        checkCreateNotFirst(mk("create", undefined, ["u1", "a1"]), SID);
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
+    try {
+        // non-empty ledger: a full-branch create is a re-seed of a live ledger — hard 400
+        assert.throws(
+            () => checkCreateNotFirst(mk("create", undefined, ["u1", "a1", "u2"]), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
+        );
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1" }]);
+    try {
+        // append is untouched by the fence
+        checkCreateNotFirst(mk("append", "u1", ["u2"]), SID);
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkCreateNotFirst: a ledger holding ONLY the egress-system carrier row is still first-message (A1)", () => {
+    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
+        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    // rid 0 is the egress-system carrier (the system prompt) — NOT conversation.
+    // A ledger holding only that row has never carried a message, and buildAck
+    // returns undefined for it (leaving the client no boundary but `create`), so
+    // the fence must treat it as first-message — the SAME criterion as buildAck.
+    const restore = fakeEgressStore(0, [{ msgid: "egress-system", rid: 0 }]);
+    try {
+        checkCreateNotFirst(mk("create", undefined, ["u1", "a1"]), SID);
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkCreateNotFirst: no egress store, and an unreadable ledger, cannot prove first-message status — same fault", () => {
+    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
+        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    // The egress plane off (no op-log store): the envelope channel cannot exist
+    // at all — the fence refuses to GUESS first-message status either way.
+    _setStoreForTest({
+        egressOpLogStore: () => null,
+        closeQuietly: () => undefined,
+    } as never);
+    try {
+        assert.throws(
+            () => checkCreateNotFirst(mk("create", undefined, ["u1"]), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
+            "no egress store must fault, never pass",
+        );
+    } finally { _resetStoreForTest(); }
+    const corrupt = {
+        egressStateView: (_sid: string): never => { throw new Error("corrupt view"); },
+        closeQuietly: () => undefined,
+    };
+    _setStoreForTest({
+        egressOpLogStore: () => corrupt,
+        closeQuietly: () => undefined,
+        setSessionCommitListener: (_fn: unknown) => undefined,
+    } as never);
+    try {
+        assert.throws(
+            () => checkCreateNotFirst(mk("create", undefined, ["u1"]), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
+            "an unreadable ledger must fault, never pass",
+        );
+    } finally { _resetStoreForTest(); }
 });
 
 test("buildAck: '<base_rid>,<non-system count>' — system rows excluded (#8716: the anchor is the server-issued rid)", () => {
@@ -254,7 +351,7 @@ test("buildAck: the anchor is the LAST view row's rid, not the max rid — a fol
     }
 });
 
-test("buildAck: no store / empty flow -> undefined (client stays in create mode)", () => {
+test("buildAck: no store / empty flow -> undefined (no boundary — a fresh session shapes create, a live one keeps its ack)", () => {
     _resetStoreForTest();
     assert.equal(buildAck(SID), undefined);
     const restore = fakeEgressStore(0, []);

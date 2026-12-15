@@ -19,12 +19,12 @@
 | Axis | Values | Where it lives |
 |---|---|---|
 | **Wire lane** | openai `/chat/completions` · anthropic `/v1/messages` · google `:generateContent`/`:streamGenerateContent` · responses `/v1/responses` | `src/server/prepare-{openai,anthropic,google,responses}.ts` |
-| **Envelope command** | `create` (full branch) · `append` (tail after anchor) | `src/agent/envelope-client.ts` (`shape`) |
+| **Envelope command** | `create` (full branch — FIRST MESSAGE only; a create on a non-empty ledger is refused `400 envelope_create_not_first`, owner ruling 2026-12-15 "封死") · `append` (tail after anchor) | `src/agent/envelope-client.ts` (`shape`), `src/server/envelope.ts` (`checkCreateNotFirst`) |
 | **Anchor** | `anchorRid` (server rid, **preferred**, #8716) · `anchorId` (legacy msgid, `""` allowed, rides only for the stage-0 pin handoff) | `src/server/envelope.ts` (`resolveAnchorIndexByRid`) |
 | **Ack** | `x-bili-ack: <base_rid>,<count>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); `count` = format check only, the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
 | **Attach path** | envelope (`x_bili_env`) · legacy stamp (`x-bili-msg-ids`) · plain proxy (no id channel) | per-host seams, spec §4 / §6 |
 | **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental, pluginFullResendWatermark}` | `~/system/billion-context` profile config |
-| **Recovery** | the ONE in-protocol path is `create` again; the ONE escape is `400 envelope_malformed` → disable session → legacy lane | spec §3 |
+| **Recovery** | NONE inside the protocol since 2026-12-15: `create` is the first-message bootstrap only and is fenced on a live ledger; the `disabled`-set legacy escape was retired 2026-12-04. A session that loses its acked boundary (or takes a terminal 400) is spent — a new sid is the only way forward | spec §3 |
 
 **The two client seams** (spec §1) are the only host-specific code: (1) branch
 extraction → `[{id, msg}]` wire elements, (2) a response hook feeding
@@ -43,7 +43,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| A1 | First request, no ack yet | `create`, full branch recorded, ack `<rid>,<count>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
+| A1 | First request, no ack yet (EMPTY ledger — the only context `create` is accepted) | `create`, full branch recorded, ack `<rid>,<count>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
 | A2 | Second request, ack from turn 1 | `append` with `anchorRid`=acked base_rid, tail=`entries.slice(count)` only; **zero U ops** on the ledger; anchor bytes never re-sent | all 4 | `envelope-e2e.test.ts` ✅, `incremental-ack-pull.test.ts` ✅ |
 | A3 | Per-request ledger alignment | after EVERY request: element ids exact (one-not-more, one-not-less), rid numbering strictly advances | all 4 | gate lane E `release-gate-local.mjs --envelope` ✅ |
 | A4 | Minimal body (no vendor `messages`) | conversation lives ONLY in `x_bili_env.entries`; `x_bili_system` carries the system run; sending both = malformed | all 4 | `envelope-forwarded-body.test.ts`, `envelope-unit.test.ts` ✅ |
@@ -56,7 +56,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | B1 | Fold shrinks the server view | server `count` shrinks (K elements → 1 carrier) but the client cuts its tail at its OWN branch length → **no re-ship of the fold's tail** | all 4 | `envelope-client.test.ts` ("fold shrinks the server count…"), `envelope-e2e.test.ts` ✅ (#8718) |
 | B2 | Back-to-back folds | two folds in a row stay consistent; no duplicate ledger rows, no wire repeat | all 4 | `envelope-client.test.ts` ("back-to-back folds…") ✅ (#8718) |
 | B3 | `buildAck` anchor is the view-order LAST row | NOT the max rid (a fold carrier can hold the max while sitting at the view's front) | all 4 | `envelope-unit.test.ts` ("buildAck: LAST view row's rid…") ✅ (#8718) |
-| B4 | Fold-retired rid → carrier recovery | an `anchorRid` retired by a fold is recovered from the append-only flow log to its block's summary carrier; not found → `envelope_reanchor` → re-create converges in one turn | all 4 | `egress-fold-atomic.test.ts`, `egress-rid-restart-e2e.test.ts` ✅; recovery `envelope-e2e.test.ts` ✅ |
+| B4 | Fold-retired rid → carrier recovery | an `anchorRid` retired by a fold is recovered from the append-only flow log to its block's summary carrier; not found → `envelope_reanchor` — terminal mid-session since the 2026-12-15 fence (no create recovery; new sid) | all 4 | `egress-fold-atomic.test.ts`, `egress-rid-restart-e2e.test.ts` ✅; fence `envelope-e2e.test.ts` ✅ |
 | B5 | Fold attribution / coords carry-forward | fold attribution wire + block coords survive the fold | openai, responses | `issue3307-fold-attribution-wire.test.ts`, `egress-block-coord-carryforward.test.ts` ✅ |
 
 ### C. Anchor / re-anchor
@@ -64,11 +64,11 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
 | C1 | `anchorRid` is authoritative | server resolves the rid in its live ledger (live row carries the rid) and rebuilds byte-exact | all 4 | `server-issued-identity.test.ts`, `envelope-unit.test.ts` ✅ |
-| C2 | rid not in live ledger (fold-retired / stale / never landed) | `400 envelope_reanchor` → client forgets anchor → next request `create` | all 4 | `envelope-e2e.test.ts`, `issue8402-egress-pin-stale-anchor.test.ts` ✅ |
+| C2 | rid not in live ledger (fold-retired / stale / never landed) | `400 envelope_reanchor` → client forgets anchor → next `create` is fenced `400 envelope_create_not_first` (session spent; new sid) | all 4 | `envelope-e2e.test.ts`, `issue8402-egress-pin-stale-anchor.test.ts` ✅ |
 | C3 | whole tail already landed | `envelope_reanchor` (not a duplicate append) | all 4 | `envelope-e2e.test.ts` ✅ |
 | C4 | legacy `anchorId` fallback (not-yet-upgraded server) | `anchorId` (msgid, `""` allowed) still works as the fallback anchor; stage-0 pin handoff is msgid-anchored | all 4 | `envelope-unit.test.ts`, `msgid-pin.test.ts` ✅ |
 | C5 | **rid anchor without any msgid** | a client with NO msgid of its own can still anchor via `anchorRid` (the #8716 universal case) | all 4 | `envelope-client.test.ts` ("" id test) ✅ client-side; ⚠️ **no end-to-end e2e** (GAP-1, §5) |
-| C6 | stale anchor after a 400 must NOT be kept | keeping it loops `envelope_reanchor` forever; forget → `create` heals | all 4 | `envelope-client.test.ts` ✅ (pinned 2026-11-30) |
+| C6 | stale anchor after a 400 must NOT be kept | keeping it loops `envelope_reanchor` forever; forget → next `create` (fenced on a live ledger — the session is spent, the fault visible via `lastError`) | all 4 | `envelope-client.test.ts` ✅ (pinned 2026-11-30) |
 
 ### D. Malformed / version skew (the one escape)
 
@@ -78,18 +78,18 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 | D2 | system/developer as an `entries` row | `400 envelope_malformed` on all four lanes (system rides `x_bili_system`) | all 4 | `envelope-unit.test.ts`, per-lane `assertLaneWireEntry` ✅ |
 | D3 | envelope present with gate OFF | hard `400 envelope_malformed` drift fault on every lane (field is stripped unconditionally; upstream never sees the bili key) | all 4 | `issue7884-egress-envelope-gate.test.ts` ✅ |
 | D4 | tail length ≠ wire elements produced | an entry that canonicalizes to nothing = `400 envelope_malformed` | all 4 | `envelope-unit.test.ts` ✅ |
-| D5 | `envelope_reanchor` does NOT disable the session | it is a position problem; the next `create` heals it | all 4 | `envelope-client.test.ts` ✅ |
+| D5 | `envelope_reanchor` does NOT disable the session | no disable exists (retired 2026-12-04); under the 2026-12-15 fence there is no `create` healing either — a reanchor mid-session is terminal (new sid) | all 4 | `envelope-client.test.ts` ✅ |
 
 ### E. Ack gating / record failure (the #8718 MAJOR fix, 499ddb2a8)
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
 | E1 | record succeeds | ack stamped `<base_rid>,<count>` | all 4 | `envelope-e2e.test.ts` ✅ |
-| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client forgets anchor → next request `create` → self-heal (the element is NOT permanently lost) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails with `got 1,1`) |
+| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client KEEPS its acked boundary (2026-12-15) → next request re-ships the same tail as an `append` → converges (the element is NOT permanently lost; a mid-session `create` would be fenced) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails with `got 1,1`) |
 | E3 | identity / chain anchor fault | rethrow → `400` (self-heal via `envelope_required` / chain path), no ack | all 4 | `envelope-required.test.ts`, `egress-authority-rethrow.test.ts` ✅ |
 | E4 | invariant fault | rethrow → `500`, no ack | all 4 | `egress-authority-ladder.test.ts` ✅ |
 | E5 | empty-diff no-op record | returns non-null (the previous view) → ack STILL stamped → no "create storm" | all 4 | `egress-record.test.ts`, `envelope-e2e.test.ts` ✅ |
-| E6 | malformed ack header (gate off / record skipped) | client keeps `create` mode (ack is never required) | all 4 | `envelope-client.test.ts:99` ✅ |
+| E6 | malformed ack header (gate off / record skipped) | client keeps its acked boundary; the next `append` converges (a `create` on a live ledger would be fenced) | all 4 | `envelope-client.test.ts:99` ✅ |
 
 ### F. Proxy / plain / no-x-bili-env (must be untouched)
 
@@ -115,9 +115,9 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| H1 | server restart mid-session | client's next request re-creates over the folded ledger; rid numbering continues; state/flow twin stays exact | all 4 | `egress-restart-e2e.test.ts`, `egress-rid-restart-e2e.test.ts`, `egress-verbatim-restart.test.ts` ✅ |
-| H2 | client restart into a stale branch | stale anchor → `envelope_reanchor` → `create` converges | all 4 | `incremental-client-recovery.test.ts`, `egress-lazy-restart.test.ts` ✅ |
-| H3 | fold-retired anchor after restart | recovered via flow log or re-created | all 4 | `egress-fold-atomic.test.ts`, `egress-switch-fold-db.test.ts` ✅ |
+| H1 | server restart mid-session | client's next request (on its persisted acked boundary) appends over the folded ledger; rid numbering continues; state/flow twin stays exact | all 4 | `egress-restart-e2e.test.ts`, `egress-rid-restart-e2e.test.ts`, `egress-verbatim-restart.test.ts` ✅ |
+| H2 | client restart into a stale branch | stale anchor → `envelope_reanchor` — terminal since the 2026-12-15 fence (the `create` recovery is gone; new sid) | all 4 | `incremental-client-recovery.test.ts`, `egress-lazy-restart.test.ts` ✅ |
+| H3 | fold-retired anchor after restart | recovered via flow log (re-create no longer exists — 2026-12-15 fence) | all 4 | `egress-fold-atomic.test.ts`, `egress-switch-fold-db.test.ts` ✅ |
 
 ### I. Per-host seam conformance (the two seams, per client)
 
@@ -184,10 +184,12 @@ Typecheck: `node_modules/.bin/tsc --noEmit --project tsconfig.json`.
 scripts/release-gate-local.mjs --envelope
 ```
 
-Proves: create → append per turn, per-request ledger alignment (element ids
+Proves: create on the FIRST message only → append per turn, per-request
+ledger alignment (element ids
 exact, one-not-more one-not-less, after EVERY request), zero U ops on append,
 no content-hash ids ever land for a stamped session, server + client restart →
-create re-converges over the folded ledger, rid numbering strictly advances,
+the client's PERSISTED acked boundary appends over the folded ledger (a
+boundary-less restart is fenced — new sid), rid numbering strictly advances,
 state/flow twin stays exact.
 
 ### 4.3 Evidence gate (the database must record what went out)
@@ -220,13 +222,14 @@ the egress plane is structural (#8704 territory), not an envelope regression.
 ## 5. Identified gaps (from the #8718 dual review — all non-blocking)
 
 These are the honest holes a reviewer (A and B) found. Each is safe (fails
-closed to `create`), but each is worth closing.
+closed — every fault is a hard 400/500, never a silent wrong write), but
+each is worth closing.
 
 | Gap | What | Why it's safe | How to close |
 |---|---|---|---|
 | **GAP-1** | rid anchor has no **end-to-end** e2e (`envelope-e2e.test.ts` appends all use `anchorId`, 0 use `anchorRid`) | client-side `""`-id + rid tests exist; the server resolver is unit-tested | add an e2e leg that appends by `anchorRid` only (no `anchorId`), assert the ledger aligns |
 | **GAP-2** | `egressFlowMsgidByRid` real SQL is only exercised against a fake Map, never a real DB | the query is trivial and the index exists (`schema.ts` `(session_id, rid)`) | add a test that opens a real `sessions/index.db`, folds a rid, and recovers it via the real SQL path |
-| **GAP-3** | ~~the **ack gate** (record swallowed → no ack) has no direct test~~ **CLOSED** by `tests/envelope-ack-gating.test.ts` (commit 55df2c600) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | ✅ **done** — race-flag seam from `tests/issue7574-egress-seam.test.ts:36` lifted to HTTP (`EgressConcurrentWriteError` on the op-log store's append); asserts the swallowed-record turn carries NO `x-bili-ack` + records nothing + the next create converges. Red-green verified: removing the gate fails with `must NOT stamp the ack (got 1,1)` |
+| **GAP-3** | ~~the **ack gate** (record swallowed → no ack) has no direct test~~ **CLOSED** by `tests/envelope-ack-gating.test.ts` (commit 55df2c600) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | ✅ **done** — race-flag seam from `tests/issue7574-egress-seam.test.ts:36` lifted to HTTP (`EgressConcurrentWriteError` on the op-log store's append); asserts the swallowed-record turn carries NO `x-bili-ack` + records nothing + the next append on the kept boundary converges (since 2026-12-15; the test also pins the fence: a `create` on the live ledger is refused `envelope_create_not_first` with the ledger untouched). Red-green verified: removing the gate fails with `must NOT stamp the ack (got 1,1)` |
 | **GAP-4** | the **google lane** ack has no e2e assertion (`:generateContent` is not in `envelope-e2e.test.ts`) | google's gate is structurally identical to the covered lanes | add a google-lane leg to `envelope-e2e.test.ts` asserting the ack |
 
 ---
@@ -256,12 +259,16 @@ The unit + gate tests prove the protocol; a real run proves the deployed build.
    - the tool-result row (`msgid=""`) must record under its rid with **no
      `egress_identity` / `envelope_required`**.
 
-**Known environment caveat:** a `--standalone` run does NOT fire the
-`http.response` seam (`opencode-v2.ts:604-631`), so the client never sees the
-ack and re-creates every turn — the documented, safe "no append anchors"
-degrade. This is **not** a protocol failure: the server still stamps the ack
-(visible in `egress_debug`), and the real eg (opencode CLI + server) fires the
-seam and appends. To verify `append` in the real environment, restart
+**Known environment caveat (CHANGED by the 2026-12-15 create fence):** a
+`--standalone` run does NOT fire the `http.response` seam
+(`opencode-v2.ts:604-631`), so the client never sees the ack. Before
+2026-12-15 it re-created every turn — the documented, safe "no append
+anchors" degrade. Since the fence, that re-create on the live ledger is
+refused `400 envelope_create_not_first`: a standalone session survives its
+FIRST envelope turn and is spent from turn 2 on (visible via `lastError`;
+a new sid starts a fresh session). The server still stamps the ack
+(visible in `egress_debug`), and the real eg (opencode CLI + server) fires
+the seam and appends. To verify `append` in the real environment, restart
 `opencodeeg` so the live server loads the new build, then run a multi-turn
 tool session and watch the second turn go `append`.
 

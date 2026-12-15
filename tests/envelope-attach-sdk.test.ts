@@ -283,7 +283,7 @@ test("no system block in the body → no x_bili_system field (still envelope-sha
     assert.equal((out["x_bili_env"] as { cmd: string }).cmd, "create");
 });
 
-test("ack state machine through the SDK seam: create → append → 500-create → malformed loud-retry", () => {
+test("ack state machine through the SDK seam: create → append → 500/malformed keep the ack (loud fault, no silent create-resend)", () => {
     const dir = mkdtempSync(join(tmpdir(), "envsdk-ack-"));
     const saved = saveEnv();
     test.after(() => {
@@ -308,23 +308,77 @@ test("ack state machine through the SDK seam: create → append → 500-create �
     assert.equal(env.anchorId, "u2");
     assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
-    // non-200 (no malformed fault) → ack forgotten → next turn is a CREATE
-    // again (the only recovery path).
+    // non-200 (no malformed fault) → the self-heal is REMOVED (#8738): the ack
+    // is KEPT, so the next turn APPENDS from the retained anchor (no silent
+    // create-resend — and create is fenced on a live ledger anyway).
     sdk.noteResponse("conv-7", 500, new Headers());
     env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
-    assert.equal(env.cmd, "create");
+    assert.equal(env.cmd, "append", "the ack is kept — no silent create-resend");
+    assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
     // 400 + envelope_malformed (2026-12-04 ruling: NO fallback, NO disable)
-    // → the fault is surfaced through client.lastError for the host log,
-    // the ack stays forgotten, and the NEXT turn re-creates — the session
-    // never slips onto a legacy lane (there is none anymore).
+    // → the fault is surfaced through client.lastError for the host log, and
+    // the ack is KEPT (#8738: the self-heal was removed) — the NEXT turn
+    // appends from the retained anchor, never silently re-creating (create is
+    // fenced on a live ledger) and never slipping onto a legacy lane (there is
+    // none anymore).
     sdk.noteResponse("conv-7", 400, new Headers({ "x-bili-env-fault": "envelope_malformed" }));
     assert.equal(sdk.client.lastError, "status=400 fault=envelope_malformed");
     env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
-    assert.equal(env.cmd, "create", "stuck-malformed sessions retry the protocol loudly, never silently");
+    assert.equal(env.cmd, "append", "stuck-malformed sessions keep the envelope, never silently re-create");
 });
 
-test("noteResponse without an ack header → create mode (gate-off/record-skipped responses)", () => {
+test("host persistence (2026-12-15 fence): a restarted SDK hydrates its boundary → appends, never a fenced create", () => {
+    const dir = mkdtempSync(join(tmpdir(), "envsdk-persist-"));
+    const saved = saveEnv();
+    test.after(() => {
+        rmSync(dir, { recursive: true, force: true });
+        restoreEnv(saved);
+    });
+    armGates(dir);
+
+    // A host-owned store standing in for the dsh ack file.
+    const store = new Map<string, { base: number; count: number }>();
+    const persist = {
+        load: (sid: string) => store.get(sid),
+        save: (sid: string, boundary: { base: number; count: number }) => { store.set(sid, boundary); },
+    };
+
+    // Process 1: turn 1 creates, gets a 200+ack → the boundary is persisted.
+    const sdk1 = createEnvelopeAttach(persist);
+    const E = (id: string) => ({ id, msg: { role: "user", content: id } });
+    let env = sdk1.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    assert.equal(env.cmd, "create");
+    sdk1.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "12,3" }));
+    assert.deepEqual(store.get("conv-9"), { base: 12, count: 3 }, "the acked boundary is persisted for the next process");
+
+    // Process 2 (the dsh one-shot restart): a FRESH SDK over the same store.
+    // Turn 1 of this process must APPEND from the restored boundary — a create
+    // here would be fenced on the live ledger (the exact failure this fixes).
+    const sdk2 = createEnvelopeAttach(persist);
+    env = sdk2.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    assert.equal(env.cmd, "append", "a restarted SDK hydrates its boundary and appends, never a fenced create");
+    assert.equal(env.anchorId, "u2");
+    assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
+});
+
+test("no persist hook → purely in-memory (a long-lived host that never restarts needs nothing)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "envsdk-nopersist-"));
+    const saved = saveEnv();
+    test.after(() => {
+        rmSync(dir, { recursive: true, force: true });
+        restoreEnv(saved);
+    });
+    armGates(dir);
+    const sdk = createEnvelopeAttach(); // no persist arg
+    const E = (id: string) => ({ id, msg: { role: "user", content: id } });
+    sdk.attach(openAiBody(), "conv-10", () => [E("u1"), E("u2")]);
+    sdk.noteResponse("conv-10", 200, new Headers({ "x-bili-ack": "2,2" }));
+    const env = sdk.attach(openAiBody(), "conv-10", () => [E("u1"), E("u2"), E("u3")])!["x_bili_env"] as { cmd: string };
+    assert.equal(env.cmd, "append", "in-memory boundary still appends within one process");
+});
+
+test("noteResponse without an ack header on an unacked session → create (no boundary to append from)", () => {
     const dir = mkdtempSync(join(tmpdir(), "envsdk-noack-"));
     const saved = saveEnv();
     test.after(() => {

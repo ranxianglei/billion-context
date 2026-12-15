@@ -522,12 +522,16 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  conversation header is stamped by the client on every envelope
          *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
          *  set is a second guard). ANY non-200 must reach the SDK too: its
-         *  contract (envelope-client.ts noteResponse) is "any failure →
-         *  forget the ack — create is the ONLY recovery path", so gating on
-         *  the ack header (stamped only on 200) kept a dead anchor after a
-         *  hard 400 and looped envelope_reanchor forever. A host without the
-         *  seam never records acks — every turn re-creates (the universal
-         *  recovery, still correct, just no append anchors). */
+         *  noteResponse records the fault through `lastError`, which this
+         *  handler logs, so a stuck session stays visible instead of failing
+         *  silently. The old self-heal (drop the ack on any failure → the
+         *  next turn re-creates) was REMOVED (#8738) — the ack is kept now, so
+         *  a hard fault no longer triggers a silent create-resend, and cannot:
+         *  with create FENCED on a non-empty ledger (2026-12-15) a forgotten
+         *  ack would make the next create reject and spend the session. A host
+         *  without the seam never records acks — every turn degrades to
+         *  create, which is allowed for the FIRST message only and fenced
+         *  after. */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
             if (response === undefined) return;
@@ -542,7 +546,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (envelopeFaultLogged.has(key)) return;
             if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
             envelopeFaultLogged.add(key);
-            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
         };
 
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
@@ -652,8 +656,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (respReg) registrations.push(respReg);
         } catch {
             // hosts without an http.response seam keep the 30s pending TTL
-            // fallback (incremental); the envelope re-creates every turn
-            // (the universal recovery — still correct, just no append anchors)
+            // fallback (incremental); the envelope degrades to a `create` every
+            // turn, which the fence allows for the FIRST message only (a later
+            // create is rejected — the session is spent), so the seam is
+            // mandatory for any envelope session that outlives its first turn.
         }
 
         try {
