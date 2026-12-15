@@ -29,8 +29,22 @@
 //       responded (owner spec: flow must write the reply before the client's
 //       next request; per-turn intermediates are checked live by the lane).
 //
+// --proxy (record-only, non-plugin lane): the host carries NO message
+// identity, so the plane records every row idless (msgid '') and never
+// stamps acp ref tags. R2/R3/R4 are plane-internal and reused as-is; the
+// host-facing checks measure the proxy invariants instead:
+//   R1  identity discipline: no non-sentinel row may carry a host msgid
+//       (a real msgid = host identity leaked into the plane, H6 invariant);
+//       coverage (flowRows vs hostMessages) is reported, not asserted equal.
+//   R5  citation-space key: every idless row carries its core `id` inside
+//       its bytes (src/storage/egress-block.ts:358-373 keys cold-restart
+//       citations by it — a row without one drops out of the citation space).
+//   R6  the last recorded ASSISTANT row (role from its core bytes) carries a
+//       server-issued rid; replies are recorded idless by recordEgressReply
+//       (src/server/egress-lane-io.ts:733).
+//
 //   node review-db-assert.mjs --oc-db <opencode.db> --bili-db <index.db>
-//                             --session <ses_...> [--json <out>]
+//                             --session <ses_...> [--proxy] [--json <out>]
 //
 // exit 0 = all PASS · 1 = at least one FAIL · 2 = a database/session is
 // absent (nothing to assert; the lane records the failure with the exit
@@ -48,6 +62,9 @@ const ocPath = argOf("--oc-db", null);
 const biliPath = argOf("--bili-db", null);
 const sess = argOf("--session", null);
 const jsonOut = argOf("--json", null);
+// --proxy: the record-only non-plugin lane (host carries no message identity;
+// every flow row is idless msgid ''). See the header block for what changes.
+const proxy = argv.includes("--proxy");
 
 if (!ocPath || !fs.existsSync(ocPath)) { console.error(`SKIP oc-db absent — ${ocPath || "<no path>"}`); process.exit(2); }
 if (!biliPath || !fs.existsSync(biliPath)) { console.error(`SKIP bili-db absent — ${biliPath || "<no path>"}`); process.exit(2); }
@@ -65,6 +82,15 @@ const record = (name, ok, note) => {
 
 const pad5 = (n) => "m" + String(n).padStart(5, "0");
 const dedup = (arr) => { const seen = new Set(); const out = []; for (const x of arr) if (!seen.has(x)) { seen.add(x); out.push(x); } return out; };
+// core-bytes helpers (proxy mode): every flow row's bytes is the CORE message
+// JSON ({id, role, ...}) — the same shape rebuildCoreFromLog parses
+// (src/server/egress-serve.ts:46-63), so id/role are always present.
+const bytesJson = (b) => {
+  const s = b instanceof Uint8Array ? Buffer.from(b).toString("utf8") : String(b ?? "");
+  if (!s.startsWith("{")) return undefined;
+  try { return JSON.parse(s); } catch { return undefined; }
+};
+const coreRole = (r) => { const j = bytesJson(r.bytes); return j && typeof j.role === "string" ? j.role : undefined; };
 
 // ---- host message store -----------------------------------------------------
 const ocMsgs = oc.prepare(
@@ -89,7 +115,22 @@ const dRows = flowRows.filter((r) => r.row_type === "D");
 const sysSentinel = (r) => r.msgid === "egress-system";
 
 // ---- R1: opencode.db <-> egress_flow msgid reconciliation -------------------
-{
+if (proxy) {
+  // PROXY identity discipline: the host carries no message identity, so the
+  // plane must record every non-sentinel row idless (msgid '') — a real msgid
+  // on any row means host identity leaked into the plane (self-minted h_
+  // hashes are the classic form; the H6 invariant). Coverage is REPORTED,
+  // not asserted equal: wire parts and tool rows do not map 1:1 onto host
+  // messages, so only the leak direction is a hard failure.
+  const nonSentinel = flowI.filter((r) => !sysSentinel(r));
+  const carriers = nonSentinel.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_"));
+  const leaked = nonSentinel.filter((r) => r.msgid !== "" && !String(r.msgid).startsWith("acp_summary_"));
+  record(
+    "R1 proxy identity discipline: plane rows carry no host msgid ('' / carriers only)",
+    leaked.length === 0 && nonSentinel.length > 0,
+    `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + leaked.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}`,
+  );
+} else {
   const flowAll = dedup(flowI.filter((r) => !sysSentinel(r)).map((r) => r.msgid));
   const emptyRows = flowI.filter((r) => r.msgid === "").length;
   const carrierRows = flowI.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_")).length;
@@ -215,7 +256,26 @@ const sysSentinel = (r) => r.msgid === "egress-system";
 }
 
 // ---- R5: every real flow message carries its acp tag == m+rid ----------------
-{
+if (proxy) {
+  // PROXY mode: the lane is never armed — no acp ref tags are stamped into
+  // the recorded bytes (that is the armed plugin render). The proxy
+  // invariant is the CITATION-SPACE KEY instead: an idless row is keyed for
+  // cold-restart citations by the core `id` inside its bytes
+  // (src/storage/egress-block.ts:358-373); a row without one silently drops
+  // out of the citation space on restart.
+  const idlessRows = flowI.filter((r) => !sysSentinel(r) && r.msgid === "");
+  const unkeyed = [];
+  for (const r of idlessRows) {
+    const j = bytesJson(r.bytes);
+    const id = j ? j.id : undefined;
+    if (typeof id !== "string" || id.length === 0) { if (unkeyed.length < 6) unkeyed.push(`rid=${r.rid}`); }
+  }
+  record(
+    "R5 every idless flow row carries its core id in bytes (citation-space key, proxy)",
+    idlessRows.length > 0 && unkeyed.length === 0,
+    `checked=${idlessRows.length} unkeyed=${unkeyed.length}${unkeyed.length ? " [" + unkeyed.join(", ") + "]" : ""}`,
+  );
+} else {
   const bytesText = (b) => {
     const s = b instanceof Uint8Array ? Buffer.from(b).toString("utf8") : String(b ?? "");
     if (s.startsWith("{")) {
@@ -240,7 +300,26 @@ const sysSentinel = (r) => r.msgid === "egress-system";
 }
 
 // ---- R6: final-turn reply write timing ---------------------------------------
-{
+if (proxy) {
+  // PROXY mode: replies are recorded idless (msgid '') by recordEgressReply
+  // (src/server/egress-lane-io.ts:733) — the host's own msgid never reaches
+  // the plane. The last recorded ASSISTANT row (role from its core bytes)
+  // must carry a server-issued rid; per-turn intermediates are checked live
+  // by the lane's proxy branch.
+  const asstRows = flowI.filter((r) => !sysSentinel(r) && coreRole(r) === "assistant");
+  const last = asstRows.length ? asstRows[asstRows.length - 1] : null;
+  const hostAsst = ocMsgs.filter((r) => r.type === "assistant").length;
+  const ridOk = Boolean(last) && last.rid !== null && last.rid !== undefined;
+  record(
+    "R6 last assistant reply in egress_flow with rid (idless, proxy)",
+    ridOk,
+    last
+      ? (ridOk
+        ? `reply at rid=${last.rid} (op_seq ${last.op_seq}); flow assistant rows=${asstRows.length} host assistant messages=${hostAsst}`
+        : `last assistant row (op_seq ${last.op_seq}) in flow but rid is NULL`)
+      : `NO assistant row in egress_flow (host assistant messages=${hostAsst}) — replies are not being recorded`,
+  );
+} else {
   const asst = ocMsgs.filter((r) => r.type === "assistant");
   const last = asst.length ? asst[asst.length - 1] : null;
   if (!last) {
