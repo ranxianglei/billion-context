@@ -329,3 +329,37 @@ test("10: a multi-part reply is idempotent — a repeated 2-message reply at the
     assert.equal(ok3, true, "a genuinely different continuation is recorded");
     assert.equal(st.egressStateView(sid).length, after.length + 2, "the new continuation adds two rows");
 });
+
+test("11: a record-only/idless lane keeps recording its reply after an ordering repair mints an acp_turn_sep carrier — the server-issued separator is NOT a host id (run4 proxy rv4-rv6: the carrier flipped ledgerIsHost and the assistant reply was never appended)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-carrier-11";
+    // An idless request turn records under "" (the kernel minted no client id).
+    turn(st, sid, [M(H(1), "what is 2+2?")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "idless session is not proven before any ordering repair");
+
+    // The Responses ordering repair appends its SERVER-ISSUED turn-separator
+    // carrier (msgid=acp_turn_sep_1, role=user/text) through the normal
+    // recordEgressTurn path — it lands in flow AND state as the only non-empty,
+    // non-system msgid in the session (kernel/src/turn-separator.ts:5-17: a
+    // protocol-ordering artifact, not compressible raw history).
+    turn(st, sid, [M(H(1), "what is 2+2?"), M("acp_turn_sep_1", "\n\n", "user")]);
+    const withCarrier = st.egressStateView(sid);
+    assert.ok(withCarrier.some((r) => r.msgid === "acp_turn_sep_1"), "the ordering-repair carrier is in the view");
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "the acp_turn_sep carrier is server-issued, not client proof — the session stays idless");
+
+    // The reply is STILL recorded at return time. PRE-FIX the view-based
+    // ledgerIsHost check counted the carrier and skipped the reply — the
+    // opencode2proxyreview rv4-rv6 reply check failed ("last is I/tool
+    // msgid='' — no assistant reply recorded"). The separator exclusion
+    // (e0165d1a gate arming + b0697d0b reply/orphan path) keeps a record-only /
+    // idless lane recording its reply after an ordering repair.
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, undefined, st);
+    assert.equal(ok, true, "the reply is recorded despite the ordering-repair carrier");
+    const after = st.egressStateView(sid);
+    assert.equal(after.length, withCarrier.length + 1, "exactly one new row — the reply");
+    const replyRow = after[after.length - 1]!;
+    assert.equal(replyRow.msgid, "", "the reply carries the server-issued \"\" identity");
+    assert.equal(replyRow.role, "assistant");
+    assert.ok(replyRow.bytes!.includes(H(2)), "the reply bytes carry the deterministic kernel id");
+});
