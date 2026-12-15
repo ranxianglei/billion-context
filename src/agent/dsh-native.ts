@@ -1039,18 +1039,27 @@ function fireGiveUp(): void {
 
 type ToolsOwner = {
     ctx: PluginContext;
+    /** Tools surface registrations land on (root ctx when available; see registrationTools). */
+    reg: PluginContext["tools"];
     closed: boolean;
     restoring: boolean;
     definitions: Map<string, ToolDefinition>;
+    /** Names whose registration this owner has confirmed (register ok or adopted). */
+    registered: Set<string>;
+    /** Disposers returned by register(); invoked on owner teardown. */
+    disposers: Set<() => void>;
 };
 let toolsOwner: ToolsOwner | undefined;
 
 function toolsAreReady(): boolean {
     const owner = toolsOwner;
     if (owner === undefined) return register.toolsReady;
+    // DSH 0.3 PTC root: ctx.tools.get(name) only resolves the program entry
+    // (run_code); registered tools surface as program bindings, so probing
+    // get() here would report a healthy registry as permanently not-ready.
+    // Presence is tracked from register() outcomes instead (see restoreTools).
     register.toolsReady = !owner.closed && owner.definitions.size > 0
-        && (owner.ctx.tools.get === undefined ? register.toolsReady
-            : [...owner.definitions.keys()].every((name) => owner.ctx.tools.get?.(name) !== undefined));
+        && owner.registered.size === owner.definitions.size;
     return register.toolsReady;
 }
 
@@ -1060,9 +1069,11 @@ function restoreTools(owner: ToolsOwner): void {
     register.toolsReady = false;
     try {
         let adopted = 0;
+        owner.registered.clear();
         for (const [name, definition] of owner.definitions) {
-            if (owner.ctx.tools.get?.(name) !== undefined) {
+            if (owner.reg.get?.(name) !== undefined) {
                 adopted++;
+                owner.registered.add(name);
                 continue;
             }
             try {
@@ -1071,10 +1082,13 @@ function restoreTools(owner: ToolsOwner): void {
                 // a restart or dispose removes it and tools/change lets the next
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
-                owner.ctx.tools.register(definition);
+                const dispose = owner.reg.register(definition);
+                if (typeof dispose === "function") owner.disposers.add(dispose);
+                owner.registered.add(name);
             } catch (err) {
                 if (!errMessage(err).includes("already registered")) throw err;
                 adopted++;
+                owner.registered.add(name);
             }
         }
         if (adopted > 0 && !regAdoptLogged) {
@@ -1082,22 +1096,55 @@ function restoreTools(owner: ToolsOwner): void {
             persistClientEvent(`tool registration adopted ${adopted} pre-existing registration(s) from this process — continuing`);
         }
         register.toolsReady = owner.definitions.size > 0;
-        if (!toolsAreReady()) throw new Error("bili: tool registrations did not become visible");
+        if (!toolsAreReady()) {
+            // Keep the confirmed subset: has() alone would keep this same
+            // message and contradict a partial restore (one register threw
+            // while the rest landed); name which tools are missing.
+            const missing = [...owner.definitions.keys()].filter((name) => !owner.registered.has(name));
+            throw new Error(`bili: tool registrations did not become visible: ${missing.join(", ")}`);
+        }
     } finally {
         owner.restoring = false;
     }
 }
 
+const CORDIS_ROOT = Symbol.for("cordis.root");
+
+/**
+ * Tools surface registrations must land on: the root ctx when the host
+ * exposes one (`ctx[Context.root]`, whose scopeOf is undefined, so the
+ * effect lands in the global layer and every session inherits it). A scoped
+ * ctx (agent/preset fiber) would confine the tools to that one scope — on
+ * DSH 0.3 a fresh session mints a new scope chain that never sees them.
+ * Falls back to the apply ctx on hosts without a root symbol (mock ctxs,
+ * older builds) -- same object, so adoption/lifetime semantics are unchanged.
+ */
+function registrationTools(ctx: PluginContext): PluginContext["tools"] {
+    const root = (ctx as unknown as Record<symbol, unknown>)[CORDIS_ROOT] as PluginContext | undefined;
+    return root?.tools ?? ctx.tools;
+}
+
+/** Invoke held registration disposers once; the set is cleared first so a
+ * re-entrant emit cannot double-invoke. Swallows errors: teardown must not
+ * throw (the owner is closing either way). */
+function disposeRegistrations(owner: ToolsOwner): void {
+    const pending = [...owner.disposers];
+    owner.disposers.clear();
+    for (const dispose of pending) {
+        try { dispose(); } catch { /* owner is closing; a failing disposer must not block teardown */ }
+    }
+}
 function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     if (ctx.effect === undefined && toolsOwner?.ctx === ctx && !toolsOwner.closed) return toolsOwner;
-    if (toolsOwner !== undefined) toolsOwner.closed = true;
-    const owner: ToolsOwner = { ctx, closed: false, restoring: false, definitions: new Map() };
+    if (toolsOwner !== undefined) { toolsOwner.closed = true; disposeRegistrations(toolsOwner); }
+    const owner: ToolsOwner = { ctx, reg: registrationTools(ctx), closed: false, restoring: false, definitions: new Map(), registered: new Set(), disposers: new Set() };
     toolsOwner = owner;
     register.toolsReady = false;
     register.pending = undefined;
     register.retryAt = 0;
     ctx.effect?.(() => () => {
         owner.closed = true;
+        disposeRegistrations(owner);
         if (toolsOwner === owner) {
             register.toolsReady = false;
             register.pending = undefined;
@@ -3429,7 +3476,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
         recoveryTimer = undefined;
     }
     activeCtx = undefined;
-    if (toolsOwner !== undefined) toolsOwner.closed = true;
+    if (toolsOwner !== undefined) { toolsOwner.closed = true; disposeRegistrations(toolsOwner); }
     toolsOwner = undefined;
     // #2187: apply() now reaches the respawn arming on every plan, so a stale
     // single-flight wrapper (capturing a previous test's spawn stub) must not
