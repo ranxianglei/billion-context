@@ -17,6 +17,13 @@
 > envelope rides ALL FOUR wire lanes (openai / anthropic / google /
 > responses), not only the OpenAI lane. §2 carries the per-lane entry shapes;
 > §6 carries the per-host wiring status (scan 2026-12-05).
+>
+> **rid anchor (2026-12-15, #8716 / #8718):** the ack's anchor field is the
+> SERVER-ISSUED message number (`rid`) of the last recorded element, not the
+> ledger op seq; an append anchors on that rid (universal — a client with no
+> msgid of its own can still anchor) and cuts its tail at its OWN branch
+> length, which a fold cannot shrink. Entry shapes are unchanged (still v5
+> wire messages). See §2 `x_bili_env` and §3 invariants.
 
 The envelope turns "who am I / what did you already store from me" from a
 per-channel best-effort into a two-command protocol: the client declares its
@@ -103,7 +110,8 @@ sessions ship ONLY our fields — no vendor `messages`):
   "x_bili_env": {
     "v": 1,
     "cmd": "create" | "append",
-    "anchorId": "<element id, append only>",
+    "anchorRid": 12,                         // append only (PREFERRED anchor, #8716): the SERVER-ISSUED message number (rid) of the last-acked element, echoed from x-bili-ack
+    "anchorId": "<element id, append only>", // append only (LEGACY anchor): the client msgid of the last-acked element, or "" — rides ONLY for the stage-0 incremental-pin handoff (msgid-anchored); fallback key for a not-yet-upgraded server
     "entries": [
       { "id": "u1", "msg": { "role": "user", "content": "…" } },
       { "id": "a1", "msg": { "role": "assistant", "content": "…", "tool_calls": [ … ] } }
@@ -118,15 +126,24 @@ sessions ship ONLY our fields — no vendor `messages`):
 - `create`: `entries` = the full branch, in wire order. The server records
   it in the egress ledger (one element id per wire element; split elements
   get server-derived `#pN` core rows under the same element id).
-- `append`: `entries` = ONLY the elements after `anchorId`. The anchor
-  element's bytes stay in the server's ledger and are never re-sent.
-  `anchorId` is an **id, not a re-sent row** — the server looks it up in its
-  own live ledger (last occurrence — a multi-core element spans consecutive
-  rows sharing the element id) and rebuilds the wire from its own rows up to
-  the anchor (byte-exact; not byte-exact → `envelope_reanchor` → the client
-  re-creates, which converges in one turn). The tail length must match the
-  wire elements actually produced (an entry that canonicalizes to nothing is
-  a `400 envelope_malformed`).
+- `append`: `entries` = ONLY the elements after the anchor. The anchor
+  element's bytes stay in the server's ledger and are never re-sent. The
+  anchor is **`anchorRid` — the SERVER-ISSUED message number (rid) of the
+  last-acked element** (#8716), echoed from `x-bili-ack`; it is the
+  authoritative key. The server looks the rid up in its own ledger (a live
+  row carries the rid; a fold-retired rid is recovered from the append-only
+  flow log to its block's summary carrier) and rebuilds the wire from its
+  own rows up to the anchor (byte-exact; not byte-exact → `envelope_reanchor`
+  → the client re-creates, which converges in one turn). The legacy
+  `anchorId` (a client msgid, `""` when the client has none) rides along ONLY
+  for the stage-0 incremental-pin handoff, which is msgid-anchored; it is
+  the fallback anchor for a not-yet-upgraded server. The tail is cut at the
+  client's OWN branch length (the element count it acked last time), never
+  the server's view count — a fold shrinks the server's view but not the
+  client's branch, so cutting at the server's count would re-ship the
+  fold's tail (#8718). The tail length must match the wire elements
+  actually produced (an entry that canonicalizes to nothing is a
+  `400 envelope_malformed`).
 - `x_bili_system`: the leading system/developer block as plain text.
   System content is host runtime state the ledger never stores (the ledger
   is conversation rows only), so it rides its own field — never as an
@@ -141,7 +158,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <seq>,<count>` | server acked the tail (seq = ledger op seq, log-only; count = branch **elements**) |
+| resp | `x-bili-ack: <base_rid>,<count>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front); `count` = the server's view **element** count, a format check only — the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
@@ -170,16 +187,22 @@ The reference implementation is `src/agent/envelope-client.ts`
 **must not** reimplement this machine; it must import it. The invariants,
 for reviewers:
 
-1. **First request, no ack yet, or the acked anchor is not in the branch →
-   `create`** with the full branch. This is the ONLY recovery path *inside*
-   the protocol: a create re-aligns the ledger idempotently, so every
-   recoverable failure mode (reanchor 400, 5xx, network drop, fold-retired
-   anchor, client restart) is healed by simply going back to create.
-2. **Append only when all three hold**: the last response was
-   `200` + a well-formed `x-bili-ack`; the acked id is still present in the
-   branch; its index is `> 0` (an anchor at index 0 proves nothing about the
-   prefix) and `< length-1` (there is a non-empty tail). Then send
-   `cmd: append` with `anchorId` + the tail only.
+1. **First request, no ack yet, or the acked boundary is not a real prefix
+   of the branch → `create`** with the full branch. Concretely: append only
+   when `ack.base > 0 && ack.count > 0 && ack.count < entries.length`, where
+   `ack.count` is the client's OWN branch length at the last ack (the
+   fold-immune tail boundary, #8718). This is the ONLY recovery path
+   *inside* the protocol: a create re-aligns the ledger idempotently, so
+   every recoverable failure mode (reanchor 400, 5xx, network drop,
+   fold-retired anchor, client restart) is healed by simply going back to
+   create.
+2. **Append only when all hold**: the last response was `200` + a
+   well-formed `x-bili-ack` (`<base_rid>,<count>` with `base_rid > 0`), and
+   the acked element count is a real prefix of the branch (`0 < count <
+   entries.length`, so there is a non-empty tail). Then send `cmd: append`
+   with `anchorRid` (= the acked `base_rid`), the legacy `anchorId` (= the
+   msgid of `entries[count-1]`, `""` when it has none), and the tail
+   `entries.slice(count)` only.
 3. **Any response that is not 200 + well-formed ack → forget the anchor.**
    The next request is `create`. (Keeping a stale anchor after a 400 would
    re-append into the same `envelope_reanchor` and loop forever — this was
@@ -195,8 +218,12 @@ for reviewers:
    only identity. A host whose ids are unstable or missing simply keeps the
    session on the legacy path — the proxy must never silently degrade a
    stamped session (no content-hash fallback for stamped sessions).
-6. **The client never echoes the server's seq** and never treats a missing
-   ack as an error (gate off / record skipped → just stay in create mode).
+6. **The client echoes the server's rid back** as the next append's
+   `anchorRid` (the ack's first field, `base_rid`). The ack's second field
+   (the server's element count) is format-validated only — the client's tail
+   boundary is its OWN branch length, which a fold cannot shrink (#8718). A
+   missing ack is never an error (gate off / record skipped → just stay in
+   create mode).
 
 ## 4. SDK
 
