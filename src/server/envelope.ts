@@ -87,8 +87,18 @@ export interface Envelope {
     cmd: EnvelopeCmd;
     /** append only: the id of the last-acked element — the server looks it
      *  up in its own ledger (id, not bytes: the anchor rows are never
-     *  re-sent). Missing from the live ledger → 400 envelope_reanchor. */
+     *  re-sent). Missing from the live ledger → 400 envelope_reanchor.
+     *  Kept for the stage-0 pin handoff (incremental pin is msgid-anchored)
+     *  and for a not-yet-upgraded client; the RECONCILIATION anchor is
+     *  `anchorRid` (#8716), which every client can echo from the ack. */
     anchorId?: string;
+    /** append only (preferred anchor, #8716): the SERVER-ISSUED message
+     *  number (rid) of the last-acked element, echoed from the ack's first
+     *  field. The ledger reconciliation (anchor check + prefix rebuild)
+     *  resolves THIS — universal, because rid is server-dispatched and a
+     *  client with no msgid of its own can still anchor. Takes precedence
+     *  over `anchorId` when present. */
+    anchorRid?: number;
     ids: string[];
     /** The wire messages verbatim (element order = branch order). */
     entries: EnvelopeEntry[];
@@ -212,10 +222,16 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
     const entries = o.entries;
     if (entries.length === 0) reject(sessionId, "envelope_malformed", "entries must not be empty");
     if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
-    // append carries the anchor id (id-only — the rows' bytes stay in the
-    // server's ledger; owner ruling 2026-11-30: never re-send them).
+    // append carries the anchor (#8716): preferred `anchorRid` — the
+    // SERVER-ISSUED message number of the last-acked element, echoed from the
+    // ack (universal: works for a client that has no msgid of its own). The
+    // legacy `anchorId` (client msgid) is still accepted (stage-0 pin handoff,
+    // not-yet-upgraded client). The rows' bytes stay in the server's ledger
+    // (owner ruling 2026-11-30: never re-send them).
     if (o.cmd === "append") {
-        if (typeof o.anchorId !== "string" || o.anchorId.length === 0) reject(sessionId, "envelope_malformed", "append requires a non-empty anchorId");
+        const hasRid = typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0;
+        const hasId = typeof o.anchorId === "string" && o.anchorId.length > 0;
+        if (!hasRid && !hasId) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number) or a non-empty anchorId");
     }
     const ids: string[] = [];
     const kept: EnvelopeEntry[] = [];
@@ -235,7 +251,13 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
     if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
-    return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
+    return {
+        cmd: o.cmd,
+        anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
+        anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
+        ids,
+        entries: kept,
+    };
 }
 
 /** Resolve an append anchor to its position in the live view. The anchor is
@@ -277,6 +299,36 @@ function resolveAnchorIndex(
     return idx;
 }
 
+/** #8716: resolve an append anchor by its SERVER-ISSUED message number (rid).
+ *  A live row carries the rid directly; a fold may have retired it, in which
+ *  case the append-only flow log still holds the rid→msgid I-row, and that
+ *  msgid resolves to the block's summary carrier exactly like the msgid path.
+ *  Returns the view index, or -1 when genuinely absent (caller faults
+ *  envelope_reanchor). A store without the rid lookup degrades to the direct
+ *  answer — never a false resolution. */
+function resolveAnchorIndexByRid(
+    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot>; egressFlowMsgidByRid?: (sessionId: string, rid: number) => string | null } | null | undefined,
+    sessionId: string,
+    view: readonly { msgid: string; rid?: number }[],
+    baseRid: number,
+): number {
+    let idx = -1;
+    for (let i = 0; i < view.length; i++) if (view[i]!.rid === baseRid) idx = i;
+    if (idx >= 0) return idx;
+    // Not a live row: a fold may have retired it into a block. The flow log is
+    // append-only (retired rows' I-ops persist), so the rid→msgid mapping is
+    // durable; then reuse the msgid resolver's fold→carrier logic.
+    if (!st || typeof st.egressFlowMsgidByRid !== "function") return idx;
+    let msgid: string | null;
+    try {
+        msgid = st.egressFlowMsgidByRid(sessionId, baseRid);
+    } catch {
+        return idx;
+    }
+    if (msgid === null || msgid.length === 0) return idx;
+    return resolveAnchorIndex(st, sessionId, view, msgid);
+}
+
 /** Anchor check (append): the anchor id must be a LIVE ledger row — the
  *  positional proof the new tail continues from. Id lookup, no byte
  *  reship (the server owns the rows). A fold may have retired the anchor into
@@ -288,19 +340,25 @@ function resolveAnchorIndex(
  *  converges in one turn. A corrupt/missing store is the same fault — never
  *  guess a position. */
 export function checkAppendAnchor(env: Envelope, sessionId: string): void {
-    if (env.cmd !== "append" || env.anchorId === undefined) return;
+    if (env.cmd !== "append" || (env.anchorRid === undefined && env.anchorId === undefined)) return;
     const st = getStore()?.egressOpLogStore();
     if (!st) reject(sessionId, "envelope_reanchor", "no egress store — the envelope needs the egress plane");
-    let view: readonly { msgid: string }[];
+    let view: readonly { msgid: string; rid?: number }[];
     try {
         view = st.egressStateView(sessionId);
     } catch {
         reject(sessionId, "envelope_reanchor", "ledger unreadable — re-anchor");
         return;
     }
-    if (resolveAnchorIndex(st, sessionId, view, env.anchorId) < 0) {
-        loggerLog("warn", `[envelope][${sessionId}] anchor ${env.anchorId} not in the live ledger (${view.length} rows) — 400, client re-creates`);
-        reject(sessionId, "envelope_reanchor", `anchor id not in the live ledger`);
+    // #8716: the rid anchor (echoed from the ack) is authoritative; the legacy
+    // msgid anchor is the fallback for a not-yet-upgraded client.
+    const resolved = env.anchorRid !== undefined
+        ? resolveAnchorIndexByRid(st, sessionId, view, env.anchorRid)
+        : resolveAnchorIndex(st, sessionId, view, env.anchorId!);
+    if (resolved < 0) {
+        const anchorDesc = env.anchorRid !== undefined ? `rid ${env.anchorRid}` : `id ${env.anchorId}`;
+        loggerLog("warn", `[envelope][${sessionId}] anchor ${anchorDesc} not in the live ledger (${view.length} rows) — 400, client re-creates`);
+        reject(sessionId, "envelope_reanchor", `anchor not in the live ledger`);
     }
 }
 
@@ -331,19 +389,28 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
     }
 }
 
-/** The ack the response carries: `<op_seq>,<non-system ELEMENT count>`.
- *  The count is the element-granular view size (Path A part-rows share one
- *  element msgid — wireElementIds collapses them) including the fold-
- *  summary carrier; the client aligns by ANCHOR ID, not by count (the
- *  current SDK reads only the seq — the count is a server observation). */
+/** The ack the response carries: `<base_rid>,<non-system ELEMENT count>`.
+ *  base_rid (#8716) is the SERVER-ISSUED message number (rid) of the LAST
+ *  non-system view element — the universal anchor a client echoes back on its
+ *  next append (a client with no msgid of its own can still anchor; rid is
+ *  dispatched once and never re-issued, so it survives every fold). The count
+ *  is the element-granular view size (Path A part-rows share one element msgid
+ *  — wireElementIds collapses them) including the fold-summary carrier; the
+ *  client aligns by ANCHOR (base_rid), not by count (the count is a server
+ *  observation). */
 export function buildAck(sessionId: string): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
-    const seq = st.egressStateMaxSeq(sessionId);
-    if (seq <= 0) return undefined;
     const view = st.egressStateView(sessionId);
     const rows = view.filter((r) => r.msgid !== "egress-system");
-    return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+    if (rows.length === 0) return undefined;
+    // The anchor is the rid of the LAST element. rids are dispatched dense and
+    // increasing, so the last row carries the max — but take the explicit max
+    // (defensive against an out-of-order view) rather than assume position.
+    let baseRid = 0;
+    for (const r of rows) if (typeof r.rid === "number" && r.rid > baseRid) baseRid = r.rid;
+    if (baseRid <= 0) return undefined;
+    return `${baseRid},${wireElementIds(rows.map((r) => r.msgid)).length}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -445,8 +512,10 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
     const entries = o.entries;
     if (entries.length === 0) reject(sessionId, "envelope_malformed", "entries must not be empty");
     if (entries.length > ENV_MAX_ENTRIES) reject(sessionId, "envelope_malformed", `entries exceed ${ENV_MAX_ENTRIES}`);
-    if (o.cmd === "append" && (typeof o.anchorId !== "string" || o.anchorId.length === 0)) {
-        reject(sessionId, "envelope_malformed", "append requires a non-empty anchorId");
+    if (o.cmd === "append") {
+        const hasRid = typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0;
+        const hasId = typeof o.anchorId === "string" && o.anchorId.length > 0;
+        if (!hasRid && !hasId) reject(sessionId, "envelope_malformed", "append requires anchorRid (server message number) or a non-empty anchorId");
     }
     const ids: string[] = [];
     const kept: EnvelopeEntry[] = [];
@@ -462,7 +531,13 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
     if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
-    return { cmd: o.cmd, anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined, ids, entries: kept };
+    return {
+        cmd: o.cmd,
+        anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
+        anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
+        ids,
+        entries: kept,
+    };
 }
 
 /** Strip BOTH bili keys from ANY lane body (4-lane): `x_bili_env` is
@@ -495,12 +570,16 @@ export function stripEnvelopeField(parsed: Record<string, unknown>, sessionId: s
  *  (converge-inserted summary carrier without index, one-round gap) so
  *  re-stamp contiguously per element. Anchor missing / prefix not
  *  byte-exact → 400 envelope_reanchor (one create re-sends the branch). */
-export function rebuildAppendPrefix(sessionId: string, anchorId: string): { prefix: BiliMessage[]; prefixEls: number } {
+export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined, anchorId: string | undefined): { prefix: BiliMessage[]; prefixEls: number } {
     const st = getStore()?.egressOpLogStore();
     const view = st?.egressStateView(sessionId);
     let anchorLast = -1;
     if (view !== undefined) {
-        anchorLast = resolveAnchorIndex(st, sessionId, view, anchorId);
+        // #8716: the rid anchor (echoed from the ack) is authoritative; the
+        // legacy msgid anchor is the fallback for a not-yet-upgraded client.
+        anchorLast = anchorRid !== undefined
+            ? resolveAnchorIndexByRid(st, sessionId, view, anchorRid)
+            : resolveAnchorIndex(st, sessionId, view, anchorId!);
     }
     if (view === undefined || anchorLast < 0) {
         reject(sessionId, "envelope_reanchor", "minimal-body append: anchor not found in the live ledger — re-create the branch");

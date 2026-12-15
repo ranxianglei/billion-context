@@ -344,7 +344,7 @@ export async function prepareOpenai(
                 // range (P4 field failure 2026-12-01: summary carrier
                 // wi=None + gap at the dropped ids — without it a healthy
                 // append mis-faulted malformed = permanent client disable).
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 // The spliced wire is the MODEL-facing payload: coreToOpenai
                 // merges a consecutive assistant run (the model's text reply

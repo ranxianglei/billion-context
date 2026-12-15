@@ -282,7 +282,7 @@ export async function prepareAnthropic(
             if (env.cmd === "create") {
                 parsed.messages = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {

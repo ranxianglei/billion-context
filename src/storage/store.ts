@@ -3223,6 +3223,18 @@ export class UnifiedStore {
         return egressRowHighWater(this.db, sessionId);
     }
 
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  survives a fold retiring the row from the live view. Uses the
+     *  (session_id, rid) index. I rows only — U rows carry their target's rid,
+     *  D rows carry NULL, so the I row is the birth identity. */
+    egressFlowMsgidByRid(sessionId: string, rid: number): string | null {
+        const row = this.db
+            .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
+            .get(sessionId, rid) as { msgid: string | null } | undefined;
+        return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
+    }
+
     /** 7773: truncate the flow past op_seq — and REBUILD the materialized
      *  live state from the surviving flow, in ONE transaction (a crash
      *  between a flow truncate and a state rebuild would leave the twin

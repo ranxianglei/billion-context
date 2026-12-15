@@ -890,6 +890,15 @@ export interface EgressOpLogStore {
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
     egressStateMaxRid?(sessionId: string): number;
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  is durable even after a fold retires the row from the live view. Lets
+     *  the envelope's rid anchor resolve through a fold: rid → msgid → the
+     *  block's summary carrier. Returns null when the rid was never issued.
+     *  Optional: a shim without it keeps the rid anchor resolving against the
+     *  live view only (a retired rid then re-anchors — safe, never a false
+     *  resolution); the production UnifiedStore implements it. */
+    egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
     /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists (corruption reaching the floor).

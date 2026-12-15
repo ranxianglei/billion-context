@@ -6,7 +6,17 @@
 // The client ships its wire elements (one entry per non-system wire
 // element; ids proven by the host's own id seam) in the body under
 // `x_bili_env`; the server re-canonicalizes, aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<element count>").
+// ledger and acks the tail in `x-bili-ack` ("<base_rid>,<element count>").
+//
+// #8716 — the anchor is the SERVER-ISSUED message number (rid), not the
+// client's msgid. The ack's first field is the rid of the LAST recorded
+// element (dense, one-shot, never re-issued); the second is the element
+// count. The client anchors its next append on that rid (universal: a
+// client with no msgid of its own can still anchor) and cuts its tail at the
+// acked element count (the client ships the full branch; the server records
+// the tail). The legacy `anchorId` (a client msgid) still rides along for the
+// stage-0 incremental-pin handoff, which is msgid-anchored; it degrades to
+// "" for a client that has no msgid (the pin then append-all-falls, safe).
 //
 // Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
 // — NO fallback to the legacy full-resend msgid stamp, NO permanent
@@ -28,9 +38,15 @@ export interface EnvEntry {
 export interface EnvPayload {
     v: 1;
     cmd: "create" | "append";
-    /** append only — the id of the last entry the server last ACKED (the
-     *  anchor is an id, not a re-sent row: the server looks it up in its
-     *  own live ledger — owner ruling 2026-11-30). */
+    /** append only (#8716, PREFERRED anchor) — the SERVER-ISSUED message
+     *  number (rid) of the last-acked element, echoed from the ack. The
+     *  server reconciles the ledger against THIS (a rid a client with no
+     *  msgid of its own can still anchor; it survives every fold because it
+     *  is dispatched once and never re-issued). */
+    anchorRid?: number;
+    /** append only (LEGACY anchor, kept for the stage-0 incremental-pin
+     *  handoff, which is msgid-anchored) — the client msgid of the
+     *  last-acked element, or "" when the client has no msgid for it. */
     anchorId?: string;
     /** create: the full branch. append: ONLY the entries after the anchor
      *  (the anchor row's bytes stay in the server's ledger, never re-sent). */
@@ -38,53 +54,39 @@ export interface EnvPayload {
 }
 
 export class EnvelopeClientState {
-    /** sid -> the envelope tail the server last ACKED: the seq (server
-     *  observation, log/dbg only — the client never echoes it) and the id
-     *  of the last entry covered by the ack (the next append's ANCHOR). */
-    private acks = new Map<string, { seq: number; lastId: string }>();
+    /** sid -> the envelope tail the server last ACKED (#8716): `base` is the
+     *  server-issued rid of the last acked element (the next append's anchor,
+     *  echoed from the ack) and `count` is the number of acked elements (the
+     *  tail boundary — the next append ships `entries.slice(count)`). */
+    private acks = new Map<string, { base: number; count: number }>();
+    /** sids that have an envelope attached to the OUTBOUND request awaiting a
+     *  response — a response only stamps state for a sid that actually sent
+     *  one (a concurrent legacy response never touches it). */
     private sent = new Set<string>();
-    /** sid -> id of the LAST entry of the envelope just attached — promoted
-     *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
-    private lastSent = new Map<string, string>();
 
     constructor(private ackCap = 4096) {}
-
-    /** lastSent is capped like acks: a sid whose response never comes back
-     *  (crash, network drop) must not grow the map forever. */
-    private rememberLastSent(sid: string, id: string): void {
-        this.lastSent.set(sid, id);
-        if (this.lastSent.size > this.ackCap) {
-            const oldest = this.lastSent.keys().next().value;
-            if (oldest !== undefined) this.lastSent.delete(oldest);
-        }
-    }
 
     /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
      *  undefined when there is nothing to send (no entries).
      *
-     * append when the last-acked id is still in the branch and is NOT the
-     * last entry (anchorId + only the newer entries); create otherwise
-     * (fresh session, branch shrank — compaction/fork — no ack yet, or the
-     * acked id vanished from the branch).
-     *
-     * #8695: a "" ack anchor can never append. §14 makes "" a legal ENTRY id
-     * (a tool result with no host id), but "" is a class, not an identity —
-     * the server requires a non-empty anchorId, so an append anchored on ""
-     * is a guaranteed 400 `envelope_malformed` (and re-anchoring on an older
-     * real id would re-send "" rows the ledger already owns → replay fence).
-     * When the last-acked entry is "" — a turn that ended on a tool result —
-     * fall through to create, the by-design convergence path. */
+     * append when the acked element count is a real prefix of the branch and
+     * there are newer entries (anchorRid = the acked rid, the tail = the
+     * entries after the acked count); create otherwise (fresh session, the
+     * branch shrank to/below the acked prefix — compaction/fork — or no ack
+     * yet). The anchor is the server-issued rid (#8716), so this works for a
+     * client that has no msgid of its own; the legacy msgid `anchorId` rides
+     * along only for the stage-0 pin handoff and is "" when unavailable. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
         const ack = this.acks.get(sid);
-        const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
-        if (ack !== undefined && ack.lastId !== "" && at > 0 && at < entries.length - 1) {
-            const tail = entries.slice(at + 1);
-            this.rememberLastSent(sid, tail[tail.length - 1].id);
+        if (ack !== undefined && ack.base > 0 && ack.count > 0 && ack.count < entries.length) {
+            const tail = entries.slice(ack.count);
+            // The last acked element is entries[ack.count-1]; its rid is the
+            // anchor and its msgid (when it has one) rides along for the pin.
+            const anchorId = entries[ack.count - 1]?.id ?? "";
             this.sent.add(sid);
-            return { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
+            return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: tail };
         }
-        this.rememberLastSent(sid, entries[entries.length - 1].id);
         this.sent.add(sid);
         return { v: 1, cmd: "create", entries };
     }
@@ -106,8 +108,7 @@ export class EnvelopeClientState {
      *  it is surfaced via `lastError` and the protocol is retried (no
      *  legacy escape hatch exists anymore). */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
-        const lastId = this.lastSent.get(sid);
-        if (!this.sent.delete(sid) || lastId === undefined) return;
+        if (!this.sent.delete(sid)) return;
         if (status !== 200) {
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
@@ -116,9 +117,10 @@ export class EnvelopeClientState {
         }
         const ack = headers?.["x-bili-ack"];
         if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
-        const seq = Number(ack.split(",")[0]);
-        if (!Number.isInteger(seq) || seq <= 0) { this.acks.delete(sid); return; }
-        this.acks.set(sid, { seq, lastId });
+        const base = Number(ack.split(",")[0]);
+        const count = Number(ack.split(",")[1]);
+        if (!Number.isInteger(base) || base <= 0 || !Number.isInteger(count) || count < 0) { this.acks.delete(sid); return; }
+        this.acks.set(sid, { base, count });
         this.lastError = "";
         if (this.acks.size > this.ackCap) {
             const oldest = this.acks.keys().next().value;

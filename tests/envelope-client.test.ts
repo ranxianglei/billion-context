@@ -1,8 +1,10 @@
 // Plugin envelope (discussions/7978) — unit tests for the CLIENT state
 // machine (src/agent/envelope-client.ts): the create → ack → append →
-// 400-recreate cycle that src/agent/pi.ts runs on the pi wire. The e2e
-// test drives the server with a scripted wire client; these tests pin the
-// client side (what a real client must send, in what order).
+// 400-recreate cycle the hosts run on the wire. #8716: the anchor is the
+// SERVER-ISSUED message number (rid) echoed from the ack, and the tail is cut
+// at the acked ELEMENT count — so a client with no msgid of its own (tool
+// results ride as "") can still append. The e2e test drives the server with a
+// scripted wire client; these tests pin the client side.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -15,19 +17,51 @@ test("first request is a create carrying the full branch", () => {
     const env = c.shape("s1", [E("u1"), E("a1", "assistant"), E("u2")]);
     assert.equal(env?.cmd, "create");
     assert.equal(env.entries.length, 3);
+    assert.equal(env.anchorRid, undefined);
     assert.equal(env.anchorId, undefined);
 });
 
-test("after a 200 + well-formed ack the next request appends from the anchor", () => {
+test("after a 200 + well-formed ack the next request appends from the acked rid", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("a1", "assistant"), E("u2")];
     c.shape("s1", branch);
-    c.noteResponse("s1", 200, { "x-bili-ack": "4,3" });
-    // one more entry landed on the branch since the ack:
+    c.noteResponse("s1", 200, { "x-bili-ack": "7,3" }); // base rid=7 (last element), count=3
     const env = c.shape("s1", [...branch, E("a2", "assistant"), E("u3")]);
     assert.equal(env?.cmd, "append");
-    assert.equal(env.anchorId, "u2"); // the LAST entry covered by the ack
+    assert.equal(env.anchorRid, 7); // the server-issued rid of the last acked element
+    assert.equal(env.anchorId, "u2"); // the msgid rides along for the stage-0 pin handoff
     assert.deepEqual(env.entries.map((e) => e.id), ["a2", "u3"]); // ONLY the new tail
+});
+
+test("a client with NO msgid (tool results ride as \"\") still appends on the rid anchor (#8695/#8716)", () => {
+    // The OLD msgid anchor could not anchor on "" (a class, not an identity),
+    // so a turn ending on a tool result forced a create (#8696). The rid
+    // anchor is server-issued, so "" entries append fine — incrementality is
+    // kept for every turn shape.
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "1,1" });
+    const turn2 = [E("u1"), E("a1", "assistant"), E("", "tool"), E("", "tool")];
+    const env = c.shape("s1", turn2);
+    assert.equal(env?.cmd, "append"); // count=1 < 4 → append (was: forced create under #8696)
+    assert.equal(env.anchorRid, 1);
+    assert.equal(env.anchorId, "u1"); // entries[count-1] = u1 (a real id)
+    assert.deepEqual(env.entries.map((e) => e.id), ["a1", "", ""]);
+});
+
+test("an append whose anchor element is \"\" still carries a valid anchorRid (#8695)", () => {
+    // The last acked element is a "" tool result: anchorId is "" (no msgid),
+    // but anchorRid is the server-issued rid — the server reconciles on the
+    // rid, so the append is valid (the stage-0 pin degrades to append-all,
+    // safe). This is exactly the case #8696 had to force-create around.
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" }); // base rid=3 (the "" element), count=3
+    const env = c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool"), E("a2", "assistant")]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 3);
+    assert.equal(env.anchorId, ""); // entries[count-1] is the "" tool result
+    assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 });
 
 test("ack without a newer entry -> create (nothing to append)", () => {
@@ -36,7 +70,7 @@ test("ack without a newer entry -> create (nothing to append)", () => {
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     const env = c.shape("s1", branch); // unchanged branch
-    assert.equal(env?.cmd, "create"); // anchor is the LAST entry -> no tail
+    assert.equal(env?.cmd, "create"); // count === entries.length -> no tail
 });
 
 test("hard 400 (reanchor/malformed) drops the ack -> next request re-creates", () => {
@@ -71,33 +105,14 @@ test("malformed ack header (gate off / record skipped) keeps create mode", () =>
     assert.equal(env?.cmd, "create");
 });
 
-test("compaction/fork: the acked id vanished from the branch -> create", () => {
+test("compaction/fork: the branch shrank to/below the acked prefix -> create", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2"), E("u3")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
-    // fold retired u1..u2 — the branch now starts after the ack anchor:
+    // fold retired u1..u2 — the branch is now shorter than the acked prefix:
     const env = c.shape("s1", [E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create");
-});
-
-test("anchor at index 0 -> create (no prefix proof); anchor mid-branch -> append", () => {
-    // The ack anchor is the LAST id the client SENT. If it sits at index 0
-    // of the branch, the client has no proof of any prefix the ledger owns
-    // — it must re-create. Mid-branch it appends the tail.
-    const c = new EnvelopeClientState();
-    c.shape("s1", [E("u0"), E("u1"), E("u2")]);
-    // simulate an ack whose anchor (u2) is mid-branch after the branch grew
-    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" }); // last sent = u2
-    const env = c.shape("s1", [E("u0"), E("u1"), E("u2"), E("u3")]);
-    assert.equal(env?.cmd, "append");
-    assert.equal(env.anchorId, "u2");
-
-    const d = new EnvelopeClientState();
-    d.shape("s2", [E("u0")]);
-    d.noteResponse("s2", 200, { "x-bili-ack": "1,1" }); // last sent = u0 (index 0)
-    const env2 = d.shape("s2", [E("u0"), E("u1")]);
-    assert.equal(env2?.cmd, "create"); // index 0 -> no prefix proof
+    assert.equal(env?.cmd, "create"); // count=3 >= entries.length=2 -> create
 });
 
 test("a response for a session that sent no envelope never stamps state", () => {
@@ -109,7 +124,6 @@ test("a response for a session that sent no envelope never stamps state", () => 
 
 test("ack table is bounded (oldest evicted past the cap)", () => {
     const c = new EnvelopeClientState(2);
-    // 3-entry branch so the ack anchor (last sent = u2) sits mid-branch
     const branch = [E("u0"), E("u1"), E("u2")];
     const ack = (sid: string) => {
         c.shape(sid, branch);
@@ -122,24 +136,6 @@ test("ack table is bounded (oldest evicted past the cap)", () => {
     const env = c.shape("s1", [...branch, E("u3")]);
     assert.equal(env?.cmd, "create");
     // s3 is still acked -> appends the new tail
-    const env3 = c.shape("s3", [...branch, E("u3")]);
-    assert.equal(env3?.cmd, "append");
-    assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
-});
-
-test("lastSent table is bounded like acks (oldest evicted past the cap)", () => {
-    const c = new EnvelopeClientState(2);
-    const branch = [E("u0"), E("u1"), E("u2")];
-    // send without noteResponse: the response never comes back (crash/drop)
-    c.shape("s1", branch);
-    c.shape("s2", branch);
-    c.shape("s3", branch); // evicts s1's lastSent entry
-    // s1's entry is gone -> its late response can't stamp an ack
-    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
-    const env = c.shape("s1", [...branch, E("u3")]);
-    assert.equal(env?.cmd, "create");
-    // s3's entry survived -> its response stamps the ack -> append
-    c.noteResponse("s3", 200, { "x-bili-ack": "3,3" });
     const env3 = c.shape("s3", [...branch, E("u3")]);
     assert.equal(env3?.cmd, "append");
     assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
@@ -172,7 +168,7 @@ test("400 + envelope_malformed surfaces loudly and retries create (no fallback, 
     // a recovered 200 + ack clears the surfaced fault
     c.noteResponse("s1", 200, { "x-bili-ack": "4,4" });
     assert.equal(c.lastError, "", "a healthy response clears the last fault");
-    // the branch now holds u1..u4 (the acked tail) + the new u5
+    // the branch now holds u1..u4 (the acked prefix) + the new u5
     assert.equal(c.shape("s1", [E("u1"), E("u2"), E("u3"), E("u4"), E("u5")])?.cmd, "append");
 });
 
@@ -196,73 +192,51 @@ test("400 without a fault header stays recoverable (upstream error, not a payloa
     assert.equal(env?.cmd, "create");
 });
 
-// ── #8695: a "" ack anchor (a turn that ended on a tool result) must never
-// produce an append — the server requires a non-empty anchorId, so the append
-// is a guaranteed 400 envelope_malformed with a user-visible failed turn.
-
-test("an ack anchored on a \"\" entry (tool-result tail) never appends — create instead (#8695)", () => {
-    const c = new EnvelopeClientState();
-    // Agent loop, live shape (2026-12-15 ses_d88896525…): create [u1] → 200;
-    // continuation create [u1, a1, "", ""] (tool results ride as "" per §14) → 200.
-    c.shape("s1", [E("u1")]);
-    c.noteResponse("s1", 200, { "x-bili-ack": "1,1" });
-    const turn2 = [E("u1"), E("a1", "assistant"), E("", "tool"), E("", "tool")];
-    c.shape("s1", turn2); // anchor u1 sits at index 0 → create (existing rule)
-    c.noteResponse("s1", 200, { "x-bili-ack": "5,4" }); // the ack now covers a ""-ending turn
-    // The next continuation: the last-acked id is "" — mid-branch there IS a
-    // "" entry (index 2), which the old findIndex happily anchored on. The
-    // server would 400 (append requires a non-empty anchorId); the client
-    // must fall through to create instead of sending a request that cannot
-    // succeed.
-    const env = c.shape("s1", [...turn2, E("a2", "assistant"), E("", "tool")]);
-    assert.equal(env?.cmd, "create", "a \"\" anchor must not append — create is the only safe send");
-    assert.notEqual(env?.anchorId, "");
-    assert.equal(env.entries.length, 6, "create carries the full branch");
-});
-
-test("a multi-round tool loop never produces an append with an empty anchorId (#8695)", () => {
-    const c = new EnvelopeClientState();
-    let seq = 0;
-    const send = (entries: { id: string; msg: unknown }[]) => {
-        const env = c.shape("s1", entries);
-        assert.ok(env, "envelope must be sent");
-        if (env.cmd === "append") {
-            assert.notEqual(env.anchorId, "", "an append must never carry an empty anchorId — the server rejects it (envelope_malformed)");
-            assert.ok(env.anchorId !== undefined && env.anchorId.length > 0);
-        }
-        c.noteResponse("s1", 200, { "x-bili-ack": `${++seq},${env.entries.length}` });
-        return env;
-    };
-    const u1 = E("u1");
-    const a1 = E("a1", "assistant");
-    const tr = E("", "tool"); // a tool result with no host id — rides as "" (§14)
-    send([u1]); // round 0: fresh create
-    const t1 = [u1, a1, tr, tr];
-    send(t1); // round 1: create (anchor u1 at index 0)
-    const t2 = [...t1, E("a2", "assistant"), tr];
-    send(t2); // round 2: ""-anchored — create (the fix), NOT a doomed append
-    const t3 = [...t2, E("a3", "assistant")];
-    const env3 = send(t3); // round 3: last acked is "" again → create
-    assert.equal(env3.cmd, "create");
-    // …and once a turn ends on a REAL id, incremental append resumes.
-    // (send(t3)'s internal ack already covers t3 — it ends on a3, so the
-    // next shape() anchors there; no second noteResponse needed.)
-    const t4 = [...t3, E("a4", "assistant"), E("u2")];
-    const env4 = c.shape("s1", t4);
-    assert.equal(env4?.cmd, "append", "a real-id anchor mid-branch still appends — incrementality is kept where it is safe");
-    assert.equal(env4?.anchorId, "a3");
-});
-
 test("a malformed 400 on one sid leaves other sessions on the normal flow", () => {
     const c = new EnvelopeClientState();
     // s1 sends and gets the payload fault
     c.shape("s1", [E("u1")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
-    // s2 (a different sid) flows normally: send → ack → append (the acked
-    // entry must sit mid-branch — an append anchors past at least one entry)
+    // s2 (a different sid) flows normally: send → ack → append
     c.shape("s2", [E("u1"), E("u2")]);
     c.noteResponse("s2", 200, { "x-bili-ack": "2,2" });
     assert.equal(c.shape("s2", [E("u1"), E("u2"), E("u3")])?.cmd, "append", "s2 keeps its ack flow — s1's fault never touched it");
     // s1 retries create next turn — never silenced, never on a legacy lane
     assert.equal(c.shape("s1", [E("u1"), E("u2")])?.cmd, "create", "s1 retries create, never silenced");
+});
+
+// ── #8716: a multi-round tool loop APPENDS every round after the first —
+// the old ""-anchor create-fallback (#8696) is gone, so incrementality is
+// kept for every turn shape (including turns that end on a "" tool result).
+test("a multi-round tool loop appends every round after the first (#8716)", () => {
+    const c = new EnvelopeClientState();
+    let rid = 0;     // cumulative server-issued message number
+    let count = 0;   // cumulative acked element count (the server's view size)
+    const send = (branch: { id: string; msg: unknown }[], newTail: number) => {
+        const env = c.shape("s1", branch);
+        assert.ok(env, "envelope must be sent");
+        if (env.cmd === "append") {
+            assert.ok(env.anchorRid !== undefined && env.anchorRid > 0, "an append must carry the server-issued rid anchor");
+            assert.equal(env.entries.length, newTail, "append ships only the new tail");
+        }
+        // the server acks base=rid of the last element, count=elements in view
+        rid += newTail;
+        count = branch.length;
+        c.noteResponse("s1", 200, { "x-bili-ack": `${rid},${count}` });
+        return env;
+    };
+    const u1 = E("u1");
+    assert.equal(send([u1], 1).cmd, "create"); // round 0: create [u1] → rid 1, count 1
+    const a1 = E("a1", "assistant"), tr = E("", "tool");
+    const t1 = [u1, a1, tr, tr];
+    assert.equal(send(t1, 3).cmd, "append"); // round 1: append [a1,"",""] → rid 4, count 4
+    const a2 = E("a2", "assistant");
+    const t2 = [...t1, a2, tr];
+    assert.equal(send(t2, 2).cmd, "append"); // round 2: append [a2,""] → rid 6, count 6
+    const t3 = [...t2, E("a3", "assistant")];
+    const env3 = c.shape("s1", t3); // round 3: append [a3]
+    assert.ok(env3, "round 3 must send an envelope");
+    assert.equal(env3.cmd, "append");
+    assert.equal(env3.anchorRid, 6);
+    assert.deepEqual(env3.entries.map((e) => e.id), ["a3"]);
 });
