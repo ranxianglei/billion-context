@@ -4,7 +4,7 @@ import { renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, elementShapes, toolGroupDupePositions, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { currentCalibrationFactor } from "../util.js";
@@ -270,9 +270,14 @@ export async function prepareGoogle(
                 // does not — under §14 "" is a legal id there too, so both id
                 // channels ride this relaxation (an old client simply never
                 // sends "").
+                // whole-tool-group duplicate recognition (owner ruling
+                // 2026-12-15, #8696 follow-up) — same as stage0/anthropic.
+                const groupAllowed = Array.isArray(incomingMsgIds)
+                    ? toolGroupDupePositions(incomingMsgIds, elementShapes(msgs, wireHit ? wireG : null))
+                    : undefined;
                 const v = wireHit
-                    ? validateWireMsgIds(incomingMsgIds, wireG!, true)
-                    : validateMsgIds(incomingMsgIds, msgs.length, true);
+                    ? validateWireMsgIds(incomingMsgIds, wireG!, true, groupAllowed)
+                    : validateMsgIds(incomingMsgIds, msgs.length, true, groupAllowed);
                 if (v.ok) {
                     msgs = wireHit
                         ? applyWireMsgIdPin(msgs, wireG!, v.ids)

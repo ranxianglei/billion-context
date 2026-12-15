@@ -48,7 +48,7 @@ import { effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectSystem, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, elementShapes, toolGroupDupePositions, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
@@ -339,7 +339,12 @@ export async function prepareAnthropic(
                 // field does not — under §14 "" is a legal id there too, so
                 // both id channels ride this relaxation (an old client simply
                 // never sends "").
-                const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true) : validateMsgIds(idsFullForm, msgs.length, true));
+                // whole-tool-group duplicate recognition (owner ruling
+                // 2026-12-15, #8696 follow-up) — same as stage0: a tool-result
+                // element that reuses its assistant's msgid is a legal group,
+                // not a collision; only that run is let through.
+                const groupAllowed = idsFullForm === undefined ? undefined : toolGroupDupePositions(idsFullForm, elementShapes(msgs, wireHit ? wireG : null));
+                const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true, groupAllowed) : validateMsgIds(idsFullForm, msgs.length, true, groupAllowed));
                 if (v !== undefined && v.ok) {
                     msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
                     originalMessages = msgs;

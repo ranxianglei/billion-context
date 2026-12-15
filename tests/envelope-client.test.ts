@@ -196,61 +196,50 @@ test("400 without a fault header stays recoverable (upstream error, not a payloa
     assert.equal(env?.cmd, "create");
 });
 
-// ── #8695: a "" ack anchor (a turn that ended on a tool result) must never
-// produce an append — the server requires a non-empty anchorId, so the append
-// is a guaranteed 400 envelope_malformed with a user-visible failed turn.
+// ── #8696 follow-up: whole-tool-group id inheritance (the client lets a
+// tool-result message reuse the issuing assistant's msgid) means a turn no
+// longer ends on a "" entry, so a "" ack anchor is dead. #8695's old
+// band-aid (silently fall through to create) is replaced by a hard error: a
+// "" anchor that still appears is a client bug to surface, not to hide.
 
-test("an ack anchored on a \"\" entry (tool-result tail) never appends — create instead (#8695)", () => {
+test("a \"\" ack anchor is a hard error after whole-group inheritance (#8696 follow-up)", () => {
     const c = new EnvelopeClientState();
-    // Agent loop, live shape (2026-12-15 ses_d88896525…): create [u1] → 200;
-    // continuation create [u1, a1, "", ""] (tool results ride as "" per §14) → 200.
-    c.shape("s1", [E("u1")]);
-    c.noteResponse("s1", 200, { "x-bili-ack": "1,1" });
-    const turn2 = [E("u1"), E("a1", "assistant"), E("", "tool"), E("", "tool")];
-    c.shape("s1", turn2); // anchor u1 sits at index 0 → create (existing rule)
-    c.noteResponse("s1", 200, { "x-bili-ack": "5,4" }); // the ack now covers a ""-ending turn
-    // The next continuation: the last-acked id is "" — mid-branch there IS a
-    // "" entry (index 2), which the old findIndex happily anchored on. The
-    // server would 400 (append requires a non-empty anchorId); the client
-    // must fall through to create instead of sending a request that cannot
-    // succeed.
-    const env = c.shape("s1", [...turn2, E("a2", "assistant"), E("", "tool")]);
-    assert.equal(env?.cmd, "create", "a \"\" anchor must not append — create is the only safe send");
-    assert.notEqual(env?.anchorId, "");
-    assert.equal(env.entries.length, 6, "create carries the full branch");
+    // A turn that ended on a "" entry and got acked → ack.lastId === "".
+    c.shape("s1", [E("u1"), E("", "tool")]); // create; lastSent = ""
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" }); // ack.lastId = ""
+    // The next turn must NOT silently re-create (the #8695 band-aid) and must
+    // NOT send a doomed append (the server requires a non-empty anchorId) —
+    // it surfaces the impossible anchor instead.
+    assert.throws(
+        () => c.shape("s1", [E("u1"), E("", "tool"), E("a2", "assistant")]),
+        /envelope anchor is ""/,
+        "a \"\" anchor is a client bug now — refuse to paper over it with a create",
+    );
 });
 
-test("a multi-round tool loop never produces an append with an empty anchorId (#8695)", () => {
+test("a whole tool group appends cleanly — the anchor cuts at the LAST group member (#8696 follow-up)", () => {
     const c = new EnvelopeClientState();
-    let seq = 0;
-    const send = (entries: { id: string; msg: unknown }[]) => {
-        const env = c.shape("s1", entries);
-        assert.ok(env, "envelope must be sent");
-        if (env.cmd === "append") {
-            assert.notEqual(env.anchorId, "", "an append must never carry an empty anchorId — the server rejects it (envelope_malformed)");
-            assert.ok(env.anchorId !== undefined && env.anchorId.length > 0);
-        }
-        c.noteResponse("s1", 200, { "x-bili-ack": `${++seq},${env.entries.length}` });
-        return env;
-    };
-    const u1 = E("u1");
-    const a1 = E("a1", "assistant");
-    const tr = E("", "tool"); // a tool result with no host id — rides as "" (§14)
-    send([u1]); // round 0: fresh create
-    const t1 = [u1, a1, tr, tr];
-    send(t1); // round 1: create (anchor u1 at index 0)
-    const t2 = [...t1, E("a2", "assistant"), tr];
-    send(t2); // round 2: ""-anchored — create (the fix), NOT a doomed append
-    const t3 = [...t2, E("a3", "assistant")];
-    const env3 = send(t3); // round 3: last acked is "" again → create
-    assert.equal(env3.cmd, "create");
-    // …and once a turn ends on a REAL id, incremental append resumes.
-    // (send(t3)'s internal ack already covers t3 — it ends on a3, so the
-    // next shape() anchors there; no second noteResponse needed.)
-    const t4 = [...t3, E("a4", "assistant"), E("u2")];
-    const env4 = c.shape("s1", t4);
-    assert.equal(env4?.cmd, "append", "a real-id anchor mid-branch still appends — incrementality is kept where it is safe");
-    assert.equal(env4?.anchorId, "a3");
+    // Fix 1: the assistant and its two tool results share ONE msgid (a1), so
+    // the branch carries a1 three times in a row.
+    const group = [E("u1"), E("a1", "assistant"), E("a1", "tool"), E("a1", "tool")];
+    const env1 = c.shape("s1", group);
+    assert.ok(env1, "the group turn must send an envelope");
+    assert.equal(env1!.cmd, "create");
+    c.noteResponse("s1", 200, { "x-bili-ack": "4,4" }); // ack.lastId = a1 (the group's last entry)
+    // The branch grows: a2 + u2 land AFTER the group. The anchor a1 appears
+    // 3× — the tail must cut at the LAST occurrence (index 3), exactly where
+    // the server's append prefix ends, or the group members the ledger already
+    // owns get re-sent (duplicate rows).
+    const next = [...group, E("a2", "assistant"), E("u2")];
+    const env2 = c.shape("s1", next);
+    assert.ok(env2, "the growth turn must send an envelope");
+    assert.equal(env2!.cmd, "append");
+    assert.equal(env2!.anchorId, "a1");
+    assert.deepEqual(
+        env2!.entries.map((e) => e.id),
+        ["a2", "u2"],
+        "tail is ONLY what landed after the whole group — not the group's earlier members",
+    );
 });
 
 test("a malformed 400 on one sid leaves other sessions on the normal flow", () => {

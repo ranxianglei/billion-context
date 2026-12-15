@@ -93,10 +93,80 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
-function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = false): MsgIdValidation {
+/** Per-WIRE-ELEMENT shape, for whole-tool-group duplicate recognition. The
+ *  client (owner ruling 2026-12-15, #8696 follow-up) lets a tool-result
+ *  message that carries no host id of its own reuse the id of the assistant
+ *  element that issued the call it answers, so ONE logical tool group — the
+ *  assistant plus its N tool results — declares the SAME msgid on N+1
+ *  consecutive elements. The plain duplicate rule (below) cannot tell that
+ *  apart from an identity collision, so it needs the element structure:
+ *  `callIds` = the call ids this element DECLARES (its assistant tool-call
+ *  cores), `resultCallId` = the call id this element ANSWERS (a role:"tool"
+ *  result core). A run of identical ids is a legal group exactly when its
+ *  head declares the calls every following element answers. */
+export interface ElementShape {
+    callIds: Set<string>;
+    resultCallId: string | null;
+}
+
+/** Element-granular shapes of `msgs`. `groups` is the wire grouping from
+ *  wirePinGroups (null = the per-core form, where element e IS core e). The
+ *  result has one entry per wire element, index-aligned with the declared-id
+ *  array the caller validates. */
+export function elementShapes(msgs: BiliMessage[], groups: WirePinGroups | null): ElementShape[] {
+    const shapes: ElementShape[] = [];
+    const count = groups !== null ? groups.size : msgs.length;
+    for (let e = 0; e < count; e++) {
+        const coreIdx = groups !== null ? (groups.groups.get(groups.min + e) ?? []) : [e];
+        const callIds = new Set<string>();
+        let resultCallId: string | null = null;
+        for (const i of coreIdx) {
+            const m = msgs[i];
+            if (m === undefined) continue;
+            const cid = typeof m.toolCallId === "string" ? m.toolCallId : "";
+            if (cid.length === 0) continue;
+            // an assistant tool-call core DECLARES a call; a tool-result core
+            // (role "tool") ANSWERS one. contentType is the discriminator the
+            // kernel sets on every lane (openai/anthropic/google/responses).
+            if (m.contentType === "tool-call") callIds.add(cid);
+            else if (m.role === "tool" && m.contentType === "tool-result") resultCallId = cid;
+        }
+        shapes.push({ callIds, resultCallId });
+    }
+    return shapes;
+}
+
+/** Positions whose duplicate id is a LEGAL whole-tool-group sharing: a maximal
+ *  run of consecutive identical non-empty ids [i..j] (j>i) is a group when the
+ *  head element declares (callIds) every call the following elements answer
+ *  (resultCallId ∈ head.callIds). Returns the run's positions (the head
+ *  included — harmless, it is never the duplicate hit). Everything else stays
+ *  a duplicate fault. */
+export function toolGroupDupePositions(ids: readonly string[], shapes: readonly ElementShape[]): Set<number> {
+    const allowed = new Set<number>();
+    let i = 0;
+    while (i < ids.length) {
+        let j = i;
+        while (j + 1 < ids.length && ids[j + 1] === ids[i]) j++;
+        if (j > i) {
+            const head = shapes[i];
+            let group = head !== undefined && head.callIds.size > 0;
+            for (let k = i + 1; k <= j && group; k++) {
+                const s = shapes[k];
+                group = s !== undefined && s.resultCallId !== null && head!.callIds.has(s.resultCallId);
+            }
+            if (group) for (let k = i; k <= j; k++) allowed.add(k);
+        }
+        i = j + 1;
+    }
+    return allowed;
+}
+
+function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = false, groupAllowed?: ReadonlySet<number>): MsgIdValidation {
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     const seen = new Set<string>();
-    for (const v of raw) {
+    for (let p = 0; p < raw.length; p++) {
+        const v = raw[p];
         if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
         if (v.length === 0) {
             // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the
@@ -112,15 +182,21 @@ function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = fal
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
         // whitespace/control chars make ids un-greppable and ambiguous in logs
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
-        if (seen.has(v)) return { ok: false, reason: "duplicate" };
+        if (seen.has(v)) {
+            // whole-tool-group sharing (owner ruling 2026-12-15): the assistant
+            // + its tool results declare one msgid — a legal repeat, not a
+            // collision. Any OTHER repeat is still the identity-swap fault.
+            if (groupAllowed !== undefined && groupAllowed.has(p)) continue;
+            return { ok: false, reason: "duplicate" };
+        }
         seen.add(v);
     }
     return { ok: true, ids: raw as string[] };
 }
 
-export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = false): MsgIdValidation {
+export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = false, groupAllowed?: ReadonlySet<number>): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, expectedLen, allowEmpty);
+    return validateIdEntries(raw, expectedLen, allowEmpty, groupAllowed);
 }
 
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {
@@ -220,9 +296,9 @@ export function wireElementIds(ledgerIds: readonly string[]): string[] {
  *  ids and the egress gate 400'd it (egress_identity — the exact
  *  degradation the stage0 §14 comment warns about, 2026-12-15 eg-profile
  *  field repro). */
-export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false): MsgIdValidation {
+export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false, groupAllowed?: ReadonlySet<number>): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, groups.size, allowEmpty);
+    return validateIdEntries(raw, groups.size, allowEmpty, groupAllowed);
 }
 
 /** Wire-form pinning: each group's head core takes the host id for its

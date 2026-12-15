@@ -468,6 +468,94 @@ test("opencode msgids: openai wire proves harvested ids (system skipped, tool se
         "leading system skipped; assistant tool_calls anchored by id+name; tool message pairs with the tool→user harvest entry via the call-id anchor");
 });
 
+// ── whole-tool-group msgid inheritance (#8696 follow-up, owner ruling
+// 2026-12-15). In the REAL opencode V2 runtime the tool-result message is the
+// assistant's tool_call rendered back and carries NO host id of its own
+// (id === "") — the fixture above idealizes it with "msg_ot1". The harvest
+// must join the id-less tool result to the assistant that issued the call so
+// the whole group shares one msgid; that is what removes the "" envelope
+// anchor #8696 had to paper over with a create fallback.
+
+test("opencode msgids: an id-less tool result inherits the owning assistant's msgid (whole group shares one id)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_inherit";
+    fireContext(sid, [
+        ctxMessage("msg_ou1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_oa1", "assistant", [
+            { type: "text", text: "Reading." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+        ctxMessage("", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
+        ]),
+    ]);
+    const wire = [
+        { role: "system", content: "be terse" },
+        { role: "user", content: [{ type: "text", text: "read README" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reading." }], tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call_1", content: "file contents" },
+    ];
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, wire), ["msg_ou1", "msg_oa1", "msg_oa1"],
+        "the id-less tool result reuses the assistant's msgid — the whole tool group shares one id (the within-group duplicate is the server's call)");
+});
+
+test("opencode msgids: every id-less tool result in one call group inherits the same assistant msgid", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_multi";
+    fireContext(sid, [
+        ctxMessage("msg_ou1", "user", [{ type: "text", text: "read both" }]),
+        ctxMessage("msg_oa1", "assistant", [
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "A" }, providerExecuted: false },
+            { type: "tool-call", id: "call_2", name: "read", input: { path: "B" }, providerExecuted: false },
+        ]),
+        ctxMessage("", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "A" }, providerExecuted: false },
+        ]),
+        ctxMessage("", "tool", [
+            { type: "tool-result", id: "call_2", name: "read", result: { type: "text", value: "B" }, providerExecuted: false },
+        ]),
+    ]);
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [
+        { role: "user", content: "read both" },
+        { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }, { id: "call_2", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call_1", content: "A" },
+        { role: "tool", tool_call_id: "call_2", content: "B" },
+    ]), ["msg_ou1", "msg_oa1", "msg_oa1", "msg_oa1"],
+        "both id-less tool results inherit the one assistant msgid — the field reproduction's [user, assistant, \"\", \"\"] now rides [msg_u, msg_a, msg_a, msg_a]");
+});
+
+test("opencode msgids: a tool result that already has its own id keeps it (inheritance never overwrites)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_keep";
+    fireContext(sid, [
+        ctxMessage("msg_ou1", "user", [{ type: "text", text: "read README" }]),
+        ctxMessage("msg_oa1", "assistant", [
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
+        ]),
+        ctxMessage("msg_ot1", "tool", [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
+        ]),
+    ]);
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [{ role: "user", content: "read README" }]), ["msg_ou1", "msg_oa1", "msg_ot1"],
+        "a tool result with its own id is never overwritten by the assistant's (JUST SEND rides all three harvested ids)");
+});
+
+test("opencode msgids: an id-less tool result whose call chain is unprovable stays \"\" (graceful — the server decides)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_oai_nochain";
+    // The tool result references a call id no assistant in this conversation
+    // issued (foreign/unknown) — the join fails, so the entry stays "" exactly
+    // as before; the server's pin then degrades that turn (never a crash).
+    fireContext(sid, [
+        ctxMessage("msg_ou1", "user", [{ type: "text", text: "go" }]),
+        ctxMessage("", "tool", [
+            { type: "tool-result", id: "call_unknown", name: "read", result: { type: "text", value: "x" }, providerExecuted: false },
+        ]),
+    ]);
+    assert.deepEqual(alignedMsgIdsForOpenAiWire(sid, [{ role: "user", content: "go" }]), ["msg_ou1", ""],
+        "an unprovable call-id chain falls back to \"\" (no inheritance) — the client never guesses a join");
+});
+
 test("opencode msgids: openai wire — drift, count mismatch, and duplicate ids all ride (JUST SEND — the client sends the ids it harvested as-is; pairing and validity are the server's call)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_oai_2";

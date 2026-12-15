@@ -154,7 +154,70 @@ export function harvestOpencodeMsgIds(sid: string | undefined, messages: unknown
         }
         if (oldestKey !== undefined) harvests.delete(oldestKey);
     }
-    harvests.set(sid, { at: Date.now(), entries: messages.map(deriveOpencodeEntry) });
+    harvests.set(sid, { at: Date.now(), entries: harvestEntries(messages) });
+}
+
+/** Whole-tool-group msgid inheritance (owner ruling 2026-12-15, #8696
+ *  follow-up): a tool-result message that carries NO host id of its own
+ *  (id === "") reuses the id of the assistant message that issued the tool
+ *  call it answers — the whole group (assistant + its tool results) then
+ *  shares one msgid, and the server's pin accepts that as ONE group
+ *  (duplicate-within-group is legal there; a non-group duplicate is a
+ *  protocol error). The join key is the call id: an assistant tool-call
+ *  part's `id` === the tool-result part's `id` (V2 `tool-result` / V1 legacy
+ *  `tool` part's `callID ?? id`). A tool result that ALREADY has its own id
+ *  keeps it (never overwritten); an unprovable chain falls back to ""
+ *  exactly as before (graceful — the server's pin then degrades that turn).
+ *  This is what keeps a tool-result-ending turn from producing the "" envelope
+ *  anchor that #8696 had to paper over with a create fallback. */
+function harvestEntries(messages: unknown[]): HarvestedEntry[] {
+    // Pass 1: call id -> the id of the assistant message owning that call.
+    const ownerByCallId = new Map<string, string>();
+    for (const raw of messages) {
+        const holder = obj(raw);
+        if (holder === undefined) continue;
+        const info = obj(holder.info);
+        if ((info?.role ?? holder.role) !== "assistant") continue;
+        const msgId = str(holder.id) ?? str(info?.id);
+        if (msgId === undefined || msgId === "") continue;
+        const parts = holder.parts ?? holder.content;
+        if (!Array.isArray(parts)) continue;
+        for (const part of parts) {
+            const cid = callIdOfPart(part);
+            if (cid !== undefined) ownerByCallId.set(cid, msgId);
+        }
+    }
+    // Pass 2: derive entries; an id-less tool-result message inherits its
+    // owning assistant's msgid (shape is untouched — only the id changes).
+    return messages.map((raw) => {
+        const entry = deriveOpencodeEntry(raw);
+        if (entry.id !== "") return entry;
+        const holder = obj(raw);
+        if (holder === undefined) return entry;
+        const info = obj(holder.info);
+        if ((info?.role ?? holder.role) !== "tool") return entry;
+        const parts = holder.parts ?? holder.content;
+        if (!Array.isArray(parts)) return entry;
+        for (const part of parts) {
+            const cid = callIdOfPart(part);
+            if (cid === undefined) continue;
+            const owner = ownerByCallId.get(cid);
+            if (owner !== undefined) return { id: owner, shape: entry.shape };
+        }
+        return entry;
+    });
+}
+
+/** The call id a tool part anchors on — mirrors hostPartToken's id
+ *  extraction: V2 `tool-call`/`tool-result` use `id`; the V1 legacy `tool`
+ *  part uses `callID` (falling back to `id`). */
+function callIdOfPart(part: unknown): string | undefined {
+    const p = obj(part);
+    if (p === undefined) return undefined;
+    const type = str(p.type);
+    if (type === "tool-call" || type === "tool-result") return str(p.id);
+    if (type === "tool") return str(p.callID) ?? str(p.id);
+    return undefined;
 }
 
 /** Token for one ANTHROPIC-WIRE content block, or null when the block type

@@ -37,7 +37,7 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
-import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, elementShapes, renderCoreId, toolGroupDupePositions, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
@@ -224,9 +224,20 @@ export function runStage0(opts: Stage0Input): Stage0Result {
             // h_ ids and the egress gate 400s on non-tool h_ rows. BOTH pin
             // forms opt in: the wire form missed it in f93c3ad94 and hit
             // exactly that degradation on split elements (2026-12-15).
+            // Whole-tool-group duplicate recognition (owner ruling
+            // 2026-12-15, #8696 follow-up): the client lets a tool-result
+            // message with no host id of its own reuse the id of the assistant
+            // element that issued the call it answers, so one logical tool
+            // group declares the SAME msgid on N+1 consecutive elements. The
+            // plain duplicate rule cannot tell that from an identity collision,
+            // so it gets the element structure (callIds the head declares vs
+            // the resultCallId each follower answers) and only that run is
+            // let through — every other repeat is still the fault.
+            const shapes = elementShapes(msgs, wireHit ? wireG : null);
+            const groupAllowed = toolGroupDupePositions(declaredIds, shapes);
             const v = wireHit
-                ? validateWireMsgIds(declaredIds, wireG!, true)
-                : validateMsgIds(declaredIds, msgs.length, true);
+                ? validateWireMsgIds(declaredIds, wireG!, true, groupAllowed)
+                : validateMsgIds(declaredIds, msgs.length, true, groupAllowed);
             if (v.ok) {
                 pinned = wireHit
                     ? applyWireMsgIdPin(msgs, wireG!, v.ids)

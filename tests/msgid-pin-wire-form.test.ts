@@ -11,7 +11,7 @@
 // partially.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { wirePinGroups, validateWireMsgIds, applyWireMsgIdPin } from "../src/msgid-pin.js";
+import { wirePinGroups, validateWireMsgIds, validateMsgIds, applyWireMsgIdPin, elementShapes, toolGroupDupePositions } from "../src/msgid-pin.js";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const core = (id: string, wireIndex: number, extra: Partial<BiliMessage> = {}): BiliMessage =>
@@ -117,4 +117,95 @@ test("applyWireMsgIdPin: lead-hoisted range maps ids[i] to wireIndex min+i", () 
     const v = validateWireMsgIds(["a", "b"], g);
     assert.ok(v.ok);
     assert.deepEqual(applyWireMsgIdPin(msgs, g, v.ids).map((m) => m.id), ["a", "b", "b#p1"]);
+});
+
+// ── #8696 follow-up: whole-tool-group duplicate recognition. The client lets
+// a tool-result message reuse the issuing assistant's msgid, so one logical
+// tool group declares the SAME id on consecutive elements. validateIdEntries
+// must let THAT run through (it is not an identity collision) while every
+// other duplicate stays the fault.
+
+/** 3 elements, no split: user / assistant(tool-call tc1) / tool-result(tc1). */
+const groupMsgs = (): BiliMessage[] => [
+    core("m0", 0, { role: "user", contentType: "text" }),
+    core("m1", 1, { role: "assistant", contentType: "tool-call", toolCallId: "tc1", toolName: "f", text: '{"x":1}' }),
+    core("m2", 2, { role: "tool", contentType: "tool-result", toolCallId: "tc1", text: "result" }),
+];
+
+test("elementShapes: an assistant tool-call element DECLARES its call id; a tool-result element ANSWERS it", () => {
+    const shapes = elementShapes(groupMsgs(), null);
+    assert.equal(shapes.length, 3);
+    assert.equal(shapes[0]!.callIds.size, 0);
+    assert.equal(shapes[0]!.resultCallId, null);
+    assert.ok(shapes[1]!.callIds.has("tc1"));
+    assert.equal(shapes[1]!.resultCallId, null);
+    assert.equal(shapes[2]!.resultCallId, "tc1");
+    assert.equal(shapes[2]!.callIds.size, 0);
+});
+
+test("toolGroupDupePositions: the assistant+tool-result run sharing one msgid is allowed", () => {
+    const ids = ["msg_u", "msg_a", "msg_a"]; // element 1 (assistant) + 2 (tool result) share msg_a
+    const allowed = toolGroupDupePositions(ids, elementShapes(groupMsgs(), null));
+    assert.deepEqual([...allowed].sort(), [1, 2]);
+});
+
+test("toolGroupDupePositions: a duplicate that is NOT a proven tool group stays a fault", () => {
+    const shapes = elementShapes(groupMsgs(), null);
+    // head does not DECLARE the call the follower answers (tc2 ∉ {})
+    const wrongCall = [
+        core("m0", 0, { role: "user", contentType: "text" }),
+        core("m1", 1, { role: "assistant", contentType: "tool-call", toolCallId: "tc1", toolName: "f" }),
+        core("m2", 2, { role: "tool", contentType: "tool-result", toolCallId: "tc2", text: "r" }),
+    ];
+    assert.equal(toolGroupDupePositions(["msg_u", "msg_a", "msg_a"], elementShapes(wrongCall, null)).size, 0);
+    // two user messages sharing an id — no tool structure at all (the #8098 /
+    // identity-tables collision the relaxation must NOT touch)
+    const twoUsers = [
+        core("m0", 0, { role: "user", contentType: "text" }),
+        core("m1", 1, { role: "user", contentType: "text" }),
+    ];
+    assert.equal(toolGroupDupePositions(["msg_x", "msg_x"], elementShapes(twoUsers, null)).size, 0);
+    // a lone (length-1) repeat is not a run
+    assert.equal(toolGroupDupePositions(["msg_u", "msg_a"], elementShapes(groupMsgs(), null)).size, 0);
+});
+
+test("validateMsgIds: a legal tool-group duplicate passes; a non-group duplicate still rejects", () => {
+    const shapes = elementShapes(groupMsgs(), null);
+    const groupAllowed = toolGroupDupePositions(["msg_u", "msg_a", "msg_a"], shapes);
+    const ok = validateMsgIds(["msg_u", "msg_a", "msg_a"], 3, false, groupAllowed);
+    assert.equal(ok.ok, true);
+    // the SAME ids without the group allowance → duplicate (protection intact)
+    const bad = validateMsgIds(["msg_u", "msg_a", "msg_a"], 3, false, undefined);
+    assert.equal(bad.ok, false);
+    if (!bad.ok) assert.equal(bad.reason, "duplicate");
+    // a non-group duplicate is rejected even WITH a (mismatched) allowance set
+    const twoUsers = [
+        core("m0", 0, { role: "user", contentType: "text" }),
+        core("m1", 1, { role: "user", contentType: "text" }),
+    ];
+    const notAllowed = toolGroupDupePositions(["msg_x", "msg_x"], elementShapes(twoUsers, null));
+    const bad2 = validateMsgIds(["msg_x", "msg_x"], 2, false, notAllowed);
+    assert.equal(bad2.ok, false);
+});
+
+test("validateWireMsgIds: a split assistant + its tool result sharing one msgid pins (wire form)", () => {
+    // element 1 (assistant) splits into [text, tool-call]; element 2 is the
+    // tool result. The assistant element DECLARES tc1 across its split cores;
+    // the result element ANSWERS tc1. Both wire elements carry msg_a.
+    const msgs: BiliMessage[] = [
+        core("m0", 0, { role: "user", contentType: "text" }),
+        core("m1", 1, { role: "assistant", contentType: "text", text: "thinking" }),
+        core("m2", 1, { role: "assistant", contentType: "tool-call", toolCallId: "tc1", toolName: "f", text: '{"x":1}' }),
+        core("m3", 2, { role: "tool", contentType: "tool-result", toolCallId: "tc1", text: "result" }),
+    ];
+    const g = wirePinGroups(msgs)!;
+    assert.equal(g.split, true);
+    assert.equal(g.size, 3); // 3 wire elements
+    const shapes = elementShapes(msgs, g);
+    assert.ok(shapes[1]!.callIds.has("tc1"), "the split assistant element still declares tc1 across its cores");
+    const groupAllowed = toolGroupDupePositions(["msg_u", "msg_a", "msg_a"], shapes);
+    const ok = validateWireMsgIds(["msg_u", "msg_a", "msg_a"], g, false, groupAllowed);
+    assert.equal(ok.ok, true);
+    // without the allowance the same wire ids are the duplicate fault
+    assert.equal(validateWireMsgIds(["msg_u", "msg_a", "msg_a"], g, false, undefined).ok, false);
 });

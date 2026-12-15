@@ -67,18 +67,47 @@ export class EnvelopeClientState {
      * (fresh session, branch shrank — compaction/fork — no ack yet, or the
      * acked id vanished from the branch).
      *
-     * #8695: a "" ack anchor can never append. §14 makes "" a legal ENTRY id
-     * (a tool result with no host id), but "" is a class, not an identity —
-     * the server requires a non-empty anchorId, so an append anchored on ""
-     * is a guaranteed 400 `envelope_malformed` (and re-anchoring on an older
-     * real id would re-send "" rows the ledger already owns → replay fence).
-     * When the last-acked entry is "" — a turn that ended on a tool result —
-     * fall through to create, the by-design convergence path. */
+     * The anchor resolves to the LAST entry sharing `ack.lastId`
+     * (lastIndexOf, not findIndex): the ack records the id of the LAST entry
+     * sent, and a whole tool group — the assistant plus its N tool results —
+     * shares one msgid (owner ruling 2026-12-15, #8696 follow-up). The server
+     * spans its append prefix "to the anchor's LAST occurrence"
+     * (rebuildAppendPrefix), so the client must cut the tail at the same
+     * occurrence or it would re-send group members the ledger already owns.
+     * For unique ids lastIndexOf === findIndex, so this only changes the
+     * tool-group case.
+     *
+     * #8696 follow-up: a "" ack anchor is now a hard error, not a silent
+     * create. §14 made "" a legal ENTRY id, and #8695 fell back to create
+     * when the last-acked entry was "" (a turn ending on a tool result). With
+     * whole-group inheritance that fallback is dead — a tool result always
+     * carries the issuing assistant's msgid, so the anchor is never "" in a
+     * well-formed conversation. A "" anchor here means inheritance failed (a
+     * tool result whose call id matched no assistant) or a new "" id source
+     * appeared: surface it instead of hiding it behind a re-create. If a
+     * legitimate ""-anchor case is ever found, whitelist it here (owner
+     * ruling 2026-12-15: forbid first, open a whitelist when a real case shows
+     * up). */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
         const ack = this.acks.get(sid);
-        const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
-        if (ack !== undefined && ack.lastId !== "" && at > 0 && at < entries.length - 1) {
+        if (ack !== undefined && ack.lastId === "") {
+            throw new Error(
+                `envelope anchor is "" for sid ${sid} — whole-tool-group id inheritance (#8696 follow-up) ` +
+                `should keep the anchor a real msgid; refusing to silently re-create. ` +
+                `Whitelist a legitimate ""-anchor case here if one is ever proven.`,
+            );
+        }
+        // LAST occurrence of the anchor id (a tool group shares one msgid;
+        // the ack names the LAST entry sent — see the method doc). Manual
+        // reverse scan: findLastIndex is ES2023 and this targets es2022.
+        let at = -1;
+        if (ack !== undefined) {
+            for (let i = entries.length - 1; i >= 0; i--) {
+                if (entries[i].id === ack.lastId) { at = i; break; }
+            }
+        }
+        if (ack !== undefined && at > 0 && at < entries.length - 1) {
             const tail = entries.slice(at + 1);
             this.rememberLastSent(sid, tail[tail.length - 1].id);
             this.sent.add(sid);
