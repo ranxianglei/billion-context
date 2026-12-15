@@ -82,11 +82,13 @@ jobs:
       # Pinned like pi-stable in ci-e2e-native.yml (#1246): dsh's profile/
       # bundle API surface must not drift under this suite. Bump deliberately
       # after re-running the suite locally on the new version.
+      # 0.3.0-rc.2: verified against the dsh-native suite; keeps the
+      # client-build-note cap (src/agent/client-build-note.ts) in step.
       - name: Install dsh CLI
-        # 0.2.0-rc.2: the persona lane needs `--session-id` (session adoption
-        # across runs — the #2241 model-switch shape). The base lane below was
-        # verified against this version too.
-        run: npm i -g @deepseek-ai/dsh@0.2.0-rc.2
+        # the persona lane needs `--session-id` (session adoption across runs —
+        # the #2241 model-switch shape). The base lane below was verified
+        # against this version too.
+        run: npm i -g @deepseek-ai/dsh@0.3.0-rc.2
 
       - name: Print dsh version
         run: dsh --version
