@@ -99,11 +99,12 @@ async function harness(lane: "anthropic" | "google") {
         assert.equal(await race(store.afterNextFlush(sessionId), 10_000), true, "second flush settled");
     };
     const close = async (): Promise<void> => {
+        store.closeQuietly();
         srv.closeAllConnections?.();
+        await new Promise<void>((resolve) => { srv.close(() => resolve()); });
         upstream.closeAllConnections?.();
-        srv.close();
-        upstream.close();
-        rmSync(dir, { recursive: true, force: true });
+        await new Promise<void>((resolve) => { upstream.close(() => resolve()); });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     };
     return { post, settle, store, logs, close };
 }
