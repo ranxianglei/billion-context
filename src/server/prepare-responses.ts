@@ -152,6 +152,12 @@ export async function prepareResponses(
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let responsesProjection: ResponsesProjection | undefined;
     let rebuiltInput: ResponseInputItem[] | string = parsed.input;
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log — a swallowed record failure (concurrent write /
+    // corrupt log) must NOT advance the client's tail boundary past unrecorded
+    // elements (silent permanent context loss). No ack → client re-creates
+    // (full resend) → self-heal, same path as every other record fault.
+    let egressRecordOk = false;
     let toolsOut = parsed.tools;
     let transformOk = false;
     let responsesDevContent: string | undefined;
@@ -753,6 +759,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // A clean full resend carrying the id is unaffected.
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) laneCore = rebuilt;
@@ -1078,7 +1085,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            const ack = envRaw !== undefined && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,

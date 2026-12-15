@@ -19,7 +19,7 @@
  * append = the ledger's OWN rows up to and including the anchor, rebuilt
  * byte-exact, + the new tail), then flows through the normal openaiToCore
  * + stage-0 pin path. The response carries the ack
- * (`x-bili-ack: <op_seq>,<element count>`).
+ * (`x-bili-ack: <base_rid>,<element count>`).
  *
  * Two commands:
  *   create — entries = the FULL branch (session bootstrap or re-anchor

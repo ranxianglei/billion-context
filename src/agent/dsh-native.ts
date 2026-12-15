@@ -3007,7 +3007,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // envelope body with x-bili-ack "<base_rid>,<elements>" on 200; the
         // shared SDK records it so the next dispatch stamps `append` with a
         // fresh anchor. ANY non-200 must reach the SDK too: its contract
         // (envelope-client.ts noteResponse) is "any failure → forget the ack —
