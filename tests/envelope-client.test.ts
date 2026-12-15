@@ -73,27 +73,35 @@ test("ack without a newer entry -> create (nothing to append)", () => {
     assert.equal(env?.cmd, "create"); // count === entries.length -> no tail
 });
 
-test("hard 400 (reanchor/malformed) drops the ack -> next request re-creates", () => {
+test("hard 400 (reanchor) surfaces the fault and KEEPS the ack — no silent create-resend", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_reanchor" });
+    assert.equal(c.lastError, "status=400 fault=envelope_reanchor", "the fault is surfaced for the host log");
+    // the self-heal (drop the ack → re-create) is REMOVED: the ack is kept, so
+    // the next turn appends from the retained rid instead of silently
+    // re-sending the whole branch.
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create"); // the only recovery: full branch again
-    assert.equal(env.entries.length, 4);
+    assert.equal(env?.cmd, "append", "the ack is kept — no silent create-resend");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"]);
 });
 
-test("non-200 without an ack (network error / 5xx) also falls back to create", () => {
+test("non-200 without an ack (network error / 5xx) surfaces the fault and keeps the ack", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 502, {});
+    assert.equal(c.lastError, "status=502", "the fault is surfaced for the host log");
+    // the self-heal is REMOVED: the ack is kept, so the next turn appends
+    // from the retained rid instead of silently re-creating.
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create");
+    assert.equal(env?.cmd, "append", "the ack is kept — no silent create-resend");
 });
 
 test("malformed ack header (gate off / record skipped) keeps create mode", () => {
@@ -150,12 +158,13 @@ test("empty branch / empty sid -> nothing to send", () => {
 // ── 2026-12-04 owner ruling: the envelope is the ONLY id protocol ─────────
 // NO fallback to the legacy full-resend msgid stamp and NO permanent
 // disable: a 400 + x-bili-env-fault: envelope_malformed (payload
-// unacceptable — client/server version skew, an uncarriable shape) forgets
-// the ack (the next turn re-sends `create`) AND surfaces the fault through
-// `lastError` so the host logs it. A stuck-400 session is now visible by
-// construction instead of hiding on a legacy lane the ruling removed.
+// unacceptable — client/server version skew, an uncarriable shape) surfaces
+// the fault through `lastError` so the host logs it, and KEEPS the ack (the
+// silent create-resend self-heal was removed). A stuck-400 session is
+// visible by construction instead of hiding on a legacy lane the ruling
+// removed.
 
-test("400 + envelope_malformed surfaces loudly and retries create (no fallback, no disable)", () => {
+test("400 + envelope_malformed surfaces loudly and keeps the ack (no fallback, no disable)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
@@ -163,8 +172,10 @@ test("400 + envelope_malformed surfaces loudly and retries create (no fallback, 
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
     assert.equal(c.lastError, "status=400 fault=envelope_malformed", "the fault is surfaced for the host log");
-    // the session KEEPS the envelope protocol — next turn re-creates
-    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")])?.cmd, "create");
+    // the session KEEPS the envelope protocol AND the ack — the self-heal is
+    // removed, so the next turn appends from the retained rid (no silent
+    // create-resend).
+    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")])?.cmd, "append");
     // a recovered 200 + ack clears the surfaced fault
     c.noteResponse("s1", 200, { "x-bili-ack": "4,4" });
     assert.equal(c.lastError, "", "a healthy response clears the last fault");
@@ -172,7 +183,7 @@ test("400 + envelope_malformed surfaces loudly and retries create (no fallback, 
     assert.equal(c.shape("s1", [E("u1"), E("u2"), E("u3"), E("u4"), E("u5")])?.cmd, "append");
 });
 
-test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload fault)", () => {
+test("400 + envelope_reanchor keeps the ack (ledger drift is not a payload fault)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
@@ -180,7 +191,7 @@ test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload f
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_reanchor" });
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create", "reanchor recovery = one create — the session keeps the envelope");
+    assert.equal(env?.cmd, "append", "the ack is kept — the session keeps the envelope, no silent create-resend");
 });
 
 test("400 without a fault header stays recoverable (upstream error, not a payload fault)", () => {

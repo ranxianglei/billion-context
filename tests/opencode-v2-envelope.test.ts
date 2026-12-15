@@ -253,7 +253,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 
-    it("a hard 400 on an append turn forgets the anchor — the next turn re-creates (no dead-anchor loop)", async () => {
+    it("a hard 400 on an append turn keeps the anchor — the next turn appends (self-heal removed)", async () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
@@ -306,10 +306,11 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
                 request: e2.request,
                 response: new Response(null, { status: 400, headers: { "x-bili-env-fault": "envelope_reanchor" } }),
             });
-            // turn 3: the hard 400 must have FORGOTTEN the anchor (SDK
-            // contract: any failure → create is the ONLY recovery path). A
-            // stale anchor here would re-append into the same envelope_reanchor
-            // and loop forever — the exact bug the ack-header gate caused.
+            // turn 3: the self-heal is REMOVED — the hard 400 KEEPS the anchor,
+            // so the next turn APPENDS from the retained anchor instead of
+            // silently re-creating the whole branch. (The dead-anchor loop this
+            // used to guard against is now the server's to hard-assert; the
+            // client no longer papers over a fault with a quiet create-resend.)
             await h.fireContext({ sessionID: reSid, messages: ctxMsgs(4) });
             const e3 = {
                 sessionID: reSid,
@@ -326,8 +327,8 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             await h.fire(e3);
             const body3 = await readSwapped(e3);
             const env3 = body3.x_bili_env as { cmd: string; anchorId?: string };
-            assert.equal(env3.cmd, "create", "the hard 400 forgot the anchor — create is the only recovery");
-            assert.equal(env3.anchorId, undefined);
+            assert.equal(env3.cmd, "append", "the hard 400 kept the anchor — the next turn appends, no silent create-resend");
+            assert.equal(env3.anchorId, "msg_v2r00000000002");
         });
     });
 

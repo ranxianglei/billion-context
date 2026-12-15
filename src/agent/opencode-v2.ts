@@ -522,12 +522,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  conversation header is stamped by the client on every envelope
          *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
          *  set is a second guard). ANY non-200 must reach the SDK too: its
-         *  contract (envelope-client.ts noteResponse) is "any failure →
-         *  forget the ack — create is the ONLY recovery path", so gating on
-         *  the ack header (stamped only on 200) kept a dead anchor after a
-         *  hard 400 and looped envelope_reanchor forever. A host without the
-         *  seam never records acks — every turn re-creates (the universal
-         *  recovery, still correct, just no append anchors). */
+         *  noteResponse records the fault through `lastError`, which this
+         *  handler logs, so a stuck session stays visible instead of failing
+         *  silently. The old self-heal (drop the ack on any failure → the
+         *  next turn re-creates) was REMOVED — the ack is kept now, so a hard
+         *  fault no longer triggers a silent create-resend. A host without
+         *  the seam never records acks — every turn re-creates (the universal
+         *  path, still correct, just no append anchors). */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
             if (response === undefined) return;
@@ -542,7 +543,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (envelopeFaultLogged.has(key)) return;
             if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
             envelopeFaultLogged.add(key);
-            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
         };
 
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {

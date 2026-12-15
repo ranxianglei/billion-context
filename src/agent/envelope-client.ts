@@ -20,15 +20,14 @@
 //
 // Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
 // — NO fallback to the legacy full-resend msgid stamp, NO permanent
-// disable): after any failed turn the previous ack is FORGOTTEN (next turn
-// re-sends `create`, which converges the ledger). A 400 +
+// disable): a failed turn surfaces the fault through `lastError` so the host
+// logs it loudly, and KEEPS the previous ack — the silent create-resend
+// self-heal that used to forget the ack (re-sending `create` to converge the
+// ledger) was removed on purpose, so a hard fault is visible instead of
+// papered over by a quiet full-branch re-send. A 400 +
 // `x-bili-env-fault: envelope_malformed` (payload unacceptable — client/
 // server version skew, an uncarriable shape) is NOT silently escaped to a
-// legacy lane: the ack is forgotten (the next create retries the protocol)
-// AND the fault is surfaced through `lastError` so the host logs it loudly
-// — a session stuck 400ing is now visible by construction instead of
-// hiding on a legacy lane it cannot reach. `envelope_reanchor` is likewise
-// recoverable (ledger drift, a fresh create re-anchors).
+// legacy lane; `envelope_reanchor` (ledger drift) is surfaced the same way.
 
 export interface EnvEntry {
     id: string;
@@ -109,16 +108,15 @@ export class EnvelopeClientState {
      *  must see it once per fault instead of guessing. "" = none/healthy. */
     lastError = "";
 
-    /** Record (or reset) the ack from a response. Only consulted for the
-     *  sid that just sent an envelope — a concurrent legacy response never
-     *  stamps the state. 200 + well-formed ack → remember; anything else →
-     *  FORGET the previous ack (the next turn re-sends `create`, which
-     *  converges the ledger). Forgetting matters: a stale anchor kept after
-     *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. 2026-12-04 ruling:
-     *  a 400 `envelope_malformed` no longer permanently disables the sid —
-     *  it is surfaced via `lastError` and the protocol is retried (no
-     *  legacy escape hatch exists anymore). */
+    /** Record the ack from a response. Only consulted for the sid that just
+     *  sent an envelope — a concurrent legacy response never stamps the state.
+     *  200 + well-formed ack → remember (base = the server-issued rid; count =
+     *  the client's branch length at send time, the fold-immune tail boundary).
+     *  A non-200, or a malformed/missing ack, leaves the prior ack UNTOUCHED
+     *  and surfaces the fault via `lastError`. The silent create-resend
+     *  self-heal that used to forget the ack on failure was removed on
+     *  purpose: a hard fault must surface to the host, not be papered over
+     *  by a quiet full-branch re-send. */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
         const sentLen = this.sent.get(sid);
         if (sentLen === undefined) return;
@@ -126,17 +124,16 @@ export class EnvelopeClientState {
         if (status !== 200) {
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
-            this.acks.delete(sid); // any failure → create mode (incl. reanchor — the only recovery)
             return;
         }
         const ack = headers?.["x-bili-ack"];
-        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
+        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { return; } // gate off / record skipped — keep the prior ack (no silent create reset)
         const base = Number(ack.split(",")[0]);
         // The server's element count (ack field 2) is a server observation of
         // its (possibly folded) view — NOT the client's tail boundary. The
         // boundary is the client's own branch length at this ack (`sentLen`),
         // which a fold cannot shrink (#8718). Field 2 is format-validated only.
-        if (!Number.isInteger(base) || base <= 0) { this.acks.delete(sid); return; }
+        if (!Number.isInteger(base) || base <= 0) { return; }
         this.acks.set(sid, { base, count: sentLen });
         this.lastError = "";
         if (this.acks.size > this.ackCap) {
