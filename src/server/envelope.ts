@@ -391,9 +391,11 @@ export function checkCreateNotFirst(env: Envelope, sessionId: string): void {
  *  the append continues from the fold point instead of faulting (the
  *  fold-retired-anchor case: a fold retires the message a client anchors to).
  *  Genuinely absent (never recorded / branch divergence) → 400
- *  envelope_reanchor: one `create` re-sends the full branch and the ledger
- *  converges in one turn. A corrupt/missing store is the same fault — never
- *  guess a position. */
+ *  envelope_reanchor. The client keeps its acked boundary (#8738) and
+ *  re-appends — there is no mid-session `create` fallback any more (it is
+ *  fenced as `envelope_create_not_first`), so a genuinely diverged branch
+ *  stays visibly stuck rather than silently re-seeding. A corrupt/missing
+ *  store is the same fault — never guess a position. */
 export function checkAppendAnchor(env: Envelope, sessionId: string): void {
     if (env.cmd !== "append" || (env.anchorRid === undefined && env.anchorId === undefined)) return;
     const st = getStore()?.egressOpLogStore();

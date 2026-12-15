@@ -207,7 +207,7 @@ for reviewers:
    ack.count < entries.length`, where `ack.count` is the client's OWN branch
    length at the last ack (the fold-immune tail boundary, #8718). The client
    cannot see the server's ledger, so a client that lost its ack (crash,
-   restart WITHOUT persisting it, any non-200) still shapes a `create` — on
+   restart WITHOUT persisting it — a non-200 no longer loses it, #8738 keeps the boundary) still shapes a `create` — on
    a live ledger the server refuses it `400 envelope_create_not_first`
    (owner ruling 2026-12-15 "封死"). There is NO in-protocol recovery
    anymore: the pre-2026-12-15 "go back to create, it re-aligns
@@ -221,18 +221,40 @@ for reviewers:
    with `anchorRid` (= the acked `base_rid`), the legacy `anchorId` (= the
    msgid of `entries[count-1]`, `""` when it has none), and the tail
    `entries.slice(count)` only.
-3. **Any response that is not 200 + well-formed ack → forget the anchor.**
-   (Keeping a stale anchor after a 400 would re-append into the same
-   `envelope_reanchor` and loop forever — this was a real bug, fixed
-   2026-11-30, now pinned by `tests/envelope-client.test.ts`.) Forgetting
-   the anchor makes the next request a `create` — which the 2026-12-15
-   fence answers `400 envelope_create_not_first` on a live ledger. That is
-   deliberate: a non-200 on an envelope session means the server's ledger
-   and the client disagree in a way create cannot silently re-seed
-   anymore; the fault recurs every turn (visible via `lastError`) and the
-   session is spent. 200 WITHOUT a well-formed ack (gate off / record
-   skipped) instead KEEPS the acked boundary: the next request re-ships
-   the same tail as an append, the only convergence path left.
+   - **Empty tail (`entries.length === ack.count`, zero NEW elements)**:
+     still `append` with `entries: []` — never `create`. The server has a
+     dedicated empty-tail exemption (`envelope.ts` `checkAppendReplay`:
+     `known === env.ids.length` is refused ONLY for a non-empty replay; an
+     empty tail is a no-op the acked boundary absorbs). This is the path a
+     stalled branch takes (dsh re-dispatches the same tail on a retry step):
+     a `create` here would be fenced on the live ledger and spend the
+     session, so the client MUST NOT fall through to create.
+   - **Branch SHRANK (`ack.count > entries.length`)**: the only case where
+     `append` is impossible (the anchor is past the branch end) — this falls
+     through to `create`, which the fence answers `400
+     envelope_create_not_first` on a live ledger. That is deliberate: a
+     shrank branch means the client's view and the server's ledger
+     irreconcilably diverged (compaction/fork outside the protocol), the
+     session is spent, and a new sid is the only way forward — a silent
+     re-anchor is refused (owner ruling 2026-12-04, #7884: NO fallback).
+3. **Any response that is not 200 + well-formed ack → KEEP the acked
+   boundary and surface the fault (#8738).** The pre-#8738 "forget the
+   anchor → next request is a `create`" self-heal was REMOVED on purpose:
+   a non-200 keeps the acked boundary and records the fault through
+   `lastError`, so a stuck session stays visible (the fault recurs every
+   turn) instead of being papered over by a silent create-resend. A `200`
+   WITHOUT a well-formed ack — gate off, record skipped (#8718 swallowed
+   write), or a concurrent/duplicate aux response sharing the conversation
+   id — ALSO keeps the boundary and does NOT consume it: the next request
+   re-ships the same tail as an append, the only convergence path left.
+   Since 2026-12-15 a create is fenced on a live ledger
+   (`400 envelope_create_not_first`), so forgetting the anchor is never an
+   option: it would only trade `envelope_reanchor` for a spent session. A
+   genuinely stale anchor after a hard 400 therefore makes
+   `envelope_reanchor` recur visibly through `lastError` — by design: the
+   session is spent and a new sid is the only way forward, never a silent
+   re-seed. Pinned by `tests/envelope-client.test.ts` +
+   `tests/envelope-attach-sdk.test.ts`.
 4. **No fault disables the session — there is no escape hatch anymore.**
    The bounded `disabled` set + legacy-lane fallback was retired
    2026-12-04 (owner ruling: the envelope is the only id protocol); a
@@ -376,6 +398,20 @@ An integration is "on" when:
   | opencode V1 | wired | fetch-intercept `beforeSend`; the anthropic-wire turns whose ids align 1:1 swap to the minimal body, other turns keep the legacy `x-bili-msg-ids` lane |
   | opencode V2 | wired (id-seam build-dependent) | `http.request` hook; all four lanes via `detectWireFormat`; ack via the `http.response` seam. The host id seam itself varies by build: @opencode/cli 2.4.4 carries no ids in the event OR the wire `input`, so BOTH the envelope and the legacy stamp degrade (full resend, correct) — a build that exposes per-message ids gets full coverage without code changes |
   | hermes | follow-up | the seam EXISTS (the `llm_request` middleware receives the full provider kwargs incl. the message list, and internal messages carry stable `MESSAGE_UID`s) but the envelope client is TypeScript: wiring needs a Python port of the §3 state machine, a two-seam uid↔wire-message alignment walker (merge witnesses make one wire message composite), and its own gate lane — owner-level identity design (KDD #18), not silently skipped |
+
+  **Ack persistence across restart (2026-12-15 fence makes this load-bearing).**
+  The boundary (`EnvelopeClientState.acks`) is in-memory by default, so a
+  restart loses it — and a lost boundary on a NON-EMPTY ledger now shapes a
+  `create` the fence rejects (`envelope_create_not_first`), i.e. restart ⇒
+  spent ⇒ new sid. **dsh persists** its boundary (`dshEnvelopePersist` →
+  `<stateDir>/dsh-envelope-acks/<base64url-sid>.json`, `{ base, count }`), so a
+  dsh restart hydrates and appends over the folded ledger (gate lane E's
+  "server + client restart → PERSISTED boundary appends" leg). **pi / opencode
+  V1 / opencode V2 do NOT persist** — their acks die with the process; a
+  restart mid-session is fenced and needs a new sid. Hosts that want
+  restart-survival MUST pass a `persist` store to `createEnvelopeClient` (the
+  dsh precedent); until then the universal degrade is create-once-then-spent,
+  never a silent legacy re-send.
   | kimi / zcode | n/a | config-seam lanes (config.toml / provider-store rewrite) — no in-process body access, headers only; the full body reaches bili anyway and the egress ledger is built server-side |
   | claude / codex / MITM + launcher lanes | n/a | no in-process JS body seam (native binaries, or bili itself sits on the path); same server-side ledger coverage |
 - **Server-side changes**: alignment, ledger writes, ack/400 emission live
