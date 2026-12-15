@@ -240,3 +240,45 @@ test("a multi-round tool loop appends every round after the first (#8716)", () =
     assert.equal(env3.anchorRid, 6);
     assert.deepEqual(env3.entries.map((e) => e.id), ["a3"]);
 });
+
+// ── #8718: a FOLD shrinks the server's view count but NOT the client's branch.
+// The tail boundary must be the client's own acked branch length, never the
+// server's (folded) ack count — otherwise the fold's tail gets re-sent as "new"
+// (duplicate wire elements + duplicate ledger rows). The old code cut at the
+// server's count, so a fold (K elements → 1 carrier) made it under-count and
+// re-ship the K−1 already-recorded elements.
+test("a fold shrinks the server count but the client's tail boundary stays its own branch length (#8718)", () => {
+    const c = new EnvelopeClientState();
+    // round 0: create a 10-element branch.
+    const branch10 = Array.from({ length: 10 }, (_, i) => E(`e${i + 1}`));
+    assert.equal(c.shape("s1", branch10)?.cmd, "create");
+    // the server records all 10, then folds the first 4 into ONE summary
+    // carrier → the server view is now 7 elements. The ack reports base_rid=10
+    // (the last element's rid) and the SERVER's folded count = 7.
+    c.noteResponse("s1", 200, { "x-bili-ack": "10,7" });
+    // round 1: the branch grew to 12. The client must cut at its OWN acked
+    // boundary (10), not the server's folded count (7).
+    const branch12 = [...branch10, E("e11"), E("e12")];
+    const env = c.shape("s1", branch12);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 10);
+    assert.deepEqual(
+        env.entries.map((e) => e.id),
+        ["e11", "e12"], // ONLY the new tail — NOT [e8..e12] (the fold's re-ship)
+        "the tail cuts at the client's branch length, immune to the server's fold",
+    );
+});
+
+test("back-to-back folds do not accumulate a stale tail boundary (#8718)", () => {
+    const c = new EnvelopeClientState();
+    const b = Array.from({ length: 8 }, (_, i) => E(`m${i + 1}`));
+    c.shape("s1", b);
+    c.noteResponse("s1", 200, { "x-bili-ack": "8,8" }); // base 8, server count 8 (no fold yet)
+    // turn: append 2, server folds 3 → server count drops to 7, branch is 10.
+    c.shape("s1", [...b, E("m9"), E("m10")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "10,7" }); // server folded → count 7
+    // next turn: branch 12. Boundary must be the client's 10, not the server's 7.
+    const env = c.shape("s1", [...b, E("m9"), E("m10"), E("m11"), E("m12")]);
+    assert.equal(env?.cmd, "append");
+    assert.deepEqual(env.entries.map((e) => e.id), ["m11", "m12"], "each fold leaves the boundary at the client's last acked length");
+});

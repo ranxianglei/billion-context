@@ -54,15 +54,24 @@ export interface EnvPayload {
 }
 
 export class EnvelopeClientState {
-    /** sid -> the envelope tail the server last ACKED (#8716): `base` is the
-     *  server-issued rid of the last acked element (the next append's anchor,
-     *  echoed from the ack) and `count` is the number of acked elements (the
-     *  tail boundary — the next append ships `entries.slice(count)`). */
+    /** sid -> the envelope tail the server last ACKED (#8716, #8718): `base` is
+     *  the server-issued rid of the last acked element (the next append's
+     *  anchor, echoed from the ack) and `count` is the CLIENT'S OWN branch
+     *  length at that ack — the tail boundary the next append cuts at. `count`
+     *  is deliberately the client's branch length, NOT the server's view element
+     *  count: a fold collapses K covered elements into one summary carrier, so
+     *  the server's view count SHRINKS while the client's branch is untouched.
+     *  Cutting at the server's count would re-ship the fold's tail as "new"
+     *  (#8718 blocker — duplicate wire elements + duplicate ledger rows). The
+     *  client's branch length is fold-immune: the server records exactly what
+     *  the client ships, so after a 200 the server holds the client's first
+     *  `count` elements and the next append ships `entries.slice(count)`. */
     private acks = new Map<string, { base: number; count: number }>();
-    /** sids that have an envelope attached to the OUTBOUND request awaiting a
-     *  response — a response only stamps state for a sid that actually sent
-     *  one (a concurrent legacy response never touches it). */
-    private sent = new Set<string>();
+    /** sid -> the branch length (entries.length) of the OUTBOUND request
+     *  awaiting a response. A response only stamps state for a sid that actually
+     *  sent one (a concurrent legacy response never touches it); on 200 the
+     *  length is promoted to `acks.count` (the fold-immune tail boundary). */
+    private sent = new Map<string, number>();
 
     constructor(private ackCap = 4096) {}
 
@@ -78,16 +87,19 @@ export class EnvelopeClientState {
      * along only for the stage-0 pin handoff and is "" when unavailable. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
+        // Remember this request's branch length; on 200 it becomes the next
+        // append's tail boundary — the client's own fold-immune count (#8718),
+        // never the server's (possibly folded) view count.
+        this.sent.set(sid, entries.length);
         const ack = this.acks.get(sid);
         if (ack !== undefined && ack.base > 0 && ack.count > 0 && ack.count < entries.length) {
             const tail = entries.slice(ack.count);
-            // The last acked element is entries[ack.count-1]; its rid is the
-            // anchor and its msgid (when it has one) rides along for the pin.
+            // The last acked element is entries[ack.count-1]; its msgid (when it
+            // has one) rides along for the stage-0 pin handoff. The anchor the
+            // server reconciles by is `base` (the server-issued rid).
             const anchorId = entries[ack.count - 1]?.id ?? "";
-            this.sent.add(sid);
             return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: tail };
         }
-        this.sent.add(sid);
         return { v: 1, cmd: "create", entries };
     }
 
@@ -108,7 +120,9 @@ export class EnvelopeClientState {
      *  it is surfaced via `lastError` and the protocol is retried (no
      *  legacy escape hatch exists anymore). */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
-        if (!this.sent.delete(sid)) return;
+        const sentLen = this.sent.get(sid);
+        if (sentLen === undefined) return;
+        this.sent.delete(sid);
         if (status !== 200) {
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
@@ -118,9 +132,12 @@ export class EnvelopeClientState {
         const ack = headers?.["x-bili-ack"];
         if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
         const base = Number(ack.split(",")[0]);
-        const count = Number(ack.split(",")[1]);
-        if (!Number.isInteger(base) || base <= 0 || !Number.isInteger(count) || count < 0) { this.acks.delete(sid); return; }
-        this.acks.set(sid, { base, count });
+        // The server's element count (ack field 2) is a server observation of
+        // its (possibly folded) view — NOT the client's tail boundary. The
+        // boundary is the client's own branch length at this ack (`sentLen`),
+        // which a fold cannot shrink (#8718). Field 2 is format-validated only.
+        if (!Number.isInteger(base) || base <= 0) { this.acks.delete(sid); return; }
+        this.acks.set(sid, { base, count: sentLen });
         this.lastError = "";
         if (this.acks.size > this.ackCap) {
             const oldest = this.acks.keys().next().value;

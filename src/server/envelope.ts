@@ -391,24 +391,33 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
 
 /** The ack the response carries: `<base_rid>,<non-system ELEMENT count>`.
  *  base_rid (#8716) is the SERVER-ISSUED message number (rid) of the LAST
- *  non-system view element — the universal anchor a client echoes back on its
- *  next append (a client with no msgid of its own can still anchor; rid is
- *  dispatched once and never re-issued, so it survives every fold). The count
- *  is the element-granular view size (Path A part-rows share one element msgid
- *  — wireElementIds collapses them) including the fold-summary carrier; the
- *  client aligns by ANCHOR (base_rid), not by count (the count is a server
- *  observation). */
+ *  non-system view element IN VIEW ORDER — the universal anchor a client echoes
+ *  back on its next append (a client with no msgid of its own can still anchor;
+ *  rid is dispatched once and never re-issued, so it survives every fold). This
+ *  must NOT be the max rid: a fold's summary carrier is a fresh I row (so it
+ *  carries a max rid) but lands where the retired run was — usually at the FRONT
+ *  of the view — so the max rid can belong to a row that is not last, and
+ *  anchoring there would truncate the append's rebuilt prefix to the carrier
+ *  alone, silently dropping every live row after it (#8718). The count is the
+ *  element-granular view size (Path A part-rows share one element msgid —
+ *  wireElementIds collapses them) including the fold-summary carrier; the client
+ *  aligns by ANCHOR (base_rid), not by count (the count is a server observation,
+ *  and a fold shrinks it — the client's tail boundary is its own branch length). */
 export function buildAck(sessionId: string): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
     const view = st.egressStateView(sessionId);
     const rows = view.filter((r) => r.msgid !== "egress-system");
     if (rows.length === 0) return undefined;
-    // The anchor is the rid of the LAST element. rids are dispatched dense and
-    // increasing, so the last row carries the max — but take the explicit max
-    // (defensive against an out-of-order view) rather than assume position.
+    // The anchor is the rid of the LAST element IN VIEW ORDER (so the next
+    // append's rebuilt prefix spans the whole view), walking back to the last
+    // row that carries a rid — NOT the max rid (a fold carrier can hold the max
+    // while sitting at the front of the view; see the doc comment).
     let baseRid = 0;
-    for (const r of rows) if (typeof r.rid === "number" && r.rid > baseRid) baseRid = r.rid;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i]!;
+        if (typeof r.rid === "number" && r.rid > 0) { baseRid = r.rid; break; }
+    }
     if (baseRid <= 0) return undefined;
     return `${baseRid},${wireElementIds(rows.map((r) => r.msgid)).length}`;
 }

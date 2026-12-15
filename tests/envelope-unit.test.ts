@@ -189,14 +189,17 @@ test("checkAppendReplay: full replay re-anchors, partial drift and create pass",
 });
 
 test("buildAck: '<base_rid>,<non-system count>' — system rows excluded (#8716: the anchor is the server-issued rid)", () => {
-    const restore = fakeEgressStore(12, [
+    // maxSeq is 99 (≠ any rid) so this proves the anchor is the rid, not the
+    // op_seq page cursor: master's buildAck (which echoed egressStateMaxSeq)
+    // would answer "99,3" here, the rid anchor answers "12,3".
+    const restore = fakeEgressStore(99, [
         { msgid: "egress-system", rid: 9 },
         { msgid: "u1", rid: 10 },
         { msgid: "a1", rid: 11 },
         { msgid: "u2", rid: 12 },
     ]);
     try {
-        // base_rid = the highest non-system rid (the last element); egress-system excluded
+        // base_rid = the last view row's rid (u2 = 12); egress-system excluded
         assert.equal(buildAck(SID), "12,3");
     } finally {
         restore();
@@ -214,6 +217,37 @@ test("buildAck: v5 element count — Path A part rows (one element msgid across 
     try {
         // base_rid = 7 (the last part row); count collapses the split element's two rows to one
         assert.equal(buildAck(SID), "7,2");
+    } finally {
+        restore();
+        _resetStoreForTest();
+    }
+});
+
+test("buildAck: the anchor is the LAST view row's rid, not the max rid — a fold carrier holds the max but sits at the front (#8718)", () => {
+    // A fold retired u1..u4 into the carrier (acp_summary_b1). The carrier was
+    // dispatched LAST (max rid 13) but inserted where the run was — at the FRONT
+    // of the view; the live rows u5..u12 follow. The anchor must be the last view
+    // row's rid (u12 = 12) so the next append's rebuilt prefix spans the whole
+    // view. Anchoring on the max rid (the carrier) would resolve to index 1 and
+    // truncate the prefix to the carrier alone, silently dropping u5..u12.
+    // maxSeq is set to 99 (≠ any rid) so this also proves the anchor is the rid,
+    // not the op_seq page cursor (master's buildAck would answer "99,...").
+    const restore = fakeEgressStore(99, [
+        { msgid: "egress-system", rid: 0 },
+        { msgid: "acp_summary_b1", rid: 13 }, // carrier: max rid, but FIRST in view order
+        { msgid: "u5", rid: 5 },
+        { msgid: "u6", rid: 6 },
+        { msgid: "u7", rid: 7 },
+        { msgid: "u8", rid: 8 },
+        { msgid: "u9", rid: 9 },
+        { msgid: "u10", rid: 10 },
+        { msgid: "u11", rid: 11 },
+        { msgid: "u12", rid: 12 }, // last view row → the anchor
+    ]);
+    try {
+        // base_rid = 12 (the last view row u12), NOT 13 (the carrier's max rid);
+        // count = 9 (carrier + u5..u12, all distinct elements)
+        assert.equal(buildAck(SID), "12,9");
     } finally {
         restore();
         _resetStoreForTest();
