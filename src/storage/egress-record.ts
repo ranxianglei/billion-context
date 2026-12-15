@@ -184,7 +184,14 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
             // accepted row with a different structural key, the host reused an
             // identity rather than reshaping the element (#8098 collision).
             const candidates = ledgerByWirePosition.get(`${row.msgid}\u0000${row.partNum ?? 0}`);
-            if (candidates && candidates.length > 0) {
+            // "" is the SERVER-ISSUED placeholder identity, not a client-supplied
+            // wire id: several messages legitimately share it (every distinct tool
+            // result of an idless lane carries it; the real identity is the
+            // dispatched rid + structural key). The #8098 gate only speaks to a
+            // host REUSING ITS OWN id, so it must not fire on "" rows — otherwise
+            // the second tool result of any multi-tool turn 400s. The diff's
+            // structural-key + occurrence matching records those rows correctly.
+            if (row.msgid !== "" && candidates && candidates.length > 0) {
                 // Before faulting: is this a LEGITIMATE RESHAPE of the element?
                 // The host's converter drops volatile parts on re-send (pi sends
                 // reasoning_content only for the LATEST assistant turn — the
