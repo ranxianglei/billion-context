@@ -1083,7 +1083,7 @@ function restoreTools(owner: ToolsOwner): void {
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
                 const dispose = owner.reg.register(definition);
-                if (typeof dispose === "function") owner.disposers.add(dispose);
+                if (typeof dispose === "function") owner.disposers.add(dispose as () => void);
                 owner.registered.add(name);
             } catch (err) {
                 if (!errMessage(err).includes("already registered")) throw err;
@@ -1136,7 +1136,12 @@ function disposeRegistrations(owner: ToolsOwner): void {
 }
 function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     if (ctx.effect === undefined && toolsOwner?.ctx === ctx && !toolsOwner.closed) return toolsOwner;
-    if (toolsOwner !== undefined) { toolsOwner.closed = true; disposeRegistrations(toolsOwner); }
+    // Superseding must NOT dispose the old owner's registrations: the new
+    // owner adopts them by name, and the old fiber's own effect cleanup
+    // disposes them when that fiber actually ends (tools/change then lets
+    // the active owner restore). Disposing here would delete the very
+    // definitions the new owner is about to adopt.
+    if (toolsOwner !== undefined) toolsOwner.closed = true;
     const owner: ToolsOwner = { ctx, reg: registrationTools(ctx), closed: false, restoring: false, definitions: new Map(), registered: new Set(), disposers: new Set() };
     toolsOwner = owner;
     register.toolsReady = false;
@@ -3476,7 +3481,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
         recoveryTimer = undefined;
     }
     activeCtx = undefined;
-    if (toolsOwner !== undefined) { toolsOwner.closed = true; disposeRegistrations(toolsOwner); }
+    if (toolsOwner !== undefined) toolsOwner.closed = true;
     toolsOwner = undefined;
     // #2187: apply() now reaches the respawn arming on every plan, so a stale
     // single-flight wrapper (capturing a previous test's spawn stub) must not
