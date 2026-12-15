@@ -7,7 +7,7 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { SessionStore } from "./persist.js";
-import type { GcPlan } from "./storage/store.js";
+import type { GcPlan, IdentityClaimCollision } from "./storage/store.js";
 import { fileStorageArchiveAfterDays, resolveArchiveAfterDays } from "./knobs.js";
 import { scanForeignBlocks, applyForeignBlockSweep, type ForeignBlockPlan } from "./foreign-block-sweep.js";
 
@@ -304,8 +304,41 @@ async function runForeignBlocks(store: SessionStore, json: boolean, apply: boole
     return { code, text: `${text}\n` };
 }
 
+/** #8631 self-check surface: list LIVE msg_ids the ledger bound to more than
+ *  one (role, kind) identity. Read-only — it never repairs: the pin guard
+ *  stops NEW splits, existing ones need an operator decision. Exit 1 on any
+ *  finding so scripts can gate on it. */
+async function runIdentityCheck(store: SessionStore, json: boolean): Promise<StorageCommandResult> {
+    const findings = store.identityClaimCollisions();
+    if (findings === null) {
+        return fail(`sessions identity-check ${UNIFIED_REQUIRED}`, json, { ok: false, error: "unified store unavailable" });
+    }
+    if (json) {
+        const data = {
+            ok: findings.length === 0,
+            findings: findings.map((f) => ({ sessionId: f.sessionId, msgId: f.msgId, rows: f.rows, roles: f.roles, kinds: f.kinds, firstSeq: f.firstSeq })),
+        };
+        return { code: findings.length === 0 ? 0 : 1, text: `${JSON.stringify(data, null, 2)}\n` };
+    }
+    if (findings.length === 0) {
+        return { code: 0, text: "identity check (#8631): clean — no live msg_id is claimed by more than one (role, kind) identity\n" };
+    }
+    let text = `identity check (#8631): ${findings.length} live msg_id(s) claimed by more than one identity\n`;
+    let session = "";
+    for (const f of findings.slice(0, 200)) {
+        if (f.sessionId !== session) {
+            session = f.sessionId;
+            text += `\n  session ${session}\n`;
+        }
+        text += `    ${f.msgId}  rows=${f.rows} roles=${f.roles.join("/")} kinds=${f.kinds.join("/")} first_seq=${f.firstSeq}\n`;
+    }
+    if (findings.length > 200) text += `    … and ${findings.length - 200} more\n`;
+    text += "\nread-only: nothing repaired. Existing splits need an operator decision (re-ingest / archive); new splits are refused at the pin (#8631).\n";
+    return { code: 1, text };
+}
+
 export async function runSessionsCommand(opts: {
-    sub: "ls" | "rm" | "archive" | "restore" | "foreign-blocks";
+    sub: "ls" | "rm" | "archive" | "restore" | "foreign-blocks" | "identity-check";
     target?: string;
     json?: boolean;
     noVacuum?: boolean;
@@ -326,6 +359,8 @@ export async function runSessionsCommand(opts: {
                 return await runRestore(store, opts.target, !!opts.json);
             case "foreign-blocks":
                 return await runForeignBlocks(store, !!opts.json, !!opts.apply, opts.restoreTarget);
+            case "identity-check":
+                return await runIdentityCheck(store, !!opts.json);
         }
     } finally {
         store.closeQuietly();

@@ -39,6 +39,7 @@ import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
 import { applyMsgIdPin, applyWireMsgIdPin, SIBMARK, elementOfCore, renderCoreId, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { claimConflictSummary, pinClaimConflicts } from "../pin-claims.js";
 import { EGRESS_SYSTEM_MSGID } from "../storage/egress-state.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
 
@@ -226,9 +227,21 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 ? validateWireMsgIds(declaredIds, wireG!)
                 : validateMsgIds(declaredIds, msgs.length, true);
             if (v.ok) {
-                pinned = wireHit
-                    ? applyWireMsgIdPin(msgs, wireG!, v.ids)
-                    : applyMsgIdPin(msgs, v.ids);
+                // #8631: the full-list pin is the ONLY pin form that may
+                // re-claim an id the ledger already holds. Screen it first:
+                // a live id already speaking for a DIFFERENT (role, kind)
+                // would append a second row for one identity (ingest keys on
+                // (session_id, msg_id, content_hash)) — the #8631 corruption.
+                // Degrade the WHOLE field (never a partial pin, never a 400);
+                // pinMode then reports "full" (pinned === null below).
+                const claimConflicts = pinClaimConflicts(sessionId, msgs, v.ids, wireHit ? wireG : null);
+                if (claimConflicts.length > 0) {
+                    log("warn", `[${sessionId}] [msgid] ${lane} pin claim conflict (${claimConflictSummary(claimConflicts)}) — falling back to content-derived ids (#8631)`);
+                } else {
+                    pinned = wireHit
+                        ? applyWireMsgIdPin(msgs, wireG!, v.ids)
+                        : applyMsgIdPin(msgs, v.ids);
+                }
             } else if (armed) {
                 // #7064 D2: conversation-bound sids never take the R3 fault
                 // path — the host conversation identity IS the identity and

@@ -42,7 +42,7 @@ import {
 } from "./egress-state.js";
 import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
-import { elementOfCore } from "../msgid-pin.js";
+import { claimPairKey, elementOfCore } from "../msgid-pin.js";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -428,6 +428,21 @@ export interface GcPlan {
     zeroRefRows: number;
     zeroRefBytes: number;
     pageSize: number;
+}
+
+/** #8631 self-check: one LIVE msg_id the ledger has bound to more than one
+ *  identity (see UnifiedStore.identityClaimCollisions). */
+export interface IdentityClaimCollision {
+    sessionId: string;
+    msgId: string;
+    /** live rows under this msg_id (one per (role, kind) pair) */
+    rows: number;
+    /** distinct roles seen under this msg_id, sorted */
+    roles: string[];
+    /** distinct kinds seen under this msg_id, sorted (legacy "message" included) */
+    kinds: string[];
+    /** lowest seq among the live rows (report ordering) */
+    firstSeq: number;
 }
 
 export interface IngestSessionInput {
@@ -2888,6 +2903,98 @@ export class UnifiedStore {
         return this.snapMsgIdLiveIds(sid);
     }
 
+    /** #8631: pin-time identity claims — the (role, kind) pairs the ledger
+     *  has already bound to each LIVE msg_id. Ingest is INSERT OR IGNORE on
+     *  (session_id, msg_id, content_hash), so the SAME msg_id arriving with a
+     *  DIFFERENT (role, kind) at a different hash appends a second LIVE row:
+     *  one msg_id then speaks for two identities and every reader that joins
+     *  on the id alone (decompress, fold coverage, fork lineage) pulls the
+     *  wrong message. This read lets the full-list pin screen that reuse
+     *  BEFORE stamping; a mismatch degrades the whole field to content-derived
+     *  ids (never a partial pin, never a 400).
+     *
+     *  Authority mirrors snapPinLiveIds: an egress-on session's ledger lives
+     *  in the op log, and its write chokepoint (applyEgressFreeze) already
+     *  refuses id reuse — the messages projection is frozen there, so the
+     *  messages read would answer a stale prefix. Those sessions (and a
+     *  7-table install without messages rows) answer null = the caller skips
+     *  the screen rather than guessing; [] = no claims (empty ledger).
+     *
+     *  Chunked like messageContentByMsgIds: a full-list pin can carry the
+     *  entire conversation and SQLite's bound-parameter ceiling is per
+     *  statement, not per call. */
+    snapPinClaims(sid: string, msgIds: readonly string[]): Map<string, Set<string>> | null {
+        if (egressPlaneGateOn()) {
+            try {
+                if (egressStateRead(this.db, sid).length > 0) return null;
+            } catch {
+                // EgressStateCorruptError — the ledger authority is unknown.
+                return null;
+            }
+        }
+        if (!this.legacyTablesPresent) return null;
+        const claims = new Map<string, Set<string>>();
+        if (msgIds.length === 0) return claims;
+        const CHUNK = 500;
+        for (let i = 0; i < msgIds.length; i += CHUNK) {
+            const chunk = msgIds.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            const rows = this.db
+                .prepare(`SELECT msg_id, role, kind FROM messages WHERE session_id = ? AND retired_at IS NULL AND msg_id IN (${ph})`)
+                .all(sid, ...chunk) as { msg_id: string; role: string; kind: string }[];
+            for (const r of rows) {
+                const key = claimPairKey(r.role, r.kind);
+                const set = claims.get(r.msg_id);
+                if (set === undefined) claims.set(r.msg_id, new Set([key]));
+                else set.add(key);
+            }
+        }
+        return claims;
+    }
+
+    /** #8631 self-check: LIVE msg_ids this ledger has bound to MORE THAN ONE
+     *  identity — the split-identity shape behind decompress/fold/lineage
+     *  reads that join on the id alone. Read-only: it reports, never repairs
+     *  (the repair decision belongs to the operator; the pin guard stops new
+     *  ones). The legacy kind "message" is excluded from the kind test: it is
+     *  the pre-split wildcard, not a second identity. */
+    identityClaimCollisions(): IdentityClaimCollision[] | null {
+        if (!this.legacyTablesPresent) return null;
+        try {
+            const ids = this.db
+                .prepare(
+                    "SELECT session_id, msg_id FROM messages WHERE retired_at IS NULL " +
+                        "GROUP BY session_id, msg_id " +
+                        "HAVING COUNT(DISTINCT role) > 1 " +
+                        "OR COUNT(DISTINCT CASE WHEN kind <> 'message' THEN kind END) > 1",
+                )
+                .all() as { session_id: string; msg_id: string }[];
+            const out: IdentityClaimCollision[] = [];
+            for (const target of ids) {
+                const rows = this.db
+                    .prepare(
+                        "SELECT role, kind, COUNT(*) AS n, MIN(seq) AS first_seq FROM messages " +
+                            "WHERE session_id = ? AND msg_id = ? AND retired_at IS NULL " +
+                            "GROUP BY role, kind",
+                    )
+                    .all(target.session_id, target.msg_id) as { role: string; kind: string; n: number; first_seq: number }[];
+                const roles = new Set<string>();
+                const kinds = new Set<string>();
+                let rowsTotal = 0;
+                let firstSeq = Number.MAX_SAFE_INTEGER;
+                for (const r of rows) {
+                    roles.add(r.role);
+                    kinds.add(r.kind);
+                    rowsTotal += r.n;
+                    firstSeq = Math.min(firstSeq, r.first_seq);
+                }
+                out.push({ sessionId: target.session_id, msgId: target.msg_id, rows: rowsTotal, roles: [...roles].sort(), kinds: [...kinds].sort(), firstSeq });
+            }
+            return out;
+        } catch {
+            return null;
+        }
+    }
 
     /** #6181 M3: whether this sid's R3 breaker latch PERSISTED from a
      *  previous process (a restart must not re-arm a misbehaving host and
