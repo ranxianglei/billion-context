@@ -54,6 +54,7 @@ import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { log as loggerLog } from "../logger.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
@@ -902,6 +903,7 @@ const pendingEgressReplies = new Map<string, PendingEgressReply[]>();
 
 export function stashEgressPendingReply(sessionId: string, responseId: string | undefined, cores: readonly BiliMessage[]): void {
     if (!egressPlaneGateOn() || sessionId === "" || cores.length === 0) return;
+    loggerLog("warn", `[egress-io] DIAG stash sid=${sessionId} rid=${responseId ?? "-"} cores=${cores.length} roles=${cores.map((c) => `${c.role}:${c.contentType ?? ""}`).join(",")}`);
     const now = Date.now();
     const list = pendingEgressReplies.get(sessionId) ?? [];
     list.push({ responseId, cores: [...cores], at: now });
@@ -945,8 +947,10 @@ export function handleEgressReplyIdReport(raw: unknown): EgressReplyIdReportResu
     const assistantMessageId = typeof input.assistantMessageId === "string" ? input.assistantMessageId : "";
     const responseId = typeof input.responseId === "string" && input.responseId !== "" ? input.responseId : undefined;
     if (sessionId === "" || assistantMessageId === "" || assistantMessageId.length > 512 || /[\s\p{C}]/u.test(assistantMessageId)) {
+        loggerLog("warn", `[egress-io] DIAG reply-id-report BAD sid="${sessionId}" mid="${assistantMessageId}" rid=${responseId ?? "-"}`);
         return { status: 400, body: { ok: false, error: "bad-report" } };
     }
+    loggerLog("warn", `[egress-io] DIAG reply-id-report recv sid=${sessionId} mid=${assistantMessageId} rid=${responseId ?? "-"}`);
     const st = getStore()?.egressOpLogStore();
     if (!st) return { status: 503, body: { ok: false, error: "store-unavailable" } };
     let view: EgressViewRow[];
@@ -955,16 +959,17 @@ export function handleEgressReplyIdReport(raw: unknown): EgressReplyIdReportResu
     } catch {
         return { status: 503, body: { ok: false, error: "ledger-unreadable" } };
     }
-    if (view.length === 0) return { status: 409, body: { ok: false, error: "no-recorded-request" } };
+    if (view.length === 0) { loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 409 no-recorded-request`); return { status: 409, body: { ok: false, error: "no-recorded-request" } }; }
     // The host-ledger gate mirrors recordEgressReply's ledgerIsHost (:773-775):
     // this endpoint exists for HOST sessions; idless lanes keep their
     // response-time recordEgressReply path untouched.
     const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
         || (st.egressHasHostMsgid?.(sessionId) ?? false);
-    if (!ledgerIsHost) return { status: 200, body: { ok: true, skipped: "idless" } };
-    if (view.some((r) => r.msgid === assistantMessageId)) return { status: 200, body: { ok: true, skipped: "already-recorded" } };
+    if (!ledgerIsHost) { loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 200 idless (view=${view.length} rows, no host msgid)`); return { status: 200, body: { ok: true, skipped: "idless" } }; }
+    if (view.some((r) => r.msgid === assistantMessageId)) { loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 200 already-recorded`); return { status: 200, body: { ok: true, skipped: "already-recorded" } }; }
     const pending = takeEgressPendingReply(sessionId, responseId);
-    if (pending === undefined) return { status: 404, body: { ok: false, error: "no-pending-reply" } };
+    if (pending === undefined) { loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 404 no-pending-reply (view=${view.length})`); return { status: 404, body: { ok: false, error: "no-pending-reply" } }; }
+    loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → pairing pending cores=${pending.cores.length} responseId=${pending.responseId ?? "-"}`);
     try {
         // wireIndex MUST be dropped: these rows were never part of a wire
         // request, and a leftover wireIndex would join the NEXT turn's prefix
@@ -984,8 +989,10 @@ export function handleEgressReplyIdReport(raw: unknown): EgressReplyIdReportResu
             systemText,
             nowMs: Date.now(),
         });
+        loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 200 RECORDED`);
         return { status: 200, body: { ok: true } };
     } catch (err) {
+        loggerLog("warn", `[egress-io] DIAG reply-id-report sid=${sessionId} mid=${assistantMessageId} → 500 ${err instanceof Error ? err.message : String(err)}`);
         return { status: 500, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
     }
 }

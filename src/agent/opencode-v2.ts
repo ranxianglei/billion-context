@@ -1021,11 +1021,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             const data = evt.data as { sessionID?: unknown; assistantMessageID?: unknown; native?: { responseId?: unknown } } | undefined;
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
+                            const diagRid = data?.native && typeof data.native.responseId === "string" ? data.native.responseId : undefined;
+                            const diagBase = state.proxyBase ?? proxyBaseFromEnv();
+                            logHostEvent("warn", "[native-client]", `[bili-opencode] DIAG step.ended sid="${sid}" mid="${mid}" rid=${diagRid ?? "-"} base=${diagBase ? "yes" : "NO"} gate=${egressPlaneGateOn()} env=${featureEnabled("pluginEnvelope")}`);
                             if (sid && mid && egressPlaneGateOn() && featureEnabled("pluginEnvelope")) {
                                 const base = state.proxyBase ?? proxyBaseFromEnv();
                                 if (base) {
                                     const rid = data?.native && typeof data.native.responseId === "string" ? data.native.responseId : undefined;
-                                    reportEgressReplyId(base, sid, mid, rid).catch(() => {});
+                                    reportEgressReplyId(base, sid, mid, rid).catch((e) => { logHostEvent("warn", "[native-client]", `[bili-opencode] DIAG reportEgressReplyId FAILED sid=${sid} mid=${mid} err=${e instanceof Error ? e.message : String(e)}`); });
                                 }
                             }
                             continue;
