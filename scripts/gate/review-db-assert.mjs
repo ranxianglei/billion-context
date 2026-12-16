@@ -556,13 +556,15 @@ if (proxy || identity) {
 
 // ---- R6: final-turn reply write timing ---------------------------------------
 if (proxy || identity) {
-  // PROXY/IDENTITY mode: replies are recorded idless (msgid '') by
-  // recordEgressReply (src/server/egress-lane-io.ts:733) — the host's own
-  // msgid never reaches the plane (identity lane: the lift carries REQUEST
-  // ids; server replies are not host-minted, so they demote to idless like
-  // everywhere else). The last recorded ASSISTANT row (role from its core
+  // PROXY/IDENTITY mode: the last recorded ASSISTANT row (role from its core
   // bytes) must carry a server-issued rid; per-turn intermediates are checked
-  // live by the lane's proxy branch.
+  // live by the lane's proxy branch. Replies land idless (msgid '') — server
+  // replies are never host-minted — but by different paths: proxy records via
+  // recordEgressReply (egress-lane-io.ts:795); identity's ledger already
+  // carries host msgids (the codex lift rides REQUEST rows), so
+  // recordEgressReply's ledgerIsHost guard (egress-lane-io.ts:830-832) skips
+  // and the generation-time orphan capture records it instead
+  // (handoff-response.ts:158, runs for EVERY mode since #8751).
   const asstRows = flowI.filter((r) => !sysSentinel(r) && coreRole(r) === "assistant");
   const last = asstRows.length ? asstRows[asstRows.length - 1] : null;
   const hostAsst = ocMsgs.filter((r) => r.type === "assistant").length;
