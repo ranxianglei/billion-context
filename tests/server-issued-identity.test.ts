@@ -9,13 +9,15 @@
  * server-issued "" msgid, and the rid diffEgressView allocates IS the
  * message's stable number (the ACP tag "m"+rid). Matching never depends on
  * the hash: structural key + occurrence order pair a resend with its row,
- * so an edited message is a +U on the SAME rid, not a re-base.
+ * so an edit lands on the SAME rid — and since the 2026-12-16 no-U ruling
+ * the accepted row is FROZEN: the edit is dropped, never recorded as a U.
  *
  * Pinned here:
  *  1. first turn records: msgid "", rids dense from 1, system row 0;
  *  2. an identical resend is a no-op (zero ops, rids preserved);
- *  3. an EDIT on an idless row is a +U on the same rid (record-only
- *     permissive — no hash match involved);
+ *  3. an EDIT on an idless row is FROZEN — zero ops, the ledger's bytes win
+ *     (2026-12-16 owner ruling; the record-only "edit = +U" contract is
+ *     superseded);
  *  4. an append continues the rid sequence above the frontier;
  *  5. duplicate-content rows (ClusterCounter _N variants) stay distinct —
  *     occurrence matching, no collapse;
@@ -103,20 +105,26 @@ test("2: an identical idless resend is a no-op — zero ops, rids preserved", { 
     assert.deepEqual(view.map((r) => r.rid), [0, 1, 2], "rids preserved");
 });
 
-test("3: an EDIT on an idless row is a +U on the SAME rid — no hash match, no re-base", { timeout: 60_000 }, () => {
+test("3: an EDIT on an idless row is FROZEN — zero ops, the ledger's bytes win (2026-12-16 no-U ruling)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-idless-3";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
     // the client edits its own history: the content hash CHANGES (the kernel
     // re-mints), yet the row is matched by structure + occurrence order —
-    // the rid is the identity, not the fingerprint.
+    // the rid is the identity, not the fingerprint. Under the 2026-12-16
+    // no-U ruling the accepted row is FROZEN: the drift is dropped, never
+    // recorded as a U (the old permissive "edit = +U" contract is gone).
     const view = turn(st, sid, [M(H(1), "hello"), M(H(9), "the answer, corrected", "assistant")]);
     assert.deepEqual(view.map((r) => [r.msgid, r.rid]), [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2]], "same rids — no re-base");
     const u = flowOps(dbOf(st), sid).filter((o) => o.row_type === "U");
-    assert.equal(u.length, 1, "exactly one U — the edited row");
-    assert.equal(u[0]!.rid, 2, "the U lands on the row's issued rid");
+    assert.equal(u.length, 0, "zero U — the edited row is frozen to the ledger bytes");
     const row = view.find((r) => r.rid === 2)!;
-    assert.ok(row.bytes.includes("corrected"), "the edited bytes are live");
+    assert.ok(row.bytes.includes("the answer"), "the ledger's bytes are live");
+    assert.ok(!row.bytes.includes("corrected"), "the client's edit never lands");
+    // a repeated drifted resend stays op-free (the freeze is idempotent)
+    const before = flowCount(dbOf(st), sid);
+    turn(st, sid, [M(H(1), "hello"), M(H(9), "the answer, corrected", "assistant")]);
+    assert.equal(flowCount(dbOf(st), sid), before, "a repeated drifted resend records NOTHING");
 });
 
 test("4: an idless append continues the rid sequence above the frontier", { timeout: 60_000 }, () => {
@@ -328,4 +336,38 @@ test("10: a multi-part reply is idempotent — a repeated 2-message reply at the
     const ok3 = recordEgressReply(sid, reply2, undefined, st);
     assert.equal(ok3, true, "a genuinely different continuation is recorded");
     assert.equal(st.egressStateView(sid).length, after.length + 2, "the new continuation adds two rows");
+});
+
+test("11: a record-only/idless lane keeps recording its reply after an ordering repair mints an acp_turn_sep carrier — the server-issued separator is NOT a host id (run4 proxy rv4-rv6: the carrier flipped ledgerIsHost and the assistant reply was never appended)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-idless-carrier-11";
+    // An idless request turn records under "" (the kernel minted no client id).
+    turn(st, sid, [M(H(1), "what is 2+2?")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "idless session is not proven before any ordering repair");
+
+    // The Responses ordering repair appends its SERVER-ISSUED turn-separator
+    // carrier (msgid=acp_turn_sep_1, role=user/text) through the normal
+    // recordEgressTurn path — it lands in flow AND state as the only non-empty,
+    // non-system msgid in the session (kernel/src/turn-separator.ts:5-17: a
+    // protocol-ordering artifact, not compressible raw history).
+    turn(st, sid, [M(H(1), "what is 2+2?"), M("acp_turn_sep_1", "\n\n", "user")]);
+    const withCarrier = st.egressStateView(sid);
+    assert.ok(withCarrier.some((r) => r.msgid === "acp_turn_sep_1"), "the ordering-repair carrier is in the view");
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "the acp_turn_sep carrier is server-issued, not client proof — the session stays idless");
+
+    // The reply is STILL recorded at return time. PRE-FIX the view-based
+    // ledgerIsHost check counted the carrier and skipped the reply — the
+    // opencode2proxyreview rv4-rv6 reply check failed ("last is I/tool
+    // msgid='' — no assistant reply recorded"). The separator exclusion
+    // (e0165d1a gate arming + b0697d0b reply/orphan path) keeps a record-only /
+    // idless lane recording its reply after an ordering repair.
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, undefined, st);
+    assert.equal(ok, true, "the reply is recorded despite the ordering-repair carrier");
+    const after = st.egressStateView(sid);
+    assert.equal(after.length, withCarrier.length + 1, "exactly one new row — the reply");
+    const replyRow = after[after.length - 1]!;
+    assert.equal(replyRow.msgid, "", "the reply carries the server-issued \"\" identity");
+    assert.equal(replyRow.role, "assistant");
+    assert.ok(replyRow.bytes!.includes(H(2)), "the reply bytes carry the deterministic kernel id");
 });

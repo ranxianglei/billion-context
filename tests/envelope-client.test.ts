@@ -1,8 +1,10 @@
 // Plugin envelope (discussions/7978) — unit tests for the CLIENT state
 // machine (src/agent/envelope-client.ts): the create → ack → append →
-// 400-recreate cycle that src/agent/pi.ts runs on the pi wire. The e2e
-// test drives the server with a scripted wire client; these tests pin the
-// client side (what a real client must send, in what order).
+// 400-recreate cycle the hosts run on the wire. #8716: the anchor is the
+// SERVER-ISSUED message number (rid) echoed from the ack, and the tail is cut
+// at the acked ELEMENT count — so a client with no msgid of its own (tool
+// results ride as "") can still append. The e2e test drives the server with a
+// scripted wire client; these tests pin the client side.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -15,89 +17,146 @@ test("first request is a create carrying the full branch", () => {
     const env = c.shape("s1", [E("u1"), E("a1", "assistant"), E("u2")]);
     assert.equal(env?.cmd, "create");
     assert.equal(env.entries.length, 3);
+    assert.equal(env.anchorRid, undefined);
     assert.equal(env.anchorId, undefined);
 });
 
-test("after a 200 + well-formed ack the next request appends from the anchor", () => {
+test("after a 200 + well-formed ack the next request appends from the acked rid", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("a1", "assistant"), E("u2")];
     c.shape("s1", branch);
-    c.noteResponse("s1", 200, { "x-bili-ack": "4,3" });
-    // one more entry landed on the branch since the ack:
+    c.noteResponse("s1", 200, { "x-bili-ack": "7,3" }); // base rid=7 (last element), count=3
     const env = c.shape("s1", [...branch, E("a2", "assistant"), E("u3")]);
     assert.equal(env?.cmd, "append");
-    assert.equal(env.anchorId, "u2"); // the LAST entry covered by the ack
+    assert.equal(env.anchorRid, 7); // the server-issued rid of the last acked element
+    assert.equal(env.anchorId, "u2"); // the msgid rides along for the stage-0 pin handoff
     assert.deepEqual(env.entries.map((e) => e.id), ["a2", "u3"]); // ONLY the new tail
 });
 
-test("ack without a newer entry -> create (nothing to append)", () => {
+test("a client with NO msgid (tool results ride as \"\") still appends on the rid anchor (#8695/#8716)", () => {
+    // The OLD msgid anchor could not anchor on "" (a class, not an identity),
+    // so a turn ending on a tool result forced a create (#8696). The rid
+    // anchor is server-issued, so "" entries append fine — incrementality is
+    // kept for every turn shape.
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "1,1" });
+    const turn2 = [E("u1"), E("a1", "assistant"), E("", "tool"), E("", "tool")];
+    const env = c.shape("s1", turn2);
+    assert.equal(env?.cmd, "append"); // count=1 < 4 → append (was: forced create under #8696)
+    assert.equal(env.anchorRid, 1);
+    assert.equal(env.anchorId, "u1"); // entries[count-1] = u1 (a real id)
+    assert.deepEqual(env.entries.map((e) => e.id), ["a1", "", ""]);
+});
+
+test("an append whose anchor element is \"\" still carries a valid anchorRid (#8695)", () => {
+    // The last acked element is a "" tool result: anchorId is "" (no msgid),
+    // but anchorRid is the server-issued rid — the server reconciles on the
+    // rid, so the append is valid (the stage-0 pin degrades to append-all,
+    // safe). This is exactly the case #8696 had to force-create around.
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" }); // base rid=3 (the "" element), count=3
+    const env = c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool"), E("a2", "assistant")]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 3);
+    assert.equal(env.anchorId, ""); // entries[count-1] is the "" tool result
+    assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
+});
+
+test("ack without a newer entry -> EMPTY-TAIL append (no-growth retry; 2026-12-15 fence)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
-    const env = c.shape("s1", branch); // unchanged branch
-    assert.equal(env?.cmd, "create"); // anchor is the LAST entry -> no tail
+    const env = c.shape("s1", branch); // the branch did NOT grow (empty-completion retry)
+    // Nothing new to append — but a create here would be FENCED on the live
+    // ledger (envelope_create_not_first), so the client ships an empty tail:
+    // the server rebuilds the acked prefix, records nothing, re-acks the same
+    // boundary. The session survives the no-growth turn instead of dying.
+    assert.equal(env?.cmd, "append");
+    assert.deepEqual(env.entries, []);
+    assert.equal(env.anchorRid, 2);
+    assert.equal(env.anchorId, "u2");
 });
 
-test("hard 400 (reanchor/malformed) drops the ack -> next request re-creates", () => {
+test("hard 400 (reanchor) surfaces the fault and KEEPS the ack — no silent create-resend", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_reanchor" });
+    assert.equal(c.lastError, "status=400 fault=envelope_reanchor", "the fault is surfaced for the host log");
+    // the self-heal (drop the ack → re-create) is REMOVED: the ack is kept, so
+    // the next turn appends from the retained rid instead of silently
+    // re-sending the whole branch.
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create"); // the only recovery: full branch again
-    assert.equal(env.entries.length, 4);
+    assert.equal(env?.cmd, "append", "the ack is kept — no silent create-resend");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"]);
 });
 
-test("non-200 without an ack (network error / 5xx) also falls back to create", () => {
+test("non-200 without an ack (network error / 5xx) surfaces the fault and keeps the ack", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 502, {});
+    assert.equal(c.lastError, "status=502", "the fault is surfaced for the host log");
+    // the self-heal is REMOVED: the ack is kept, so the next turn appends
+    // from the retained rid instead of silently re-creating.
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create");
+    assert.equal(env?.cmd, "append", "the ack is kept — no silent create-resend");
 });
 
-test("malformed ack header (gate off / record skipped) keeps create mode", () => {
+test("200 without an ack (record skipped, #8718) keeps the ack — the next turn re-ships the same tail as an append", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
-    c.noteResponse("s1", 200, {}); // no x-bili-ack at all
-    const env = c.shape("s1", [...branch, E("u3")]);
-    assert.equal(env?.cmd, "create");
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
+    c.shape("s1", [...branch, E("u3")]); // this turn's record is swallowed → 200, no ack
+    c.noteResponse("s1", 200, {});
+    const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
+    assert.equal(env?.cmd, "append", "the ack survives a record skip — the boundary never advanced past unrecorded elements");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"], "the swallowed tail re-ships with the new entry (create mode is fenced on a live ledger since 2026-12-15)");
 });
 
-test("compaction/fork: the acked id vanished from the branch -> create", () => {
+test("200 with a malformed base (base <= 0) keeps the ack — no silent create reset (#8738)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" }); // good ack: base=2, count=2
+    c.shape("s1", [...branch, E("u3")]);                // this turn's ack carries a malformed base
+    c.noteResponse("s1", 200, { "x-bili-ack": "0,3" }); // base=0 → malformed: KEEP the prior ack
+    const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
+    assert.equal(env?.cmd, "append", "a malformed base does not reset to create — the prior ack is kept");
+    assert.equal(env.anchorRid, 2, "the boundary is still the last good ack (base 2)");
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3", "u4"]);
+});
+
+test("a concurrent no-ack 200 on the same sid does NOT consume the boundary — the acked response still records it (2026-12-16 dsh stub-cell fix)", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2")];
+    c.shape("s1", branch);                                  // create, sent=2
+    c.noteResponse("s1", 200, {});                          // a concurrent/duplicate no-ack 200 lands FIRST — must not consume `sent`
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });     // the real acked response lands a moment later — still records the boundary
+    const env = c.shape("s1", [...branch, E("u3")]);
+    assert.equal(env?.cmd, "append", "the acked response recorded the boundary despite the earlier no-ack 200 — otherwise the next request would shape a create the fence rejects (session spent)");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u3"]);
+});
+
+test("compaction/fork: the branch shrank to/below the acked prefix -> create", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2"), E("u3")];
     c.shape("s1", branch);
     c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
-    // fold retired u1..u2 — the branch now starts after the ack anchor:
+    // fold retired u1..u2 — the branch is now shorter than the acked prefix:
     const env = c.shape("s1", [E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create");
-});
-
-test("anchor at index 0 -> create (no prefix proof); anchor mid-branch -> append", () => {
-    // The ack anchor is the LAST id the client SENT. If it sits at index 0
-    // of the branch, the client has no proof of any prefix the ledger owns
-    // — it must re-create. Mid-branch it appends the tail.
-    const c = new EnvelopeClientState();
-    c.shape("s1", [E("u0"), E("u1"), E("u2")]);
-    // simulate an ack whose anchor (u2) is mid-branch after the branch grew
-    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" }); // last sent = u2
-    const env = c.shape("s1", [E("u0"), E("u1"), E("u2"), E("u3")]);
-    assert.equal(env?.cmd, "append");
-    assert.equal(env.anchorId, "u2");
-
-    const d = new EnvelopeClientState();
-    d.shape("s2", [E("u0")]);
-    d.noteResponse("s2", 200, { "x-bili-ack": "1,1" }); // last sent = u0 (index 0)
-    const env2 = d.shape("s2", [E("u0"), E("u1")]);
-    assert.equal(env2?.cmd, "create"); // index 0 -> no prefix proof
+    assert.equal(env?.cmd, "create"); // count=3 >= entries.length=2 -> create
 });
 
 test("a response for a session that sent no envelope never stamps state", () => {
@@ -109,7 +168,6 @@ test("a response for a session that sent no envelope never stamps state", () => 
 
 test("ack table is bounded (oldest evicted past the cap)", () => {
     const c = new EnvelopeClientState(2);
-    // 3-entry branch so the ack anchor (last sent = u2) sits mid-branch
     const branch = [E("u0"), E("u1"), E("u2")];
     const ack = (sid: string) => {
         c.shape(sid, branch);
@@ -127,24 +185,6 @@ test("ack table is bounded (oldest evicted past the cap)", () => {
     assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
 });
 
-test("lastSent table is bounded like acks (oldest evicted past the cap)", () => {
-    const c = new EnvelopeClientState(2);
-    const branch = [E("u0"), E("u1"), E("u2")];
-    // send without noteResponse: the response never comes back (crash/drop)
-    c.shape("s1", branch);
-    c.shape("s2", branch);
-    c.shape("s3", branch); // evicts s1's lastSent entry
-    // s1's entry is gone -> its late response can't stamp an ack
-    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
-    const env = c.shape("s1", [...branch, E("u3")]);
-    assert.equal(env?.cmd, "create");
-    // s3's entry survived -> its response stamps the ack -> append
-    c.noteResponse("s3", 200, { "x-bili-ack": "3,3" });
-    const env3 = c.shape("s3", [...branch, E("u3")]);
-    assert.equal(env3?.cmd, "append");
-    assert.deepEqual(env3.entries.map((e) => e.id), ["u3"]);
-});
-
 test("empty branch / empty sid -> nothing to send", () => {
     const c = new EnvelopeClientState();
     assert.equal(c.shape("s1", []), undefined);
@@ -154,12 +194,13 @@ test("empty branch / empty sid -> nothing to send", () => {
 // ── 2026-12-04 owner ruling: the envelope is the ONLY id protocol ─────────
 // NO fallback to the legacy full-resend msgid stamp and NO permanent
 // disable: a 400 + x-bili-env-fault: envelope_malformed (payload
-// unacceptable — client/server version skew, an uncarriable shape) forgets
-// the ack (the next turn re-sends `create`) AND surfaces the fault through
-// `lastError` so the host logs it. A stuck-400 session is now visible by
-// construction instead of hiding on a legacy lane the ruling removed.
+// unacceptable — client/server version skew, an uncarriable shape) surfaces
+// the fault through `lastError` so the host logs it, and KEEPS the ack (the
+// silent create-resend self-heal was removed). A stuck-400 session is
+// visible by construction instead of hiding on a legacy lane the ruling
+// removed.
 
-test("400 + envelope_malformed surfaces loudly and retries create (no fallback, no disable)", () => {
+test("400 + envelope_malformed surfaces loudly and keeps the ack (no fallback, no disable)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
@@ -167,16 +208,18 @@ test("400 + envelope_malformed surfaces loudly and retries create (no fallback, 
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
     assert.equal(c.lastError, "status=400 fault=envelope_malformed", "the fault is surfaced for the host log");
-    // the session KEEPS the envelope protocol — next turn re-creates
-    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")])?.cmd, "create");
+    // the session KEEPS the envelope protocol AND the ack — the self-heal is
+    // removed, so the next turn appends from the retained rid (no silent
+    // create-resend).
+    assert.equal(c.shape("s1", [...branch, E("u3"), E("u4")])?.cmd, "append");
     // a recovered 200 + ack clears the surfaced fault
     c.noteResponse("s1", 200, { "x-bili-ack": "4,4" });
     assert.equal(c.lastError, "", "a healthy response clears the last fault");
-    // the branch now holds u1..u4 (the acked tail) + the new u5
+    // the branch now holds u1..u4 (the acked prefix) + the new u5
     assert.equal(c.shape("s1", [E("u1"), E("u2"), E("u3"), E("u4"), E("u5")])?.cmd, "append");
 });
 
-test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload fault)", () => {
+test("400 + envelope_reanchor keeps the ack (ledger drift is not a payload fault)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1"), E("u2")];
     c.shape("s1", branch);
@@ -184,10 +227,10 @@ test("400 + envelope_reanchor stays recoverable (ledger drift is not a payload f
     c.shape("s1", [...branch, E("u3")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_reanchor" });
     const env = c.shape("s1", [...branch, E("u3"), E("u4")]);
-    assert.equal(env?.cmd, "create", "reanchor recovery = one create — the session keeps the envelope");
+    assert.equal(env?.cmd, "append", "the ack is kept — the session keeps the envelope, no silent create-resend");
 });
 
-test("400 without a fault header stays recoverable (upstream error, not a payload fault)", () => {
+test("400 without a fault header: the client retries create, the server fences it (session spent, 2026-12-15)", () => {
     const c = new EnvelopeClientState();
     const branch = [E("u1")];
     c.shape("s1", branch);
@@ -201,11 +244,148 @@ test("a malformed 400 on one sid leaves other sessions on the normal flow", () =
     // s1 sends and gets the payload fault
     c.shape("s1", [E("u1")]);
     c.noteResponse("s1", 400, { "x-bili-env-fault": "envelope_malformed" });
-    // s2 (a different sid) flows normally: send → ack → append (the acked
-    // entry must sit mid-branch — an append anchors past at least one entry)
+    // s2 (a different sid) flows normally: send → ack → append
     c.shape("s2", [E("u1"), E("u2")]);
     c.noteResponse("s2", 200, { "x-bili-ack": "2,2" });
     assert.equal(c.shape("s2", [E("u1"), E("u2"), E("u3")])?.cmd, "append", "s2 keeps its ack flow — s1's fault never touched it");
     // s1 retries create next turn — never silenced, never on a legacy lane
     assert.equal(c.shape("s1", [E("u1"), E("u2")])?.cmd, "create", "s1 retries create, never silenced");
+});
+
+// ── #8716: a multi-round tool loop APPENDS every round after the first —
+// the old ""-anchor create-fallback (#8696) is gone, so incrementality is
+// kept for every turn shape (including turns that end on a "" tool result).
+test("a multi-round tool loop appends every round after the first (#8716)", () => {
+    const c = new EnvelopeClientState();
+    let rid = 0;     // cumulative server-issued message number
+    let count = 0;   // cumulative acked element count (the server's view size)
+    const send = (branch: { id: string; msg: unknown }[], newTail: number) => {
+        const env = c.shape("s1", branch);
+        assert.ok(env, "envelope must be sent");
+        if (env.cmd === "append") {
+            assert.ok(env.anchorRid !== undefined && env.anchorRid > 0, "an append must carry the server-issued rid anchor");
+            assert.equal(env.entries.length, newTail, "append ships only the new tail");
+        }
+        // the server acks base=rid of the last element, count=elements in view
+        rid += newTail;
+        count = branch.length;
+        c.noteResponse("s1", 200, { "x-bili-ack": `${rid},${count}` });
+        return env;
+    };
+    const u1 = E("u1");
+    assert.equal(send([u1], 1).cmd, "create"); // round 0: create [u1] → rid 1, count 1
+    const a1 = E("a1", "assistant"), tr = E("", "tool");
+    const t1 = [u1, a1, tr, tr];
+    assert.equal(send(t1, 3).cmd, "append"); // round 1: append [a1,"",""] → rid 4, count 4
+    const a2 = E("a2", "assistant");
+    const t2 = [...t1, a2, tr];
+    assert.equal(send(t2, 2).cmd, "append"); // round 2: append [a2,""] → rid 6, count 6
+    const t3 = [...t2, E("a3", "assistant")];
+    const env3 = c.shape("s1", t3); // round 3: append [a3]
+    assert.ok(env3, "round 3 must send an envelope");
+    assert.equal(env3.cmd, "append");
+    assert.equal(env3.anchorRid, 6);
+    assert.deepEqual(env3.entries.map((e) => e.id), ["a3"]);
+});
+
+// ── #8718: a FOLD shrinks the server's view count but NOT the client's branch.
+// The tail boundary must be the client's own acked branch length, never the
+// server's (folded) ack count — otherwise the fold's tail gets re-sent as "new"
+// (duplicate wire elements + duplicate ledger rows). The old code cut at the
+// server's count, so a fold (K elements → 1 carrier) made it under-count and
+// re-ship the K−1 already-recorded elements.
+test("a fold shrinks the server count but the client's tail boundary stays its own branch length (#8718)", () => {
+    const c = new EnvelopeClientState();
+    // round 0: create a 10-element branch.
+    const branch10 = Array.from({ length: 10 }, (_, i) => E(`e${i + 1}`));
+    assert.equal(c.shape("s1", branch10)?.cmd, "create");
+    // the server records all 10, then folds the first 4 into ONE summary
+    // carrier → the server view is now 7 elements. The ack reports base_rid=10
+    // (the last element's rid) and the SERVER's folded count = 7.
+    c.noteResponse("s1", 200, { "x-bili-ack": "10,7" });
+    // round 1: the branch grew to 12. The client must cut at its OWN acked
+    // boundary (10), not the server's folded count (7).
+    const branch12 = [...branch10, E("e11"), E("e12")];
+    const env = c.shape("s1", branch12);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 10);
+    assert.deepEqual(
+        env.entries.map((e) => e.id),
+        ["e11", "e12"], // ONLY the new tail — NOT [e8..e12] (the fold's re-ship)
+        "the tail cuts at the client's branch length, immune to the server's fold",
+    );
+});
+
+test("back-to-back folds do not accumulate a stale tail boundary (#8718)", () => {
+    const c = new EnvelopeClientState();
+    const b = Array.from({ length: 8 }, (_, i) => E(`m${i + 1}`));
+    c.shape("s1", b);
+    c.noteResponse("s1", 200, { "x-bili-ack": "8,8" }); // base 8, server count 8 (no fold yet)
+    // turn: append 2, server folds 3 → server count drops to 7, branch is 10.
+    c.shape("s1", [...b, E("m9"), E("m10")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "10,7" }); // server folded → count 7
+    // next turn: branch 12. Boundary must be the client's 10, not the server's 7.
+    const env = c.shape("s1", [...b, E("m9"), E("m10"), E("m11"), E("m12")]);
+    assert.equal(env?.cmd, "append");
+    assert.deepEqual(env.entries.map((e) => e.id), ["m11", "m12"], "each fold leaves the boundary at the client's last acked length");
+});
+
+// ── 2026-12-15 create fence: the branch-SHRANK case (ack.count > entries.length)
+// falls through to create — which the server fences on a live ledger. A rewrite
+// envelope command is the follow-up; until then a shrunk session is spent.
+test("a shrunk branch (compaction/fork) shapes create — fenced on a live ledger", () => {
+    const c = new EnvelopeClientState();
+    const branch = [E("u1"), E("u2"), E("u3")];
+    c.shape("s1", branch);
+    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
+    // the branch SHRANK below the acked count (compaction rewrote history)
+    const env = c.shape("s1", [E("u1")]);
+    assert.equal(env?.cmd, "create", "a shrunk branch has no append tail — it shapes create");
+    assert.deepEqual(env.entries.map((e) => e.id), ["u1"]);
+});
+
+// ── host persistence (2026-12-15 fence): a per-turn-restarted host (dsh) must
+// restore its acked boundary or its next turn shapes a fenced create.
+test("hydrate seeds a boundary so the next shape appends instead of creating", () => {
+    const c = new EnvelopeClientState();
+    c.hydrate("s1", { base: 3, count: 3 });
+    const env = c.shape("s1", [E("u1"), E("u2"), E("u3"), E("u4")]);
+    assert.equal(env?.cmd, "append", "a hydrated boundary appends from the restored rid");
+    assert.equal(env.anchorRid, 3);
+    assert.equal(env.anchorId, "u3");
+    assert.deepEqual(env.entries.map((e) => e.id), ["u4"]);
+});
+
+test("hydrate is a no-op over a live ack (the running session wins)", () => {
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "1,1" });
+    c.hydrate("s1", { base: 99, count: 99 }); // a stale file must not clobber the live ack
+    const env = c.shape("s1", [E("u1"), E("u2")]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 1, "the live ack (base 1) wins over the stale hydrate");
+});
+
+test("hydrate rejects a malformed boundary (non-positive / non-integer)", () => {
+    const c = new EnvelopeClientState();
+    c.hydrate("s1", { base: 0, count: 3 });
+    assert.equal(c.boundary("s1"), undefined, "base must be positive");
+    c.hydrate("s2", { base: 3, count: -1 });
+    assert.equal(c.boundary("s2"), undefined, "count must be positive");
+    c.hydrate("s3", undefined);
+    assert.equal(c.boundary("s3"), undefined, "no boundary to hydrate");
+    // a valid hydrate still lands
+    c.hydrate("s4", { base: 2, count: 2 });
+    assert.deepEqual(c.boundary("s4"), { base: 2, count: 2 });
+});
+
+test("boundary reads the live acked boundary (what a host would persist)", () => {
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1"), E("u2")]);
+    assert.equal(c.boundary("s1"), undefined, "no boundary before the first ack");
+    c.noteResponse("s1", 200, { "x-bili-ack": "2,2" });
+    assert.deepEqual(c.boundary("s1"), { base: 2, count: 2 });
+    c.shape("s1", [E("u1"), E("u2"), E("u3")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "3,3" });
+    assert.deepEqual(c.boundary("s1"), { base: 3, count: 3 }, "the boundary tracks the last ack");
 });

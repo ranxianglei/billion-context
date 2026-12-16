@@ -2960,7 +2960,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
-                captureHandoffJson(reply, prepared.protocol, json);
+                // A SIDE request (title/compaction/etc.) must never carry the
+                // main session id into reply recording: its capture would pair
+                // with the MAIN conversation's pending reply intent and record
+                // side content under the host id. Side streaming paths already
+                // pass undefined; the JSON path pins the same boundary.
+                captureHandoffJson(reply, prepared.protocol, json, prepared.sidePassthrough ? undefined : prepared.session.id);
                 reply?.save();
                 res.end(JSON.stringify(json));
             } catch {

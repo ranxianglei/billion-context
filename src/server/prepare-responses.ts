@@ -56,10 +56,10 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -152,6 +152,13 @@ export async function prepareResponses(
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let responsesProjection: ResponsesProjection | undefined;
     let rebuiltInput: ResponseInputItem[] | string = parsed.input;
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log — a swallowed record failure (concurrent write /
+    // corrupt log) must NOT advance the client's tail boundary past unrecorded
+    // elements (silent permanent context loss). No ack → the client keeps its
+    // boundary and re-appends the tail next turn → self-heal (create is fenced
+    // on a non-empty ledger, so re-append — not re-create — is the recovery).
+    let egressRecordOk = false;
     let toolsOut = parsed.tools;
     let transformOk = false;
     let responsesDevContent: string | undefined;
@@ -242,7 +249,7 @@ export async function prepareResponses(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -295,7 +302,7 @@ export async function prepareResponses(
         // (the lane's native system carrier). Legacy bodies (input present)
         // flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
@@ -309,7 +316,7 @@ export async function prepareResponses(
             if (env.cmd === "create") {
                 parsed.input = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
@@ -357,6 +364,10 @@ export async function prepareResponses(
         // feed runStage0 below, which dispatches full vs incremental pin
         // exactly as the openai lane does (same shared stage-0 helper).
         if (env !== undefined) {
+            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
+            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
+            // re-prepare (#8452) exactly like the replay fence below.
+            if (!isReprepare) checkCreateNotFirst(env, sessionId);
             checkAppendAnchor(env, sessionId);
             // #8452 fold-rebuild: skip the replay fence for the internal
             // post-fold re-prepare (same envelope, tail already recorded);
@@ -735,12 +746,15 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
-                    conversation: laneCore,
+                    conversation: stampEgressCitations(laneCore),
                     systemText: projection.systemParts.join("\n\n"),
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8552: pass the client-identity channel state so the record catch can
+                    // refine egress_identity → envelope_required when this turn had NO channel.
+                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
                     // declaration rides the body; the storage layer faults it
                     // (400 + chain_anchor_unresolved, nothing recorded) when
@@ -750,6 +764,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // A clean full resend carrying the id is unaffected.
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) laneCore = rebuilt;
@@ -902,7 +917,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
@@ -1073,9 +1088,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
-        // this ack (op_seq + element count) — unparseable/absent → re-create.
+        // this ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps
+        // the prior boundary and re-appends (#8738 keeps the ack; a create on a
+        // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            const ack = envRaw !== undefined && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,

@@ -52,14 +52,17 @@
 // available on all observed surfaces.
 
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
-import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportEgressReplyIntent, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
-import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { createEnvelopeAttach, envelopeWireEntries, type EnvelopePersist } from "./envelope-attach.js";
+import { stateDir } from "../paths.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
@@ -413,7 +416,34 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // instance state: the SDK's ack machine (create/append shaping), plus
         // once-per-(session,reason) log dedup sets (cap 64, same discipline
         // as the pi/dsh lanes).
-        const envelopeAttach = createEnvelopeAttach();
+        // 2026-12-15 create fence + #8732: opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the envelope client's
+        // in-memory ack boundary dies with the process — a post-restart turn
+        // would shape a `create`, which the fence rejects on a live ledger
+        // (session spent, every turn). Persist the boundary per sid under the
+        // billion-context state dir (same pattern as dsh-native) so the next
+        // turn hydrates and appends.
+        const envAckDir = path.join(stateDir(), "opencode-envelope-acks");
+        const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
+        const opencodeEnvelopePersist: EnvelopePersist = {
+            load(sid) {
+                try {
+                    const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
+                    if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
+                        typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
+                    return undefined;
+                } catch { return undefined; }
+            },
+            save(sid, boundary) {
+                // best-effort: a failed save only costs the NEXT turn its append
+                // (a visible 400), never corrupts a live session.
+                try {
+                    mkdirSync(envAckDir, { recursive: true });
+                    writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
+                } catch { /* best-effort */ }
+            },
+        };
+        const envelopeAttach = createEnvelopeAttach(opencodeEnvelopePersist);
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
         const envelopeStampedSids = new Set<string>();
@@ -427,6 +457,26 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (envelopeBailLogged.size > 64) envelopeBailLogged.clear();
             envelopeBailLogged.add(key);
             logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
+        };
+
+        /** Diagnostic for the envelope "entries unavailable" bail: was the
+         *  harvest missing, or did the harvested id count diverge from the wire
+         *  conversation? attach()'s bail message conflates the two; this pins
+         *  down which so the h_ re-anchor root cause can be fixed. Logged per
+         *  occurrence (not deduped) — a bail that fires every turn is itself the
+         *  signal (systemic vs sporadic). */
+        const logEnvelopeBailDiag = (sid: string, body: Record<string, unknown>, ids: string[] | undefined): void => {
+            const hs = harvestState(sid);
+            const conv = Array.isArray(body.messages) ? body.messages
+                : Array.isArray(body.contents) ? body.contents
+                : Array.isArray(body.input) ? body.input
+                : null;
+            let firstRole = "?";
+            if (conv !== null && conv.length > 0) {
+                const first = conv[0] as Record<string, unknown> | undefined;
+                if (first !== undefined && typeof first.role === "string") firstRole = first.role;
+            }
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope-bail-diag — sid=${sid} — harvest=${hs.exists ? "yes" : "NO"} harvestCount=${hs.count} harvestAgeMs=${hs.ageMs} idsLen=${ids === undefined ? "undef" : ids.length} wireConvLen=${conv === null ? "none" : conv.length} firstRole=${firstRole}`);
         };
 
         /** The envelope stamp for one http.request turn. Runs LAST in the
@@ -477,7 +527,12 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             // ONLY id channel — no legacy #5825 event.messages fallback; the
             // server pins from the envelope and adjudicates (empty ids ride as
             // "" under their dispatched rid).
-            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body)));
+            const env = envelopeAttach.attach(body, sid, () => {
+                const ids = alignedMsgIdsForWireAuto(sid, body);
+                const entries = envelopeWireEntries(body, ids);
+                if (entries === undefined) logEnvelopeBailDiag(sid, body, ids);
+                return entries;
+            });
             if (env === undefined) {
                 if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
                 return;
@@ -497,12 +552,16 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  conversation header is stamped by the client on every envelope
          *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
          *  set is a second guard). ANY non-200 must reach the SDK too: its
-         *  contract (envelope-client.ts noteResponse) is "any failure →
-         *  forget the ack — create is the ONLY recovery path", so gating on
-         *  the ack header (stamped only on 200) kept a dead anchor after a
-         *  hard 400 and looped envelope_reanchor forever. A host without the
-         *  seam never records acks — every turn re-creates (the universal
-         *  recovery, still correct, just no append anchors). */
+         *  noteResponse records the fault through `lastError`, which this
+         *  handler logs, so a stuck session stays visible instead of failing
+         *  silently. The old self-heal (drop the ack on any failure → the
+         *  next turn re-creates) was REMOVED (#8738) — the ack is kept now, so
+         *  a hard fault no longer triggers a silent create-resend, and cannot:
+         *  with create FENCED on a non-empty ledger (2026-12-15) a forgotten
+         *  ack would make the next create reject and spend the session. A host
+         *  without the seam never records acks — every turn degrades to
+         *  create, which is allowed for the FIRST message only and fenced
+         *  after. */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
             if (response === undefined) return;
@@ -510,6 +569,23 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (req === undefined || typeof req.headers?.get !== "function") return;
             const sid = req.headers.get("x-bili-plugin-conversation");
             if (sid === null || sid.length === 0) return;
+            // A SIDE request (agent "title") shares the conversation id but never
+            // sent an envelope — maybeAttachEnvelope skips it on the way out. Its
+            // response must not touch the ack state either. The title model is
+            // often absent, so the side dispatch 404s; that 404 hit
+            // noteResponse's non-200 branch and deleted the MAIN request's
+            // in-flight `sent`, so the main's real ack (same sid) landed on an
+            // empty `sent` and was dropped — the boundary never formed and the
+            // next request shaped a `create` the fence rejects
+            // (`envelope_create_not_first`), bricking every later turn. Mirrors
+            // the request-side skip above. The agent rides the stamped request
+            // header stampHeaders sets (x-bili-plugin-agent) — the same channel
+            // maybeAttachEnvelope reads e.agent from; e.agent on the response
+            // event is a belt-and-braces fallback.
+            const agentHdr = req.headers.get("x-bili-plugin-agent");
+            const evtAgent = typeof e.agent === "string" ? e.agent.trim() : "";
+            if ((agentHdr !== null && TITLE_SIDE_AGENTS.has(agentHdr.trim())) ||
+                (evtAgent.length > 0 && TITLE_SIDE_AGENTS.has(evtAgent))) return;
             envelopeAttach.noteResponse(sid, response.status, response.headers);
             const err = envelopeAttach.client.lastError;
             if (err.length === 0) return;
@@ -517,7 +593,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (envelopeFaultLogged.has(key)) return;
             if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
             envelopeFaultLogged.add(key);
-            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
         };
 
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
@@ -627,8 +703,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (respReg) registrations.push(respReg);
         } catch {
             // hosts without an http.response seam keep the 30s pending TTL
-            // fallback (incremental); the envelope re-creates every turn
-            // (the universal recovery — still correct, just no append anchors)
+            // fallback (incremental); the envelope degrades to a `create` every
+            // turn, which the fence allows for the FIRST message only (a later
+            // create is rejected — the session is spent), so the seam is
+            // mandatory for any envelope session that outlives its first turn.
         }
 
         try {
@@ -929,6 +1007,32 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
                             const parent = data && typeof data.parentID === "string" ? data.parentID : "";
                             if (data !== undefined && sid && parent && parent !== sid) derivedParent.set(sid, { parent, boundary: normalizeForkBoundary(data.boundary) });
+                            continue;
+                        }
+                        if (evt?.type === "session.step.started") {
+                            // #8732: the host now KNOWS the message id it
+                            // persists for this assistant step — and opencode
+                            // fires session.step.started at the step's FIRST
+                            // provider event, while the response is still
+                            // generating. Report the intent so the proxy
+                            // pairs it at response-capture time (inside the
+                            // relay pipeline, before the response is
+                            // delivered) and records the reply under the host
+                            // id (review lane R6 + the per-turn reply check).
+                            // This replaces a session.step.ended report: the
+                            // host CLI exits as execution completes and the
+                            // server treats the stdin EOF as the end of its
+                            // lease and hard-exits — an end-of-step report
+                            // races that exit. The intent has the whole
+                            // generation time as head start and the recording
+                            // has no post-response dependency at all.
+                            const data = evt.data as { sessionID?: unknown; assistantMessageID?: unknown } | undefined;
+                            const sid = data && typeof data.sessionID === "string" ? data.sessionID : "";
+                            const mid = data && typeof data.assistantMessageID === "string" ? data.assistantMessageID : "";
+                            if (sid && mid && egressPlaneGateOn() && featureEnabled("pluginEnvelope")) {
+                                const base = state.proxyBase ?? proxyBaseFromEnv();
+                                if (base) reportEgressReplyIntent(base, sid, mid).catch(() => {});
+                            }
                             continue;
                         }
                         if (evt?.type !== "session.compaction.ended" || pluginDisabled()) continue;

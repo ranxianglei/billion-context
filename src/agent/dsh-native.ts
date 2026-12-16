@@ -47,7 +47,7 @@
 // manual /compact is rare and auto mode is off).
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,7 +71,8 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
-import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+import { createEnvelopeAttach, zipWireEntries, type EnvelopePersist } from "./envelope-attach.js";
+import { stateDir } from "../paths.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2932,7 +2933,32 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // x-bili-msg-ids stamp below, byte-identical to before — and log once
     // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
     // silent steady-state; see the scoping note at the stamp site).
-    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-15 create fence: dsh runs one-shot per turn (`dsh headless
+    // --session-id`), so the envelope client's in-memory ack boundary dies with
+    // the process — a restarted turn would shape a `create`, which the fence
+    // rejects on a live ledger (session spent). Persist the boundary per sid
+    // under the billion-context state dir so the next turn hydrates and appends.
+    const envAckDir = path.join(stateDir(), "dsh-envelope-acks");
+    const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
+    const dshEnvelopePersist: EnvelopePersist = {
+        load(sid) {
+            try {
+                const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
+                if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
+                    typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
+                return undefined;
+            } catch { return undefined; }
+        },
+        save(sid, boundary) {
+            // best-effort: a failed save only costs the NEXT turn its append
+            // (a visible 400), never corrupts a live session.
+            try {
+                mkdirSync(envAckDir, { recursive: true });
+                writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
+            } catch { /* best-effort */ }
+        },
+    };
+    const dshEnvelope = createEnvelopeAttach(dshEnvelopePersist);
     // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
     // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
     // pairing for a turn full-resent with zero signal in any log (the same
@@ -3007,16 +3033,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // envelope body with x-bili-ack "<base_rid>,<elements>" on 200; the
         // shared SDK records it so the next dispatch stamps `append` with a
-        // fresh anchor. ANY non-200 must reach the SDK too: its contract
-        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
-        // create is the ONLY recovery path". Gating on the ack header (which
-        // the server stamps only on 200) kept a dead anchor after a hard 400
-        // and looped envelope_reanchor forever. The conversation header is
-        // stamped by the client on every envelope turn, and the SDK's own
-        // `sent` set filters to envelope dispatches — so it alone is the gate
-        // (pi precedent, pi.ts noteEnvelopeResponse).
+        // fresh anchor. ANY non-200 must reach the SDK too: its noteResponse
+        // records the fault through `lastError`, so a stuck session stays
+        // visible instead of failing silently. The old self-heal (drop the ack
+        // on any failure → the next turn re-creates) was REMOVED — the ack is
+        // kept now, so a hard fault no longer triggers a silent create-resend
+        // (and could not: with create FENCED on a non-empty ledger, 2026-12-15,
+        // a forgotten ack would make the next create reject and spend the
+        // session — this seam is mandatory). The conversation header is stamped
+        // by the client on every envelope turn, and the SDK's own `sent` set
+        // filters to envelope dispatches — so it alone is the gate (pi
+        // precedent, pi.ts noteEnvelopeResponse).
         const conversationId = headers?.["x-bili-plugin-conversation"];
         if (conversationId !== undefined) {
             dshEnvelope.noteResponse(conversationId, response.status, response.headers);
@@ -3077,9 +3106,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
     async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
-        if (!register.toolsReady || init === undefined) return;
+        const __dbgEnv = process.env.GATE_ENVELOPE_DEBUG !== undefined;
+        if (__dbgEnv) persistClientEvent(`[envelope-debug] ENTER toolsReady=${register.toolsReady} init=${init === undefined ? "undef" : "set"}`);
+        if (!register.toolsReady || init === undefined) {
+            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN toolsReady/init");
+            return;
+        }
         const attr = attributionOf(ctx);
-        if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        if (attr.state !== "ok") {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN attr.state=${attr.state}`);
+            return;
+        } // non-plugin traffic carries no msgid channel
         // #6880 side dispatches (declared auxiliary purpose — title-gen,
         // auto-review, single-shot aux) ride the server's SIDE LANE:
         // passthrough + tag strip only, kernel state untouched — and that
@@ -3090,19 +3127,75 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // calls were never part of the id-seam population either. Main
         // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
         // is applied only at header-stamp time), so this can't false-fire.
-        if (attr.purpose !== undefined) return;
+        if (attr.purpose !== undefined) {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN purpose=${attr.purpose}`);
+            return;
+        }
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
-        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) return;
+        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) {
+            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN incremental-marker");
+            return;
+        }
         const body = init.body;
-        if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
+        if (typeof body !== "string" || body.length === 0) {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN body=${typeof body}:${typeof body === "string" ? body.length : "n/a"}`);
+            return;
+        } // stream/Request bodies ride content-derived
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
-        if (coreAligned === undefined) return;
+        const __dbgStore = dispatchScope.getStore();
+        const __dbgHost = __dbgStore?.messages;
+        if (__dbgEnv) {
+            const __fmt = detectWireFormat(parsed);
+            const __shape = Array.isArray(__dbgHost)
+                ? `len=${__dbgHost.length}`
+                : `hostMessages=${typeof __dbgHost}`;
+            persistClientEvent(`[envelope-debug] scope=${__dbgStore === undefined ? "none" : "set"} ${__shape} fmt=${__fmt}`);
+            // Wire dump: role/type per item + reminder flag, so a bail is traceable.
+            const __wire = __fmt === "responses" ? parsed.input : parsed.messages;
+            if (Array.isArray(__wire)) {
+                const __desc = __wire.slice(0, 60).map((it, idx) => {
+                    if (it === null || typeof it !== "object") return `${idx}:?`;
+                    const o = it as Record<string, unknown>;
+                    const role = typeof o.role === "string" ? o.role : "?";
+                    const typ = typeof o.type === "string" ? o.type : "-";
+                    let txt = "";
+                    const c = o.content;
+                    if (typeof c === "string") {
+                        txt = c;
+                    } else if (Array.isArray(c)) {
+                        for (const p of c) {
+                            if (p !== null && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string") {
+                                txt += (p as Record<string, unknown>).text as string;
+                            }
+                        }
+                    }
+                    const rem = txt.trimStart().startsWith("<system-reminder>") ? "/REM" : "";
+                    return `${idx}:${role}/${typ}${rem}`;
+                });
+                persistClientEvent(`[envelope-debug] wire[${__wire.length}] ${__desc.join(" ")}`);
+            }
+            // Store dump: role per message.
+            if (Array.isArray(__dbgHost)) {
+                const __roles = __dbgHost.slice(0, 60).map((m, idx) => {
+                    if (m === null || typeof m !== "object") return `${idx}:?`;
+                    const mm = m as Record<string, unknown>;
+                    return `${idx}:${typeof mm.role === "string" ? mm.role : "?"}`;
+                });
+                persistClientEvent(`[envelope-debug] store[${__dbgHost.length}] ${__roles.join(" ")}`);
+            }
+        }
+        const coreAligned = resolveEnvelopeMsgIds(parsed, __dbgHost);
+        if (coreAligned === undefined) {
+            if (process.env.GATE_ENVELOPE_DEBUG !== undefined) {
+                persistClientEvent(`[envelope-debug] resolveEnvelopeMsgIds BAIL — hostMessages=${Array.isArray(__dbgHost) ? __dbgHost.length : typeof __dbgHost} fmt=${detectWireFormat(parsed)} wireLen=${Array.isArray(parsed.input) ? parsed.input.length : Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : "?"}`);
+            }
+            return;
+        }
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
