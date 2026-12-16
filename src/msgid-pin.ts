@@ -57,6 +57,21 @@ const RESERVED_PREFIX = "acp_summary_";
 // host ids in it are rejected, keeping the two namespaces disjoint.
 export const SIBMARK = "x";
 
+// #8781 (owner ruling — server-issued identity): on a pure idless egress
+// lane the kernel's transient content-hash root (h_…, a FINGERPRINT) is not
+// the row's identity — the SERVER-ISSUED rid is. stampEgressRids therefore
+// replaces the h_ root with `r<rid>` (the row's ledger number — the rid
+// diffEgressView allocated for the row; parts render as `r<rid>#p<k>`), and
+// buildEgressViewRows demotes the `r<rid>` root to msgid "" exactly like h_
+// (no client identity; the rid IS the number that survives every restart).
+// `r<rid>` is RESERVED — host ids in it are rejected, keeping the two
+// namespaces disjoint (the SIBMARK ruling above, applied): any r-root seen
+// anywhere in the system is then provably server-minted, so the demote /
+// citation exemption / rewrite can never eat a real host id. The rewrite
+// itself only ever touches h_ roots, so this reservation is what makes the
+// whole scheme hold on its own instead of on a host promise.
+export const EGRESS_RID_ROOT_RE = /^r([1-9]\d*)$/;
+
 function b64u(s: string): string {
     return Buffer.from(s, "utf8").toString("base64url");
 }
@@ -110,6 +125,13 @@ function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = fal
         // SIBMARK is the server-side encoded-element namespace — a host id in it
         // would collide with a derived core id (see renderCoreId).
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        // #8781: `r<rid>` is the server-issued identity namespace — a host id
+        // in it would be indistinguishable from a stampEgressRids rewrite and
+        // get demoted to msgid "" at record time (identity loss). The PART form
+        // (r<rid>#p<k>) is rejected too: elementOfCore strips the `#p<k>` suffix
+        // at record time, so a host id there would demote to msgid "" AND forge
+        // an issuedRid claim for a rid the server never minted for it (#8780).
+        if (EGRESS_RID_ROOT_RE.test(elementOfCore(v).element)) return { ok: false, reason: "reserved-prefix" };
         // whitespace/control chars make ids un-greppable and ambiguous in logs
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
         if (seen.has(v)) return { ok: false, reason: "duplicate" };

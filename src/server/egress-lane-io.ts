@@ -60,7 +60,7 @@ import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
-import { elementOfCore } from "../msgid-pin.js";
+import { elementOfCore, EGRESS_RID_ROOT_RE, renderCoreId } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
@@ -713,14 +713,98 @@ export function stampEgressRids(
     const next = buildEgressViewRows(msgs, systemText);
     const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
     const sysOffset = next.length - msgs.length;
+    // #8781 gate 1 — mirrors recordEgressTurn's ledgerHasHostIds predicate
+    // (the same view check recordEgressReply's ledgerIsHost combines with the
+    // sticky op-log query). A host-id ledger NEVER gets the rewrite below: a
+    // degraded turn there must keep its h_ id so recordEgressTurn's pre-check
+    // can fault it (#8098/#8514 — no re-base under hash ids); rewriting it
+    // here would blind the guard. If recordEgressTurn's capabilityDeclared
+    // tier is ever wired to the lanes, mirror it here too.
+    const everProven =
+        view.some(
+            (r) =>
+                r.msgid !== EGRESS_SYSTEM_MSGID &&
+                r.msgid !== "" &&
+                !r.msgid.startsWith("acp_summary_") &&
+                !r.msgid.startsWith("acp_turn_sep_"),
+        ) || (st.egressHasHostMsgid?.(sessionId) ?? false);
+    // #8781 gate 2 — the elements the ledger already stored under an h_
+    // bytes.id (legacy idless rows from before #8781). Their cold-load
+    // overlay seed keys byRaw by the STORED id (egress-block.ts), so
+    // rewriting only the live side would renumber the citation after the
+    // first restart — they keep their h_. New elements (and every element
+    // on a fresh ledger) get the r-root: their recorded bytes.id IS the
+    // r-root, so the live lane and the cold seed line up by construction.
+    const legacyHashElements = new Set<string>();
+    if (!everProven) {
+        for (const row of view) {
+            if (row.msgid !== "" || typeof row.bytes !== "string" || row.bytes === "") continue;
+            try {
+                const id = (JSON.parse(row.bytes) as { id?: unknown }).id;
+                if (typeof id === "string") {
+                    const el = elementOfCore(id).element;
+                    if (EGRESS_H_ROOT_RE.test(el)) legacyHashElements.add(el);
+                }
+            } catch {
+                /* opaque bytes — not an h_ element */
+            }
+        }
+    }
     let touched = false;
-    const out = msgs.map((m, i) => {
+    let out = msgs.map((m, i) => {
         const row = next[i + sysOffset];
         const n = row?.rid;
         if (typeof n !== "number" || n < 1 || m.ledgerSeq === n) return m;
         touched = true;
         return { ...m, ledgerSeq: n };
     });
+    if (!everProven) {
+        // #8781 (owner ruling — server-issued identity): on a pure-idless
+        // ledger the kernel's TRANSIENT content-hash root is replaced by the
+        // row's server-issued identity `r<rid>` — the ledger number the diff
+        // just allocated (same diff the record runs, so the number minted
+        // here IS the number recorded). The element carries its HEAD row's
+        // rid (first appearance in conversation order; parts keep the
+        // `#p<k>` suffixes renderCoreId renders), so element grouping and
+        // the partNum column survive untouched. Everything downstream
+        // (assignRefs byRaw, the recorded bytes, the cold-load overlay) then
+        // keys the row by its rid: the id is assigned once and never
+        // re-minted, and content churn can no longer move the identity.
+        // Pass 1: element -> head row's rid.
+        const headRidByElement = new Map<string, number>();
+        for (let i = 0; i < msgs.length; i++) {
+            const el = elementOfCore(msgs[i].id).element;
+            if (headRidByElement.has(el) || legacyHashElements.has(el)) continue;
+            const n = next[i + sysOffset]?.rid;
+            if (typeof n !== "number" || n < 1) continue;
+            // #8780 review (agent2 F1): collect FRESH h_ roots AND echoed
+            // r-roots whose wire number no longer matches the prospective rid.
+            // A create/reanchor turn re-mints the row under a fresh number; if
+            // the stale r<old> wire id is left in place, the row's wire id
+            // diverges from its ledger rid forever and the issuedRid claim
+            // misses on every later turn — the row silently falls back to byte
+            // matching, the very mechanism #8780 retires. Pass 2 re-mints both
+            // to r<prospective rid>, so the wire id always equals the number
+            // the diff allocated. A matching r-root (normal turn) is not
+            // collected and stays untouched.
+            const isFreshHash = EGRESS_H_ROOT_RE.test(el);
+            const isStaleRRoot = !isFreshHash && EGRESS_RID_ROOT_RE.test(el) && Number(el.slice(1)) !== n;
+            if (isFreshHash || isStaleRRoot) headRidByElement.set(el, n);
+        }
+        // Pass 2: collected root (fresh h_ or stale r<old>) -> `r<rid>` (parts
+        // keep their `#p<k>` suffixes).
+        if (headRidByElement.size > 0) {
+            out = out.map((m) => {
+                const { element, ordinal } = elementOfCore(m.id);
+                const headRid = headRidByElement.get(element);
+                if (headRid === undefined) return m;
+                const ridId = renderCoreId(`r${headRid}`, ordinal);
+                if (m.id === ridId) return m;
+                touched = true;
+                return { ...m, id: ridId };
+            });
+        }
+    }
     return touched ? out : (msgs as BiliMessage[]);
 }
 
@@ -739,9 +823,12 @@ export function stampEgressRids(
 // is the ref the kernel's own assignRefs ledgerSeq path would have minted
 // (refs.ts), so request rows and stamped rows stay consistent.
 //
-// Idless rows are exempt and stay byte-identical: "" and h_-root elements
-// never reach a pinned host lane, and the proxy/idless lanes golden-pin
-// their bytes (R5-proxy checks bytes.id, not tags).
+// Idless rows are exempt and stay byte-identical: "" , h_-root, and #8781
+// `r<rid>` roots (the server-issued identity in wire form — idless rows stay
+// UNTAGGED; tagging them is #8767②) never reach a pinned host lane, and the
+// proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id, not
+// tags). The r-root shape is reserved at id validation (msgid-pin.ts), so
+// the exemption can never eat a real host row.
 // #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
 // owns the declared-rid reading (the diff's rid-first pass and this stamp
 // share ONE definition; a storage→server import would be a cycle).
@@ -760,7 +847,7 @@ function stampEgressCitation(m: BiliMessage): BiliMessage {
     const seq = m.ledgerSeq;
     if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
     const element = elementOfCore(m.id).element;
-    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
+    if (element === "" || EGRESS_H_ROOT_RE.test(element) || EGRESS_RID_ROOT_RE.test(element)) return m;
     const ref = indexToRef(seq);
     const text = m.text ?? "";
     // Already tagged with this row's ref (the kernel tagged it, or an earlier

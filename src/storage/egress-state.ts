@@ -113,6 +113,7 @@
 import type { SqliteDatabase } from "./driver.js";
 import { log as loggerLog } from "../logger.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
+import { EGRESS_RID_ROOT_RE } from "../msgid-pin.js";
 
 export class EgressStateCorruptError extends Error {
     constructor(readonly sessionId: string, readonly reason: string) {
@@ -256,6 +257,18 @@ export interface EgressViewRow {
      *  the structural match. Set by buildEgressViewRows; rows read from the
      *  store never need it (their rid IS their identity). */
     declaredRid?: number;
+    /** #8780: TRANSIENT (never persisted) — the rid the row's SERVER-ISSUED
+     *  wire id carries (the `r<rid>` root stampEgressRids minted from the
+     *  element's HEAD flow number, #8781). Idless rows have NO acp tag
+     *  (declaredRid stays undefined — stampEgressCitation exempts them so
+     *  their bytes stay golden-pin stable), so this is their identity claim:
+     *  the rid-first pass claims `declaredRid ?? issuedRid`. Only an element's
+     *  HEAD row claims (a part's wire id carries the head's rid, not its own
+     *  row number), and rows failing the key/rank/direction guards still fall
+     *  through to structural matching — retiring byte matching for good is
+     *  #8767②. Set by buildEgressViewRows; rows read from the store never
+     *  need it. */
+    issuedRid?: number;
 }
 
 export type EgressDirection = "req" | "res";
@@ -633,9 +646,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // groups by arrival order — a rid declared at a different rank pairs with
     // a DIFFERENT ledger row than freeze does, the bytes then necessarily
     // differ, and the resulting U is a 500 on an armed turn / a dropped
-    // stray on record-only). Untagged rows (idless/proxy lanes never get
-    // tags; incremental clients send only new messages) skip this pass
-    // entirely — they keep the structural matching below.
+    // stray on record-only).
+    // #8780: the identity claim is `declaredRid ?? issuedRid`. An idless row
+    // carries no acp tag, but #8781 gave its wire id the server-issued
+    // `r<rid>` form — issuedRid is that rid, so the row is claimed here by
+    // the number it already carries. Rows with NEITHER a tag nor an r-root
+    // (incremental clients sending only new messages) skip this pass entirely
+    // — they keep the structural matching below.
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -701,8 +718,17 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         let lastBound = -1;
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
-            if (r.declaredRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const i = prevByRid.get(r.declaredRid);
+            // #8780: the row's identity claim is its declared rid (acp tag) OR
+            // its server-issued rid (the `r<rid>` wire id #8781 minted for an
+            // idless row's HEAD). Both feed the SAME rid-first binding below.
+            // Rows with no claim (incremental clients without a tag, part rows,
+            // guard fall-throughs) keep the structural passes — retiring byte
+            // matching entirely is #8767②. forceRetire still keys on
+            // declaredRid alone (a server stamp must not suppress a create's
+            // retire-everything).
+            const claimRid = r.declaredRid ?? r.issuedRid;
+            if (claimRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            const i = prevByRid.get(claimRid);
             if (i === undefined || consumed.has(i) || i <= lastBound) continue;
             if (nextKeys[j] !== prevKeys[i]) continue; // foreign tag: rid collision across elements
             // #8774: identity never crosses DIRECTION — a 'req' row is not an
@@ -974,10 +1000,13 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         // maps or rejects h_ before ops exist, so a firing gate means a
         // future writer regressed. The lane catches map EgressIdentityFaultError
         // to a hard 400 + x-bili-env-fault (nothing is recorded; the client
-        // reanchors next turn).
-        if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
+        // reanchors next turn). #8781: the `r<rid>` root is covered too — it
+        // is the server's OWN issued identity (stampEgressRids mints it into
+        // bytes.id, never into the msgid column; buildEgressViewRows demotes
+        // it), so an r-root at this write is the same regression class.
+        if (op.type !== "D" && typeof op.msgid === "string" && (EGRESS_H_ROOT_RE.test(op.msgid) || EGRESS_RID_ROOT_RE.test(op.msgid))) {
             throw new EgressIdentityFaultError(
-                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
+                `self-generated id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint and an r-root is the server-issued identity, neither is a client identity; the request failed, nothing was recorded`,
             );
         }
         const opSeq = firstOpSeq + i;
