@@ -1,5 +1,5 @@
 import type { CoreMessage } from "acp-kernel";
-import { coreToAnthropic, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody } from "acp-kernel/wire";
+import { coreToAnthropic, healAnthropicSystemPositions, hoistAnthropicMidSystems, insertBeforeTrailingSystemRun, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
 import { stampAnthropicSystemCacheControl } from "./cache-control.js";
@@ -274,7 +274,12 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // [#5688] round-2 re-renders from the core view fold reconstruction
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
-            const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
+            // #4570 companion: hoist content-bearing mid-conversation systems
+            // before the #5688 collapse so the round-2 rebuild keeps the
+            // tool_addition/tool_removal deltas on the system role, and any
+            // directives the hoist leaves adjacent are collapsed too.
+            const hoistedMessages = hoistAnthropicMidSystems(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
+            const messages = dedupeAdjacentOutputConfig(hoistedMessages);
             // #1876: same append-not-merge rebuild as the steady path's
             // injectSystem — both must emit byte-identical system (F2 seam).
             const system = originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
