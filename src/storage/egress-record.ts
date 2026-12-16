@@ -1308,9 +1308,14 @@ export function recordEgressTurn(args: {
     // rows cannot break the client's chain view — and the guard's recovery
     // ("resend without previous_response_id") is unactionable on a create
     // anyway (the fence rejects the resend). Pre-fix, a create carrying
-    // previous_response_id whose own forward triggered an overflow refold
-    // faulted 400 chain_anchor_unresolved on the re-prepare's force-retire
-    // D-run — a false positive this PR introduced. Client-driven chain
+    // previous_response_id whose payload needed a preflight fold faulted 400
+    // chain_anchor_unresolved on the in-pipeline re-prepare's force-retire
+    // D-run — a false positive this PR introduced. The reachable re-prepare
+    // is runPrepare(true) (the #5974 corrective probe / fold rebuild in
+    // src/server.ts — isReprepare=true bypasses the create fence); the
+    // overflow-refold re-run never reaches record (isReprepare unset → the
+    // fence kills such a create with envelope_create_not_first first).
+    // Client-driven chain
     // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
     // demands.
     if (
