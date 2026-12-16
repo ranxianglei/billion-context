@@ -87,11 +87,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
     let bytes = 0;
     let discarded = false;
-    // #8751: the rid the streaming stamp predicted at first-delta time and put
-    // on the wire (null when no stream stamp fired). save() compares it against
-    // the recorded first-text rid and warns on drift; the relay's tag-echo
-    // detector reads ownStreamStamp() so the server's own stamp never warns.
-    let streamTagRid: number | null = null;
     const discard = () => { discarded = true; messages.clear(); };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
@@ -125,38 +120,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             for (const [i, m] of next.entries()) put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
         },
         discard,
-        // #8751 streaming stamp: the loop asks for the rid the FIRST text delta
-        // will be tagged with BEFORE any byte of it goes out — suffix stamping
-        // is impossible because raw passthrough already forwarded the upstream's
-        // finish + [DONE] by save() time. The prediction: parts fed before the
-        // first text part (replyPart = k at call time) each claim one rid ahead
-        // of the flow frontier when save() records them in arrival order, so the
-        // first text part lands on maxRid + 1 + k. Null when the egress plane is
-        // off, the view is empty (save() would record nothing — a predicted rid
-        // would be a phantom tag), or the frontier is unreadable.
-        peekStreamTagRid(partsBefore: number): number | null {
-            if (discarded) return null;
-            try {
-                if (!egressPlaneGateOn()) return null;
-                const egressStore = getStore()?.egressOpLogStore?.();
-                if (egressStore == null) return null;
-                if (egressStore.egressStateView(session.id).length === 0) return null;
-                const maxRid = egressStore.egressStateMaxRid?.(session.id) ?? 0;
-                if (maxRid < 1) return null;
-                return maxRid + 1 + partsBefore;
-            } catch {
-                return null; // best-effort: a failed prediction just means no stream stamp
-            }
-        },
-        noteStreamTag(rid: number): void {
-            streamTagRid = rid;
-        },
-        // #8751: the exact tag string the server put on this turn's wire (for the
-        // relay's tag-echo detector to exclude its own stamp), null when no
-        // stream stamp fired.
-        ownStreamStamp(): string | null {
-            return streamTagRid === null ? null : egressStreamTagString(streamTagRid);
-        },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
@@ -171,8 +134,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
-            // reply (rid + acp tag) before any client echo — the seam a later
-            // explicit {rid, msgid} report backfills onto. The old host-skip is
+            // reply's rid before any client echo (the recorded bytes stay raw —
+            // #8759 retires the serve-time tag; echoes are matched by req/res
+            // structure, not a client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
             // captured "" row retires via the suffix-run D exemption and the echo
@@ -197,13 +161,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     message: { ...m, id: base, orphan: true },
                                     nowMs,
                                 });
-                                // #8751: remember the rid the reply body is tagged
-                                // with on the wire. The stamp lands on the FIRST text
-                                // part (stampEgressReplyTag finds the first text slot),
-                                // so the tag's value must be that part's rid: the first
-                                // text part wins, not the last. With no text part nothing
-                                // gets stamped; the first captured part's rid still backs
-                                // save()'s return.
+                                // Remember the rid the reply body is recorded
+                                // with. The first text part wins over later text
+                                // parts (it backs save()'s return + fallback gate).
                                 if (rid !== null) {
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) firstTextRid = rid;
@@ -217,18 +177,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
             }
-            // #8751: the wire stamp lands on the FIRST text part, so the tag's
-            // value is that part's rid (first text wins over any later text part).
+            // The first text part's rid backs save()'s return and the fallback
+            // gate below (first text wins over any later text part).
             if (firstTextRid !== null) captureRid = firstTextRid;
-            // #8751: the streaming stamp predicted this rid at first-delta time
-            // and put it on the wire. If the recorded first-text part got a
-            // different rid (an idempotency-skipped twin, a frontier that moved,
-            // a tool part claiming the slot), wire and flow disagree — log it;
-            // never renumber (the tag is already out, the rid space is
-            // append-only).
-            if (streamTagRid !== null && firstTextRid !== streamTagRid) {
-                loggerLog("warn", `[handoff-response] session=${session.id}: stream stamp rid ${streamTagRid} vs recorded first-text rid ${firstTextRid} — wire tag drift (append-only rid space; no renumber)`);
-            }
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
@@ -342,111 +293,21 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);
-            // #8751: the rid the reply was just minted with (null when the egress
-            // plane is off or nothing was captured), so the wire reply can be
-            // tagged with it on the wire. See stampEgressReplyTag (handoff-response.ts).
+            // The rid the reply was just minted with (null when the egress plane
+            // is off or nothing was captured). Returned for callers/tests; the
+            // wire no longer carries a tag (#8759 — the issued rid is the row's
+            // flow-table identity; the acp tag derived from it lives in the
+            // recorded bytes via the record path, not stamped onto the wire).
             return captureRid;
         },
     };
 }
 
-// #8751: render the server-issued rid as the acp tag the client reads back.
-// Format is the kernel's acpTag shape (kernel/src/render-refs.ts: `acpTag`,
-// `<acp tokens="N" type="T">REF</acp>`; LT/GT hex-escaped per KDD#2). The ref is
-// the model-visible message number "m" + zero-padded rid (same space stampEgressRids
-// mints into ledgerSeq). Reproduced here (not imported) because the kernel keeps
-// acpTag private and this is a pure string render, not a stream injector.
-const EGRESS_REPLY_TAG_LT = "\x3c";
-const EGRESS_REPLY_TAG_GT = "\x3e";
-
-function formatEgressReplyTagTokens(n: number): string {
-    if (n < 1000) return String(n);
-    if (n < 10000) return (n / 1000).toFixed(1) + "K";
-    return String(Math.round(n / 1000)) + "K";
-}
-
-function egressReplyAcpTag(rid: number, text: string): string {
-    const tokens = Math.max(1, Math.ceil(text.length / 4));
-    const ref = "m" + String(rid).padStart(5, "0");
-    return EGRESS_REPLY_TAG_LT + "acp tokens=\"" + formatEgressReplyTagTokens(tokens) + "\" type=\"text\"" + EGRESS_REPLY_TAG_GT + ref + EGRESS_REPLY_TAG_LT + "/acp" + EGRESS_REPLY_TAG_GT;
-}
-
-/**
- * #8751 streaming: the tag rides the FIRST text delta, before the full reply
- * length exists — the tokens attribute can only be the floor (1; the kernel's
- * ACP_TAG_RE requires a valid number). The rid is the payload a client reads
- * back; the non-streaming stamp (egressReplyAcpTag) carries the real length
- * estimate. Rendered as tag + "\n" so the first delta follows on its own line,
- * matching the non-streaming wire shape exactly.
- */
-export function egressStreamTagString(rid: number): string {
-    const ref = "m" + String(rid).padStart(5, "0");
-    return EGRESS_REPLY_TAG_LT + "acp tokens=\"1\" type=\"text\"" + EGRESS_REPLY_TAG_GT + ref + EGRESS_REPLY_TAG_LT + "/acp" + EGRESS_REPLY_TAG_GT + "\n";
-}
-
-/**
- * #8751: the relay's echo detector warns when a response stream carries an acp
- * tag, but the server's OWN stream stamp is exactly such a tag — so it must be
- * removed from the raw chunk before the detector runs, or every stamped turn
- * false-warns (and masks a genuine client echo). Wire frames are JSON-serialized
- * (SSE data lines / JSONL), so the stamp's quotes arrive as \" and its trailing
- * newline as the two chars \n — the literal ownStreamStamp() never matches the
- * chunk bytes. This escapes it the same way the adapters' JSON serializer does,
- * then strips every occurrence. A genuine echo from an earlier turn carries a
- * different rid and survives. Exported for tests/egress-stream-tag.test.ts.
- */
-export function stripOwnStreamStamp(chunk: string, ownStamp: string | null | undefined): string {
-    if (ownStamp === null || ownStamp === undefined) return chunk;
-    const escaped = JSON.stringify(ownStamp).slice(1, -1);
-    return chunk.split(escaped).join("");
-}
-
-/**
- * #8751: stamp the captured reply's rid into the wire response body as an acp
- * tag, prefixed to the assistant text. The client (bili adapter) reads the rid
- * back out of the body and reports {rid, msgid} for the future backfill. The
- * recorded flow bytes stay raw (the tag is wire-only, so the h_ content identity
- * and reconcile are untouched). No-op when the egress plane is off (rid null) —
- * stamping is best-effort and never breaks the response.
- */
-export function stampEgressReplyTag(json: Record<string, unknown>, protocol: string | undefined, rid: number | null | undefined): void {
-    if (rid == null || rid <= 0) return;
-    try {
-        const stamp = (text: string): string => egressReplyAcpTag(rid, text) + "\n" + text;
-        if (protocol === "openai") {
-            const message = (json.choices as Array<{ message?: { content?: unknown } }> | undefined)?.[0]?.message;
-            if (!message) return;
-            if (typeof message.content === "string") message.content = stamp(message.content);
-            else if (Array.isArray(message.content)) {
-                const part = (message.content as Array<{ type?: unknown; text?: unknown }>).find((p) => p && p.type === "text" && typeof p.text === "string");
-                if (part) (part as { text: string }).text = stamp((part as { text: string }).text);
-            }
-        } else if (protocol === "anthropic") {
-            const blocks = json.content as Array<{ type?: unknown; text?: unknown }> | undefined;
-            if (!Array.isArray(blocks)) return;
-            const block = blocks.find((b) => b && b.type === "text" && typeof b.text === "string");
-            if (block) (block as { text: string }).text = stamp((block as { text: string }).text);
-        } else if (protocol === "responses") {
-            const output = json.output as Array<{ content?: Array<{ type?: unknown; text?: unknown }> }> | undefined;
-            if (!Array.isArray(output)) return;
-            for (const item of output) {
-                if (!item || !Array.isArray(item.content)) continue;
-                const part = item.content.find((c) => c && c.type === "output_text" && typeof c.text === "string");
-                if (part) { (part as { text: string }).text = stamp((part as { text: string }).text); break; }
-            }
-        } else if (protocol === "google") {
-            const parts = (json.candidates as Array<{ content?: { parts?: Array<{ text?: unknown }> } }> | undefined)?.[0]?.content?.parts;
-            if (!Array.isArray(parts)) return;
-            const part = parts.find((p) => p && typeof p.text === "string");
-            if (part) (part as { text: string }).text = stamp((part as { text: string }).text);
-        }
-    } catch (err) {
-        // best-effort: a tagging failure must never break the response — but it
-        // must not be silent either, or a broken stamp is invisible to every
-        // other signal.
-        loggerLog("warn", `[handoff-response] stampEgressReplyTag failed (rid=${rid}): ${err instanceof Error ? err.message : String(err)}`);
-    }
-}
+// #8759: the server-issued rid is minted into the flow-table bytes at record
+// time (stampEgressRids + the record-side stampers) and served from there via
+// rebuildOutboundFromLog — there is no serve-time wire stamp any more. The tag
+// format lives in the kernel (render-refs.ts `acpTag`); this file no longer
+// renders it.
 
 export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
     if (!reply) return;

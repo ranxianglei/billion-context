@@ -167,10 +167,7 @@ export function createCommandcodeAdapter(
                     const clean = tagFilter.push(ev.text);
                     visibleTextChars += clean.length;
                     if (clean.length > 0) {
-                        // #8751: the first visible text carries the rid stamp (wire only;
-                        // the event's delta stays clean).
-                        const stamp = opts?.getReplyStampTag?.() ?? "";
-                        const raw = (clean === ev.text && stamp === "") ? lineBuf(line) : rewriteLine(line, { text: stamp + clean });
+                        const raw = clean === ev.text ? lineBuf(line) : rewriteLine(line, { text: clean });
                         yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                     }
                 } else if (type === "reasoning-delta" && typeof ev.text === "string") {
@@ -192,9 +189,7 @@ export function createCommandcodeAdapter(
                     const tail = tagFilter.flush();
                     if (tail.length > 0) {
                         visibleTextChars += tail.length;
-                        // #8751: the flush tail can be the first visible text — stamp it (wire only).
-                        const stamp = opts?.getReplyStampTag?.() ?? "";
-                        yield { kind: "text", delta: tail, raw: lineBuf(JSON.stringify({ type: "text-delta", text: stamp + tail })) } as ParsedStreamEvent;
+                        yield { kind: "text", delta: tail, raw: lineBuf(JSON.stringify({ type: "text-delta", text: tail })) } as ParsedStreamEvent;
                     }
                     yield* settleToolCalls();
                     const tu = ev.totalUsage;

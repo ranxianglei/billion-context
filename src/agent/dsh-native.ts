@@ -47,7 +47,7 @@
 // manual /compact is rare and auto mode is off).
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,8 +71,8 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
-import { createEnvelopeAttach, zipWireEntries, type EnvelopePersist } from "./envelope-attach.js";
-import { stateDir } from "../paths.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2927,38 +2927,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
-    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — base/
     // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
     // (unsupported wire, walker failure, reanchor) degrade to the legacy
     // x-bili-msg-ids stamp below, byte-identical to before — and log once
     // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
     // silent steady-state; see the scoping note at the stamp site).
-    // 2026-12-15 create fence: dsh runs one-shot per turn (`dsh headless
-    // --session-id`), so the envelope client's in-memory ack boundary dies with
-    // the process — a restarted turn would shape a `create`, which the fence
-    // rejects on a live ledger (session spent). Persist the boundary per sid
-    // under the billion-context state dir so the next turn hydrates and appends.
-    const envAckDir = path.join(stateDir(), "dsh-envelope-acks");
-    const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
-    const dshEnvelopePersist: EnvelopePersist = {
-        load(sid) {
-            try {
-                const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
-                if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
-                    typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
-                return undefined;
-            } catch { return undefined; }
-        },
-        save(sid, boundary) {
-            // best-effort: a failed save only costs the NEXT turn its append
-            // (a visible 400), never corrupts a live session.
-            try {
-                mkdirSync(envAckDir, { recursive: true });
-                writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
-            } catch { /* best-effort */ }
-        },
-    };
-    const dshEnvelope = createEnvelopeAttach(dshEnvelopePersist);
+    // #8753: dsh runs one-shot per turn (`dsh headless --session-id`), so the
+    // in-memory ack boundary dies with the process — that no longer matters:
+    // the base lives on the SERVER (sessions.egress_base_rid) and a restarted
+    // turn sends its whole branch as cmd "base", which the server resolves in
+    // that same request. The host-side boundary persistence this used to need
+    // (dsh-envelope-acks/) is gone.
+    const dshEnvelope = createEnvelopeAttach();
     // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
     // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
     // pairing for a turn full-resent with zero signal in any log (the same
@@ -3033,7 +3014,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<base_rid>,<elements>" on 200; the
+        // envelope body with x-bili-ack "<base_rid>" on 200; the
         // shared SDK records it so the next dispatch stamps `append` with a
         // fresh anchor. ANY non-200 must reach the SDK too: its noteResponse
         // records the fault through `lastError`, so a stuck session stays

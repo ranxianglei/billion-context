@@ -5,7 +5,6 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { egressStreamTagString } from "../server/handoff-response.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
@@ -418,13 +417,6 @@ export interface ExtractedTextTriggers {
  */
 export interface ParseStreamOpts {
     upstreamSignsThinking?: boolean;
-    // #8751: one-shot streaming rid stamp. The adapter calls this at the point
-    // it builds the turn's FIRST visible text frame and prepends the returned
-    // tag to the frame's wire text (the event's delta stays clean — the tag is
-    // wire-only, reply recording and round-2 rebuilds must never see it).
-    // Returns null once the stamp is used, or when no rid is available (egress
-    // plane off, empty view). Raw-less round-2+ text is stamped by the loop.
-    getReplyStampTag?: () => string | null;
 }
 
 export interface CompressLoopAdapter {
@@ -568,29 +560,6 @@ export async function* runCompressLoop(
         if (replyKind !== kind) replyPart++;
         replyKind = kind;
         ctx.reply?.append(`part_${replyPart}`, kind, text);
-    };
-    // #8751: the streaming rid stamp — one-shot per turn. The FIRST visible text
-    // frame carries the acp tag (wire-only; every recorded byte stays clean),
-    // because suffix stamping is impossible: raw passthrough already forwarded
-    // the upstream's finish + [DONE] before save() runs. The first caller wins —
-    // the adapter builds the frame for raw rounds (it calls this via
-    // ParseStreamOpts.getReplyStampTag), the loop itself stamps raw-less round-2+
-    // text. replyPart at call time = the parts fed BEFORE this text part; each
-    // claims one rid ahead of the flow frontier at save(), so the prediction
-    // (peekStreamTagRid) is exactly that offset.
-    let streamStampTag: string | null | undefined;
-    const takeStreamStampTag = (): string | null => {
-        // The stamp rides EXACTLY ONE frame: the first caller gets it (or null
-        // when no rid is available), every later caller gets null — returning
-        // the cached tag would re-stamp every frame of the turn.
-        if (streamStampTag !== undefined) return null;
-        streamStampTag = null;
-        const rid = ctx.reply?.peekStreamTagRid(replyPart) ?? null;
-        if (rid !== null) {
-            ctx.reply?.noteStreamTag(rid);
-            streamStampTag = egressStreamTagString(rid);
-        }
-        return streamStampTag;
     };
     let activeClearTimer: (() => void) | null = null;
     let currentUpstream = upstream;
@@ -971,7 +940,7 @@ export async function* runCompressLoop(
                 // stateful bytes. Tell the adapter whether this upstream is known to
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
-                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn, getReplyStampTag: takeStreamStampTag };
+                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {
@@ -986,13 +955,10 @@ export async function* runCompressLoop(
                             recordReplyText("text", ev.delta);
                             if (ev.raw) yield fwd(ev.raw, true);
                         } else if (!ctx.textProtocol && round > 1 && ev.delta.length > 0) {
-                            // #8751: raw-less round-2+ text — the loop stamps the
-                            // wire frame itself (the adapter had no frame to stamp).
-                            // Take the stamp BEFORE recordReplyText: the prediction
-                            // needs replyPart as it stands before this part is fed.
-                            const stamp = takeStreamStampTag();
+                            // raw-less round-2+ text — rebuild the wire frame from
+                            // the delta (the adapter had no frame of its own).
                             recordReplyText("text", ev.delta);
-                            yield fwd(adapter.emitText(stamp !== null ? stamp + ev.delta : ev.delta), true);
+                            yield fwd(adapter.emitText(ev.delta), true);
                         }
                     } else if (ev.kind === "reasoning") {
                         assistantReasoning += ev.delta;

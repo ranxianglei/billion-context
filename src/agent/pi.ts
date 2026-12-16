@@ -676,8 +676,8 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // the legacy full-resend stamp uses (resolveEnvelopeIdsForFullResend), so a
 // mispaired session falls to the legacy path before the minimal body is
 // ever built. The server re-canonicalizes (openaiToCore) and aligns against
-// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>,<element
-// count>"). The shared protocol half (gate mirror, openai-only wire gate,
+// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>"). The
+// shared protocol half (gate mirror, openai-only wire gate,
 // minimal body, system extraction, ack state machine) lives in
 // ./envelope-attach.ts (the envelope client SDK — pi/omp ride it, dsh rides
 // the same instance shape); this module supplies pi's host-specific piece:
@@ -719,11 +719,14 @@ export function envelopeWireEntriesOf(
 }
 
 /** Attach x_bili_env to the outbound body (all four host wires — 2026-12-04
- *  owner ruling: the envelope is the ONLY id protocol). append when the last-acked id
- *  is still in the branch (anchorId + ONLY the newer elements — the anchor
- *  rows' bytes stay in the server's ledger, never re-sent); create
- *  otherwise (fresh session, branch shrank — compaction/fork — no ack
- *  yet, or the acked id vanished from the branch). Returns the body to
+ *  owner ruling: the envelope is the ONLY id protocol). append when the acked
+ *  boundary is still the head of the branch (anchorId + ONLY the newer
+ *  elements — the anchor rows' bytes stay in the server's ledger, never
+ *  re-sent); the WHOLE branch as `base` otherwise (#8753) — a fresh process
+ *  (e.g. `pi --continue` after a restart, #8782) starts with no ack state,
+ *  and the server resolves the handshake (empty ledger → create, aligned
+ *  prefix → append the tail, diverged → 400 envelope_base_mismatch).
+ *  Returns the body to
  *  send: under the MINIMAL BODY (owner ruling 2026-11-30 — an envelope
  *  session ships ONLY the envelope + model + generation scalars + the
  *  model's capability surface, never the vendor `messages`) the whole
