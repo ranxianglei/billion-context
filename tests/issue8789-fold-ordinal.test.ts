@@ -92,6 +92,7 @@ test("#8789 fold retires a message's reasoning core; next request must not 400 o
         const t1 = recordEgressTurn({
             store: H.store,
             sessionId,
+            prev: undefined,
             conversation: [user, reasoning, text, call, receipt],
             systemText: "sys",
             nowMs: 1_000,

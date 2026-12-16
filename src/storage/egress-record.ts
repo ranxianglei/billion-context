@@ -950,6 +950,87 @@ export function buildEgressViewRows(
     return rows;
 }
 
+/**
+ * #8789 — a fold retires ONE core of a split element (the volatile reasoning
+ * part) while the element's other cores stay live. The next request
+ * re-presents the element and the view reconstruction re-emits the retired
+ * reasoning; the pin re-numbers the element's cores 0..n-1 (filling the
+ * retired ordinal's gap) and the swap leaves an unmatched re-emission at its
+ * view ordinal, so the re-emitted core can land on a LIVE ledger ordinal of a
+ * DIFFERENT family — e.g. the element's tool-result is recorded at #p3 while
+ * the reasoning arrives as assistant/text at #p3. The identity gate then sees
+ * one wire id carrying two different messages and 400s; the session bricks and
+ * stays bricked because the same re-emission replays on every retry.
+ *
+ * This reconciliation runs BEFORE the gate and moves a re-emitted VOLATILE
+ * core (reasoning only) onto a FREE ordinal of the same element — its own
+ * retired ordinal when there is one — so it reactivates as its own row instead
+ * of colliding with a live sibling. This is the ordinal derivation the view
+ * reconstruction owes the ledger after a fold, NOT a bypass: the gate still
+ * 400s on a CONTENT part that reuses a live ordinal (#8098), and a re-emitted
+ * core whose family is already live is a drift the gate owns (left untouched).
+ */
+function reconcileReEmittedVolatileCores(prev: EgressViewRow[], next: EgressViewRow[]): void {
+    const liveFamily = new Set(egressStructKeys(prev));
+    const nextKeys = egressStructKeys(next);
+    const liveSeat = new Map<string, Set<number>>();
+    const claimedSeat = new Map<string, Set<number>>();
+    const take = (map: Map<string, Set<number>>, msgid: string, part: number): void => {
+        const seats = map.get(msgid);
+        if (seats) seats.add(part);
+        else map.set(msgid, new Set([part]));
+    };
+    for (const row of prev) {
+        if (row.msgid === "" || row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        take(liveSeat, row.msgid, row.partNum ?? 0);
+    }
+    for (const row of next) {
+        if (row.msgid === "" || row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        take(claimedSeat, row.msgid, row.partNum ?? 0);
+    }
+    for (let i = 0; i < next.length; i++) {
+        const row = next[i]!;
+        if (row.msgid === "" || row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        const part = row.partNum ?? 0;
+        if (!liveSeat.get(row.msgid)?.has(part)) continue;  // no collision with a live ordinal
+        if (liveFamily.has(nextKeys[i]!)) continue;         // family already live → drift the gate owns
+        if (!egressRowIsReasoning(row)) continue;           // only the volatile reasoning core is reconciled; content parts stay gated (#8098)
+        const seats = liveSeat.get(row.msgid)!;
+        const claimed = claimedSeat.get(row.msgid)!;
+        let free = 0;
+        while (seats.has(free) || claimed.has(free)) free++;
+        row.partNum = free > 0 ? free : undefined;
+        row.bytes = egressRowReId(row.bytes, renderCoreId(row.msgid, free));
+        claimed.add(free);
+        loggerLog("info", `egress-record: re-emitted volatile core of ${row.msgid} moved off the live ordinal (was #p${part}) onto a free ordinal (#p${free}) to avoid an identity collision (#8789)`);
+    }
+}
+
+/** #8789: the recorded content type is the volatile `reasoning` part — the one
+ *  kind of core a fold retires and the view re-emits. */
+function egressRowIsReasoning(row: EgressViewRow): boolean {
+    try {
+        const value: unknown = JSON.parse(row.bytes);
+        return typeof value === "object" && value !== null
+            && (value as { contentType?: unknown }).contentType === "reasoning";
+    } catch {
+        return false;
+    }
+}
+
+/** #8789: rewrite a recorded row's bytes `id` to the wire id the ordinal
+ *  derivation now assigns; unparseable bytes are left untouched. */
+function egressRowReId(bytes: string, newId: string): string {
+    try {
+        const value: unknown = JSON.parse(bytes);
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+            (value as { id?: unknown }).id = newId;
+            return JSON.stringify(value as object);
+        }
+    } catch { /* leave unparseable bytes alone */ }
+    return bytes;
+}
+
 /** The storage seam (UnifiedStore today; keeps the recorder testable). */
 export interface EgressOpLogStore {
     /** Record one turn: guarded, validated, appended, applied to the
@@ -1273,6 +1354,16 @@ export function recordEgressTurn(args: {
     // row and the self-hash never reaches the op log (#8452). Narrow — only
     // rows with a recorded orphan counterpart; #8098-7/-8 still fault.
     reconcileEchoedOrphans(prev, next);
+    // #8789: a fold retires ONE core of a split message (the volatile reasoning
+    // part) while the element's other cores stay live. The next request re-
+    // presents the element and the view reconstruction re-emits the retired
+    // reasoning; the pin re-numbers the element's cores 0..n-1, so it can land
+    // on a LIVE ledger ordinal. Move a re-emitted volatile core onto a free
+    // ordinal BEFORE the identity gate: two live rows sharing one wire id would
+    // corrupt the ledger (diffEgressView emits a second I at that ordinal), and
+    // the gate's 400 is the only thing catching that — bricking the session.
+    // Content-part id reuse (#8098) is untouched and still faults.
+    reconcileReEmittedVolatileCores(prev, next);
     // #8098: the freeze runs on EVERY turn (2026-12-16 owner ruling: a U row
     // in the table is an error — accepted rows are frozen and drift is
     // dropped, on armed AND record-only turns alike). Armed turns still 400
