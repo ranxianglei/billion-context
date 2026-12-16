@@ -295,7 +295,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             return { ...body, messages: withNotes };
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             // Per-round scope: a later round that emits no usage frame must not
             // inherit the previous round's provider fields (e.g. `credits`).
             lastUsageRaw = null;
@@ -678,9 +678,13 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     // echo (#1881). Structured events stay internal here.
                     let json = jsonStr;
                     let obj = parsed;
-                    if (rcChanged || ctChanged || rcAliased) {
+                    // #8751: prose on a tool frame carries the rid stamp when it is
+                    // visible — the settle replay emits this frame as the client's
+                    // first view of it.
+                    const stamp = ctOut !== null && ctOut.length > 0 ? (opts?.getReplyStampTag?.() ?? "") : "";
+                    if (rcChanged || ctChanged || rcAliased || stamp !== "") {
                         const fields: Record<string, string> = {};
-                        if (ctIn !== null) fields["content"] = ctOut ?? "";
+                        if (ctIn !== null) fields["content"] = stamp + (ctOut ?? "");
                         if (rcIn !== null) Object.assign(fields, reasoningFrameFields(rcField, rcOut ?? ""));
                         obj = applyDeltaFields(parsed, fields);
                         json = JSON.stringify(obj);
@@ -697,8 +701,12 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
 
                 const fin = (b: Buffer): Buffer => (finishReason ? stripFinishReasonChunk(b) : b);
                 if (rcIn !== null && ctIn !== null) {
-                    const raw = rcChanged || ctChanged || rcAliased
-                        ? rewriteDeltaFields(parsed, { content: ctOut ?? "", ...reasoningFrameFields(rcField, rcOut ?? "") })
+                    // #8751: the stamp rides the reasoning event's raw (pinned
+                    // allocation #8) — that frame carries this frame's client-visible
+                    // bytes, so the stamp goes into its content field.
+                    const stamp = ctOut !== null && ctOut.length > 0 ? (opts?.getReplyStampTag?.() ?? "") : "";
+                    const raw = rcChanged || ctChanged || rcAliased || stamp !== ""
+                        ? rewriteDeltaFields(parsed, { content: stamp + (ctOut ?? ""), ...reasoningFrameFields(rcField, rcOut ?? "") })
                         : rawBuf;
                     const fwd = fin(raw);
                     const hasText = ctOut !== null && ctOut.length > 0;
@@ -720,7 +728,9 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                     const raw = rcChanged || rcAliased ? rewriteDeltaFields(parsed, reasoningFrameFields(rcField, rcOut ?? "")) : rawBuf;
                     yield { kind: "reasoning", delta: rcOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
                 } else if (ctIn !== null) {
-                    const raw = ctChanged ? rewriteDeltaFields(parsed, { content: ctOut ?? "" }) : rawBuf;
+                    // #8751: the first visible prose carries the rid stamp (wire only).
+                    const stamp = ctOut !== null && ctOut.length > 0 ? (opts?.getReplyStampTag?.() ?? "") : "";
+                    const raw = (ctChanged || stamp !== "") ? rewriteDeltaFields(parsed, { content: stamp + (ctOut ?? "") }) : rawBuf;
                     yield { kind: "text", delta: ctOut ?? "", raw: fin(raw) } as ParsedStreamEvent;
                 } else if (delta.role || (Object.keys(delta).length === 0 && !finishReason)) {
                     yield { kind: "meta", chunk: fin(rawBuf), firstRoundOnly: true } as ParsedStreamEvent;

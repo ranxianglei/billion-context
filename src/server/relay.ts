@@ -1,5 +1,5 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
-import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { createHandoffReply, captureHandoffJson, stampEgressReplyTag, stripOwnStreamStamp } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2830,7 +2830,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (res.destroyed || res.writableEnded) break;
                 {
                     const s = chunk.toString("utf8");
-                    if (s.includes("\x3cacp ") || s.includes("\x3c/acp")) {
+                    // #8751: the stream stamp is the server's own tag — strip it before
+                    // the echo detector so it does not warn every turn. A genuine echo
+                    // from an earlier turn carries a different rid, so it still fires.
+                    const scanned = stripOwnStreamStamp(s, reply?.ownStreamStamp());
+                    if (scanned.includes("\x3cacp ") || scanned.includes("\x3c/acp")) {
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
                     } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
                         protocolFragmentWarned = true;
@@ -2966,7 +2970,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // side content under the host id. Side streaming paths already
                 // pass undefined; the JSON path pins the same boundary.
                 captureHandoffJson(reply, prepared.protocol, json, prepared.sidePassthrough ? undefined : prepared.session.id);
-                reply?.save();
+                // #8751: save() mints the reply's rid (capture-time, empty msgid);
+                // stamp that rid into the wire body as an acp tag so the client can
+                // read it back and report {rid, msgid} for the future backfill.
+                const captureRid = reply?.save();
+                stampEgressReplyTag(json, prepared.protocol, captureRid);
                 res.end(JSON.stringify(json));
             } catch {
                 res.end(text);

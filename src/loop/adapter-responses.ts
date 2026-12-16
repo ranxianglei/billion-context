@@ -380,7 +380,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return rebuilt;
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
@@ -579,10 +579,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : outputIndex, contentIndex: obj.content_index };
                         const clean = tagFilter.push(delta);
                         if (clean.length > 0) {
+                            // #8751: the first visible text frame carries the rid stamp
+                            // (wire only). The round-2+ unmapped branch has no raw frame
+                            // — the loop stamps that one via emitText; don't consume the
+                            // stamp there or it would be burned without a wire frame.
                             if (mapped) {
-                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...obj, delta: clean }, mapped) } as ParsedStreamEvent;
+                                const stamp = opts?.getReplyStampTag?.() ?? "";
+                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...obj, delta: stamp + clean }, mapped) } as ParsedStreamEvent;
                             } else if (round === 1) {
-                                const raw = clean === delta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
+                                const stamp = opts?.getReplyStampTag?.() ?? "";
+                                const text = stamp + clean;
+                                const raw = text === delta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: text });
                                 yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                             } else {
                                 yield { kind: "text", delta: clean } as ParsedStreamEvent;

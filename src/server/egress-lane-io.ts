@@ -865,11 +865,13 @@ export function recordEgressReply(
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
-            // and an append never trips the armed U/D/I invariants. Keeping it
-            // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
-            // The narrowing above already restricted this to IDLESS ledgers, so
-            // the request re-base guard in recordEgressTurn cannot fire here
-            // (an idless ledger has no host ids) — no bypass is needed.
+            // and an append never trips the armed U/D/I invariants. Since
+            // #8751 this runs for EVERY mode (host included) — the request
+            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
+            // against the orphan rows the record-at-generation pass already
+            // landed (bytes.id carry the canonical base), so a captured reply
+            // never faults a host ledger; the idempotency guard above usually
+            // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;
     } catch (err) {
