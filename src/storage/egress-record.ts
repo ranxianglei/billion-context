@@ -843,7 +843,7 @@ export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
  *  identity first, change detection second. The tag is the CLIENT-VISIBLE
  *  half of the rid contract (kernel/src/refs.ts: "assigned once and never
  *  re-minted — byte churn cannot renumber citations"). */
-export function egressDeclaredRid(text: string): number | undefined {
+function egressDeclaredRid(text: string): number | undefined {
     const m = LEADING_ACP_TAG_RE.exec(text);
     if (m === null) return undefined;
     const rid = refToIndex(m[1]);
