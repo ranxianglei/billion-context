@@ -157,6 +157,17 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-deepseek-harness-user-id",
     "x-deepseek-harness-session-id",
     "x-deepseek-harness-compact",
+    // --- DSH 0.3 DeepSeek account-token auth + client identity headers ---
+    // The DSH 0.3 DeepSeek account adapter (dsh-deepseek-account
+    // resolveRequestCredential) sends x-dsh-auth-token (the account inference
+    // credential) plus x-client-platform / x-client-version on account-token
+    // model requests. They are forwarded to the DeepSeek inference origin and
+    // the egress protocol guard 400'd them ("Non-protocol header(s) rejected:
+    // x-client-platform, x-client-version, x-dsh-auth-token") — the DSH 0.3
+    // account lane dies under egress-on without them. Exact names only.
+    "x-dsh-auth-token",
+    "x-client-platform",
+    "x-client-version",
 ]);
 
 /**
