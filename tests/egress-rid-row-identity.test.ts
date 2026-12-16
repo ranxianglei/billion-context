@@ -497,7 +497,8 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
     // forward has not happened yet.
     turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
     // Round 2: the internal re-prepare of the SAME create envelope (the
-    // upstream overflow refold re-runs prepare under the lock). reanchor=true
+    // preflight fold's runPrepare(true) — isReprepare=true bypasses the
+    // create fence — re-runs prepare under the lock). reanchor=true
     // (cmd=create), chainDeclared=true (previous_response_id rides the body),
     // prev = round 1's rows, the resend untagged → forceRetire retires
     // everything and re-records fresh. Pre-fix this faulted 400
