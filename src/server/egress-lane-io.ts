@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
@@ -734,7 +734,9 @@ export function stampEgressRids(
 // Idless rows are exempt and stay byte-identical: "" and h_-root elements
 // never reach a pinned host lane, and the proxy/idless lanes golden-pin
 // their bytes (R5-proxy checks bytes.id, not tags).
-const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>([^<]*)<\/acp>/;
+// #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
+// owns the declared-rid reading (the diff's rid-first pass and this stamp
+// share ONE definition; a storage→server import would be a cycle).
 
 export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
     let touched = false;
@@ -861,7 +863,11 @@ export function recordEgressReply(
             sessionId,
             prev: view,
             baseSeq,
-            conversation: [...requestCore, ...replyMessages],
+            // #8774: the reply rows are SERVER-GENERATED — they enter the view
+            // with the explicit 'res' direction, the same direction the
+            // record-at-generation capture path gives them, so both recorders
+            // agree on a row's source direction without any diff inference.
+            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,

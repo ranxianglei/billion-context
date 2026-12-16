@@ -241,7 +241,24 @@ export interface EgressViewRow {
      *  latest U applied to it). Present on rows coming from the store
      *  (state table / flow replay); absent on in-memory diff inputs. */
     opSeq?: number;
+    /** #8774: the row's SOURCE DIRECTION, decided at record time — "req"
+     *  (the client sent the row) or "res" (the server capture path generated
+     *  it). Replaces the implicit reading of the msgid "" sentinel: the
+     *  question "is this row a response?" is a column read, never a diff.
+     *  Absent on in-memory diff inputs built before #8774 (writers default
+     *  it to "req"); rows coming from the store always carry it. */
+    direction?: "req" | "res";
+    /** #8774: TRANSIENT (never persisted) — the rid the row's OWN leading
+     *  acp tag declares (the tag stampEgressCitations mints from the row's
+     *  rid, #8759). diffEgressView's rid-first pass reads it: a declared rid
+     *  that hits a live prev row IS that row (identity first, change
+     *  detection second); a miss or the absence of a tag falls through to
+     *  the structural match. Set by buildEgressViewRows; rows read from the
+     *  store never need it (their rid IS their identity). */
+    declaredRid?: number;
 }
+
+export type EgressDirection = "req" | "res";
 
 type EgressOpType = "I" | "D" | "U";
 
@@ -251,6 +268,8 @@ interface FlowRow {
     rid: number | null;
     msgid: string | null;
     part_num: number | null;
+    /** #8774: 'req'/'res' on I/U rows, NULL on D rows (a range may mix). */
+    direction: string | null;
     payload: string;
     bytes: string | null;
 }
@@ -280,15 +299,17 @@ interface StateRow {
     op_seq: number;
     tokens: number;
     type: string;
+    /** #8774: the live row's source direction ('req'/'res', NOT NULL). */
+    direction: string;
     role: string | null;
     ts: number | null;
     sysIn: string | null;
     bytes: string;
 }
 
-const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
+const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
 
 /** The canonical message frontier: the highest message number ever ISSUED
  * (retired messages included — I rows only advance it, D/U never do).
@@ -363,6 +384,11 @@ interface InsertOp {
      *  A gains its home inside the egress tables here (retires the
      *  session_ext inc:system copy). */
     sysIn?: string;
+    /** #8774: the row's source direction — decided at record time by the
+     *  row's ORIGIN (client-sent = "req", server capture path = "res"),
+     *  never inferred from a later diff. Absent = "req" (the writer
+     *  defaults it); diffEgressView always stamps it from the view row. */
+    direction?: EgressDirection;
 }
 interface DeleteOp {
     type: "D";
@@ -412,7 +438,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             const at = op.after === null ? -1 : idxOf(op.after);
             if (at === -1 && op.after !== null) throw new EgressStateCorruptError(sessionId, `insert anchor rid ${op.after} missing`);
             liveRids.add(op.rid);
-            const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes };
+            const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes, direction: op.direction ?? "req" };
             if (op.role !== undefined) entry.role = op.role;
             if (op.ts !== undefined) entry.ts = op.ts;
             // #8098 (found via the part-structure regression test): the
@@ -522,7 +548,7 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
     });
 }
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -577,61 +603,125 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         if (occs) occs.push(i);
         else prevOcc.set(k, [i]);
     });
-    // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
-    // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
-    // semantics). A next row whose bytes exactly equal a prev occurrence strictly
-    // after the pointer is the same content in the same relative order: pin it to
-    // that rid. This is what keeps a mid-conversation insertion from shifting the
-    // positional consumption and re-binding a stable row's rid onto different
-    // content (the pre-fix single pass let an inserted row's fallback steal the
-    // next stable row's occurrence, cascading every rid after it onto the wrong
-    // bytes — silent permanent corruption on unarmed record-only idless turns).
-    // Rows that cannot pin positionally — reordered past the pointer (moves), or
-    // new/edited content — are left for pass 2.
-    // PASS 2 — positional fallback for the rows pass 1 left (new or edited
-    // content). An occurrence is eligible ONLY if its bytes do NOT appear in any
-    // still-unmatched next row of the same structural key: an occurrence whose
-    // bytes a stable/moved row will claim belongs to that row (a moved row retires
-    // its old rid and re-enters on a fresh one — move=D+I; a byte-identical
-    // survivor must never be stolen by a fallback match). A genuinely new or edited
-    // row (its bytes appear nowhere among its key group's unmatched rows) takes the
-    // first unclaimed occurrence → U (edit) — or falls through to I (new). Identical
-    // bytes imply an identical structural key (bytes carry the full record incl. the
-    // element id the key is derived from), so a flat byte-set never cross-claims.
+    // RID-FIRST IDENTITY (#8774): identity BEFORE change detection. A next
+    // row whose text carries the server-issued rid in its own leading acp
+    // tag (the tag stampEgressCitations mints from the row's rid, #8759) IS
+    // the live prev row with that rid — a rid hit means "same row, compare
+    // the bytes", never "retire + re-insert". Three guards keep a foreign
+    // tag (client ref-space collision) from binding the wrong row: the
+    // structural key must agree too (a rid hit on a different element falls
+    // through to the structural passes), the binding stays monotonic (the
+    // spine remains an order-preserving subsequence — the replay reproduces
+    // `next` exactly), a consumed occurrence never binds twice, and a tag
+    // never binds across the req/res direction boundary. Untagged
+    // rows (idless/proxy lanes never get tags; incremental clients send only
+    // new messages) skip this pass entirely — they keep the structural
+    // matching below.
+    //
+    // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
+    // that declares NO row identities (no next row carries a rid tag) retires
+    // every existing row — the create IS the new truth — and enters every
+    // next row fresh (I). The system row is the carrier, never retired: it
+    // still matches positionally (a changed system text emits its U, which
+    // the armed gate allows for rid 0). A create WITH rid tags takes the
+    // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
+    // rid"); old rows the create does not cite retire via the D-run.
+    const forceRetire = opts?.reanchor === true
+        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
-    let p = -1;
-    for (let j = 0; j < next.length; j++) {
-        const r = next[j];
-        const occs = prevOcc.get(nextKeys[j]);
-        if (!occs) continue;
-        for (const i of occs) {
-            if (i > p && !consumed.has(i) && prev[i].bytes === r.bytes) {
-                spinePrev.set(j, i);
-                consumed.add(i);
-                p = i;
-                break;
+    if (forceRetire) {
+        for (let j = 0; j < next.length; j++) {
+            if (next[j].msgid !== EGRESS_SYSTEM_MSGID) continue;
+            for (let i = 0; i < prev.length; i++) {
+                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
+                    spinePrev.set(j, i);
+                    consumed.add(i);
+                    break;
+                }
             }
         }
-    }
-    const unmatched: number[] = [];
-    for (let j = 0; j < next.length; j++) if (!spinePrev.has(j)) unmatched.push(j);
-    const unmatchedBytes = new Set<string>();
-    for (const j of unmatched) unmatchedBytes.add(next[j].bytes);
-    for (const j of unmatched) {
-        const r = next[j];
-        const occs = prevOcc.get(nextKeys[j]);
-        if (!occs) continue;
-        let match = -1;
-        for (const i of occs) {
-            if (consumed.has(i)) continue;
-            if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
-            match = i;
-            break;
+    } else {
+        const prevByRid = new Map<number, number>();
+        for (let i = 0; i < prev.length; i++) {
+            const r = prev[i];
+            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
         }
-        if (match !== -1) {
-            spinePrev.set(j, match);
-            consumed.add(match);
+        let lastBound = -1;
+        for (let j = 0; j < next.length; j++) {
+            const r = next[j];
+            if (r.declaredRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            const i = prevByRid.get(r.declaredRid);
+            if (i === undefined || consumed.has(i) || i <= lastBound) continue;
+            if (nextKeys[j] !== prevKeys[i]) continue; // foreign tag: rid collision across elements
+            // #8774: identity never crosses DIRECTION — a 'req' row is not an
+            // edited 'res' row (the server never rewrites captured bytes) and
+            // vice versa. A tag riding the wrong kind of row falls through to
+            // the structural passes (the freeze / D-gate protect it downstream).
+            const pd = prev[i].direction;
+            if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+            spinePrev.set(j, i);
+            consumed.add(i);
+            lastBound = i;
+        }
+        // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
+        // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
+        // semantics). A next row whose bytes exactly equal a prev occurrence strictly
+        // after the pointer is the same content in the same relative order: pin it to
+        // that rid. This is what keeps a mid-conversation insertion from shifting the
+        // positional consumption and re-binding a stable row's rid onto different
+        // content (the pre-fix single pass let an inserted row's fallback steal the
+        // next stable row's occurrence, cascading every rid after it onto the wrong
+        // bytes — silent permanent corruption on unarmed record-only idless turns).
+        // Rows that cannot pin positionally — reordered past the pointer (moves), or
+        // new/edited content — are left for pass 2.
+        // PASS 2 — positional fallback for the rows pass 1 left (new or edited
+        // content). An occurrence is eligible ONLY if its bytes do NOT appear in any
+        // still-unmatched next row of the same structural key: an occurrence whose
+        // bytes a stable/moved row will claim belongs to that row (a moved row retires
+        // its old rid and re-enters on a fresh one — move=D+I; a byte-identical
+        // survivor must never be stolen by a fallback match). A genuinely new or edited
+        // row (its bytes appear nowhere among its key group's unmatched rows) takes the
+        // first unclaimed occurrence → U (edit) — or falls through to I (new). Identical
+        // bytes imply an identical structural key (bytes carry the full record incl. the
+        // element id the key is derived from), so a flat byte-set never cross-claims.
+        let p = -1;
+        for (let j = 0; j < next.length; j++) {
+            const r = next[j];
+            // A rid-first binding is an identity claim — the structural pass
+            // must never re-point it (only rows the rid-first pass left
+            // unbound are eligible here; PASS2 already skips bound rows).
+            if (spinePrev.has(j)) continue;
+            const occs = prevOcc.get(nextKeys[j]);
+            if (!occs) continue;
+            for (const i of occs) {
+                if (i > p && !consumed.has(i) && prev[i].bytes === r.bytes) {
+                    spinePrev.set(j, i);
+                    consumed.add(i);
+                    p = i;
+                    break;
+                }
+            }
+        }
+        const unmatched: number[] = [];
+        for (let j = 0; j < next.length; j++) if (!spinePrev.has(j)) unmatched.push(j);
+        const unmatchedBytes = new Set<string>();
+        for (const j of unmatched) unmatchedBytes.add(next[j].bytes);
+        for (const j of unmatched) {
+            const r = next[j];
+            const occs = prevOcc.get(nextKeys[j]);
+            if (!occs) continue;
+            let match = -1;
+            for (const i of occs) {
+                if (consumed.has(i)) continue;
+                if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
+                match = i;
+                break;
+            }
+            if (match !== -1) {
+                spinePrev.set(j, match);
+                consumed.add(match);
+            }
         }
     }
     const matchedPrev = new Set<number>();
@@ -691,7 +781,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // this the fresh rows come back unnumbered, stampEgressRids never
             // sets their ledgerSeq, and they record without citation refs.
             if (!prevRows.has(r)) r.rid = insRid;
-            const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, bytes: r.bytes };
+            const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
             if (r.role !== undefined) ins.role = r.role;
             if (r.partNum !== undefined) ins.partNum = r.partNum;
             ops.push(ins);
@@ -717,6 +807,16 @@ function deletedFlowType(db: SqliteDatabase, sessionId: string, start: number, e
     return rows.length === 1 && typeof rows[0]?.type === "string" && rows[0].type.length > 0
         ? rows[0].type
         : null;
+}
+
+/** #8774: the direction of the live row with this rid ('req'/'res'), read
+ *  from the materialized state (the I twin's birth direction — a U never
+ *  changes it). */
+function storedFlowDirection(db: SqliteDatabase, sessionId: string, rid: number | undefined): string | null {
+    if (typeof rid !== "number") return null;
+    const row = db.prepare("SELECT direction FROM egress_state WHERE session_id = ? AND rid = ? LIMIT 1")
+        .get(sessionId, rid) as { direction?: unknown } | undefined;
+    return typeof row?.direction === "string" && row.direction.length > 0 ? row.direction : null;
 }
 
 /** #8351: the egress_flow.type value for an op. Inserts carry their birth
@@ -748,8 +848,8 @@ function flowTypeOf(op: EgressOp, db: SqliteDatabase, sessionId: string): string
     return null;
 }
 
-function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, payload: string, bytes: string | null, nowMs: number): void {
-    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, payload, bytes, nowMs);
+function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, direction: string | null, payload: string, bytes: string | null, nowMs: number): void {
+    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nowMs);
 }
 
 /** Write a batch of ops to the FLOW. Every op gets the next op_seq (the
@@ -781,17 +881,21 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         if (op.type === "I") {
             const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", JSON.stringify(payload), op.bytes, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
+            // #8774: a D range may mix directions, so the delete op itself
+            // carries NULL — the direction history lives on the I rows.
+            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
             // U never changes a message's id (kernel ids are one-shot), so
-            // the part_num column is written only on I rows.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, flowTypeOf(op, db, sessionId), JSON.stringify(payload), op.bytes, nowMs);
+            // the part_num column is written only on I rows. #8774: a U also
+            // never changes a row's direction — the flow U row records the
+            // live row's direction so the flow stays self-describing.
+            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
         }
     }
 }
@@ -833,6 +937,7 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         }
         db.prepare(INSERT_STATE_ROW).run(
             sessionId, r.rid, r.msgid, r.partNum ?? null, i, lastOpSeqByRid.get(r.rid) ?? 0, r.tokens, r.type,
+            r.direction === "res" ? "res" : "req",
             r.role ?? null, r.ts ?? null, null, r.bytes, nowMs,
         );
     }
@@ -856,7 +961,7 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
         if (r.pos !== view.length) {
             throw new EgressStateCorruptError(sessionId, `state pos jumps from ${view.length} to ${r.pos} (msgid ${r.msgid})`);
         }
-        const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, opSeq: r.op_seq };
+        const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, direction: r.direction === "res" ? "res" : "req", opSeq: r.op_seq };
         if (r.part_num !== null) row.partNum = r.part_num;
         if (r.role !== null) row.role = r.role;
         if (r.ts !== null) row.ts = r.ts;
@@ -989,6 +1094,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
             db.prepare(INSERT_STATE_ROW).run(
                 sessionId, op.rid, op.msgid, op.partNum ?? null, pos, opSeq, op.tokens, op.typeTag,
+                op.direction ?? "req",
                 op.role ?? null, op.ts ?? null, op.sysIn ?? null, op.bytes, nowMs,
             );
             for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
@@ -1136,7 +1242,7 @@ export function egressAppendTurnBody(
 export function egressStateAt(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
         )
         .all(sessionId, x) as unknown as FlowRow[];
     return applyOps(sessionId, rows);
@@ -1162,12 +1268,12 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
-            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at)
-             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at)
+             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         // The usage event stream rides with the whole copy (owner ruling:
         // one usage stream per session) — idempotent re-fork: replace.
@@ -1207,6 +1313,9 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
             tokens: p.tokens as number,
             type: p.type as string,
             bytes: row.bytes,
+            // #8774: the flow I row's birth direction (NULL on pre-#8774
+            // rows reads as 'req' — the only direction that existed).
+            direction: row.direction === "res" ? "res" : "req",
             opSeq: row.op_seq,
         };
         if (row.part_num !== null) entry.partNum = row.part_num;
@@ -1285,7 +1394,7 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
     const rows = db
         .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
+            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
         )
         .all(sessionId) as unknown as FlowRow[];
     let view: EgressViewRow[] = [];
