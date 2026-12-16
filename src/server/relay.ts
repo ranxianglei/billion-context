@@ -2964,12 +2964,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
-                // A SIDE request (title/compaction/etc.) must never carry the
-                // main session id into reply recording: its capture would pair
-                // with the MAIN conversation's pending reply intent and record
-                // side content under the host id. Side streaming paths already
-                // pass undefined; the JSON path pins the same boundary.
-                captureHandoffJson(reply, prepared.protocol, json, prepared.sidePassthrough ? undefined : prepared.session.id);
+                // Side requests (title/compaction/etc.) carry reply=undefined
+                // (the createHandoffReply gate above), so captureHandoffJson is
+                // a no-op for them — only main-conversation replies are captured.
+                captureHandoffJson(reply, prepared.protocol, json);
                 // #8751: save() mints the reply's rid (capture-time, empty msgid);
                 // stamp that rid into the wire body as an acp tag so the client can
                 // read it back and report {rid, msgid} for the future backfill.
