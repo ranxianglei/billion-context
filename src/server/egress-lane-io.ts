@@ -942,7 +942,7 @@ export function handleEgressReplyIntent(raw: unknown): EgressReplyIntentResult {
     return { status: 200, body: { ok: true } };
 }
 
-export function takeEgressReplyIntent(sessionId: string): string | undefined {
+function takeEgressReplyIntent(sessionId: string): string | undefined {
     const intent = pendingReplyIntents.get(sessionId);
     if (intent === undefined) return undefined;
     pendingReplyIntents.delete(sessionId);
