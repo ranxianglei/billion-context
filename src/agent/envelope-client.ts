@@ -20,15 +20,20 @@
 //
 // Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
 // — NO fallback to the legacy full-resend msgid stamp, NO permanent
-// disable): after any failed turn the previous ack is FORGOTTEN (next turn
-// re-sends `create`, which converges the ledger). A 400 +
+// disable): a failed turn surfaces the fault through `lastError` so the host
+// logs it loudly, and KEEPS the previous ack — the silent create-resend
+// self-heal that used to forget the ack (re-sending `create` to converge the
+// ledger) was removed on purpose (#8738), so a hard fault is visible instead
+// of papered over by a quiet full-branch re-send. Per the owner ruling
+// 2026-12-15 ("封死"), `create` is the FIRST-MESSAGE bootstrap ONLY: the
+// server rejects a create on a non-empty ledger with a hard 400
+// `x-bili-env-fault: envelope_create_not_first` — a session whose ledger has
+// already recorded turns is spent, the fault RECURs every turn (visible via
+// `lastError`) and the only way forward is a new sid; there is no silent
+// re-seed of a live ledger anymore. A 400 +
 // `x-bili-env-fault: envelope_malformed` (payload unacceptable — client/
 // server version skew, an uncarriable shape) is NOT silently escaped to a
-// legacy lane: the ack is forgotten (the next create retries the protocol)
-// AND the fault is surfaced through `lastError` so the host logs it loudly
-// — a session stuck 400ing is now visible by construction instead of
-// hiding on a legacy lane it cannot reach. `envelope_reanchor` is likewise
-// recoverable (ledger drift, a fresh create re-anchors).
+// legacy lane; `envelope_reanchor` (ledger drift) is surfaced the same way.
 
 export interface EnvEntry {
     id: string;
@@ -82,7 +87,11 @@ export class EnvelopeClientState {
      * there are newer entries (anchorRid = the acked rid, the tail = the
      * entries after the acked count); create otherwise (fresh session, the
      * branch shrank to/below the acked prefix — compaction/fork — or no ack
-     * yet). The anchor is the server-issued rid (#8716), so this works for a
+     * yet). create is the FIRST-MESSAGE bootstrap only (owner ruling
+     * 2026-12-15 "封死"): the server 400s `envelope_create_not_first` a
+     * create on a non-empty ledger, so a create sent after the session's
+     * first message surfaces as a recurring fault, never a silent re-seed.
+     * The anchor is the server-issued rid (#8716), so this works for a
      * client that has no msgid of its own; the legacy msgid `anchorId` rides
      * along only for the stage-0 pin handoff and is "" when unavailable. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
@@ -92,56 +101,139 @@ export class EnvelopeClientState {
         // never the server's (possibly folded) view count.
         this.sent.set(sid, entries.length);
         const ack = this.acks.get(sid);
-        if (ack !== undefined && ack.base > 0 && ack.count > 0 && ack.count < entries.length) {
-            const tail = entries.slice(ack.count);
+        if (ack !== undefined && ack.base > 0 && ack.count > 0) {
             // The last acked element is entries[ack.count-1]; its msgid (when it
             // has one) rides along for the stage-0 pin handoff. The anchor the
             // server reconciles by is `base` (the server-issued rid).
             const anchorId = entries[ack.count - 1]?.id ?? "";
-            return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: tail };
+            if (ack.count < entries.length) {
+                // The branch GREW: ship the entries after the acked boundary.
+                const tail = entries.slice(ack.count);
+                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: tail };
+            }
+            if (ack.count === entries.length) {
+                // The branch did NOT grow — a retry after an empty/partial model
+                // response (the host re-asks with the same context, e.g. dsh's
+                // per-step loop after a 0-token completion). Ship an EMPTY-TAIL
+                // append: the server rebuilds the acked prefix, re-asks the
+                // model, records NOTHING and re-acks the same boundary. This is
+                // the no-growth path the 2026-12-15 create fence makes
+                // MANDATORY — a `create` here would 400 `envelope_create_not_first`
+                // on the live ledger and spend the session (owner ruling: create
+                // is the first-message bootstrap only). The boundary is unchanged
+                // (noteResponse promotes count = sentLen = the same length).
+                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: [] };
+            }
+            // ack.count > entries.length — the branch SHRANK (client-side
+            // compaction / fork): it is no longer a prefix-extension of the
+            // acked boundary, so it cannot be appended. Under the fence a
+            // `create` is fatal on a live ledger, so this falls through to
+            // create and surfaces the spent session visibly (a rewrite /
+            // re-bootstrap command is the follow-up — see the PR note).
         }
         return { v: 1, cmd: "create", entries };
     }
 
     /** The last response fault observed for a sid (status + fault header),
-     *  cleared on the next 200 — host observability: the no-fallback ruling
-     *  (2026-12-04) makes a stuck-400 session RECUR every turn, so the host
-     *  must see it once per fault instead of guessing. "" = none/healthy. */
+     *  cleared on the next 200 + well-formed ack — host observability: the
+     *  no-fallback ruling (2026-12-04) makes a stuck-400 session RECUR every
+     *  turn, so the host must see it once per fault instead of guessing.
+     *  "" = none/healthy. */
     lastError = "";
 
-    /** Record (or reset) the ack from a response. Only consulted for the
-     *  sid that just sent an envelope — a concurrent legacy response never
-     *  stamps the state. 200 + well-formed ack → remember; anything else →
-     *  FORGET the previous ack (the next turn re-sends `create`, which
-     *  converges the ledger). Forgetting matters: a stale anchor kept after
-     *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. 2026-12-04 ruling:
-     *  a 400 `envelope_malformed` no longer permanently disables the sid —
-     *  it is surfaced via `lastError` and the protocol is retried (no
-     *  legacy escape hatch exists anymore). */
+    /** Record the ack from a response. Only consulted for the sid that just
+     *  sent an envelope — a concurrent legacy response never stamps the state.
+     *  200 + well-formed ack → remember (base = the server-issued rid; count =
+     *  the client's branch length at send time, the fold-immune tail boundary).
+     *  A non-200 surfaces the fault via `lastError`; a malformed/missing ack
+     *  (or a malformed base) on a 200 leaves the prior ack UNTOUCHED WITHOUT a
+     *  `lastError` (a swallowed write or concurrent response is not a fault).
+     *  The silent create-resend
+     *  self-heal that used to forget the ack on failure was removed on
+     *  purpose (#8738): a hard fault must surface to the host, not be papered
+     *  over by a quiet full-branch re-send. Forgetting the ack is also no
+     *  longer an option — per the 2026-12-15 "封死" ruling the next turn's
+     *  `create` would be fenced (`envelope_create_not_first`) on a live
+     *  ledger, so keeping the boundary and re-appending is the only
+     *  convergence path. A 400 `envelope_malformed` / `envelope_reanchor`
+     *  recurs visibly through `lastError` (no legacy escape hatch exists). */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
         const sentLen = this.sent.get(sid);
         if (sentLen === undefined) return;
-        this.sent.delete(sid);
         if (status !== 200) {
+            this.sent.delete(sid);
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
-            this.acks.delete(sid); // any failure → create mode (incl. reanchor — the only recovery)
+            // KEEP the ack (#8738): a failed turn must not reset to a create —
+            // the 2026-12-15 "封死" fence rejects a create on a live ledger
+            // (`envelope_create_not_first`), so the only convergence path is to
+            // re-append from the last good boundary. A stale anchor after a hard
+            // 400 makes `envelope_reanchor` recur visibly through `lastError` —
+            // by design: a stuck session stays visible instead of silently
+            // re-seeding.
             return;
         }
         const ack = headers?.["x-bili-ack"];
-        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
+        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) {
+            // 200 WITHOUT a well-formed ack. Two cases share this shape and we
+            // must NOT consume `sent` for either:
+            //  (a) #8718 swallowed write — the turn was served but its record
+            //      was skipped; KEEP the ack so the boundary does not advance
+            //      past unrecorded elements (create is fenced on a live ledger,
+            //      so re-shipping the same tail as an append is the only
+            //      convergence path left).
+            //  (b) a CONCURRENT / duplicate response on the shared session
+            //      (observed live 2026-12-16, dsh stub cell): the proxy emits a
+            //      no-ack 200 for one dispatch — e.g. an aux session-title
+            //      request sharing the conversation id — while the acked 200
+            //      for the SAME sid is still in flight. Consuming `sent` here
+            //      would discard the real ack that lands a moment later,
+            //      forcing the next request into a `create` the fence then
+            //      rejects — spending a healthy session. Leaving `sent` in
+            //      place lets the acked response record the boundary; a
+            //      genuinely swallowed write is simply overwritten by the next
+            //      shape() for this sid.
+            return;
+        }
         const base = Number(ack.split(",")[0]);
         // The server's element count (ack field 2) is a server observation of
         // its (possibly folded) view — NOT the client's tail boundary. The
         // boundary is the client's own branch length at this ack (`sentLen`),
         // which a fold cannot shrink (#8718). Field 2 is format-validated only.
-        if (!Number.isInteger(base) || base <= 0) { this.acks.delete(sid); return; }
+        if (!Number.isInteger(base) || base <= 0) {
+            // Well-formed envelope response with a malformed base: this WAS the
+            // envelope dispatch, so consume `sent` — but KEEP the ack (#8738:
+            // no silent create reset).
+            this.sent.delete(sid);
+            return;
+        }
+        this.sent.delete(sid);
         this.acks.set(sid, { base, count: sentLen });
         this.lastError = "";
         if (this.acks.size > this.ackCap) {
             const oldest = this.acks.keys().next().value;
             if (oldest !== undefined) this.acks.delete(oldest);
         }
+    }
+
+    /** Seed one sid's ack boundary from a HOST-OWNED persistence store. Since
+     *  the 2026-12-15 create fence a host that restarts its process (dsh runs
+     *  `dsh headless --session-id` ONE-SHOT PER TURN — a fresh EnvelopeClientState
+     *  every time) MUST restore the boundary it last acked, or its next request
+     *  shapes a `create` — which the fence rejects with `envelope_create_not_first`
+     *  on the live ledger, spending the session. No-op when the sid already has
+     *  an in-memory ack (the live state wins) or the boundary is malformed. */
+    hydrate(sid: string, boundary: { base: number; count: number } | undefined): void {
+        if (!sid || boundary === undefined) return;
+        if (!Number.isInteger(boundary.base) || boundary.base <= 0) return;
+        if (!Number.isInteger(boundary.count) || boundary.count <= 0) return;
+        if (!this.acks.has(sid)) this.acks.set(sid, { base: boundary.base, count: boundary.count });
+    }
+
+    /** The current ack boundary for `sid` (undefined when none) — the value a
+     *  persisting host writes back after each acked response. */
+    boundary(sid: string): { base: number; count: number } | undefined {
+        const a = this.acks.get(sid);
+        return a === undefined ? undefined : { base: a.base, count: a.count };
     }
 }

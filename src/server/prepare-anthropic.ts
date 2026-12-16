@@ -57,7 +57,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -203,8 +203,11 @@ export async function prepareAnthropic(
     // turn keeps its default outbound — stamping an ack anyway would advance the
     // client's tail boundary past elements the server never recorded, silently
     // losing that turn's context for the rest of the session (the old server-count
-    // ack happened to self-heal by resending). No ack → client forgets its ack →
-    // re-creates (full resend) → self-heal, same path as every other record fault.
+    // ack happened to self-heal by resending). No ack → the client keeps its prior
+    // ack (#8738 removed the forget-ack self-heal) and re-ships the swallowed tail
+    // as an append next turn — a create on a live ledger is fenced
+    // (envelope_create_not_first), so the convergence path is a re-append, never a
+    // silent re-create.
     let egressRecordOk = false;
     let anthropicCacheMarks: Map<string, { type: "ephemeral" }> | undefined;
     let clientCacheControls: Map<string, unknown> | undefined;
@@ -311,6 +314,10 @@ export async function prepareAnthropic(
         // → [anchor, ...tail] — a SHORT list that routes to this lane's
         // tryIncrementalPin (anchor + width, the width = the tail elements).
         if (env !== undefined) {
+            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
+            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
+            // re-prepare (#8452) exactly like the replay fence below.
+            if (!isReprepare) checkCreateNotFirst(env, sessionId);
             checkAppendAnchor(env, sessionId);
             // #8452 fold-rebuild: skip the replay fence for the internal
             // post-fold re-prepare (same envelope, tail already recorded);
@@ -871,7 +878,7 @@ export async function prepareAnthropic(
         }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
@@ -963,7 +970,9 @@ export async function prepareAnthropic(
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (<base_rid>,<count>) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps the prior
+    // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
+    // fenced — never a silent re-create).
     let ackHeaders = msgidModeHeaders;
     if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);

@@ -154,9 +154,12 @@ export const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  * contract is broken (a content-derived id minted into a host-id session, or
  * a wire id reused for a DIFFERENT message, or — 2026-12-09 ruling — ANY
  * self-generated h_ id reaching the egress_flow write). The lane catch maps
- * it to a hard 400 + x-bili-env-fault:egress_identity; the client's recovery
- * is to forget its ack and reanchor (one create next turn) — recoverable, and
- * NOTHING is recorded (the whole op batch is rejected before the write).
+ * it to a hard 400 + x-bili-env-fault:egress_identity; the client keeps its
+ * ack (#8738 removed the forget-ack self-heal) and re-anchors on a later turn
+ * — a create on a live ledger is fenced (envelope_create_not_first,
+ * 2026-12-15), so recovery is a re-append from the retained anchor, never a
+ * silent re-create — recoverable, and NOTHING is recorded (the whole op batch
+ * is rejected before the write).
  * Defined HERE (the low layer) because the flow write chokepoint throws it;
  * re-exported by egress-record.ts for the existing importers. */
 export class EgressIdentityFaultError extends Error {

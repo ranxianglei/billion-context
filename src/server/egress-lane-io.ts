@@ -443,7 +443,10 @@ export function recordAuthorityTurn(
     // EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault → the client
     // drops its ack → the next create replays the SAME diff → a permanent,
     // deterministic 500 loop on exactly the recovery path the protocol
-    // exists for. The identity-twin check still runs (it precedes the
+    // exists for. (Since the 2026-12-15 create fence a mid-session create
+    // never reaches the recorder at all — this passthrough is defense in
+    // depth for the first-message create and for concurrent-create races.)
+    // The identity-twin check still runs (it precedes the
     // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
     // #8514 defense (capability tier): the caller's pluginMode — a client
@@ -469,7 +472,8 @@ export function recordAuthorityTurn(
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
-        // so the envelope client forgets its ack and reanchors next turn. An
+        // so the envelope client keeps its ack and the fault recurs visibly
+        // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
@@ -557,7 +561,8 @@ export function recordEgressTurnSafely(
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
-        // so the envelope client forgets its ack and reanchors next turn. An
+        // so the envelope client keeps its ack and the fault recurs visibly
+        // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
             // #8552: refine to envelope_required when this turn carried NO client
