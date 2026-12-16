@@ -1214,24 +1214,32 @@ async function runReviewLane(agent, recipe) {
       // Audit F2 (2026-12-16): the old presence-only check ("last row is an
       // assistant with a rid") passed duplicates, side-request rows and
       // cross-attributed stale rows; both-directions + fresh-issuance close
-      // those paths.
+      // those paths. Review round 1 (A#1/B F3): in NATIVE mode this window
+      // also contains the PREVIOUS turn's echo rows, and a fold issues them
+      // FRESH rids — so asstRows+ridOk alone would pass even when THIS turn's
+      // generation-time capture never landed (the stale echo masquerades as
+      // the reply). The idless assistant row IS the #8751 record-at-generation;
+      // requiring one pins the contract per turn. (PROXY: every row is idless,
+      // so the requirement holds trivially — the window's assistant rows are
+      // captures.)
       const newRows = dbAll(biliDb, "SELECT op_seq, row_type, rid, msgid, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC", [sid.v, lastFlowSeq]);
       if (newRows.length) lastFlowSeq = Number(newRows[newRows.length - 1].op_seq);
       const newI = newRows.filter((r) => r.row_type === "I" && r.msgid !== "egress-system");
       const userRows = newI.filter((r) => coreRoleOf(r.bytes) === "user");
       const asstRows = newI.filter((r) => coreRoleOf(r.bytes) === "assistant");
+      const idlessAsst = newI.filter((r) => r.msgid === "" && coreRoleOf(r.bytes) === "assistant").length;
       const lastAsst = asstRows[asstRows.length - 1];
       const prevMaxRid = lastMaxRid;
       if (newI.length) lastMaxRid = Math.max(lastMaxRid, ...newI.map((r) => Number(r.rid)).filter((x) => Number.isFinite(x)));
       const ridOk = Boolean(lastAsst) && lastAsst.rid !== null && lastAsst.rid !== undefined && Number(lastAsst.rid) > prevMaxRid;
-      const ok = userRows.length >= 1 && asstRows.length >= 1 && ridOk;
+      const ok = userRows.length >= 1 && asstRows.length >= 1 && idlessAsst >= 1 && ridOk;
       const detail = newRows.length === 0
         ? "turn appended NO egress_flow rows since the previous check"
-        : `+${newRows.length} flow row(s) this turn (user=${userRows.length} assistant=${asstRows.length}${lastAsst ? `, reply rid=${lastAsst.rid} > prevMax=${prevMaxRid}` : ""})`;
+        : `+${newRows.length} flow row(s) this turn (user=${userRows.length} assistant=${asstRows.length} idless-assistant=${idlessAsst}${lastAsst ? `, reply rid=${lastAsst.rid} > prevMax=${prevMaxRid}` : ""})`;
       record(agent, `review turn ${tag}: reply in egress_flow before next request`, ok,
         ok
-          ? `${detail} — both directions recorded, reply rid freshly issued`
-          : `${detail}${newRows.length ? " — MISSING user or assistant row, or the reply rid is not freshly issued (stale/duplicate row)" : ""}`);
+          ? `${detail} — both directions recorded, reply captured at generation time, rid freshly issued`
+          : `${detail}${newRows.length ? " — MISSING user row, idless assistant capture, or the reply rid is not freshly issued (stale/duplicate row)" : ""}`);
       // host/egress ledger reconciliation checkpoint every ckptEvery new messages
       if (Math.floor(ocN / ckptEvery) > Math.floor(prevOcN / ckptEvery)) {
         ckpt++;

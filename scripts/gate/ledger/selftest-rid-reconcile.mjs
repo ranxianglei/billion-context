@@ -28,7 +28,22 @@
 //   C  pending tail WITHOUT capture coverage        → R1/R6 FAIL (teeth)
 //   D  missing middle message (prefix diverges)     → R1 FAIL, R6 PASS (teeth)
 //   E  pending tail contains a USER message         → R1 FAIL (teeth)
-//   G  proxy smoke (idless rows, --proxy)           → proxy R1/R6/R8 PASS
+//   F  capture tail covers FEWER pending messages   → R1/R6 FAIL (count
+//      than exist (1 capture, 2 pending)              teeth — review round 1, A#2)
+//   G  tail is ONLY a tool-result row (silent       → R1/R6 FAIL (role teeth —
+//      capture failure for the pending reply)         review round 1, B F2;
+//                                                    pre-fix code false-passed)
+//   H  flow has an EXTRA row not in the host ledger → R1 FAIL (prefix diverges,
+//      review round 1, B F4d — the "nothing extra" direction)
+//   I  proxy smoke (idless rows, --proxy)           → proxy R1/R6/R8 PASS
+//
+// Review round 1 (A#1–A#5 / B F1–F3) tightened the checks these legs pin:
+// ordering-repair carriers (acp_summary_ AND acp_turn_sep_) are excluded
+// from the flow side; capture-tail coverage is counted by assistant-role
+// rows (a tool-result row cannot masquerade as a reply capture); R6 is
+// tethered to R1's prefix+pending set; the per-turn window (plugin-lanes,
+// end-to-end only) requires an idless assistant capture so a stale echo
+// row cannot masquerade as this turn's reply.
 //
 // The per-turn window check (plugin-lanes.mjs runReviewLane) lives inside the
 // live lane loop and is NOT unit-testable here; it is covered end-to-end by
@@ -289,10 +304,91 @@ try {
     ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg G: proxy smoke (--proxy path untouched by the fix) ---------------
-  console.log("leg G: proxy mode smoke — proxy R1/R6/R8 must PASS:");
+  // ---- leg F: capture tail covers FEWER pending messages than exist (A#2) ----
+  console.log("leg F: 1 capture tail vs 2 pending — R1/R6 must FAIL (count teeth):");
+  {
+    const dir = path.join(tmp, "f"); fs.mkdirSync(dir);
+    const { ocPath, biliPath } = buildFixture(dir, {
+      messages: [
+        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
+        { id: "msg_u2", type: "user", seq: 3 }, { id: "msg_a2", type: "assistant", seq: 4 },
+        { id: "msg_a3", type: "assistant", seq: 5 },
+      ],
+      ops: [
+        sysOp(),
+        echoOp(1, "msg_u1", "user", 0),
+        captureOp(2, "assistant", 1),
+        { t: "D", start: 2, end: 2 },
+        echoOp(3, "msg_a1", "assistant", 1),
+        echoOp(4, "msg_u2", "user", 3),
+        captureOp(5, "assistant", 4),           // a2 captured...
+        // ...but a3 (seq 5) has NO capture and NO echo — one tail row cannot
+        // cover two pending messages.
+      ],
+    });
+    const r = runAssert({ ocPath, biliPath });
+    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
+    ok(r1?.ok === false && /pending=2/.test(r1?.note ?? "") && /capture-tail=1\(1-asst\)/.test(r1?.note ?? "") && /covers 1 of 2 pending/.test(r1?.note ?? ""), "R1 FAIL (tail covers 1 of 2 pending)", r1?.note);
+    ok(r6?.ok === false && /no idless capture tail coverage/.test(r6?.note ?? "") && /tail 1-asst vs pending=2/.test(r6?.note ?? ""), "R6 FAIL (last reply uncovered)", r6?.note);
+    ok(r.status === 1, "exit 1", `status=${r.status}`);
+  }
+
+  // ---- leg G: tool-result row masquerading as the capture tail (B F2) --------
+  console.log("leg G: tail is ONLY a tool-result row — R1/R6 must FAIL (role teeth):");
   {
     const dir = path.join(tmp, "g"); fs.mkdirSync(dir);
+    const { ocPath, biliPath } = buildFixture(dir, {
+      messages: [
+        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
+        { id: "msg_a2", type: "assistant", seq: 3 },
+      ],
+      ops: [
+        sysOp(),
+        echoOp(1, "msg_u1", "user", 0),
+        captureOp(2, "assistant", 1),
+        { t: "D", start: 2, end: 2 },
+        echoOp(3, "msg_a1", "assistant", 1),
+        // a2's generation-time capture FAILS SILENTLY (handoff-response.ts:158
+        // try/catch swallows; the fallback recordEgressReply returns false for
+        // host sessions) — the only tail row is the client's tool result,
+        // which is idless too. Pre-fix ("any idless rid-bearing row") this
+        // false-passed; the role-checked tail must reject it.
+        { t: "I", rid: 4, msgid: "", role: "tool", after: 3, bytes: JSON.stringify({ id: "h_toolresult", role: "tool", contentType: "tool-result", text: "tool result payload" }) },
+      ],
+    });
+    const r = runAssert({ ocPath, biliPath });
+    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
+    ok(r1?.ok === false && /capture-tail=1\(0-asst\)/.test(r1?.note ?? "") && /covers 0 of 1 pending/.test(r1?.note ?? ""), "R1 FAIL (tool row is not a reply capture)", r1?.note);
+    ok(r6?.ok === false && /no idless capture tail coverage/.test(r6?.note ?? "") && /tail 0-asst vs pending=1/.test(r6?.note ?? ""), "R6 FAIL (reply never recorded)", r6?.note);
+    ok(r.status === 1, "exit 1", `status=${r.status}`);
+  }
+
+  // ---- leg H: extra flow row not in the host ledger (B F4d) ------------------
+  console.log("leg H: flow has an EXTRA row — R1 must FAIL (prefix diverges):");
+  {
+    const dir = path.join(tmp, "h"); fs.mkdirSync(dir);
+    const { ocPath, biliPath } = buildFixture(dir, {
+      messages: [
+        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
+      ],
+      ops: [
+        sysOp(),
+        echoOp(1, "msg_u1", "user", 0),
+        echoOp(2, "msg_a1", "assistant", 1),
+        echoOp(3, "msg_ghost", "assistant", 2), // flow row the host never had
+      ],
+    });
+    const r = runAssert({ ocPath, biliPath });
+    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
+    ok(r1?.ok === false && /PREFIX DIVERGED/.test(r1?.note ?? "") && /position 2/.test(r1?.note ?? ""), "R1 FAIL (extra flow row breaks the exact prefix)", r1?.note);
+    ok(r6?.ok === true, "R6 PASS (last reply msg_a1 IS converged)", r6?.note);
+    ok(r.status === 1, "exit 1", `status=${r.status}`);
+  }
+
+  // ---- leg I: proxy smoke (--proxy path untouched by the fix) ----------------
+  console.log("leg I: proxy mode smoke — proxy R1/R6/R8 must PASS:");
+  {
+    const dir = path.join(tmp, "i"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
