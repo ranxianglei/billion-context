@@ -27,16 +27,25 @@
 > wire messages). See §2 `x_bili_env` and §3 invariants.
 
 The envelope turns "who am I / what did you already store from me" from a
-per-channel best-effort into a two-command protocol: the client declares its
-branch (create) or declares its anchor + the new tail (append); the server
-aligns against its egress ledger, either confirms with `x-bili-ack` or hard-
-refuses with `400`. `create` is the FIRST-MESSAGE bootstrap only (owner
-ruling 2026-12-15, "封死"): the server refuses a create on a non-empty
-ledger with `400 envelope_create_not_first` — there is no in-protocol
-recovery path anymore, and no fault disables the session into a legacy lane
-(the malformed-disable escape was retired 2026-12-04). A session whose
-ledger already holds turns is spent: the fault recurs every turn (visible
-via `lastError`) and the only way forward is a new sid.
+per-channel best-effort into a two-command protocol: the client hands over
+its whole branch (base — the server resolves the continuation point) or
+declares its anchor + the new tail (append); the server aligns against its
+egress ledger, either confirms with `x-bili-ack` or hard-refuses with
+`400`. Since #8753 the client NEVER mints `create` itself: a client with no
+ack (a fresh process after a restart, or a brand-new attach) sends its whole
+branch as `cmd: "base"` and the server resolves it in that same request —
+empty ledger → it IS the session's create; non-empty → the branch must start
+with the recorded prefix up to the SERVER-STORED base (`sessions.egress_base_rid`,
+written on every ack) and the remainder is appended. The base lives on the
+SERVER, so a restarted client needs NO host-side persistence to survive.
+`create` remains on the wire for compatibility (pre-upgrade clients) but is
+the FIRST-MESSAGE bootstrap only (owner ruling 2026-12-15, "封死"): the
+server refuses a create on a non-empty ledger with
+`400 envelope_create_not_first` — there is no in-protocol recovery path
+anymore, and no fault disables the session into a legacy lane (the
+malformed-disable escape was retired 2026-12-04). A session whose ledger
+already holds turns is spent: the fault recurs every turn (visible via
+`lastError`) and the only way forward is a new sid.
 
 ## 1. What a client must provide (two seams only)
 
@@ -114,9 +123,10 @@ sessions ship ONLY our fields — no vendor `messages`):
   "x_bili_system": "…",      // optional: the leading system block (string)
   "x_bili_env": {
     "v": 1,
-    "cmd": "create" | "append",
+    "cmd": "base" | "append" | "create",
     "anchorRid": 12,                         // append only (PREFERRED anchor, #8716): the SERVER-ISSUED message number (rid) of the last-acked element, echoed from x-bili-ack
     "anchorId": "<element id, append only>", // append only (LEGACY anchor): the client msgid of the last-acked element, or "" — rides ONLY for the stage-0 incremental-pin handoff (msgid-anchored); fallback key for a not-yet-upgraded server
+    "base": 12,                              // append only (#8753 ②): the client ECHOES the base rid it saved from the last x-bili-ack — the server compares it against sessions.egress_base_rid and 400s envelope_base_mismatch on divergence (a restarted/forked client reusing a spent session)
     "entries": [
       { "id": "u1", "msg": { "role": "user", "content": "…" } },
       { "id": "a1", "msg": { "role": "assistant", "content": "…", "tool_calls": [ … ] } }
@@ -126,15 +136,33 @@ sessions ship ONLY our fields — no vendor `messages`):
 ```
 
 - The vendor `messages` array is **absent**. The conversation lives in
-  `x_bili_env.entries` (create) or in the server's own ledger (append).
-  Sending both is malformed.
+  `x_bili_env.entries` (base / legacy create) or in the server's own ledger
+  (append). Sending both is malformed.
+- `base` (#8753 ③): `entries` = the client's ENTIRE branch, in wire order —
+  sent whenever the client has no ack (a fresh process after a restart, or a
+  brand-new attach; the client never needs to know whether it restarted).
+  The server resolves the continuation point IN THE SAME REQUEST (no second
+  round-trip): an EMPTY ledger → it IS the session's create (recorded,
+  acked); a non-empty ledger → the branch must start with the recorded
+  prefix up to the server-stored base (element ids compared positionally —
+  a recorded `""` slot matches any client id; divergence or a branch shorter
+  than the prefix → `400 envelope_base_mismatch`, the session is spent) and
+  the remainder past the prefix is appended (an all-recorded branch resolves
+  to an empty-tail append — the idempotent retry path when the client never
+  saw its ack). The prefix is the RAW element history: fold-retired elements
+  STAY (the client's branch never folds, so those slots still hold their
+  positions) and the fold's `acp_summary_*` carrier is EXCLUDED (server-
+  minted — a client can never hold that id), so the scan is fold-safe by
+  construction (review F1; pinned by tests/issue8753-fold-handshake.test.ts).
 - `create`: `entries` = the full branch, in wire order. The server records
   it in the egress ledger (one element id per wire element; split elements
   get server-derived `#pN` core rows under the same element id). `create` is
   the FIRST-MESSAGE bootstrap only (owner ruling 2026-12-15 "封死"): it is
   accepted while the session ledger is EMPTY and refused with
   `400 envelope_create_not_first` on a non-empty ledger — there is no
-  re-seed of a live ledger, the session is spent.
+  re-seed of a live ledger, the session is spent. Since #8753 the reference
+  client never emits `create` (the `base` handshake covers the bootstrap on
+  an empty ledger); the command stays on the wire for pre-upgrade clients.
 - `append`: `entries` = ONLY the elements after the anchor. The anchor
   element's bytes stay in the server's ledger and are never re-sent. The
   anchor is **`anchorRid` — the SERVER-ISSUED message number (rid) of the
@@ -169,7 +197,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>,<count>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front); `count` = the server's view **element** count, a format check only — the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
+| resp | `x-bili-ack: <base_rid>,<count>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it); `count` = the server's view **element** count, a format check only — the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
@@ -179,8 +207,19 @@ client restarted into a stale branch, or it never landed),
 on a NON-EMPTY ledger: the session's first message already recorded turns;
 the ledger is untouched, the session is spent, a new sid is the only way
 forward),
+`envelope_base_mismatch` (#8753 ②③ — the client's ledger view diverged
+from the server's: an echoed `base` that does not match `sessions.egress_base_rid`
+(a STALE ack — the server records BEFORE dispatching upstream, so an
+upstream failure can leave the stored base ahead of the client's), or a
+`base` handshake whose branch does not start with the recorded prefix up to
+the stored base. The ledger is untouched and the 400 is always visible —
+never silently re-converged. A client holding a stale ack DROPS it on this
+fault: its next turn rides a fresh `base` handshake and the prefix scan
+re-adjudicates — a healthy desync re-aligns and continues; a genuine
+fork/restart divergence 400s again, and THAT is spent: a new sid is the
+only way forward),
 `envelope_malformed` (shape violations above, gate-off drift, non-openai
-lane, version skew),
+lane, version skew, a non-integer/negative `base`),
 `envelope_required` (#8552, owner ruling 2026-12-14 — the CLEAR form of an
 egress identity fault: a recordable plugin-mode turn reached the egress record
 with NO client id channel (neither an `x_bili_env` envelope nor the legacy
@@ -194,8 +233,10 @@ gate-off deployments are exempt. A turn that DID offer a channel but still
 faults keeps `egress_identity` (the harder root-cause case). The fault itself does not spend the session — the
 turn is refused, the ledger is untouched — but recovery is NOT an unconditional
 heal: it depends on the ack class. An acked session appends on the next request
-and heals; a never-acked session sends `create`, which the create fence spends
-on a ledger that already has rows — new sid required).
+and heals; a never-acked session sends the `base` handshake, which the
+server resolves against the stored base — on a ledger that already has rows
+the handshake either continues the recorded prefix or 400s
+`envelope_base_mismatch` (a diverged branch); new sid required).
 
 ## 3. State machine invariants (MUST — do not reinvent)
 
@@ -204,18 +245,30 @@ The reference implementation is `src/agent/envelope-client.ts`
 **must not** reimplement this machine; it must import it. The invariants,
 for reviewers:
 
-1. **No ack yet → `create` — and create is the FIRST-MESSAGE bootstrap
-   only.** Concretely: append only when `ack.base > 0 && ack.count > 0 &&
+1. **No ack yet → the `base` handshake — the client NEVER mints `create`.**
+   Concretely: append only when `ack.base > 0 && ack.count > 0 &&
    ack.count < entries.length`, where `ack.count` is the client's OWN branch
-   length at the last ack (the fold-immune tail boundary, #8718). The client
-   cannot see the server's ledger, so a client that lost its ack (crash,
-   restart WITHOUT persisting it — a non-200 no longer loses it, #8738 keeps the boundary) still shapes a `create` — on
-   a live ledger the server refuses it `400 envelope_create_not_first`
-   (owner ruling 2026-12-15 "封死"). There is NO in-protocol recovery
-   anymore: the pre-2026-12-15 "go back to create, it re-aligns
-   idempotently" contract is dead. A restarted client MUST persist and
-   restore its acked boundary; without it the session is spent and only a
-   new sid recovers.
+   length at the last ack (the fold-immune tail boundary, #8718); otherwise
+   (`base`, `create`, or a branch that shrank to/below the acked prefix) the
+   whole branch ships as `cmd: "base"` (#8753 ③). The server resolves it in
+   that one request: empty ledger → the session's create; non-empty → the
+   branch must start with the recorded prefix up to the server-stored base
+   (`sessions.egress_base_rid`) and the remainder is appended; divergence →
+   `400 envelope_base_mismatch` (a stale echo re-handshakes; a genuine
+   fork is spent — new sid). Because the base
+   lives on the SERVER, a client that lost its ack (crash, restart) needs NO
+   host-side persistence: the restarted process re-sends its branch and the
+   handshake continues it. A non-200 keeps the boundary (#8738) — with ONE
+   deliberate exception: `400 envelope_base_mismatch` DROPS the ack, because
+   the stored base only ever moves forward (the server records BEFORE
+   dispatching upstream), so keeping a stale echo 400s forever (review F2);
+   the next turn rides a fresh `base` handshake and the prefix scan decides —
+   a healthy desync re-aligns, a genuine fork diverges and 400s again,
+   visibly (the fence itself is unchanged). The pre-#8753 "restarted client
+   MUST persist and restore its acked boundary (dsh's `dsh-envelope-acks/`
+   store)" rule is DEAD — the store and the SDK `persist` hook were removed
+   (#8753 ⑤); the pre-2026-12-15 "go back to create, it re-aligns
+   idempotently" contract is equally dead.
 2. **Append only when all hold**: the last response was `200` + a
    well-formed `x-bili-ack` (`<base_rid>,<count>` with `base_rid > 0`), and
    the acked element count is a real prefix of the branch (`0 < count <
@@ -232,13 +285,14 @@ for reviewers:
      a `create` here would be fenced on the live ledger and spend the
      session, so the client MUST NOT fall through to create.
    - **Branch SHRANK (`ack.count > entries.length`)**: the only case where
-     `append` is impossible (the anchor is past the branch end) — this falls
-     through to `create`, which the fence answers `400
-     envelope_create_not_first` on a live ledger. That is deliberate: a
-     shrank branch means the client's view and the server's ledger
-     irreconcilably diverged (compaction/fork outside the protocol), the
-     session is spent, and a new sid is the only way forward — a silent
-     re-anchor is refused (owner ruling 2026-12-04, #7884: NO fallback).
+     `append` is impossible (the anchor is past the branch end) — the whole
+     shrunken branch rides the `base` handshake, whose prefix scan sees the
+     divergence and answers `400 envelope_base_mismatch` on a live ledger.
+     That is deliberate: a shrank branch means the client's view and the
+     server's ledger irreconcilably diverged (compaction/fork outside the
+     protocol), the session is spent, and a new sid is the only way forward
+     — a silent re-anchor is refused (owner ruling 2026-12-04, #7884: NO
+     fallback).
 3. **Any response that is not 200 + well-formed ack → KEEP the acked
    boundary and surface the fault (#8738).** The pre-#8738 "forget the
    anchor → next request is a `create`" self-heal was REMOVED on purpose:
@@ -271,12 +325,15 @@ for reviewers:
    session on the legacy path — the proxy must never silently degrade a
    stamped session (no content-hash fallback for stamped sessions).
 6. **The client echoes the server's rid back** as the next append's
-   `anchorRid` (the ack's first field, `base_rid`). The ack's second field
-   (the server's element count) is format-validated only — the client's tail
-   boundary is its OWN branch length, which a fold cannot shrink (#8718). A
-   missing ack is never an error: the client keeps the previous acked
-   boundary and the next append converges — a create on a live ledger
-   would be fenced (2026-12-15).
+   `anchorRid` (the ack's first field, `base_rid`) AND as the append's
+   `base` (#8753 ② — the server compares the echo against
+   `sessions.egress_base_rid` and 400s `envelope_base_mismatch` on
+   divergence: a restarted/forked client reusing a spent session). The ack's
+   second field (the server's element count) is format-validated only — the
+   client's tail boundary is its OWN branch length, which a fold cannot
+   shrink (#8718). A missing ack is never an error: the client keeps the
+   previous acked boundary and the next append converges; a client that lost
+   the boundary entirely rides the `base` handshake instead (invariant 1).
 
 ## 4. SDK
 
@@ -348,10 +405,11 @@ Reference integrations (outbound attach + inbound ack):
   through `replaceRequestPayload` — all four lanes covered per mode. Ack:
   the unconditionally-registered `http.response` seam feeds
   `noteResponse` (a host without the seam records no ack, so EVERY turn
-  degrades to `create` — which the 2026-12-15 fence allows for the FIRST
-  message only and answers `400 envelope_create_not_first` on a live ledger
-  after, so a seam-less host spends the session on turn 2; the seam is
-  therefore mandatory, not an optimization).
+  re-sends the whole branch as the `base` handshake — correct, but the
+  incremental tail is lost and every turn pays the full-prefix rebuild;
+  since #8753 a seam-less host is no longer SPENT on turn 2, the handshake
+  keeps it alive — the seam is an efficiency requirement, and still
+  mandatory for incremental appends).
 
 ## 5. Conformance
 
@@ -359,7 +417,7 @@ An integration is "on" when:
 
 - `tests/envelope-client.test.ts` passes unmodified (it tests the SDK, which
   every host shares — passing it means the state machine is untouched,
-  including the first-message-only create fence);
+  including the base handshake and the create fence for legacy clients);
 - `tests/envelope-wire-roundtrip.test.ts` passes (the kernel codec round
   trip `openaiToCore → coreToOpenai` is a stable point for every wire shape
   the envelope carries — the byte-exact ledger contract);
@@ -367,14 +425,15 @@ An integration is "on" when:
   same element carry the same id; new elements get fresh ids; ids are never
   re-issued);
 - the gate lane E (`scripts/release-gate-local.mjs --envelope`) passes for a
-  scripted client speaking the same wire: create on the FIRST message only,
-  append per turn,
+  scripted client speaking the same wire: the base handshake bootstraps the
+  FIRST message (empty ledger → the session's create), appends per turn,
   per-request ledger alignment (element ids exact, one-not-more one-not-less,
   after EVERY request), zero U ops on append, no content-hash ids ever land
-  for a stamped session, server + client restart → the client's PERSISTED
-  acked boundary appends over the folded ledger (a restart that lost the
-  boundary is fenced — new sid), rid numbering strictly advances, state/flow
-  twin stays exact.
+  for a stamped session, server + client restart → the restarted client's
+  whole-branch handshake appends over the folded ledger (a DIVERGED branch
+  is fenced `envelope_base_mismatch` — new sid), rid numbering strictly
+  advances, state/flow twin stays exact, `sessions.egress_base_rid` tracks
+  the last ack.
 - the **egressplane gate** verifies the EVIDENCE, not just the wire
   (owner ruling 2026-12-05: the database must record what went out).
   `scripts/gate/ledger/selftest-envelope-gate.mjs` opens the instance's
@@ -401,19 +460,19 @@ An integration is "on" when:
   | opencode V2 | wired (id-seam build-dependent) | `http.request` hook; all four lanes via `detectWireFormat`; ack via the `http.response` seam. The host id seam itself varies by build: @opencode/cli 2.4.4 carries no ids in the event OR the wire `input`, so BOTH the envelope and the legacy stamp degrade (full resend, correct) — a build that exposes per-message ids gets full coverage without code changes |
   | hermes | follow-up | the seam EXISTS (the `llm_request` middleware receives the full provider kwargs incl. the message list, and internal messages carry stable `MESSAGE_UID`s) but the envelope client is TypeScript: wiring needs a Python port of the §3 state machine, a two-seam uid↔wire-message alignment walker (merge witnesses make one wire message composite), and its own gate lane — owner-level identity design (KDD #18), not silently skipped |
 
-  **Ack persistence across restart (2026-12-15 fence makes this load-bearing).**
-  The boundary (`EnvelopeClientState.acks`) is in-memory by default, so a
-  restart loses it — and a lost boundary on a NON-EMPTY ledger now shapes a
-  `create` the fence rejects (`envelope_create_not_first`), i.e. restart ⇒
-  spent ⇒ new sid. **dsh persists** its boundary (`dshEnvelopePersist` →
-  `<stateDir>/dsh-envelope-acks/<base64url-sid>.json`, `{ base, count }`), so a
-  dsh restart hydrates and appends over the folded ledger (gate lane E's
-  "server + client restart → PERSISTED boundary appends" leg). **pi / opencode
-  V1 / opencode V2 do NOT persist** — their acks die with the process; a
-  restart mid-session is fenced and needs a new sid. Hosts that want
-  restart-survival MUST pass a `persist` store to `createEnvelopeClient` (the
-  dsh precedent); until then the universal degrade is create-once-then-spent,
-  never a silent legacy re-send.
+  **Restart survival is SERVER-SIDE since #8753 — host persistence is GONE.**
+  The base (the rid of the last acked element) is stored on
+  `sessions.egress_base_rid` on every ack (#8753 ①), and a client with no
+  ack rides the `base` handshake (#8753 ③): the server resolves the
+  continuation point against the stored base in the same request. A restart
+  therefore needs NO host-side state — dsh's `<stateDir>/dsh-envelope-acks/`
+  store and the SDK `persist` hook (`EnvelopePersist`,
+  `createEnvelopeAttach(persist)`, `EnvelopeClientState.hydrate/boundary`)
+  were REMOVED (#8753 ⑤): all four hosts (dsh / pi / omp / opencode V1 /
+  opencode V2) share the same stateless-restart behavior. The stored base is
+  an EXPLICIT column, not derived from `egress_state`, so a future retract
+  can re-point the base at an earlier message without touching the ledger
+  derivation.
   | kimi / zcode | n/a | config-seam lanes (config.toml / provider-store rewrite) — no in-process body access, headers only; the full body reaches bili anyway and the egress ledger is built server-side |
   | claude / codex / MITM + launcher lanes | n/a | no in-process JS body seam (native binaries, or bili itself sits on the path); same server-side ledger coverage |
 - **Server-side changes**: alignment, ledger writes, ack/400 emission live

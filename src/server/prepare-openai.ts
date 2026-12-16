@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -424,6 +424,10 @@ export async function prepareOpenai(
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
             // re-prepare (#8452) exactly like the replay fence below.
             if (!isReprepare) checkCreateNotFirst(env, sessionId);
+            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
+            // client's echoed base must match the server's current base, else the
+            // client restarted/forked → 400. Skipped for the internal re-prepare.
+            if (!isReprepare) checkBaseMatches(env, sessionId);
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
             // re-injects the SAME envelope whose tail the first prepare already

@@ -12,7 +12,9 @@ import {
     buildAck,
     checkAppendAnchor,
     checkAppendReplay,
+    checkBaseMatches,
     checkCreateNotFirst,
+    currentBaseRid,
     envelopeGateOn,
     EnvelopeRejectError,
     parseEnvelope,
@@ -123,10 +125,16 @@ test("parseEnvelope: malformed shapes are faults (P1 — never degrade)", () => 
     }
 });
 
-function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[]): () => void {
+function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[], base?: number | null, prefix?: string[] | null): () => void {
     const fake = {
         egressStateMaxSeq: (sid: string) => (sid === SID ? maxSeq : 0),
         egressStateView: (sid: string) => (sid === SID ? view : []),
+        // #8753: the stored base (sessions.egress_base_rid) + the recorded
+        // element prefix up to a rid. Defaults: NULL base (never acked) and a
+        // never-recorded rid — existing tests keep their semantics.
+        getEgressBaseRid: (sid: string) => (sid === SID ? base ?? null : null),
+        setEgressBaseRid: (_sid: string, _rid: number) => undefined,
+        egressFlowElementsUpToRid: (sid: string, _rid: number) => (sid === SID ? prefix ?? null : null),
         closeQuietly: () => undefined, // _resetStoreForTest closes whatever is installed
     };
     const prev = (globalThis as Record<string, unknown>).__envPrevUnset;
@@ -163,6 +171,170 @@ test("checkAppendAnchor: the anchor must be a LIVE ledger row (id lookup, no byt
         // create never anchor-checks
         checkAppendAnchor(mk("create", undefined, ["u1", "a1"]), SID);
     } finally { restore(); _resetStoreForTest(); }
+});
+
+test("currentBaseRid: the rid of the LAST non-system view row, not the max (#8718)", () => {
+    // the system carrier (rid 0) is excluded; the last conversation row's rid
+    // wins even when a fold carrier at the FRONT holds a higher rid.
+    let restore = fakeEgressStore(9, [
+        { msgid: "acp_summary_b1", rid: 50 }, // fold carrier at the front, max rid
+        { msgid: "u1", rid: 1 },
+        { msgid: "a1", rid: 2 },
+        { msgid: "egress-system", rid: 0 },
+    ]);
+    try {
+        assert.equal(currentBaseRid(SID), 2, "the last conversation row's rid, not the fold carrier's max");
+    } finally { restore(); _resetStoreForTest(); }
+    restore = fakeEgressStore(0, []);
+    try {
+        assert.equal(currentBaseRid(SID), 0, "empty ledger → base 0");
+    } finally { restore(); _resetStoreForTest(); }
+    restore = fakeEgressStore(0, [{ msgid: "egress-system", rid: 0 }]);
+    try {
+        assert.equal(currentBaseRid(SID), 0, "system-only view → base 0");
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkBaseMatches: echoed base must equal the server's current base (m02371 restart/fork fence)", () => {
+    const mk = (base: number | undefined): Envelope =>
+        ({ cmd: "append", anchorId: "a1", base, ids: ["u2"], entries: [{ id: "u2", msg: { role: "user", content: "x" } }] });
+    // a live ledger whose current base is 2 (last conversation row rid)
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2);
+    try {
+        // matching base passes
+        checkBaseMatches(mk(2), SID);
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2);
+    try {
+        // stale base (restart/fork) → 400 envelope_base_mismatch
+        assert.throws(() => checkBaseMatches(mk(1), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch");
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2);
+    try {
+        // a not-yet-upgraded client echoes no base → the check is skipped
+        checkBaseMatches(mk(undefined), SID);
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("parseEnvelope: base is parsed when a non-negative integer, else malformed", () => {
+    const e = parseEnvelope({ v: 1, cmd: "append", anchorRid: 2, base: 2, entries: [{ id: "u2", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(e.base, 2);
+    const zero = parseEnvelope({ v: 1, cmd: "create", base: 0, entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(zero.base, 0, "base 0 (fresh session) is a valid echo");
+    const absent = parseEnvelope({ v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(absent.base, undefined, "no base → undefined (check skipped)");
+    // #8753: a NEGATIVE base is a client bug — surfaced as a hard malformed 400,
+    // never silently dropped (the echo check would skip and the divergence hide).
+    assert.throws(
+        () => parseEnvelope({ v: 1, cmd: "create", base: -1, entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID),
+        (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed",
+    );
+});
+
+// ── #8753 ③: the "base" handshake resolution. A client with no ack sends its
+// whole branch as cmd "base"; the server resolves the continuation point in the
+// same request: empty ledger → it IS the create; otherwise the branch must
+// start with the recorded prefix up to the stored base (the divergence fence)
+// and the remainder is appended.
+test("resolveBaseEnvelope: an empty ledger resolves the handshake into the session's create", () => {
+    let restore = fakeEgressStore(0, []);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo")] }, SID);
+        assert.equal(env.cmd, "create");
+        assert.deepEqual(env.ids, ["u1", "a1"]);
+        assert.equal(env.entries.length, 2);
+        assert.equal(env.anchorRid, undefined);
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: an aligned branch resolves into the append of its remainder", () => {
+    // stored base = rid 2 (the last recorded element); the recorded prefix is
+    // [u1, a1]; the client's whole branch is [u1, a1, u2] → append [u2].
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo"), entry("u2", "user", "again")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.equal(env.anchorRid, 2, "the anchor is the stored base rid");
+        assert.equal(env.anchorId, "a1", "the anchor element's msgid rides along for the pin handoff");
+        assert.deepEqual(env.ids, ["u2"]);
+        assert.deepEqual(env.entries.map((e) => e.id), ["u2"], "only the remainder past the recorded prefix is appended");
+        assert.equal(env.base, undefined, "the resolved append carries no echo — the fence applies to client-shaped appends");
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: a recorded idless slot ('') matches ANY client id (orphan/h_ degradation)", () => {
+    let restore = fakeEgressStore(9, [{ msgid: "", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["", "a1"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("tool-xyz", "tool", "r"), entry("a1", "assistant", "yo"), entry("u2", "user", "again")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.deepEqual(env.ids, ["u2"]);
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: a diverged branch is fenced 400 envelope_base_mismatch (restart with stale state / fork)", () => {
+    // the recorded prefix is [u1, a1] but the client's branch is [u1, z9, u2]
+    // — element 1 differs → the session's ledger view diverged → hard 400.
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("z9", "assistant", "no"), entry("u2", "user", "again")] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
+        );
+    } finally { restore(); }
+    // a branch SHORTER than the recorded prefix (compaction/fork shrink) → 400
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi")] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
+        );
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: a NULL stored base falls back to the view-derived base (pre-upgrade sessions)", () => {
+    // stored = NULL (never acked since the upgrade) — the handshake still works:
+    // the base is derived from the live view (the same walk buildAck uses).
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], null, ["u1", "a1"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo"), entry("u2", "user", "again")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.equal(env.anchorRid, 2, "the derived base is the last view row's rid");
+        assert.deepEqual(env.ids, ["u2"]);
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: a base rid the flow never recorded is a hard 400 (never guess)", () => {
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }], 7, null);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi")] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
+        );
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope: a full-branch handshake with an empty tail resolves to an empty-tail append (restart after the last ack)", () => {
+    // the client restarted AFTER the server recorded its whole branch: the
+    // handshake resolves to an empty-tail append — the replay fence's empty-tail
+    // exemption lets it re-ack the same boundary (the idempotent retry path).
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.equal(env.anchorRid, 2);
+        assert.deepEqual(env.ids, []);
+        assert.deepEqual(env.entries, []);
+    } finally { restore(); }
+});
+
+test("parseEnvelope: cmd \"base\" with empty entries is malformed (nothing to resolve)", () => {
+    let restore = fakeEgressStore(0, []);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed",
+        );
+    } finally { restore(); }
 });
 
 test("checkAppendReplay: full replay re-anchors, partial drift and create pass", () => {

@@ -221,6 +221,24 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         const ids4a = stateMsgids();
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4a.includes(id), `ledger holds ${id} after the append (got ${JSON.stringify(ids4a)})`);
 
+        // 5d. BASE-ECHO FENCE (owner ruling 2026-12-16 m02371) — the client
+        //     echoes the base it saved from the last response; a stale base
+        //     (restart/fork) is a hard 400 envelope_base_mismatch, ledger
+        //     untouched. The ledger ends at u3 here, so echoing a base one step
+        //     behind diverges → 400. (The matching-base pass is covered by the
+        //     unit test + every other append here carries no base = skip.)
+        {
+            const currentBase = Number((r4a.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            assert.ok(currentBase > 1, `sanity: the ledger advanced past rid 1 (got base ${currentBase})`);
+            const r4d = await post(
+                mbody({ v: 1, cmd: "append", anchorId: "u3", base: currentBase - 1, entries: [entry("u4", "user", "fourth")] }),
+            );
+            assert.equal(r4d.status, 400, `a stale echoed base must fail (got ${r4d.status}: ${r4d.body.slice(0, 200)})`);
+            assert.equal(r4d.header("x-bili-env-fault"), "envelope_base_mismatch");
+            await settle();
+            assert.ok(!stateMsgids().includes("u4"), `the base-mismatch 400 must record nothing (got ${JSON.stringify(stateMsgids())})`);
+        }
+
         // 5b. WIRE EVIDENCE — egress_debug's ids plane tracked the envelope channel
         //     (discussions/7978): identity only (cmd + anchorId + entry count),
         //     never folded into the header JSON, plus the matching x-bili-ack.
@@ -446,6 +464,100 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         const r9 = await post(mbody({ v: 1, cmd: "create", entries: [{ id: "s1", msg: { role: "user", text: "hi", contentType: "text" } }] }));
         assert.equal(r9.status, 400, `a core-shaped entry must 400 (got ${r9.status}: ${r9.body.slice(0, 200)})`);
         assert.equal(r9.header("x-bili-env-fault"), "envelope_malformed");
+
+        // 10. #8753 — THE RESTART HANDSHAKE on a fresh sid (the one-shot
+        //     process restart is the exact failure this removes): a client
+        //     with NO ack sends its whole branch as cmd "base" and the server
+        //     resolves the continuation point in the SAME request — and the
+        //     base it resolves against is the SERVER-STORED one
+        //     (sessions.egress_base_rid, written on every ack), not a
+        //     client-side file. Steps: bootstrap the sid, advance it with a
+        //     normal append, then simulate the restart.
+        {
+            const SID2 = "conv-envelope-e2e-restart";
+            const post2 = async (env: Record<string, unknown>): Promise<{ status: number; header: (n: string) => string | null }> => {
+                const resp = await fetch(`${base}/v1/chat/completions`, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": SID2 },
+                    body: JSON.stringify(mbody(env)),
+                    signal: AbortSignal.timeout(30_000),
+                });
+                await resp.text();
+                const h = new Map([...resp.headers].map(([k, v]) => [k.toLowerCase(), v]));
+                return { status: resp.status, header: (n) => h.get(n) ?? null };
+            };
+            const elements2 = (): string[] => {
+                const db = new DatabaseSync(dbPath, { readOnly: true });
+                try {
+                    return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID2) as { msgid: string }[])
+                        .map((r) => r.msgid).filter((m) => m !== "egress-system");
+                } finally { db.close(); }
+            };
+            const storedBase2 = (): number | null => {
+                const db = new DatabaseSync(dbPath, { readOnly: true });
+                try {
+                    const r = db.prepare("SELECT egress_base_rid FROM sessions WHERE session_id = ?").get(SID2) as { egress_base_rid: number | null } | undefined;
+                    return r?.egress_base_rid ?? null;
+                } finally { db.close(); }
+            };
+
+            // 10a. PROCESS 1, turn 1 — a fresh session bootstraps through the
+            //      handshake too: the empty ledger resolves "base" into the
+            //      session's create (the client never mints a create itself).
+            const r10a = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello")] });
+            assert.equal(r10a.status, 200, `the bootstrap handshake must 200 (got ${r10a.status})`);
+            assert.match(r10a.header("x-bili-ack") ?? "", /^\d+,1$/, "the resolved create acks the one element");
+            await settle();
+            assert.deepEqual(elements2(), ["r1"], "the resolved create recorded the branch");
+            const baseAfter1 = Number((r10a.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            assert.ok(baseAfter1 > 0, "the ack carries the base rid");
+            assert.equal(storedBase2(), baseAfter1, "①: the ack PERSISTED the base on sessions.egress_base_rid");
+
+            // 10b. PROCESS 1, turn 2 — a normal append advances the ledger and
+            //      the stored base.
+            const r10b = await post2({ v: 1, cmd: "append", anchorId: "r1", entries: [entry("a1", "assistant", "hi there")] });
+            assert.equal(r10b.status, 200, `the append must 200 (got ${r10b.status})`);
+            await settle();
+            assert.deepEqual(elements2(), ["r1", "a1"], "the append recorded its tail");
+            const baseAfter2 = Number((r10b.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            assert.ok(baseAfter2 > baseAfter1, "the stored base advanced with the ack");
+            assert.equal(storedBase2(), baseAfter2, "①: every ack re-persists the base");
+
+            // 10c. PROCESS 2 (the restart) — a FRESH client state (no ack, no
+            //      host file) re-sends its whole branch + the new element as
+            //      "base": the server finds the stored base, verifies the
+            //      branch starts with the recorded prefix and appends the
+            //      remainder. THIS is the restart survival — pre-#8753 this
+            //      process could only mint a create, which the 2026-12-15
+            //      fence rejects on a live ledger (session spent).
+            const r10c = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] });
+            assert.equal(r10c.status, 200, `the restart handshake must resolve, not fence (got ${r10c.status})`);
+            assert.match(r10c.header("x-bili-ack") ?? "", /^\d+,3$/, "the resolved append acks the whole 3-element branch");
+            await settle();
+            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "③: the restart appended exactly the remainder past the stored base");
+            assert.equal(storedBase2(), Number((r10c.header("x-bili-ack") ?? "0,0").split(",")[0]), "the resolved ack advanced the stored base");
+
+            // 10d. ACK-LOSS IDEMPOTENCE — the restart client retries with the
+            //      WHOLE branch already recorded (it never saw the ack): the
+            //      handshake resolves to an EMPTY-TAIL append — the replay
+            //      fence's empty-tail exemption lets it re-ack the same
+            //      boundary, the ledger does not move.
+            const r10d = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] });
+            assert.equal(r10d.status, 200, `the idempotent retry must 200 (got ${r10d.status})`);
+            assert.equal(r10d.header("x-bili-ack"), r10c.header("x-bili-ack"), "the retry re-acks the SAME boundary");
+            await settle();
+            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "the idempotent retry recorded nothing new");
+
+            // 10e. FORK/STALE DIVERGENCE — a client whose branch does NOT
+            //      start with the recorded prefix (forked history, stale
+            //      process) is fenced hard: 400 envelope_base_mismatch, the
+            //      ledger untouched (never silently re-converged).
+            const r10e = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("wrong", "assistant", "no"), entry("u3", "user", "x")] });
+            assert.equal(r10e.status, 400, `a diverged handshake must 400 (got ${r10e.status})`);
+            assert.equal(r10e.header("x-bili-env-fault"), "envelope_base_mismatch");
+            await settle();
+            assert.deepEqual(elements2(), ["r1", "a1", "u2"], "the diverged handshake recorded nothing");
+        }
     } finally {
         const closeQuiet = async (s: http.Server): Promise<void> => {
             s.closeAllConnections?.();

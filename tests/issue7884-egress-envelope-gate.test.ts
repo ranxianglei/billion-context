@@ -102,7 +102,7 @@ test("issue 7884 client: x_bili_env attaches only under the server's two-gate", 
     assert.ok(body, "both gates on: the envelope body attaches");
     const env = body!["x_bili_env"] as Record<string, unknown>;
     assert.equal(env.v, 1);
-    assert.equal(env.cmd, "create");
+    assert.equal(env.cmd, "base"); // fresh sid — no ack yet, the whole branch rides the #8753 handshake
     assert.deepEqual(env.entries, [{ id: "u1", msg: { role: "user", content: "hi" } }]);
     assert.equal(body!["x_bili_system"], "you are t");
     assert.ok(!("messages" in body!), "the vendor messages are stripped for the envelope body");

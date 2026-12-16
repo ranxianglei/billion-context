@@ -145,7 +145,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             assert.ok(!("system" in body), "vendor system carrier stripped");
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env.v, 1);
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries, [
                 { id: "msg_v2a00000000001", msg: { role: "user", content: "hello" } },
                 { id: "msg_v2a00000000002", msg: { role: "assistant", content: "hi there" } },
@@ -188,7 +188,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             assert.ok(!("input" in body), "vendor conversation stripped");
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env.v, 1);
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries, [
                 { id: "msg_v2b00000000001", msg: { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] } },
                 { id: "msg_v2b00000000002", msg: { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] } },
@@ -217,7 +217,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e1);
             const body1 = await readSwapped(e1);
-            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "create");
+            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "base");
             // the server acks on the envelope turn; the host delivers it via http.response
             await h.respond({
                 request: e1.request,
@@ -475,7 +475,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             const body = await readSwapped(e);
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> } | undefined;
             assert.ok(env !== undefined, "envelope stamped from the context-hook harvest (no e.messages on the request event)");
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries.map((x) => x.id), ["msg_v2h00000000001", "msg_v2h00000000002"]);
         });
     });
