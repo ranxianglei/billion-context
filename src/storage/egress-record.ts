@@ -1298,8 +1298,24 @@ export function recordEgressTurn(args: {
     // controlled update (the armed gate's only allowed U), never corruption.
     // Precedes the armed gate: this precise 400-class fault supersedes the
     // invariant assertion's 500 for the chain-declaration case.
+    // #8774 (review B Minor-1): a REANCHOR turn is exempt. reanchor=true
+    // means the diff is the server-driven create bootstrap, not a
+    // client-driven tail-only chain record: the only reanchor turns that
+    // reach record with a non-empty prev are the internal re-prepare rounds
+    // (the create fence serializes genuine creates under the session lock,
+    // and a mid-session create faults envelope_create_not_first before
+    // record). Round 1 of such a turn was never served, so retiring its
+    // rows cannot break the client's chain view — and the guard's recovery
+    // ("resend without previous_response_id") is unactionable on a create
+    // anyway (the fence rejects the resend). Pre-fix, a create carrying
+    // previous_response_id whose own forward triggered an overflow refold
+    // faulted 400 chain_anchor_unresolved on the re-prepare's force-retire
+    // D-run — a false positive this PR introduced. Client-driven chain
+    // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
+    // demands.
     if (
         args.chainDeclared === true
+        && args.reanchor !== true
         && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID))
     ) {
         throw new EgressChainAnchorError(

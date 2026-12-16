@@ -28,7 +28,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -487,4 +487,76 @@ test("stampEgressRids: the create/reanchor round mints the rids the record will 
     // append then faults envelope_reanchor and the session is spent).
     const retired = stampEgressRids(mockStore, sid, resent, undefined, { reanchor: true });
     assert.deepEqual(retired.map((m) => m.ledgerSeq), [3, 4], "reanchor: the stamp mints the fresh rids the record will use");
+});
+
+test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
+    const st = openStore();
+    const sid = "s-chain-reanchor";
+    // Round 1: the bootstrap create records (all I — empty prev, no D, the
+    // chain guard never fires). These rows are never served: the request's
+    // forward has not happened yet.
+    turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
+    // Round 2: the internal re-prepare of the SAME create envelope (the
+    // upstream overflow refold re-runs prepare under the lock). reanchor=true
+    // (cmd=create), chainDeclared=true (previous_response_id rides the body),
+    // prev = round 1's rows, the resend untagged → forceRetire retires
+    // everything and re-records fresh. Pre-fix this faulted 400
+    // chain_anchor_unresolved on the force-retire D-run — a false positive on
+    // a server-internal artifact (round 1 was never served; the guard's
+    // recovery is unactionable on a create anyway — the fence rejects the
+    // resend). The guard now exempts reanchor turns.
+    const view = recordEgressTurn({
+        store: st,
+        sessionId: sid,
+        prev: st.egressStateView(sid),
+        baseSeq: st.egressStateMaxSeq(sid),
+        conversation: [M("u1", "q"), M("a1", "a", "assistant")],
+        systemText: "SYS",
+        nowMs: (now += 1_000),
+        armed: true,
+        reanchor: true,
+        chainDeclared: true,
+    });
+    // The system carrier survives by position (rid 0); the conversation rows
+    // re-enter with FRESH rids (force-retire). No fault.
+    assert.deepEqual(
+        view.filter((r) => r.rid !== undefined && r.rid > 0).map((r) => r.rid),
+        [3, 4],
+        "the re-prepare mints fresh rids",
+    );
+    const flows = flowRows(st, sid);
+    assert.ok(flows.some((f) => f.row_type === "D" && f.rid === null), "round 1's rows retired via a D-run");
+    assert.deepEqual(
+        stateRows(st, sid).map((r) => r.rid),
+        [0, 3, 4],
+        "the live view is the re-prepare's rows",
+    );
+});
+
+test("chain guard still fires on a CLIENT-driven chain turn: an append declaring previous_response_id whose diff retires a row faults chain_anchor_unresolved and records nothing (the 2026-12-10 ruling stands)", () => {
+    const st = openStore();
+    const sid = "s-chain-append";
+    turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
+    const before = flowRows(st, sid).length;
+    // A tail-only resend (a1 gone) WITH a chain declaration and NO reanchor:
+    // the diff would retire rid 2 → the guard must fault BEFORE any write
+    // (recovery: resend the full input without previous_response_id).
+    assert.throws(
+        () =>
+            recordEgressTurn({
+                store: st,
+                sessionId: sid,
+                prev: st.egressStateView(sid),
+                baseSeq: st.egressStateMaxSeq(sid),
+                conversation: [M("u1", "q")],
+                systemText: "SYS",
+                nowMs: (now += 1_000),
+                armed: false,
+                reanchor: false,
+                chainDeclared: true,
+            }),
+        EgressChainAnchorError,
+        "the chain declaration is unverifiable and the diff retires a row",
+    );
+    assert.equal(flowRows(st, sid).length, before, "nothing was recorded — the fault precedes any write");
 });
