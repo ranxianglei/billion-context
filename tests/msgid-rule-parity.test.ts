@@ -13,7 +13,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { MSG_IDS_BODY_FIELD, incomingMsgIdsOf, validateMsgIds } from "../src/msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, incomingMsgIdsOf, validateMsgIds, validateRunIds, validateWireMsgIds, wirePinGroups, renderCoreId, elementOfCore, EGRESS_RID_ROOT_RE } from "../src/msgid-pin.js";
+import type { BiliMessage } from "acp-kernel/wire";
 import { collectRequestIds } from "../src/request-membership.js";
 import { PF_SLOT_UNKNOWN, pfCaptureIds, pfLearnStamp, pfRequestHeaders } from "../src/agent/pf-channel.js";
 import { ENVELOPE_MSG_IDS_FIELD, _hostMsgIdsOfForTest, _pfSlotIdsOfForTest } from "../src/agent/dsh-native.js";
@@ -166,4 +167,57 @@ test("watermark wire encode/decode contract: %2C inside ids, literal commas sepa
     assert.equal(_parseTailIdsForTest("a,foo,a"), null, "real-id repeats void the whole list");
     assert.equal(_parseTailIdsForTest(`${Array.from({ length: 2049 }, () => "x").join(",")}`), null, "> 2048 segments voids");
     assert.equal(_parseTailIdsForTest("a,,b"), null, "empty segment voids");
+});
+
+// #8781 review round 1 (Major A + KDD #17 re-pin): r<rid> is the server-issued
+// row-identity namespace (docs/egress-plane.md §14). Pinned per this file's
+// discipline: the CANONICAL server-side validators reject it (an r-root that
+// reached a recorded bytes.id would be demoted to msgid "" and collide with
+// the server-issued row in the cold-load overlay's byRaw); the lenient early
+// screens deliberately do NOT (same asymmetry as SIBMARK — they are
+// foreign-runtime pre-screens, and the canonical validators are the
+// authoritative chokepoint every id passes before it can become a message
+// id: envelope.ts entry, stage0 entry, handle.ts pin path).
+const RROOT = "r42";
+
+test("r<rid> namespace: canonical validators reject; early screens pinned DIVERGENT (#8781)", () => {
+    // Canonical server-side set — every entry rejects r-root as reserved-prefix.
+    assert.equal(validateMsgIds([RROOT], 1).ok, false, "validateIdEntries rejects r-root");
+    assert.equal(validateRunIds([RROOT], true).ok, false, "validateRunIds rejects r-root");
+    const g = wirePinGroups([
+        { id: "d0", role: "user", contentType: "text", text: "a", wireIndex: 0 },
+        { id: "d1", role: "assistant", contentType: "text", text: "b", wireIndex: 1 },
+    ] as BiliMessage[]);
+    assert.ok(g, "wirePinGroups built");
+    assert.equal(validateWireMsgIds([RROOT, "u2"], g!, true, { runs: true }).ok, false, "validateWireMsgIds runs form rejects r-root");
+    assert.equal(validateWireMsgIds([RROOT, "u2"], g!, true).ok, false, "validateWireMsgIds per-core form rejects r-root");
+    // The server-side tail-id chokepoint screens too (fastpath.ts's own
+    // "full canonical set" discipline).
+    assert.equal(_parseTailIdsForTest(`u1,${RROOT}`), null, "parseTailIds voids the whole list on an r-root entry");
+
+    // Shapes the server never mints still pass — the reservation is exactly
+    // ^r[1-9]\d*$ (rids are >=1, decimal, no leading zeros, no suffix): an
+    // over-broad net would break legitimate host ids.
+    for (const v of ["r0", "r01", "rx1", "R42", "ar42", `${RROOT}#p1`]) {
+        assert.equal(validateMsgIds([v], 1).ok, true, `validateMsgIds accepts ${v}`);
+        assert.equal(validateRunIds([v], true).ok, true, `validateRunIds accepts ${v}`);
+    }
+    // "r42#p1" as a HOST id: contains '#' → renderCoreId SIBMARK-encodes it
+    // onto the wire and elementOfCore decodes the FULL string back, which
+    // never matches the r-root regex — encoding-disjoint from the
+    // server-issued plain-part form "r<rid>#p<k>" (review round 1 verified).
+    const encoded = renderCoreId(`${RROOT}#p1`, 0);
+    assert.notEqual(encoded, `${RROOT}#p1`, "host id with '#' rides SIBMARK-encoded");
+    assert.equal(elementOfCore(encoded).element, `${RROOT}#p1`, "decoded element is the full host id");
+    assert.ok(!EGRESS_RID_ROOT_RE.test(elementOfCore(encoded).element), "decoded element never matches r-root");
+
+    // INTENTIONAL divergence (pinned, KDD #17): the foreign-runtime early
+    // screens and the lenient inbound collector do not screen r-root — they
+    // do not screen SIBMARK either. An r-root slipping through one of them
+    // still dies at the canonical validators (all-or-nothing degrade), so
+    // the disjointness invariant is enforced at the chokepoint, not at the
+    // screens. Change a screen's rules ⇒ re-pin this block.
+    assert.deepEqual(_hostMsgIdsOfForTest(objForm([RROOT])), [RROOT], "dsh host collector intentionally does NOT screen r-root");
+    assert.equal(_screenMsgIdsForTest([RROOT]), true, "incremental-client pre-screen intentionally does NOT screen r-root");
+    assert.deepEqual(incomingMsgIdsOf({ [MSG_IDS_BODY_FIELD]: [RROOT] }), [RROOT], "lenient inbound collector intentionally does NOT screen r-root");
 });

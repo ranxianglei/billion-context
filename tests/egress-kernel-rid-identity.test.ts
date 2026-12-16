@@ -30,8 +30,10 @@
  *     rid and its r-root id (the identity does not move);
  *  8. reanchor: the create round force-retires and re-enters on FRESH
  *     rids — the rewrite follows them (the F2 contract, idless shape);
- *  9. the client-id namespace stays disjoint: validateMsgIds rejects an
- *     r-root host id (reserved-prefix, the SIBMARK precedent);
+ *  9. the client-id namespace stays disjoint: the canonical validators
+ *     (validateMsgIds / validateRunIds / validateWireMsgIds, both forms)
+ *     reject an r-root host id (reserved-prefix, the SIBMARK precedent —
+ *     review round 1 Major A: the runs form was the missed third entry);
  * 10. stampEgressCitations keeps idless rows byte-identical — the r-root
  *     joins the ""/h_ exemptions (tags are #8767②'s business, not rid
  *     identity's).
@@ -47,7 +49,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EgressIdentityFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 import { stampEgressRids, stampEgressCitations } from "../src/server/egress-lane-io.ts";
-import { validateMsgIds } from "../src/msgid-pin.ts";
+import { validateMsgIds, validateRunIds, validateWireMsgIds, wirePinGroups, renderCoreId, elementOfCore, EGRESS_RID_ROOT_RE } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -283,6 +285,22 @@ test("9: validateMsgIds rejects an r-root client id (reserved-prefix, the SIBMAR
     assert.deepEqual(validateMsgIds(["r0"], 1), { ok: true, ids: ["r0"] }, "r0 is NOT the namespace (rids start at 1) — a legal client id");
     assert.deepEqual(validateMsgIds(["rx1"], 1), { ok: true, ids: ["rx1"] }, "an r-root plus suffix is a different shape — a legal client id");
     assert.deepEqual(validateMsgIds(["u1", "r7"], 2), { ok: false, reason: "reserved-prefix" }, "the rejection holds inside a list");
+    // review round 1 (Major A): the runs form is a third client entry point
+    // (responses-lane envelope e.id / stage0 wire-form runs) — same rejection.
+    assert.deepEqual(validateRunIds(["r42"], true), { ok: false, reason: "reserved-prefix" }, "validateRunIds rejects r-root");
+    assert.deepEqual(validateRunIds(["r0", "rx1"], true).ok, true, "validateRunIds keeps the legal shapes");
+    const g = wirePinGroups([
+        { id: "d0", role: "user", contentType: "text", text: "a", wireIndex: 0 },
+        { id: "d1", role: "assistant", contentType: "text", text: "b", wireIndex: 1 },
+    ] as BiliMessage[]);
+    assert.ok(g);
+    assert.deepEqual(validateWireMsgIds(["r42", "u2"], g!, true, { runs: true }), { ok: false, reason: "reserved-prefix" }, "wire-form runs rejects r-root");
+    assert.deepEqual(validateWireMsgIds(["r42", "u2"], g!, true), { ok: false, reason: "reserved-prefix" }, "wire-form per-core rejects r-root");
+    // "r42#p1" host id: SIBMARK-encoded on the wire, decodes back to the
+    // FULL string — never an r-root (encoding-disjoint from "r<rid>#p<k>").
+    const encoded = renderCoreId("r42#p1", 0);
+    assert.equal(elementOfCore(encoded).element, "r42#p1");
+    assert.ok(!EGRESS_RID_ROOT_RE.test(elementOfCore(encoded).element));
 });
 
 // ---------------------------------------------------------------------------

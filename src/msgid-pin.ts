@@ -186,6 +186,13 @@ export function validateRunIds(raw: unknown, allowEmpty = false): MsgIdValidatio
         }
         if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        // #8781 review round 1 (Major A): the runs form is a THIRD client-id
+        // entry point (responses-lane envelope `e.id`, stage0 wire-form runs)
+        // — without this check a client "r42" passes validation, gets demoted
+        // to msgid "" at record time and lands in bytes.id, colliding with
+        // the server-issued r42 in the cold-load overlay's byRaw (the
+        // namespace-disjointness the demote/citation exemptions rely on).
+        if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
     }
     const seen = new Set<string>();
@@ -309,6 +316,11 @@ export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmp
         }
         if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        // #8781 review round 1 (Major A): same namespace reservation as
+        // validateIdEntries/validateRunIds — the wire-form runs path is
+        // client-controlled (stage0 declaredIds), an r-root here would be
+        // demoted to msgid "" and forged into the recorded bytes.id.
+        if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
     }
     const seen = new Set<string>();
