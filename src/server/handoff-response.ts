@@ -4,7 +4,7 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
-import { recordEgressReply } from "./egress-lane-io.js";
+import { recordEgressReply, recordEgressReplyWithIntent } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
@@ -431,8 +431,14 @@ export function stampEgressReplyTag(json: Record<string, unknown>, protocol: str
     }
 }
 
-export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
-    if (!reply) return;
+export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>, sessionId?: string): void {
+    if (!reply) {
+        // No handoff reply to fill, but the egress reply recording (#8732
+        // reply-time recording) is independent of it — a host session with a
+        // plugin that never builds a handoff reply still needs the reply recorded.
+        recordEgressReplyFromJson(protocol, json, sessionId);
+        return;
+    }
     try {
         if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
         let messages: CoreMessage[];
@@ -447,10 +453,30 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
             const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
-        reply.replace(messages.filter((m) => m.role === "assistant"));
+        const assistant = messages.filter((m) => m.role === "assistant");
+        reply.replace(assistant);
+        recordEgressReplyFromJson(protocol, json, sessionId, assistant);
     } catch (err) {
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);
         reply.discard();
     }
+}
+
+/** #8732: record the response's assistant cores under the reply intent the
+ *  host plugin reported at step start (session.step.started). Responses-wire
+ *  only — the intent channel is keyed on the conversation the plugin drives.
+ *  Best-effort: a recording failure never affects the response path. */
+function recordEgressReplyFromJson(protocol: string | undefined, json: Record<string, unknown>, sessionId: string | undefined, precomputed?: CoreMessage[]): void {
+    if (protocol !== "responses" || sessionId === undefined || sessionId === "") return;
+    // Error and incomplete responses never completed the step's host message —
+    // recording them under the intent would put a partial reply in the ledger
+    // that the host's next request then contradicts. The reply path of
+    // captureHandoffJson gates on this before the codec; the no-reply
+    // (passthrough) path reaches here directly, so the gate lives here too.
+    if (json.error || (typeof json.status === "string" && json.status !== "completed")) return;
+    try {
+        const cores = precomputed ?? responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
+        recordEgressReplyWithIntent(sessionId, cores.filter((m) => m.role === "assistant"));
+    } catch { /* best-effort by contract */ }
 }
 

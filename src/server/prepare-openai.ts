@@ -310,7 +310,7 @@ export async function prepareOpenai(
     let s0PinMode: "full" | "incremental" | null = null;
     // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -326,7 +326,7 @@ export async function prepareOpenai(
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
         // Set when the minimal-body splice runs (element counts for the
         // pin block below; a full-body append keeps the legacy loose check).
         let envSpliced: { prefixEls: number } | undefined;

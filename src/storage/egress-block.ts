@@ -135,7 +135,11 @@ export type EgressBlockLedgerInput = {
  *  resolve against `retiredView` (the pre-turn live view — their rids are
  *  one-shot and immutable, so the union never disagrees); only coverage
  *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
- *  it for unresolvable coverage). The msgid bounds are the
+ *  it for unresolvable coverage). Idless (record-only) rows resolve through
+ *  their citation-space core id (bytes.id) as well — an idless session's
+ *  coverage keys ARE those ids (2026-12-16 audit F8/R3b fix; without it the
+ *  msgid-keyed index missed every covered id and coords collapsed to 0/0).
+ *  The msgid bounds are the
  *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
  *  the egress clock.
  *  #8098 fix (owner ruling: part ids are INT part numbers, not loose
@@ -192,6 +196,35 @@ export function buildEgressBlockSnapshots(
             else {
                 if (r.rid < agg.lo) agg.lo = r.rid;
                 if (r.rid > agg.hi) agg.hi = r.rid;
+            }
+            // Audit F8/R3b (2026-12-16): idless (record-only) rows ALSO key
+            // by their citation-space core id (bytes.id) — an idless session's
+            // fold coverage IS those keys (the self-contained msgid bounds of
+            // ruling 7439-2), so without this every covered id missed the
+            // msgid-keyed index (msgid "" for every row) and the coords
+            // collapsed to the 0/0 unknown-bounds shape: the record-only
+            // variant of the #8098 lost-join class ("the block plane lost its
+            // join to the flow clock"). Additive — armed rows carry real
+            // msgids and never take this path.
+            if (r.msgid === "" && typeof r.bytes === "string" && r.bytes.length > 0) {
+                let coreId: unknown;
+                try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }
+                if (typeof coreId === "string" && coreId.length > 0) {
+                    // Review round 2 (agent A, 2026-12-16): key by the DECODED
+                    // element — the lookup side decodes coverage ids via
+                    // elementOfCore (elem#pN → element + ordinal), so a raw
+                    // suffixed key here would miss the exact entry and fall
+                    // back to the range (silently resolving to the element's
+                    // head part). For bare ids the decode is the identity.
+                    const { element } = elementOfCore(coreId);
+                    numByKey.set(`${element}\u0000${r.partNum ?? 0}`, r.rid);
+                    const cagg = rangeByElement.get(element);
+                    if (cagg === undefined) rangeByElement.set(element, { lo: r.rid, hi: r.rid });
+                    else {
+                        if (r.rid < cagg.lo) cagg.lo = r.rid;
+                        if (r.rid > cagg.hi) cagg.hi = r.rid;
+                    }
+                }
             }
         }
         index = { numByKey, rangeByElement };

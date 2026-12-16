@@ -668,6 +668,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         }
     }
     let last: number | null = null;
+    // Rows that came from `prev` must not be renumbered by the stamp below —
+    // callers are allowed to pass the SAME row objects in both arrays (the
+    // diff tests do: `next = [prev[1], prev[0]]`), and a move's I-copy would
+    // otherwise clobber the prev row's rid (the D op then references a number
+    // the state never issued). Production callers never alias: `prev` comes
+    // from the DB view, `next` from buildEgressViewRows.
+    const prevRows = new Set<EgressViewRow>(prev);
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
         const pi = spinePrev.get(j);
@@ -678,6 +685,12 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // message — it consumes no number, 2026-11-29); everything else
             // gets the next free rid.
             const insRid = r.msgid === EGRESS_SYSTEM_MSGID ? 0 : ++rid;
+            // Stamp the fresh row itself: the match loop above promises callers
+            // (the live stamp) can read EVERY row's number straight off the
+            // diffed array — "new rows get theirs in the I loop below". Without
+            // this the fresh rows come back unnumbered, stampEgressRids never
+            // sets their ledgerSeq, and they record without citation refs.
+            if (!prevRows.has(r)) r.rid = insRid;
             const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, bytes: r.bytes };
             if (r.role !== undefined) ins.role = r.role;
             if (r.partNum !== undefined) ins.partNum = r.partNum;

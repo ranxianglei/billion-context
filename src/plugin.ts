@@ -5458,7 +5458,7 @@ export async function pipePluginResponsesWithStrip(
                         if (type === "response.completed") {
                             const response = evOut["response"] as Record<string, unknown> | undefined;
                             const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
-                            captureHandoffJson(reply, "responses", { ...response, output });
+                            captureHandoffJson(reply, "responses", { ...response, output }, session?.id);
                             replyCompleted = true;
                         } else reply?.discard();
                         // Hosts finish on this frame, before EOF settles billing and late usage.
@@ -5767,12 +5767,12 @@ export async function pipePluginJson(
     }
     let captureRid: number | null | undefined;
     if (json && !res.destroyed) {
-        captureHandoffJson(reply, protocol, json);
+        captureHandoffJson(reply, protocol, json, session?.id);
         captureRid = reply?.save();
     }
     // #8751: stamp the server-issued rid into the assistant text on the way back
-    // (non-streaming only — the SSE pipes stream deltas before save() assigns the
-    // rid). The client's bili adapter reads the rid from the reply body.
+    // (this is the non-streaming JSON lane; the streaming lanes stamp inline as
+    // deltas flow). The client's bili adapter reads the rid from the reply body.
     if (json && captureRid !== undefined && captureRid !== null) {
         stampEgressReplyTag(json, protocol, captureRid);
         mutated = true;
