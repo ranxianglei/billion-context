@@ -556,9 +556,7 @@ export function createGoogleAdapter(
             const flushFilter = function* (): Generator<ParsedStreamEvent> {
                 const tail = tagFilter.flush();
                 if (tail.length > 0) {
-                    // #8751: the flush tail can be the first visible text — stamp it (wire only).
-                    const stamp = opts?.getReplyStampTag?.() ?? "";
-                    yield { kind: "text", delta: tail, raw: buildChunk([{ text: stamp + tail }]) } as ParsedStreamEvent;
+                    yield { kind: "text", delta: tail, raw: buildChunk([{ text: tail }]) } as ParsedStreamEvent;
                 }
             };
             // #7416: the turn-bleed breaker watches the visible text channel
@@ -571,9 +569,7 @@ export function createGoogleAdapter(
                 if (tail.length > 0) {
                     const clean = tagFilter.push(tail);
                     if (clean.length > 0) {
-                        // #8751: the bleed flush can be the first visible text — stamp it (wire only).
-                        const stamp = opts?.getReplyStampTag?.() ?? "";
-                        yield { kind: "text", delta: clean, raw: buildChunk([{ text: stamp + clean }]) } as ParsedStreamEvent;
+                        yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
                     }
                 }
             };
@@ -881,17 +877,8 @@ export function createGoogleAdapter(
                         editedParts[i] = { ...part, text: clean };
                     }
                     if (clean.length === 0) continue;
-                    // #8751: the first visible prose carries the rid stamp — wire only,
-                    // via editedParts (the carrier frame is rebuilt from there; delta
-                    // stays clean). Signed parts (#1960) are never touched: their text
-                    // is bound to thoughtSignature.
-                    if (!signed) {
-                        const stamp = opts?.getReplyStampTag?.() ?? "";
-                        if (stamp !== "") {
-                            editedParts ??= [...parts];
-                            editedParts[i] = { ...part, text: stamp + clean };
-                        }
-                    }
+                    // Signed parts (#1960) are never touched: their text is
+                    // bound to thoughtSignature.
                     partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
                 }
                 // Decide wire output only after every prose sibling has been
