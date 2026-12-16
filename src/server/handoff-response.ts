@@ -258,7 +258,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // When the ledger is unavailable the snapshot fallback degrades to
             // the pre-m7 best effort — recordEgressReply self-guards on the same
             // ledger, so a wrong-seed recording is rejected before it lands.
-            if (Array.isArray(snapshot)) {
+            //
+            // #8751 (review MAJOR-1): the capture pass above already records the
+            // reply for EVERY mode, so this return-time path is now only a
+            // FALLBACK for when the capture pass did not record (egress plane off
+            // / no store / empty view → captureRid === null). Running it anyway
+            // double-records: on a folded re-render the ledger seed below already
+            // contains the capture orphan, so the reply is counted twice and
+            // mints a `_1` duplicate id that slips past recordEgressReply's
+            // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
+            // appending a second identical reply row. Gate on captureRid === null.
+            if (Array.isArray(snapshot) && captureRid === null) {
                 try {
                     let ledgerCore: BiliMessage[] | null = null;
                     if (session.lastMessagesFolded === true) {

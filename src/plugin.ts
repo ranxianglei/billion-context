@@ -1590,12 +1590,32 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // generation time. They are NOT part of the client's conversation and carry
     // no kernel ref (never presented to the kernel — refs are minted only for
     // request messages during prepare), so forkSnapshot's ref check would 409
-    // the whole snapshot route on them. This keeps the op-log source consistent
-    // with the in-memory pluginSnapshot, which deliberately never appends the
-    // reply (handoff-response save()). The client's conversation is the
-    // host-msgid rows — a re-sent reply is a host row too; only the trailing
-    // un-echoed capture row stays out of the fork identity source.
-    const conversation = view.filter((r) => r.msgid !== "");
+    // the whole snapshot route on them. NOT every "" row is a capture row,
+    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
+    // stale-harvest exemption) ARE presented request messages and carry kernel
+    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
+    // pluginSnapshot (which includes them) and a degenerate fork silently drops
+    // tool history. So only the un-echoed capture reply rows stay out, told
+    // apart by content shape (the same isToolForm the record path and the
+    // citation overlay use). This keeps the op-log source consistent with the
+    // in-memory pluginSnapshot, which deliberately never appends the reply
+    // (handoff-response save()). The client's conversation is the host-msgid
+    // rows plus tool continuations; only the trailing un-echoed capture row
+    // stays out of the fork identity source.
+    const conversation = view.filter((r) => {
+        if (r.msgid !== "") return true;
+        try {
+            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
+            return (
+                m.contentType === "tool-call" ||
+                m.contentType === "tool-result" ||
+                m.role === "tool" ||
+                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+            );
+        } catch {
+            return false; // not core JSON — not a tool continuation either
+        }
+    });
     return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 

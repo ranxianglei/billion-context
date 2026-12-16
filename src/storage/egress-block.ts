@@ -356,9 +356,12 @@ export function rebuildEgressKstateOverlay(
     // space: the reply's number is minted once, when the host's echo gives it
     // a real msgid identity. Pre-seeding it under its content hash here would
     // create a phantom citation and — once the echo re-enters under a fresh
-    // rid — a second number for the same reply (tag drift). An IDLESS session's
-    // "" rows ARE the conversation (no host msgid ever arrives), so they stay
-    // keyed by their bytes' kernel id (2026-12-10 server-issued identity).
+    // rid — a second number for the same reply (tag drift). NOT every "" row on
+    // a host session is a capture row: tool-continuation rows (tool-call /
+    // tool-result, the 2026-12-10 stale-harvest exemption) keep their bytes'
+    // kernel id — see the per-row check below. An IDLESS session's "" rows ARE
+    // the conversation (no host msgid ever arrives), so all of them stay keyed
+    // by their bytes' kernel id (2026-12-10 server-issued identity).
     // Distinguish by the view's contents: any real host msgid row means this
     // is a host session.
     const hostSession = view.some((r) => r.msgid !== "" && r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("acp_summary_"));
@@ -376,13 +379,29 @@ export function rebuildEgressKstateOverlay(
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
         if (idKey === "") {
-            if (hostSession) continue; // #8751: capture row on a host session — not citable, stays out of the citation space
+            let parsed: { id?: unknown; contentType?: string; role?: string; tool_calls?: unknown[] } | null = null;
             try {
-                const parsed = JSON.parse(row.bytes) as { id?: unknown };
-                idKey = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
+                parsed = JSON.parse(row.bytes);
             } catch {
-                idKey = undefined; // not core JSON — nothing to key on
+                parsed = null; // not core JSON — nothing to key on
             }
+            // #8751 review MAJOR-2: a host session's "" rows are TWO kinds. (a)
+            // capture-time reply rows (assistant text/reasoning): the host's echo
+            // re-enters them under a fresh msgid, so pre-seeding a citation here
+            // would phantom-cite and tag-drift — they stay OUT. (b) tool-
+            // continuation rows (tool-call / tool-result with no client msgid —
+            // the 2026-12-10 stale-harvest exemption): the server-issued rid IS
+            // their permanent identity and they ARE citable, so they keep their
+            // bytes' kernel id (exactly as on an idless session). Distinguish by
+            // content shape (the same isToolForm the record path uses).
+            const isToolForm =
+                parsed != null &&
+                (parsed.contentType === "tool-call" ||
+                    parsed.contentType === "tool-result" ||
+                    parsed.role === "tool" ||
+                    (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0));
+            if (hostSession && !isToolForm) continue; // capture reply row — not citable
+            idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
         const ref = "m" + String(row.rid).padStart(5, "0");
