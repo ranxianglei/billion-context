@@ -333,8 +333,18 @@ export function planIngestDelta(
     boundary: { msgId: string; contentHash: string },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
+    snapshotTrust?: SnapshotTrust | null,
 ): IngestPlan | null {
-    if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
+    // A retained/forked session persists its full raw snapshot on
+    // every save, which used to force the O(history) full path forever (the
+    // DSH 10k-message sessions: ~22k serializations + 4–40 s of blocked event
+    // loop per save). When the stored snapshot pointers are a verified prefix
+    // of the live snapshot (same probes as the tail: boundary bytes + head id),
+    // only the appended snapshot entries are planned; the store resolves each
+    // one in-transaction or refuses (→ exact full path).
+    const snap = session.pluginSnapshot;
+    const hasSnap = snap !== undefined && snap.length > 0;
+    if (hasSnap && !snapshotTrustHolds(snap, snapshotTrust)) return null;
     // #3301: an import payload would be skipped as "trusted prefix" here — force
     // the full path so its rows actually land.
     if (session.decompositionLog && session.decompositionLog.length > 0) return null;
@@ -409,12 +419,100 @@ export function planIngestDelta(
     // planIngest's snapshot ternary replicated on the ORIGINAL value: an
     // array (even empty, as fork receipts carry) maps to [], null stays
     // null — loadLegacyView distinguishes the two, so they must not collapse.
-    const pluginSnapshotSeqs = session.pluginSnapshot ? [] : null;
+    const sp = hasSnap ? snapshotPointersFor(snap, snapshotTrust!, log) : null;
     // tailSeqs stay ABSOLUTE (the trusted prefix's seqs are the stored ones,
     // holes included — folding removes log positions from the middle); the
     // delta path skips remapPlanToAbsolute by construction.
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    const plan = finishPlan(session, byRawRef, log, sp ? sp.pluginSnapshotSeqs : session.pluginSnapshot ? [] : null, tailSeqs);
+    if (sp) plan.snapshotDelta = sp.snapshotDelta;
+    return plan;
+}
+
+type SnapshotEntries = NonNullable<LegacySessionLike["pluginSnapshot"]>;
+
+/** The stored snapshot pointer prefix still describes the live
+ *  snapshot — the same two probes as the tail (boundary bytes, head id). */
+function snapshotTrustHolds(snap: SnapshotEntries, t: SnapshotTrust | null | undefined): t is SnapshotTrust {
+    const n = t?.trustedSeqs.length ?? 0;
+    if (!t || n === 0 || snap.length < n) return false;
+    const probe = serializeForStore(snap[n - 1]);
+    ingestSerializations.count++;
+    if (snap[n - 1].id !== t.boundary.msgId || splitMediaContent(probe).hash !== t.boundary.contentHash) return false;
+    return n === 1 || snap[0].id === t.headMsgId;
+}
+
+/** Snapshot pointers for a trusted prefix plus the appended
+ *  entries — a row of this plan's log (its placeholder seq, which the store
+ *  maps to the absolute seq in-txn) or an already stored row (-1 + identity
+ *  lookup in-txn). Key = msg_id + content identity, the same key planIngest's
+ *  union dedups on; the FIRST log row with a key is the one the insert keeps. */
+function snapshotPointersFor(
+    snap: SnapshotEntries,
+    t: SnapshotTrust,
+    log: LogEntry[],
+): { pluginSnapshotSeqs: number[]; snapshotDelta: NonNullable<IngestSessionInput["snapshotDelta"]> } {
+    const placeholderByKey = new Map<string, number>();
+    for (const e of log) {
+        const k = `${e.msgId}\u0000${e.identity}`;
+        if (!placeholderByKey.has(k)) placeholderByKey.set(k, e.seq);
+    }
+    const lookups = new Map<number, { msgId: string; identity: string; contentHash: string }>();
+    const pluginSnapshotSeqs = [...t.trustedSeqs];
+    for (let i = pluginSnapshotSeqs.length; i < snap.length; i++) {
+        const m = snap[i];
+        const raw = serializeForStore(m);
+        ingestSerializations.count++;
+        const split = splitMediaContent(raw);
+        const identity = identityOfStoredContent(split.content);
+        const placeholder = placeholderByKey.get(`${m.id}\u0000${identity}`);
+        if (placeholder !== undefined) {
+            pluginSnapshotSeqs.push(placeholder);
+        } else {
+            lookups.set(pluginSnapshotSeqs.length, { msgId: m.id, identity, contentHash: split.hash });
+            pluginSnapshotSeqs.push(-1);
+        }
+    }
+    return { pluginSnapshotSeqs, snapshotDelta: { trustedSeqs: t.trustedSeqs, lookups } };
+}
+
+/** The stored snapshot-pointer trust a snapshot-bearing delta
+ *  needs — the persisted pluginSnapshotSeqs, the row identity at its last
+ *  slot (bytes) and the msg_id at its first slot (head probe). */
+export interface SnapshotTrust {
+    trustedSeqs: number[];
+    boundary: { msgId: string; contentHash: string };
+    headMsgId: string | null;
+}
+
+/** Local diagnostic for the slow-ingest line: name the planIngestDelta gate
+ *  that refused. Runs only on the fallback path (one extra serialization). */
+export function explainDeltaMiss(
+    session: LegacySessionLike,
+    trustedLen: number,
+    boundary: { msgId: string; contentHash: string },
+    head: { msgId: string } | undefined,
+    hasRawTail: boolean,
+    snapshotTrust: SnapshotTrust | null,
+): string {
+    const snap = session.pluginSnapshot;
+    if (snap && snap.length > 0) {
+        const n = snapshotTrust ? snapshotTrust.trustedSeqs.length : 0;
+        if (!snapshotTrust || n === 0) return "snap-no-trust";
+        if (snap.length < n) return `snap-shrank ${snap.length}<${n}`;
+        if (snap[n - 1].id !== snapshotTrust.boundary.msgId) return `snap-boundary-id (snap ${snap.length}/${n}, now at ${snap.findIndex((m) => m.id === snapshotTrust.boundary.msgId)})`;
+        if (splitMediaContent(serializeForStore(snap[n - 1])).hash !== snapshotTrust.boundary.contentHash) return `snap-boundary-bytes (snap ${snap.length}/${n})`;
+        if (n > 1 && snap[0].id !== snapshotTrust.headMsgId) return "snap-head-id";
+    }
+    if (session.decompositionLog && session.decompositionLog.length > 0) return "decomposition-log";
+    const tail = session.lastMessages;
+    if (!tail) return "no-tail";
+    if (tail.length < trustedLen) return `tail-shrank ${tail.length}<${trustedLen}`;
+    if (tail.length === trustedLen && !hasRawTail) return `equal-len-folded ${trustedLen}`;
+    if (tail[trustedLen - 1].id !== boundary.msgId) return `boundary-id (tail ${tail.length}/${trustedLen}, now at ${tail.findIndex((m) => m.id === boundary.msgId)})`;
+    if (splitMediaContent(serializeForStore(tail[trustedLen - 1])).hash !== boundary.contentHash) return `boundary-bytes (tail ${tail.length}/${trustedLen})`;
+    if (head && trustedLen > 1 && tail[0].id !== head.msgId) return `head-id (tail ${tail.length}/${trustedLen}, now at ${tail.findIndex((m) => m.id === head.msgId)})`;
+    return `other (tail ${tail.length}/${trustedLen})`;
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the
@@ -429,8 +527,13 @@ export function planIngestDelta(
  *  gives window plans; the sampled digest stays the backstop). Any doubt
  *  (all rows new, a tombstone, changed bytes at a stable identity) refuses
  *  to the exact full path. */
-export function planIngestReanchor(session: LegacySessionLike): IngestPlan | null {
-    if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
+export function planIngestReanchor(session: LegacySessionLike, snapshotTrust?: SnapshotTrust | null): IngestPlan | null {
+    // A snapshot-bearing session re-anchors only under the same
+    // snapshot-pointer trust as the delta (its folded saves used to pay the
+    // O(history) full path on every turn).
+    const snap = session.pluginSnapshot;
+    const hasSnap = snap !== undefined && snap.length > 0;
+    if (hasSnap && !snapshotTrustHolds(snap, snapshotTrust)) return null;
     // #3301: import payloads need the full path (sweep + lowest-seq rows).
     if (session.decompositionLog && session.decompositionLog.length > 0) return null;
     const tail = session.lastMessages;
@@ -459,8 +562,9 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
             ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
         });
     }
-    const pluginSnapshotSeqs = session.pluginSnapshot ? [] : null;
-    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, log.map((e) => e.seq));
+    const sp = hasSnap ? snapshotPointersFor(snap, snapshotTrust!, log) : null;
+    const plan = finishPlan(session, byRawRef, log, sp ? sp.pluginSnapshotSeqs : session.pluginSnapshot ? [] : null, log.map((e) => e.seq));
+    if (sp) plan.snapshotDelta = sp.snapshotDelta;
     plan.reanchor = true;
     return plan;
 }
