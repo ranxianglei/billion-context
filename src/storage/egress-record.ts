@@ -526,10 +526,11 @@ function egressRowBytesId(bytes: string): string | undefined {
     return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 /** #8781: true when a recorded row's bytes carry a SERVER-ISSUED r-root id
- *  (`r<rid>`, optionally `#p<N>`) — the identity the stamp pass minted for an
- *  idless row from the same prospective diff the record runs. The r-root
- *  namespace is reserved client-side (validateIdEntries rejects it), so a
- *  match is by construction server-minted, never client drift. */
+ *  (`acp_r<rid>`, optionally `#p<N>`) — the identity the stamp pass minted
+ *  for an idless row from the same prospective diff the record runs. The
+ *  r-root namespace is reserved client-side (the canonical validators reject
+ *  it), so a match is by construction server-minted, never client drift.
+ *  Bare r-ids are legal client ids and never match. */
 function egressBytesCarryServerIssuedRid(bytes: string): boolean {
     const id = egressRowBytesId(bytes);
     if (id === undefined) return false;
@@ -949,13 +950,14 @@ export function buildEgressViewRows(
         // pass through unchanged; a host-id ledger stays protected from
         // re-basing under hash ids by the recordEgressTurn pre-check (a
         // degraded turn there is a 400, not a re-base).
-        // #8781: the `r<rid>` root is the SAME server-issued identity in wire
-        // form — stampEgressRids replaced the transient h_ root with the row's
-        // ledger number on pure-idless lanes, so it demotes to "" exactly like
-        // h_ (the msgid column stays "no client identity"). The reservation in
-        // msgid-pin.ts (host ids matching the shape are rejected at validation)
-        // is what makes this demote unconditional: an r-root here is provably
-        // server-minted, never a host id.
+        // #8781: the `acp_r<rid>` root is the SAME server-issued identity in
+        // wire form — stampEgressRids replaced the transient h_ root with the
+        // row's ledger number on pure-idless lanes, so it demotes to ""
+        // exactly like h_ (the msgid column stays "no client identity"). The
+        // reservation in msgid-pin.ts (client ids matching the shape are
+        // rejected at validation) is what makes this demote unconditional: an
+        // r-root here is provably server-minted, never a host id. Bare r-ids
+        // are legal client ids and demote to nothing — they stay the msgid.
         const msgid = EGRESS_H_ROOT_RE.test(elementId) || EGRESS_RID_ROOT_RE.test(elementId) ? "" : elementId;
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not

@@ -572,12 +572,14 @@ function egressRowPinId(row: EgressViewRow): string {
 /** The kernel content-hash id shape (EGRESS_H_ROOT_RE) plus the #pN part
  *  ordinal a split element's siblings derive — egressRowPinId sees the RAW
  *  bytes.id, where EGRESS_H_ROOT_RE alone would miss the part form.
- *  #8781 adds the server-issued `r<rid>` root (stampEgressRids' rewrite of
- *  the transient h_ on pure-idless lanes; #pN parts included): it is a
+ *  #8781 adds the server-issued `acp_r<rid>` root (stampEgressRids' rewrite
+ *  of the transient h_ on pure-idless lanes; #pN parts included): it is a
  *  SERVER-MINTED id, not a client identity — those rows must keep falling
  *  back to the stored msgid ("") in the pin ledger exactly like h_ rows.
+ *  Bare r-ids are NOT server-minted (a legal client-id shape — the envelope
+ *  e2e mints "r1") and stay out of this regex.
  *  Shape mirrors EGRESS_RID_ROOT_RE ∪ EGRESS_H_ROOT_RE (+ part form). */
-const EGRESS_MINTED_PIN_ID_RE = /^(?:h_[0-9a-f]{16}(?:_\d+)?|r[1-9]\d*)(?:#p\d+)?$/;
+const EGRESS_MINTED_PIN_ID_RE = /^(?:h_[0-9a-f]{16}(?:_\d+)?|acp_r[1-9]\d*)(?:#p\d+)?$/;
 
 /**
  * #4175: raised when PRAGMA quick_check fails at open. Migrations must never

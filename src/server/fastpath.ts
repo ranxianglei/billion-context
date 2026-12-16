@@ -199,10 +199,11 @@ function parseTailIds(raw: string): string[] | null {
         try { id = decodeURIComponent(seg); } catch { return null; }
         if (id.length === 0 || id.length > 512) return null;
         if (id.startsWith("acp_summary_")) return null; // kernel anchor namespace (#5826 review parity: every other copy screens it; emitters pre-screen today, but the single server-side chokepoint enforces the full canonical set)
-        // #8781: r<rid> is the server-issued row-identity namespace — a tail id
-        // never legitimately carries one (issued ids are server-side only, never
-        // handed to clients), so an r-root entry is forged or misconfigured;
-        // void the whole list (same #2821 discipline as the class above).
+        // #8781: acp_r<rid> is the server-issued row-identity namespace — a
+        // tail id never legitimately carries one (issued ids are server-side
+        // only, never handed to clients), so an r-root entry is forged or
+        // misconfigured; void the whole list (same #2821 discipline as the
+        // class above). Bare r-ids are legal client ids and stay out.
         if (EGRESS_RID_ROOT_RE.test(id)) return null;
         if (/[\s\p{C}]/u.test(id)) return null;
         // #5418 v3 (owner ruling): "?" repeats are EXPECTED — hosts compress/

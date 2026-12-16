@@ -60,17 +60,23 @@ export const SIBMARK = "x";
 // #8781 (owner ruling — server-issued identity): on a pure idless egress
 // lane the kernel's transient content-hash root (h_…, a FINGERPRINT) is not
 // the row's identity — the SERVER-ISSUED rid is. stampEgressRids therefore
-// replaces the h_ root with `r<rid>` (the row's ledger number — the rid
-// diffEgressView allocated for the row; parts render as `r<rid>#p<k>`), and
-// buildEgressViewRows demotes the `r<rid>` root to msgid "" exactly like h_
-// (no client identity; the rid IS the number that survives every restart).
-// `r<rid>` is RESERVED — host ids in it are rejected, keeping the two
-// namespaces disjoint (the SIBMARK ruling above, applied): any r-root seen
-// anywhere in the system is then provably server-minted, so the demote /
-// citation exemption / rewrite can never eat a real host id. The rewrite
-// itself only ever touches h_ roots, so this reservation is what makes the
-// whole scheme hold on its own instead of on a host promise.
-export const EGRESS_RID_ROOT_RE = /^r[1-9]\d*$/;
+// replaces the h_ root with `acp_r<rid>` (the row's ledger number — the rid
+// diffEgressView allocated for the row; parts render as `acp_r<rid>#p<k>`),
+// and buildEgressViewRows demotes the `acp_r<rid>` root to msgid "" exactly
+// like h_ (no client identity; the rid IS the number that survives every
+// restart).
+// The `acp_` prefix follows the server-minted precedent (acp_summary_,
+// acp_turn_sep_): the shape MUST be disjoint from every legal client-id
+// namespace. Bare `r<rid>` was the first candidate and CI proved it wrong —
+// the repo's own envelope e2e mints client ids like "r1", so rejecting the
+// bare-r shape 400'd legal handshakes (run 49805688918). `acp_r<rid>` is
+// RESERVED — a client id matching it is rejected at every canonical entry
+// (the SIBMARK ruling above, applied), so any r-root seen anywhere in the
+// system is provably server-minted: the demote / citation exemption /
+// rewrite can never eat a real host id, and the rewrite itself only ever
+// touches h_ roots. The reservation is what makes the whole scheme hold on
+// its own instead of on a host promise.
+export const EGRESS_RID_ROOT_RE = /^acp_r[1-9]\d*$/;
 
 function b64u(s: string): string {
     return Buffer.from(s, "utf8").toString("base64url");
@@ -125,9 +131,11 @@ function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = fal
         // SIBMARK is the server-side encoded-element namespace — a host id in it
         // would collide with a derived core id (see renderCoreId).
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
-        // #8781: `r<rid>` is the server-issued identity namespace — a host id
-        // in it would be indistinguishable from a stampEgressRids rewrite and
-        // get demoted to msgid "" at record time (identity loss).
+        // #8781: `acp_r<rid>` is the server-issued identity namespace — a
+        // client id in it would be indistinguishable from a stampEgressRids
+        // rewrite and get demoted to msgid "" at record time (identity loss).
+        // Bare r-ids are NOT rejected: they are a legal client-id shape (the
+        // envelope e2e mints "r1").
         if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
         // whitespace/control chars make ids un-greppable and ambiguous in logs
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
@@ -188,10 +196,11 @@ export function validateRunIds(raw: unknown, allowEmpty = false): MsgIdValidatio
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
         // #8781 review round 1 (Major A): the runs form is a THIRD client-id
         // entry point (responses-lane envelope `e.id`, stage0 wire-form runs)
-        // — without this check a client "r42" passes validation, gets demoted
-        // to msgid "" at record time and lands in bytes.id, colliding with
-        // the server-issued r42 in the cold-load overlay's byRaw (the
-        // namespace-disjointness the demote/citation exemptions rely on).
+        // — without this check a client "acp_r42" passes validation, gets
+        // demoted to msgid "" at record time and lands in bytes.id, colliding
+        // with the server-issued acp_r42 in the cold-load overlay's byRaw
+        // (the namespace-disjointness the demote/citation exemptions rely
+        // on). Bare r-ids stay legal here — client-id namespace.
         if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
     }
@@ -318,8 +327,9 @@ export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmp
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
         // #8781 review round 1 (Major A): same namespace reservation as
         // validateIdEntries/validateRunIds — the wire-form runs path is
-        // client-controlled (stage0 declaredIds), an r-root here would be
-        // demoted to msgid "" and forged into the recorded bytes.id.
+        // client-controlled (stage0 declaredIds), an acp_r-root here would be
+        // demoted to msgid "" and forged into the recorded bytes.id. Bare
+        // r-ids stay legal here — client-id namespace.
         if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
     }

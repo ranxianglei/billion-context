@@ -761,11 +761,14 @@ export function stampEgressRids(
     if (!everProven) {
         // #8781 (owner ruling — server-issued identity): on a pure-idless
         // ledger the kernel's TRANSIENT content-hash root is replaced by the
-        // row's server-issued identity `r<rid>` — the ledger number the diff
-        // just allocated (same diff the record runs, so the number minted
-        // here IS the number recorded). The element carries its HEAD row's
-        // rid (first appearance in conversation order; parts keep the
-        // `#p<k>` suffixes renderCoreId renders), so element grouping and
+        // row's server-issued identity `acp_r<rid>` — the ledger number the
+        // diff just allocated (same diff the record runs, so the number
+        // minted here IS the number recorded). The `acp_` prefix keeps the
+        // minted shape disjoint from every legal client-id namespace (bare
+        // `r<rid>` was round 1's candidate and CI proved it wrong — the
+        // envelope e2e mints client ids like "r1"). The element carries its
+        // HEAD row's rid (first appearance in conversation order; parts keep
+        // the `#p<k>` suffixes renderCoreId renders), so element grouping and
         // the partNum column survive untouched. Everything downstream
         // (assignRefs byRaw, the recorded bytes, the cold-load overlay) then
         // keys the row by its rid: the id is assigned once and never
@@ -778,13 +781,13 @@ export function stampEgressRids(
             const n = next[i + sysOffset]?.rid;
             if (typeof n === "number" && n >= 1) headRidByElement.set(el, n);
         }
-        // Pass 2: h_ root -> `r<rid>` (parts keep their `#p<k>` suffixes).
+        // Pass 2: h_ root -> `acp_r<rid>` (parts keep their `#p<k>` suffixes).
         if (headRidByElement.size > 0) {
             out = out.map((m) => {
                 const { element, ordinal } = elementOfCore(m.id);
                 const headRid = headRidByElement.get(element);
                 if (headRid === undefined) return m;
-                const ridId = renderCoreId(`r${headRid}`, ordinal);
+                const ridId = renderCoreId(`acp_r${headRid}`, ordinal);
                 if (m.id === ridId) return m;
                 touched = true;
                 return { ...m, id: ridId };
@@ -810,11 +813,11 @@ export function stampEgressRids(
 // (refs.ts), so request rows and stamped rows stay consistent.
 //
 // Idless rows are exempt and stay byte-identical: "" , h_-root, and #8781
-// `r<rid>` roots (the server-issued identity in wire form — idless rows stay
-// UNTAGGED; tagging them is #8767②) never reach a pinned host lane, and the
-// proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id, not
-// tags). The r-root shape is reserved at id validation (msgid-pin.ts), so
-// the exemption can never eat a real host row.
+// `acp_r<rid>` roots (the server-issued identity in wire form — idless rows
+// stay UNTAGGED; tagging them is #8767②) never reach a pinned host lane, and
+// the proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id,
+// not tags). The r-root shape is reserved at id validation (msgid-pin.ts),
+// so the exemption can never eat a real host row.
 // #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
 // owns the declared-rid reading (the diff's rid-first pass and this stamp
 // share ONE definition; a storage→server import would be a cycle).

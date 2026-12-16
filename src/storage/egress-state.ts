@@ -975,10 +975,11 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         // maps or rejects h_ before ops exist, so a firing gate means a
         // future writer regressed. The lane catches map EgressIdentityFaultError
         // to a hard 400 + x-bili-env-fault (nothing is recorded; the client
-        // reanchors next turn). #8781: the `r<rid>` root is covered too — it
-        // is the server's OWN issued identity (stampEgressRids mints it into
-        // bytes.id, never into the msgid column; buildEgressViewRows demotes
-        // it), so an r-root at this write is the same regression class.
+        // reanchors next turn). #8781: the `acp_r<rid>` root is covered too —
+        // it is the server's OWN issued identity (stampEgressRids mints it
+        // into bytes.id, never into the msgid column; buildEgressViewRows
+        // demotes it), so an r-root at this write is the same regression
+        // class. Bare r-ids are legal client ids and never match.
         if (op.type !== "D" && typeof op.msgid === "string" && (EGRESS_H_ROOT_RE.test(op.msgid) || EGRESS_RID_ROOT_RE.test(op.msgid))) {
             throw new EgressIdentityFaultError(
                 `self-generated id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint and an r-root is the server-issued identity, neither is a client identity; the request failed, nothing was recorded`,
