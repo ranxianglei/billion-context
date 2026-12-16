@@ -385,6 +385,23 @@ export function egressStreamTagString(rid: number): string {
 }
 
 /**
+ * #8751: the relay's echo detector warns when a response stream carries an acp
+ * tag, but the server's OWN stream stamp is exactly such a tag — so it must be
+ * removed from the raw chunk before the detector runs, or every stamped turn
+ * false-warns (and masks a genuine client echo). Wire frames are JSON-serialized
+ * (SSE data lines / JSONL), so the stamp's quotes arrive as \" and its trailing
+ * newline as the two chars \n — the literal ownStreamStamp() never matches the
+ * chunk bytes. This escapes it the same way the adapters' JSON serializer does,
+ * then strips every occurrence. A genuine echo from an earlier turn carries a
+ * different rid and survives. Exported for tests/egress-stream-tag.test.ts.
+ */
+export function stripOwnStreamStamp(chunk: string, ownStamp: string | null | undefined): string {
+    if (ownStamp === null || ownStamp === undefined) return chunk;
+    const escaped = JSON.stringify(ownStamp).slice(1, -1);
+    return chunk.split(escaped).join("");
+}
+
+/**
  * #8751: stamp the captured reply's rid into the wire response body as an acp
  * tag, prefixed to the assistant text. The client (bili adapter) reads the rid
  * back out of the body and reports {rid, msgid} for the future backfill. The

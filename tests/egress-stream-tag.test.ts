@@ -27,7 +27,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { createSession } from "../src/session.ts";
-import { createHandoffReply, egressStreamTagString } from "../src/server/handoff-response.ts";
+import { createHandoffReply, egressStreamTagString, stripOwnStreamStamp } from "../src/server/handoff-response.ts";
 import { createOpenaiAdapter } from "../src/loop/adapter-openai.ts";
 import { createAnthropicAdapter } from "../src/loop/adapter-anthropic.ts";
 import { createResponsesAdapter } from "../src/loop/adapter-responses.ts";
@@ -77,6 +77,35 @@ test("egressStreamTagString: kernel-shaped acp tag, tokens floored at 1, rid zer
     assert.equal(egressStreamTagString(7), `<acp tokens="1" type="text">m00007</acp>\n`);
     assert.equal(egressStreamTagString(42), `<acp tokens="1" type="text">m00042</acp>\n`);
     assert.equal(egressStreamTagString(12345), `<acp tokens="1" type="text">m12345</acp>\n`);
+});
+
+// --- relay echo-detector: own stamp stripped in its WIRE (escaped) form ---
+
+test("stripOwnStreamStamp: the literal tag never matches the wire frame; the escaped form does, and a genuine echo survives", () => {
+    const literal = egressStreamTagString(7); // <acp tokens="1" ...>m00007</acp>\n (real quotes + real newline)
+    // A realistic relay wire chunk: the adapter JSON-serializes the frame, so the
+    // stamp's quotes arrive as \" and its trailing newline as the two chars \n.
+    const frame = sse({
+        id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt",
+        choices: [{ index: 0, delta: { content: literal + "hello" }, finish_reason: null }],
+    });
+    // The original BLOCKER: matching the literal form against the wire bytes is a
+    // no-op, so the echo detector false-warns on every stamped turn.
+    assert.ok(!frame.includes(literal), "the literal stamp must NOT appear in the JSON-serialized wire frame");
+    assert.ok(frame.includes(JSON.stringify(literal).slice(1, -1)), "the escaped stamp must appear in the wire frame");
+    // The fix: strip the own stamp (escaped internally) before the detector runs.
+    const scanned = stripOwnStreamStamp(frame, literal);
+    assert.ok(!scanned.includes("<acp "), "after stripping the own stamp no acp tag remains — no false [tag-echo] warn");
+    assert.ok(!scanned.includes("<acp>"), "no acp close tag remains either");
+    assert.ok(scanned.includes("hello"), "the reply text survives the strip");
+    // A genuine echo from an earlier turn carries a DIFFERENT rid — it must survive.
+    const echoFrame = sse({
+        id: "c2", object: "chat.completion.chunk", created: 1, model: "gpt",
+        choices: [{ index: 0, delta: { content: `<acp tokens="177" type="text">m00155</acp>echo` }, finish_reason: null }],
+    });
+    assert.ok(stripOwnStreamStamp(echoFrame, literal).includes("<acp "), "a genuine earlier-turn echo (different rid) still trips the detector");
+    // No own stamp (egress off / non-streaming turn) → chunk passes through untouched.
+    assert.equal(stripOwnStreamStamp(frame, null), frame);
 });
 
 // --- adapter stamp sites: wire carries the tag, delta stays clean, one-shot ---

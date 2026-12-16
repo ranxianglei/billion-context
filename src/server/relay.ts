@@ -1,5 +1,5 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
-import { createHandoffReply, captureHandoffJson, stampEgressReplyTag } from "./handoff-response.js";
+import { createHandoffReply, captureHandoffJson, stampEgressReplyTag, stripOwnStreamStamp } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2833,8 +2833,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     // #8751: the stream stamp is the server's own tag — strip it before
                     // the echo detector so it does not warn every turn. A genuine echo
                     // from an earlier turn carries a different rid, so it still fires.
-                    const ownStamp = reply?.ownStreamStamp();
-                    const scanned = ownStamp ? s.split(ownStamp).join("") : s;
+                    const scanned = stripOwnStreamStamp(s, reply?.ownStreamStamp());
                     if (scanned.includes("\x3cacp ") || scanned.includes("\x3c/acp")) {
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
                     } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
