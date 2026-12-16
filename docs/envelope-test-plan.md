@@ -9,8 +9,9 @@
 > what must be proven, by which test, on which lane, for which client.
 >
 > Anchored to the rid-anchor work: issue #8716, PR #8718 (`Closes #8716`),
-> docs fix #8719. Read those first for the `anchorRid` / `x-bili-ack:
-> <base_rid>,<count>` semantics this plan exercises.
+> docs fix #8719, and #8753 (the base moves to the server; the ack is the
+> bare `<base_rid>`). Read those first for the `anchorRid` / `x-bili-ack`
+> semantics this plan exercises.
 
 ---
 
@@ -21,7 +22,7 @@
 | **Wire lane** | openai `/chat/completions` · anthropic `/v1/messages` · google `:generateContent`/`:streamGenerateContent` · responses `/v1/responses` | `src/server/prepare-{openai,anthropic,google,responses}.ts` |
 | **Envelope command** | `create` (full branch — FIRST MESSAGE only; a create on a non-empty ledger is refused `400 envelope_create_not_first`, owner ruling 2026-12-15 "封死") · `append` (tail after anchor) | `src/agent/envelope-client.ts` (`shape`), `src/server/envelope.ts` (`checkCreateNotFirst`) |
 | **Anchor** | `anchorRid` (server rid, **preferred**, #8716) · `anchorId` (legacy msgid, `""` allowed, rides only for the stage-0 pin handoff) | `src/server/envelope.ts` (`resolveAnchorIndexByRid`) |
-| **Ack** | `x-bili-ack: <base_rid>,<count>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); `count` = format check only, the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
+| **Ack** | `x-bili-ack: <base_rid>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); #8753 ④ removed the `count` field (a server view observation the client never consumed); the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
 | **Attach path** | envelope (`x_bili_env`) · legacy stamp (`x-bili-msg-ids`) · plain proxy (no id channel) | per-host seams, spec §4 / §6 |
 | **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental, pluginFullResendWatermark}` | `~/system/billion-context` profile config |
 | **Recovery** | NONE inside the protocol since 2026-12-15: `create` is the first-message bootstrap only and is fenced on a live ledger; the `disabled`-set legacy escape was retired 2026-12-04. A session that loses its acked boundary (or takes a terminal 400) is spent — a new sid is the only way forward | spec §3 |
@@ -43,8 +44,8 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| A1 | First request, no ack yet (EMPTY ledger — the only context `create` is accepted) | `create`, full branch recorded, ack `<rid>,<count>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
-| A2 | Second request, ack from turn 1 | `append` with `anchorRid`=acked base_rid, tail=`entries.slice(count)` only; **zero U ops** on the ledger; anchor bytes never re-sent | all 4 | `envelope-e2e.test.ts` ✅, `incremental-ack-pull.test.ts` ✅ |
+| A1 | First request, no ack yet (EMPTY ledger — the only context `create` is accepted) | `create`, full branch recorded, ack `<rid>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
+| A2 | Second request, ack from turn 1 | `append` with `anchorRid`=acked base_rid, tail=`entries.slice(acked boundary)` only; **zero U ops** on the ledger; anchor bytes never re-sent | all 4 | `envelope-e2e.test.ts` ✅, `incremental-ack-pull.test.ts` ✅ |
 | A3 | Per-request ledger alignment | after EVERY request: element ids exact (one-not-more, one-not-less), rid numbering strictly advances | all 4 | gate lane E `release-gate-local.mjs --envelope` ✅ |
 | A4 | Minimal body (no vendor `messages`) | conversation lives ONLY in `x_bili_env.entries`; `x_bili_system` carries the system run; sending both = malformed | all 4 | `envelope-forwarded-body.test.ts`, `envelope-unit.test.ts` ✅ |
 | A5 | Split elements get server-derived cores | one wire element → several `#pN` core rows under the same element id (reasoning/text/tool-call) | all 4 | `envelope-wire-roundtrip.test.ts`, `egress-split-text-pairing.test.ts` ✅ |
@@ -84,8 +85,8 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| E1 | record succeeds | ack stamped `<base_rid>,<count>` | all 4 | `envelope-e2e.test.ts` ✅ |
-| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client KEEPS its acked boundary (2026-12-15) → next request re-ships the same tail as an `append` → converges (the element is NOT permanently lost; a mid-session `create` would be fenced) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails with `got 1,1`) |
+| E1 | record succeeds | ack stamped `<base_rid>` | all 4 | `envelope-e2e.test.ts` ✅ |
+| E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client KEEPS its acked boundary (2026-12-15) → next request re-ships the same tail as an `append` → converges (the element is NOT permanently lost; a mid-session `create` would be fenced) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails the no-ack assertion; historical literal `got 1,1` predates the #8753④ bare-rid format) |
 | E3 | identity / chain anchor fault | rethrow → `400` (self-heal via `envelope_required` / chain path), no ack | all 4 | `envelope-required.test.ts`, `egress-authority-rethrow.test.ts` ✅ |
 | E4 | invariant fault | rethrow → `500`, no ack | all 4 | `egress-authority-ladder.test.ts` ✅ |
 | E5 | empty-diff no-op record | returns non-null (the previous view) → ack STILL stamped → no "create storm" | all 4 | `egress-record.test.ts`, `envelope-e2e.test.ts` ✅ |
@@ -115,7 +116,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| H1 | server restart mid-session | client's next request (on its persisted acked boundary) appends over the folded ledger; rid numbering continues; state/flow twin stays exact | all 4 | `egress-restart-e2e.test.ts`, `egress-rid-restart-e2e.test.ts`, `egress-verbatim-restart.test.ts` ✅ |
+| H1 | server restart mid-session | client's next request (whole-branch `base` handshake, #8753 — the base is server-stored, no client persistence) appends over the folded ledger; rid numbering continues; state/flow twin stays exact | all 4 | `egress-restart-e2e.test.ts`, `egress-rid-restart-e2e.test.ts`, `egress-verbatim-restart.test.ts`, `envelope-e2e.test.ts` step 10 ✅ |
 | H2 | client restart into a stale branch | stale anchor → `envelope_reanchor` — terminal since the 2026-12-15 fence (the `create` recovery is gone; new sid) | all 4 | `incremental-client-recovery.test.ts`, `issue7474-egress-lazy-restart.test.ts` ✅ |
 | H3 | fold-retired anchor after restart | recovered via flow log (re-create no longer exists — 2026-12-15 fence) | all 4 | `egress-fold-atomic.test.ts`, `egress-switch-fold-db.test.ts` ✅ |
 
@@ -229,7 +230,7 @@ each is worth closing.
 |---|---|---|---|
 | **GAP-1** | rid anchor has no **end-to-end** e2e (`envelope-e2e.test.ts` appends all use `anchorId`, 0 use `anchorRid`) | client-side `""`-id + rid tests exist; the server resolver is unit-tested | add an e2e leg that appends by `anchorRid` only (no `anchorId`), assert the ledger aligns |
 | **GAP-2** | `egressFlowMsgidByRid` real SQL is only exercised against a fake Map, never a real DB | the query is trivial and the index exists (`schema.ts` `(session_id, rid)`) | add a test that opens a real `sessions/index.db`, folds a rid, and recovers it via the real SQL path |
-| **GAP-3** | ~~the **ack gate** (record swallowed → no ack) has no direct test~~ **CLOSED** by `tests/envelope-ack-gating.test.ts` (commit 55df2c600) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | ✅ **done** — race-flag seam from `tests/issue7574-egress-seam.test.ts:36` lifted to HTTP (`EgressConcurrentWriteError` on the op-log store's append); asserts the swallowed-record turn carries NO `x-bili-ack` + records nothing + the next append on the kept boundary converges (since 2026-12-15; the test also pins the fence: a `create` on the live ledger is refused `envelope_create_not_first` with the ledger untouched). Red-green verified: removing the gate fails with `must NOT stamp the ack (got 1,1)` |
+| **GAP-3** | ~~the **ack gate** (record swallowed → no ack) has no direct test~~ **CLOSED** by `tests/envelope-ack-gating.test.ts` (commit 55df2c600) | the fix is provable by construction; the happy path has e2e; `egressRecordOk` defaults false so the fail direction is "no ack" | ✅ **done** — race-flag seam from `tests/issue7574-egress-seam.test.ts:36` lifted to HTTP (`EgressConcurrentWriteError` on the op-log store's append); asserts the swallowed-record turn carries NO `x-bili-ack` + records nothing + the next append on the kept boundary converges (since 2026-12-15; the test also pins the fence: a `create` on the live ledger is refused `envelope_create_not_first` with the ledger untouched). Red-green verified: removing the gate fails the 'must NOT stamp the ack' assertion (historical literal `(got 1,1)` predates the #8753④ bare-rid format) |
 | **GAP-4** | the **google lane** ack has no e2e assertion (`:generateContent` is not in `envelope-e2e.test.ts`) | google's gate is structurally identical to the covered lanes | add a google-lane leg to `envelope-e2e.test.ts` asserting the ack |
 
 ---
@@ -252,10 +253,11 @@ The unit + gate tests prove the protocol; a real run proves the deployed build.
 3. Drive a **tool-call** conversation (the original bug class): ask the model
    to run a bash command, so a tool result with `msgid=""` must record.
 4. Inspect the `egress_debug` rows in the session DB:
-   - `resp.x-bili-ack` must be in **rid format** (`<base_rid>,<count>` where
-     base_rid is the element's rid, NOT its op_seq). E.g. ack `"1,1"` for a
-     turn-1 user row at rid=1 (the old seq format would be `"2,1"`) — this is
-     the decisive proof the new build is live.
+   - `resp.x-bili-ack` must be in **rid format** (the bare `<base_rid>`, the
+     element's rid, NOT its op_seq — #8753 ④ removed the count field). E.g. ack
+     `"1"` for a turn-1 user row at rid=1 (the old seq format `"2,1"` and the
+     two-field `"1,1"` are both malformed now) — this is the decisive proof the
+     new build is live.
    - the tool-result row (`msgid=""`) must record under its rid with **no
      `egress_identity` / `envelope_required`**.
 

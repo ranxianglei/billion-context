@@ -121,7 +121,7 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
         // 1. CREATE — healthy baseline: the record lands and the ack IS stamped.
         const r1 = await post(mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] }));
         assert.equal(r1.status, 200, `create turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
-        assert.match(r1.header("x-bili-ack") ?? "", /^\d+,1$/, `a healthy turn acks its record (got ${String(r1.header("x-bili-ack"))})`);
+        assert.match(r1.header("x-bili-ack") ?? "", /^\d+$/, `a healthy turn acks its record (got ${String(r1.header("x-bili-ack"))})`);
         await settle();
         assert.ok(stateMsgids().includes("u1"), `the healthy turn records u1 (got ${JSON.stringify(stateMsgids())})`);
 
@@ -180,7 +180,7 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
             mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
         );
         assert.equal(r4.status, 200, `the tail append must succeed (got ${r4.status}: ${r4.body.slice(0, 200)})`);
-        assert.match(r4.header("x-bili-ack") ?? "", /^\d+,4$/, `the tail append acks the converged branch (got ${String(r4.header("x-bili-ack"))})`);
+        assert.match(r4.header("x-bili-ack") ?? "", /^\d+$/, `the tail append acks the converged branch (got ${String(r4.header("x-bili-ack"))})`);
         await settle();
         for (const id of ["u1", "a1", "u2", "u3"]) {
             assert.ok(stateMsgids().includes(id), `the append converges — ledger holds ${id} (got ${JSON.stringify(stateMsgids())})`);

@@ -57,7 +57,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -318,6 +318,10 @@ export async function prepareAnthropic(
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
             // re-prepare (#8452) exactly like the replay fence below.
             if (!isReprepare) checkCreateNotFirst(env, sessionId);
+            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
+            // client's echoed base must match the server's current base, else the
+            // client restarted/forked → 400. Skipped for the internal re-prepare.
+            if (!isReprepare) checkBaseMatches(env, sessionId);
             checkAppendAnchor(env, sessionId);
             // #8452 fold-rebuild: skip the replay fence for the internal
             // post-fold re-prepare (same envelope, tail already recorded);
@@ -436,7 +440,7 @@ export async function prepareAnthropic(
         // outbound messages carry the exact numbers the egress log will give
         // their rows (system row = sentinel rid 0; live and cold rebuild are
         // one number space, no restart re-tagging). Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -975,7 +979,7 @@ export async function prepareAnthropic(
     if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps the prior
+    // ack (<base_rid>); absent/unparseable on a 200 → it keeps the prior
     // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
     // fenced — never a silent re-create).
     let ackHeaders = msgidModeHeaders;

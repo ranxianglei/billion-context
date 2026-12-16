@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
@@ -191,7 +191,9 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        // Same call/result family split as egressStructKeys (the diff side)
+        // — both sides must key identity exactly the same (see its comment).
+        if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
         return `${element}\u0000${shape}\u0000ct:${contentType}`;
@@ -676,11 +678,16 @@ export function stampEgressSeqs(
  *
  * MECHANISM: build the prospective view of THIS turn's conversation and run
  * the real diff against the materialized view — the same function and the
- * same inputs (same view, same ridHighWater = the flow frontier) that
- * recordEgressTurn runs a moment later, so the rids the diff allocates to
- * NEW rows are the ones their I ops will claim. Existing rows keep the
- * rids the diff reads from the materialized view. No second source of
- * truth, no guesswork: the number minted here IS the number recorded.
+ * same inputs (same view, same ridHighWater = the flow frontier, same
+ * reanchor flag) that recordEgressTurn runs a moment later, so the rids the
+ * diff allocates to NEW rows are the ones their I ops will claim. Existing
+ * rows keep the rids the diff reads from the materialized view. No second
+ * source of truth, no guesswork: the number minted here IS the number
+ * recorded — INCLUDING the create/reanchor round, where the diff's
+ * force-retire retires the preflight round's rows and mints fresh rids
+ * (#8774 review F2: without the flag here, a re-prepare round would stamp
+ * the OLD rids into the response while the record force-retires them —
+ * every citation the client echoes back would anchor on a retired row).
  *
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
@@ -691,6 +698,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
+    opts?: { reanchor?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -703,7 +711,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {
@@ -734,7 +742,9 @@ export function stampEgressRids(
 // Idless rows are exempt and stay byte-identical: "" and h_-root elements
 // never reach a pinned host lane, and the proxy/idless lanes golden-pin
 // their bytes (R5-proxy checks bytes.id, not tags).
-const LEADING_ACP_TAG_RE = /^<acp\b[^>]*>([^<]*)<\/acp>/;
+// #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
+// owns the declared-rid reading (the diff's rid-first pass and this stamp
+// share ONE definition; a storage→server import would be a cycle).
 
 export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
     let touched = false;
@@ -861,7 +871,11 @@ export function recordEgressReply(
             sessionId,
             prev: view,
             baseSeq,
-            conversation: [...requestCore, ...replyMessages],
+            // #8774: the reply rows are SERVER-GENERATED — they enter the view
+            // with the explicit 'res' direction, the same direction the
+            // record-at-generation capture path gives them, so both recorders
+            // agree on a row's source direction without any diff inference.
+            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,

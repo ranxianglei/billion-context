@@ -182,8 +182,12 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             await settle(sid);
         };
 
-        /** Live (non-system) msgids of the session's egress flow. */
-        const liveIds = (sid: string): string[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.msgid !== "egress-system").map((v) => v.msgid);
+        /** Live (non-system) msgids of the session's egress flow. The msgid=""
+         *  captured-reply residue (#8751 capture-at-generation: every server
+         *  reply is recorded when generated; the next turn's diff retires it)
+         *  is neither a pinned host id nor a fold remnant — it is filtered
+         *  here so the exact-set assertions govern the HOST ids only. */
+        const liveIds = (sid: string): string[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
         /** Assert the live set CONTAINS the expected host ids and holds NO
          *  id outside the expected set — catches both missing pins and
          *  undeleted rows (e.g. a fold that failed to emit its D-ops). */
