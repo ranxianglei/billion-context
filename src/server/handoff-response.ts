@@ -142,6 +142,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // re-enters under the host's msgid (the same D+I shape any moved row
             // takes); the echoed h_ id reconciles against this orphan's bytes.id.
             let captureRid: number | null = null;
+            let firstTextRid: number | null = null;
             try {
                 if (egressPlaneGateOn()) {
                     const egressStore = getStore()?.egressOpLogStore?.();
@@ -160,12 +161,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     nowMs,
                                 });
                                 // #8751: remember the rid the reply body is tagged
-                                // with on the wire — the text part when present (the
-                                // visible reply body the client reads), else the last
-                                // captured part.
+                                // with on the wire. The stamp lands on the FIRST text
+                                // part (stampEgressReplyTag finds the first text slot),
+                                // so the tag's value must be that part's rid: the first
+                                // text part wins, not the last. With no text part nothing
+                                // gets stamped; the first captured part's rid still backs
+                                // save()'s return.
                                 if (rid !== null) {
-                                    if (m.contentType === "text") captureRid = rid;
-                                    else if (captureRid === null) captureRid = rid;
+                                    if (m.contentType === "text") {
+                                        if (firstTextRid === null) firstTextRid = rid;
+                                    } else if (captureRid === null) captureRid = rid;
                                 }
                             }
                         }
@@ -175,6 +180,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
             }
+            // #8751: the wire stamp lands on the FIRST text part, so the tag's
+            // value is that part's rid (first text wins over any later text part).
+            if (firstTextRid !== null) captureRid = firstTextRid;
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
@@ -346,8 +354,11 @@ export function stampEgressReplyTag(json: Record<string, unknown>, protocol: str
             const part = parts.find((p) => p && typeof p.text === "string");
             if (part) (part as { text: string }).text = stamp((part as { text: string }).text);
         }
-    } catch {
-        // best-effort: a tagging failure must never break the response
+    } catch (err) {
+        // best-effort: a tagging failure must never break the response — but it
+        // must not be silent either, or a broken stamp is invisible to every
+        // other signal.
+        loggerLog("warn", `[handoff-response] stampEgressReplyTag failed (rid=${rid}): ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 
