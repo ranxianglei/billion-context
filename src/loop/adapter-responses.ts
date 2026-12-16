@@ -380,7 +380,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return rebuilt;
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item

@@ -145,7 +145,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             assert.ok(!("system" in body), "vendor system carrier stripped");
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env.v, 1);
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries, [
                 { id: "msg_v2a00000000001", msg: { role: "user", content: "hello" } },
                 { id: "msg_v2a00000000002", msg: { role: "assistant", content: "hi there" } },
@@ -188,7 +188,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             assert.ok(!("input" in body), "vendor conversation stripped");
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env.v, 1);
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries, [
                 { id: "msg_v2b00000000001", msg: { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] } },
                 { id: "msg_v2b00000000002", msg: { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi there" }] } },
@@ -217,11 +217,11 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e1);
             const body1 = await readSwapped(e1);
-            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "create");
+            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "base");
             // the server acks on the envelope turn; the host delivers it via http.response
             await h.respond({
                 request: e1.request,
-                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
             });
             // turn 2: one more message — the anchor is the last-acked entry.
             // Harvest the full 3-id list (the context hook re-fires each turn).
@@ -253,7 +253,83 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
         });
     });
 
-    it("a hard 400 on an append turn forgets the anchor — the next turn re-creates (no dead-anchor loop)", async () => {
+    it("a concurrent side (title) 404 does not consume the main turn's ack — the next turn still appends", async () => {
+        await withEnv(GATE_ON, async () => {
+            const h = makeCtx();
+            await createOpencodeV2Setup({})(h.ctx as never);
+            const sid = `${SID}_side404`;
+            // turn 1: create — harvest the two host ids via the context hook.
+            await h.fireContext({
+                sessionID: sid,
+                messages: [
+                    { id: "msg_v2s00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2s00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                ],
+            });
+            const e1 = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "hi there" }],
+                }),
+            };
+            await h.fire(e1);
+            const body1 = await readSwapped(e1);
+            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "base");
+            // opencode's session-title dispatch is a SIDE request on the SAME
+            // conversation id (agent "title"). stampHeaders stamps
+            // x-bili-plugin-agent=title; maybeAttachEnvelope skips it (no envelope).
+            const eTitle = {
+                sessionID: sid,
+                agent: "title",
+                request: req(UP_URL, { model: "title-model", messages: [{ role: "user", content: "title this" }] }),
+            };
+            await h.fire(eTitle);
+            const titleReq = eTitle.request as Request;
+            assert.equal(titleReq.headers.get("x-bili-plugin-agent"), "title");
+            // The title model is usually absent, so the side dispatch 404s — and
+            // it lands BEFORE the main turn's 200. Without the response-side
+            // side-skip this 404 hit noteResponse's non-200 branch and deleted the
+            // MAIN request's in-flight `sent` (same sid key), so the main's real
+            // ack below landed on an empty `sent` and was dropped: the boundary
+            // never formed and the next turn shaped a `create` the fence rejects
+            // (envelope_create_not_first), bricking every later turn.
+            await h.respond({ request: titleReq, response: new Response(null, { status: 404 }) });
+            // the server acks the MAIN envelope turn; the host delivers it via http.response.
+            await h.respond({
+                request: e1.request,
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
+            });
+            // turn 2: one more message. The ack survived the side 404, so the anchor
+            // is the last-acked entry and this is an append — not a fenced create.
+            await h.fireContext({
+                sessionID: sid,
+                messages: [
+                    { id: "msg_v2s00000000001", role: "user", content: [{ type: "text", text: "hello" }] },
+                    { id: "msg_v2s00000000002", role: "assistant", content: [{ type: "text", text: "hi there" }] },
+                    { id: "msg_v2s00000000003", role: "user", content: [{ type: "text", text: "next" }] },
+                ],
+            });
+            const e2 = {
+                sessionID: sid,
+                request: req(UP_URL, {
+                    model: "claude-x",
+                    messages: [
+                        { role: "user", content: "hello" },
+                        { role: "assistant", content: "hi there" },
+                        { role: "user", content: "next" },
+                    ],
+                }),
+            };
+            await h.fire(e2);
+            const body2 = await readSwapped(e2);
+            const env2 = body2.x_bili_env as { cmd: string; anchorId?: string };
+            assert.equal(env2.cmd, "append");
+            assert.equal(env2.anchorId, "msg_v2s00000000002");
+        });
+    });
+
+    it("a hard 400 on an append turn keeps the anchor — the next turn appends (self-heal removed)", async () => {
         await withEnv(GATE_ON, async () => {
             const h = makeCtx();
             await createOpencodeV2Setup({})(h.ctx as never);
@@ -283,7 +359,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             await h.fire(e1);
             await h.respond({
                 request: e1.request,
-                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
             });
             // turn 2: append from the anchor — the server rejects it with a hard
             // 400 + env fault (no x-bili-ack header on a failure response).
@@ -306,10 +382,11 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
                 request: e2.request,
                 response: new Response(null, { status: 400, headers: { "x-bili-env-fault": "envelope_reanchor" } }),
             });
-            // turn 3: the hard 400 must have FORGOTTEN the anchor (SDK
-            // contract: any failure → create is the ONLY recovery path). A
-            // stale anchor here would re-append into the same envelope_reanchor
-            // and loop forever — the exact bug the ack-header gate caused.
+            // turn 3: the self-heal is REMOVED — the hard 400 KEEPS the anchor,
+            // so the next turn APPENDS from the retained anchor instead of
+            // silently re-creating the whole branch. (The dead-anchor loop this
+            // used to guard against is now the server's to hard-assert; the
+            // client no longer papers over a fault with a quiet create-resend.)
             await h.fireContext({ sessionID: reSid, messages: ctxMsgs(4) });
             const e3 = {
                 sessionID: reSid,
@@ -326,8 +403,8 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             await h.fire(e3);
             const body3 = await readSwapped(e3);
             const env3 = body3.x_bili_env as { cmd: string; anchorId?: string };
-            assert.equal(env3.cmd, "create", "the hard 400 forgot the anchor — create is the only recovery");
-            assert.equal(env3.anchorId, undefined);
+            assert.equal(env3.cmd, "append", "the hard 400 kept the anchor — the next turn appends, no silent create-resend");
+            assert.equal(env3.anchorId, "msg_v2r00000000002");
         });
     });
 
@@ -398,7 +475,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             const body = await readSwapped(e);
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> } | undefined;
             assert.ok(env !== undefined, "envelope stamped from the context-hook harvest (no e.messages on the request event)");
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries.map((x) => x.id), ["msg_v2h00000000001", "msg_v2h00000000002"]);
         });
     });

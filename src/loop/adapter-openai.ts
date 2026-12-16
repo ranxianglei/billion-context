@@ -295,7 +295,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             return { ...body, messages: withNotes };
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             // Per-round scope: a later round that emits no usage frame must not
             // inherit the previous round's provider fields (e.g. `credits`).
             lastUsageRaw = null;

@@ -846,7 +846,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             // Plugin envelope fault (discussions/7978): malformed envelope
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
-            // client's recovery is to re-send cmd=create (full branch).
+            // client keeps its ack (#8738) and re-appends from the retained
+            // boundary — a mid-session cmd=create is fenced (2026-12-15).
             if (err instanceof EnvelopeRejectError) {
                 // The 400 body goes to the client only — without this line a
                 // drifting client (malformed / gate-off / wrong-lane) leaves

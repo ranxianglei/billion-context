@@ -229,6 +229,12 @@ const waitRows = async (b, pred, ms = 2000) => {
   }
 };
 
+// #8751: with the egress plane ON, the relay stamps the captured reply's rid
+// as an acp tag prefixed to the assistant text (wire-only; the recorded flow
+// bytes stay raw). These envelope legs assert the pass-through completion
+// itself, so strip that prefix before comparing. No-op when no tag is present.
+const stripEgressRidTag = (s) => typeof s === "string" ? s.replace(/^<acp tokens="[^"]*" type="text">m\d+<\/acp>\n/, "") : s;
+
 try {
   // ---- leg E0: control, gate off ------------------------------------------
   console.log("== leg E0: control (gate off, no envelope) ==");
@@ -241,7 +247,7 @@ try {
     // no stable identity → 400): the probe also carries x-session-id, like
     // every real host. The control still proves the NO-ENVELOPE path passes.
     const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], biliMsgIds: ["e0-probe-1"] }, { "x-bili-plugin": "probe", "x-session-id": "env-gate-e0" });
-    check("E0 plain request → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("E0 plain request → 200 STUB-OK", r.status === 200 && stripEgressRidTag(r.json?.choices?.[0]?.message?.content) === "STUB-OK", `status=${r.status} content=${JSON.stringify(r.json?.choices?.[0]?.message?.content)}`);
   }
   await killBili(bili);
 
@@ -282,7 +288,7 @@ try {
     // carries the identity (the openai body's messages resolve by affinity,
     // which no longer rides under the plane).
     const r = await post(bili.port, "/v1/chat/completions", { model: "probe", messages: [{ role: "user", content: "hi" }], x_bili_env: WELL_FORMED }, { "x-bili-plugin": "probe", "x-session-id": "env-gate-b" });
-    check("B1 accepted → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("B1 accepted → 200 STUB-OK", r.status === 200 && stripEgressRidTag(r.json?.choices?.[0]?.message?.content) === "STUB-OK", `status=${r.status} content=${JSON.stringify(r.json?.choices?.[0]?.message?.content)}`);
     check("B2 x-bili-ack header", typeof r.headers.get("x-bili-ack") === "string" && r.headers.get("x-bili-ack").length > 0, `ack=${r.headers.get("x-bili-ack")}`);
     await new Promise((res) => setTimeout(res, 300)); // log flush
     const logB = appLog(bili);
@@ -329,7 +335,7 @@ try {
       model: "probe", x_bili_env: WELL_FORMED,
     }, { "x-session-id": "env-gate-d", "x-bili-plugin": "probe" });
     const ack = r.headers.get("x-bili-ack");
-    check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("D1 accepted on the anthropic lane → 200 STUB-OK", r.status === 200 && stripEgressRidTag(r.json?.choices?.[0]?.message?.content) === "STUB-OK", `status=${r.status} content=${JSON.stringify(r.json?.choices?.[0]?.message?.content)}`);
     check("D2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
     check("D3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
     // D4 — database check: the anthropic-lane envelope is recorded too (4-lane:
@@ -353,7 +359,7 @@ try {
       model: "probe", x_bili_env: WELL_FORMED,
     }, { "x-session-id": "env-gate-e", "x-bili-plugin": "probe" });
     const ack = r.headers.get("x-bili-ack");
-    check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && r.json?.choices?.[0]?.message?.content === "STUB-OK", `status=${r.status}`);
+    check("E1 accepted on the responses lane → 200 STUB-OK", r.status === 200 && stripEgressRidTag(r.json?.choices?.[0]?.message?.content) === "STUB-OK", `status=${r.status} content=${JSON.stringify(r.json?.choices?.[0]?.message?.content)}`);
     check("E2 x-bili-ack header", typeof ack === "string" && ack.length > 0, `ack=${ack}`);
     check("E3 no fault header", r.headers.get("x-bili-env-fault") === null, `fault=${r.headers.get("x-bili-env-fault")}`);
     // E4 — database check: responses-lane envelope recorded (url proves the lane).

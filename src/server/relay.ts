@@ -2830,9 +2830,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (res.destroyed || res.writableEnded) break;
                 {
                     const s = chunk.toString("utf8");
-                    if (s.includes("\x3cacp ") || s.includes("\x3c/acp")) {
-                        log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
-                    } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
+                    // #8759: the server no longer stamps acp tags onto its own reply
+                    // stream (a row's acp tag is minted into the egress flow table at
+                    // record time, not rendered on the wire), so there is no own-stamp
+                    // to strip and no acp-tag echo to detect here. The tool-call XML
+                    // fragment warning is independent of the acp tag and stays.
+                    if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
                         protocolFragmentWarned = true;
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains tool-call XML fragment (left untouched)`);
                     }
@@ -2960,7 +2963,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
+                // Side requests (title/compaction/etc.) carry reply=undefined
+                // (the createHandoffReply gate above), so captureHandoffJson is
+                // a no-op for them — only main-conversation replies are captured.
                 captureHandoffJson(reply, prepared.protocol, json);
+                // #8759: save() still mints the reply's rid and records the captured
+                // row in the flow table. The serve-time wire stamp is retired — the
+                // reply body goes out clean, and the rid lives in the flow table (a
+                // row's acp tag is derived from that rid, not stamped onto the wire),
+                // so the client reads the rid from the flow table, not the wire.
                 reply?.save();
                 res.end(JSON.stringify(json));
             } catch {
