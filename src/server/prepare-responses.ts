@@ -59,7 +59,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, buildEnvRids, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, ENV_RIDS_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -250,6 +250,9 @@ export async function prepareResponses(
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    // The request's entry ids, in order — hoisted like envDebug so the
+    // end-of-prepare ack block can stamp the per-entry rid map (x-bili-env-rids).
+    let envEntryIds: string[] | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -303,6 +306,7 @@ export async function prepareResponses(
         // flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
         if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envEntryIds = env.ids;
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
@@ -1092,8 +1096,18 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // the prior boundary and re-appends (#8738 keeps the ack; a create on a
         // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined && egressRecordOk ? buildAck(sessionId) : undefined;
-            return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
+            let headers = msgidModeHeaders;
+            if (envRaw !== undefined && egressRecordOk) {
+                const ack = buildAck(sessionId);
+                if (ack !== undefined) headers = { ...(headers ?? {}), [ENV_ACK_HEADER]: ack };
+            }
+            // Per-entry rid map (x-bili-env-rids): positional rids for the
+            // request's entries, same gate as the ack (envelope AND recorded).
+            if (envEntryIds !== undefined && egressRecordOk) {
+                const rids = buildEnvRids(sessionId, envEntryIds);
+                if (rids !== undefined) headers = { ...(headers ?? {}), [ENV_RIDS_HEADER]: rids };
+            }
+            return headers;
         })(),
         envDebug,
         systemNotes: sysNotes,

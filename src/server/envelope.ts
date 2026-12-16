@@ -77,6 +77,14 @@ import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 const ENV_BODY_FIELD = "x_bili_env";
 export const ENV_ACK_HEADER = "x-bili-ack";
 export const ENV_FAULT_HEADER = "x-bili-env-fault";
+/** The per-entry rid map the response carries: comma-separated SERVER-ISSUED
+ *  message numbers (rids), POSITIONAL in the request's `x_bili_env.entries`
+ *  order — `rids[i]` is the rid the ledger assigned to `entries[i]`. Lets the
+ *  client map each conversation message to its stable server number (the ack
+ *  only exposes the LAST element's rid). Same gate as the ack: stamped only
+ *  when the request carried envelope entries AND the turn recorded. Additive —
+ *  the ack format itself is unchanged. */
+export const ENV_RIDS_HEADER = "x-bili-env-rids";
 
 type EnvelopeCmd = "create" | "append";
 
@@ -483,6 +491,49 @@ export function buildAck(sessionId: string): string | undefined {
     }
     if (baseRid <= 0) return undefined;
     return `${baseRid},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+}
+
+/** The per-entry rid map (`ENV_RIDS_HEADER`): POSITIONAL rids for the request's
+ *  `x_bili_env.entries` — `out[i]` is the ledger rid of `ids[i]`. Looked up in
+ *  the recorded view (the same `egressStateView` the ack reads), so the numbers
+ *  are exactly what the tables hold. Two identity rules:
+ *   - a NON-EMPTY msgid is unique per turn (validateMsgIds rejects duplicates)
+ *     and unique across a session's appends (a replay is fenced), so its rows —
+ *     a split element shares one msgid across part rows, each with its own rid —
+ *     are located by the FIRST row in view order: the head row, whose rid is the
+ *     element's primary stable number;
+ *   - an EMPTY msgid (§14: opencode V2 tool results ride as "" — the host has
+ *     no id of its own, the server dispatches the number) is matched by
+ *     OCCURRENCE: the j-th "" entry takes the j-th "" row in view order, the
+ *     same occurrence semantics the ledger itself uses to identify rows. Caveat:
+ *     if EARLIER turns already recorded "" rows, an early "" entry can resolve
+ *     to an earlier "" row — inherent to the "" identity contract (the host
+ *     does not own the number), not a mis-recording.
+ *  Returns undefined (stamp NOTHING — never a wrong rid) when the store is
+ *  absent, the entries are empty, or any entry's msgid has no row in the view
+ *  (an anomaly: the turn did not record what the client sent). */
+export function buildEnvRids(sessionId: string, ids: readonly string[]): string | undefined {
+    if (ids.length === 0) return undefined;
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return undefined;
+    const view = st.egressStateView(sessionId);
+    const seen = new Map<string, number>(); // msgid → rows already consumed (occurrence index)
+    const out: number[] = [];
+    for (const id of ids) {
+        const want = seen.get(id) ?? 0;
+        let nth = 0;
+        let found: number | undefined;
+        for (const row of view) {
+            if (row.msgid !== id) continue;
+            if (typeof row.rid !== "number" || row.rid <= 0) continue; // a row without a rid is not reportable
+            if (nth === want) { found = row.rid; break; }
+            nth++;
+        }
+        if (found === undefined) return undefined; // anomaly — omit the whole header rather than emit a wrong rid
+        seen.set(id, want + 1);
+        out.push(found);
+    }
+    return out.join(",");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
