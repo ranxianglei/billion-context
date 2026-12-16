@@ -318,10 +318,10 @@ test("plugin responses retries once when the turn's only text was a stripped ech
     assert.equal(responsesDeltas(text), "recovered after the nudge", "the retry's prose is what the client assembles");
     assert.equal((text.match(/"type":"response\.created"/g) ?? []).length, 1, "the retry does not open a second response");
     assert.equal((text.match(/"type":"response\.completed"/g) ?? []).length, 1, "one turn, one terminal");
-    assert.equal((text.match(/"type":"response\.output_item\.added"/g) ?? []).length, 1, "the retry's own added events are dropped");
+    assert.equal((text.match(/"type":"response\.output_item\.added"/g) ?? []).length, 1, "only the winning attempt's added event is emitted");
     assert.ok(!text.includes("m00155"), "the echoed tag never leaks");
-    assert.ok(!text.includes("item_2") && !text.includes("resp_2"), `the retry's ids are rewritten onto the client's, got: ${text}`);
-    assert.ok(text.includes('"item_id":"item_1"'), "the retry's deltas carry the item id the client already holds");
+    assert.ok(!text.includes("item_1") && !text.includes("resp_1"), `the discarded attempt never reached the wire: ${text}`);
+    assert.ok(text.includes('"item_id":"item_2"'), "the retry retains its actual upstream identity");
 });
 
 test("plugin responses releases the held done-family events on a healthy turn", async () => {
