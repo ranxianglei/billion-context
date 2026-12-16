@@ -28,10 +28,11 @@
 //      misses, the turn falls back to the idless path and STILL records (200).
 //
 // Harness mirrors issue7398-egress-serve-e2e (in-process startServer over a
-// fake upstream). Unlike that file this one reads the ledger: the server and
-// store are fully closed in `finally` BEFORE index.db is opened read-only, so
-// there is no live-reader/writer contention and every debounced write has
-// landed (closeQuietly flushes).
+// fake upstream). Unlike that file this one reads the ledger: the egress record
+// commits synchronously during each awaited request, and the server and store
+// are fully closed in `finally` BEFORE index.db is opened read-only — so there
+// is no live-reader/writer contention. (closeQuietly cancels — never flushes —
+// pending debounced writes; the read-only open sees only already-committed rows.)
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -94,7 +95,10 @@ test("proxy clients under egress plane ON: idless degrades to rid-identity, code
     const claudeCfg = join(dir, "claude-cfg");
     const CU1 = randomUUID();
 
-    for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
+    const XDG_KEYS = ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"] as const;
+    const savedXdg = XDG_KEYS.map((k) => process.env[k]);
+    for (const key of XDG_KEYS) process.env[key] = dir;
+    const savedUnified = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "full";
     const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     const savedClaudeCfg = process.env.CLAUDE_CONFIG_DIR;
@@ -222,6 +226,13 @@ test("proxy clients under egress plane ON: idless degrades to rid-identity, code
         if (srv) await closeServer(srv);
         if (upstream) await closeServer(upstream);
         store?.closeQuietly();
+        XDG_KEYS.forEach((k, i) => {
+            const v = savedXdg[i];
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        });
+        if (savedUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = savedUnified;
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         if (savedClaudeCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -230,41 +241,51 @@ test("proxy clients under egress plane ON: idless degrades to rid-identity, code
     }
 
     // ---- Ledger assertions (store closed, index.db quiescent) ----------------
-    const HOSTY = (m: string) => m !== "" && m !== "egress-system";
-    const aIds = flowMsgids(dbPath, A);
-    assert.ok(aIds.length >= 2, `A: expected flow rows, got ${aIds.length}`);
-    assert.ok(!aIds.some(HOSTY), `A: idless proxy must record under rid-identity only, leaked host ids: ${aIds.filter(HOSTY).join(",")}`);
+    // Wrapped so the temp dir is removed even when an assertion throws (the
+    // cleanup must run AFTER the last DB read, hence here rather than in the
+    // close/store finally above).
+    try {
+        const HOSTY = (m: string) => m !== "" && m !== "egress-system";
+        const aIds = flowMsgids(dbPath, A);
+        assert.ok(aIds.length >= 2, `A: expected flow rows, got ${aIds.length}`);
+        assert.ok(!aIds.some(HOSTY), `A: idless proxy must record under rid-identity only, leaked host ids: ${aIds.filter(HOSTY).join(",")}`);
 
-    const bIds = flowMsgids(dbPath, B);
-    assert.ok(bIds.includes("msg_proxyLift01"),
-        `B: the lifted wire msgid must ride into the ledger, got: ${bIds.join(",")}`);
+        const bIds = flowMsgids(dbPath, B);
+        assert.ok(bIds.includes("msg_proxyLift01"),
+            `B: the lifted wire msgid must ride into the ledger, got: ${bIds.join(",")}`);
 
-    // C: the harvest path must RUN (a transcript id gets pinned/logged — C is
-    // the only session with a transcript, so a pinned log line is C's hit) and
-    // the session must record without fault. We deliberately do NOT assert the
-    // harvested uuid rides the ledger: the anthropic pin is pluginMode-gated
-    // (#4491) so proxy harvest hits currently record idless. That id question is
-    // an open design gap (see header + the report), not this test's contract —
-    // asserting either state would enshrine a possibly-unintended one.
-    const cIds = flowMsgids(dbPath, C);
-    assert.ok(cIds.length >= 1, `C: the harvested turn must record, got ${cIds.length} flow row(s)`);
-    assert.ok(logs.some((l) => l.includes("identity-harvest") && l.includes("pinned")),
-        "C: the harvest path must run (a pinned transcript id is logged)");
+        // C: the harvest path must RUN (a transcript id gets pinned/logged — C is
+        // the only session with a transcript, so a pinned log line is C's hit) and
+        // the session must record without fault. We deliberately do NOT assert the
+        // harvested uuid rides the ledger: the anthropic pin is pluginMode-gated
+        // (#4491) so proxy harvest hits currently record idless. That id question is
+        // an open design gap (see header + the report), not this test's contract —
+        // asserting either state would enshrine a possibly-unintended one.
+        const cIds = flowMsgids(dbPath, C);
+        assert.ok(cIds.length >= 1, `C: the harvested turn must record, got ${cIds.length} flow row(s)`);
+        assert.ok(logs.some((l) => l.includes("identity-harvest") && l.includes("pinned")),
+            "C: the harvest path must run (a pinned transcript id is logged)");
 
-    const dIds = flowMsgids(dbPath, D);
-    assert.ok(!dIds.some(HOSTY), `D: a missed harvest must degrade to rid-identity, leaked: ${dIds.filter(HOSTY).join(",")}`);
+        const dIds = flowMsgids(dbPath, D);
+        // Non-vacuous: the degraded turn must record rid-identity rows BEYOND the
+        // bootstrap row — an empty or bootstrap-only ledger would trivially satisfy
+        // `!some(HOSTY)`. Arm D carries no log assertion, so this is its only teeth.
+        assert.ok(dIds.filter((m) => m !== "egress-system").length >= 1,
+            `D: the degraded turn must still record (rid-identity rows beyond the bootstrap), got: ${dIds.join(",")}`);
+        assert.ok(!dIds.some(HOSTY), `D: a missed harvest must degrade to rid-identity, leaked: ${dIds.filter(HOSTY).join(",")}`);
 
-    // ---- Negative assertions: the proxy posture never trips the plugin gates
-    // and never carries an envelope to the upstream.
-    for (const needle of ["envelope_required", "envelope_create_not_first", "envelope_base_mismatch", "EgressIdentityFault", "protocol-guard"]) {
-        assert.ok(!logs.some((l) => l.includes(needle)), `logs must not contain ${needle}`);
+        // ---- Negative assertions: the proxy posture never trips the plugin gates
+        // and never carries an envelope to the upstream.
+        for (const needle of ["envelope_required", "envelope_create_not_first", "envelope_base_mismatch", "EgressIdentityFault", "protocol-guard"]) {
+            assert.ok(!logs.some((l) => l.includes(needle)), `logs must not contain ${needle}`);
+        }
+        assert.ok(!seenBodies.some((b) => b.body["x_bili_env"] !== undefined),
+            "proxy turns must never arm the envelope (no x_bili_env upstream)");
+        const doors = new Set(seenBodies.map((b) => b.path));
+        for (const door of ["/v1/chat/completions", "/v1/responses", "/v1/messages"]) {
+            assert.ok(doors.has(door), `the fake upstream must have seen the ${door} door`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
     }
-    assert.ok(!seenBodies.some((b) => b.body["x_bili_env"] !== undefined),
-        "proxy turns must never arm the envelope (no x_bili_env upstream)");
-    const doors = new Set(seenBodies.map((b) => b.path));
-    for (const door of ["/v1/chat/completions", "/v1/responses", "/v1/messages"]) {
-        assert.ok(doors.has(door), `the fake upstream must have seen the ${door} door`);
-    }
-
-    rmSync(dir, { recursive: true, force: true });
 });
