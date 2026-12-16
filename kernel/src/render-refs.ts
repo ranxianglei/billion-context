@@ -51,7 +51,7 @@ export function formatTagTime(ms: number): string {
   );
 }
 
-function classifyType(message: CoreMessage): string {
+export function classifyType(message: CoreMessage): string {
   if (
     message.contentType === "tool-call" ||
     message.contentType === "tool-result"
@@ -70,7 +70,7 @@ const GT = "\x3e";
 const TAG_OPEN = LT + "acp ";
 const TAG_CLOSE = LT + "/acp" + GT;
 
-function acpTag(ref: string, tokens: number, type: string, ts?: number): string {
+export function acpTag(ref: string, tokens: number, type: string, ts?: number): string {
   return (
     TAG_OPEN +
     'tokens="' +

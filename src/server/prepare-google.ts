@@ -171,7 +171,7 @@ export async function prepareGoogle(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
         // envelope session's body carries ONLY x_bili_env + model + scalars
@@ -184,7 +184,7 @@ export async function prepareGoogle(
         // system carrier — googleToCore hoists it). Legacy bodies (contents
         // present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "google", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the

@@ -190,6 +190,26 @@ test("checkAppendReplay: full replay re-anchors, partial drift and create pass",
     } finally { restore(); _resetStoreForTest(); }
 });
 
+test("checkAppendReplay: a tail that EXTENDS a live element passes (count-granular, #8732)", () => {
+    const mk = (ids: string[]): Envelope =>
+        ({ cmd: "append", anchorId: "u1", ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    // Ledger: u1 ×1, a1 ×2 — a reply-time-recorded tool step (reasoning + fc).
+    let restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }, { msgid: "a1" }]);
+    try {
+        // The follow-up tail re-lists a1 with the fn_output items: 3 > 2 —
+        // the tail carries a1's next part rows → a new append, not a replay.
+        checkAppendReplay(mk(["a1", "a1", "a1"]), SID);
+        // A mixed tail still extends: u1 fits (1×1) but a1 overflows.
+        checkAppendReplay(mk(["u1", "a1", "a1", "a1"]), SID);
+    } finally { restore(); _resetStoreForTest(); }
+    // Same ledger, every tail count fits (identical content resent) → replay.
+    restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }, { msgid: "a1" }]);
+    try {
+        assert.throws(() => checkAppendReplay(mk(["u1", "a1", "a1"]), SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
+    } finally { restore(); _resetStoreForTest(); }
+});
+
 test("parseEnvelope: an EMPTY tail is a valid append (no-growth re-ask, 2026-12-15 fence); create still requires entries", () => {
     // append with entries:[] — the client's no-growth retry ships an empty tail;
     // the server rebuilds the acked prefix, records nothing, re-acks. Must parse.

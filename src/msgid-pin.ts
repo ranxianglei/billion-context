@@ -123,6 +123,61 @@ export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = f
     return validateIdEntries(raw, expectedLen, allowEmpty);
 }
 
+// #8732 (opencode2 native review lane): a host MESSAGE can fan out into
+// several wire items (reasoning + message + function_call×N +
+// function_call_output×M), and every item of one message carries that
+// message's id — so the id list is a RUN of adjacent equal ids per element.
+// Runs are the element signal: consecutive equal non-empty ids collapse to
+// ONE element (one ledger msgid, part rows 0..k), "" stays a per-entry
+// idless singleton (repeats never merge — an idless lane's consecutive ""
+// entries are separate elements). Uniqueness is per DISTINCT RUN; the
+// per-entry format rules are unchanged. Lanes that never emit runs are
+// byte-identical under the run rules (every run is a singleton).
+export type IdRun = { id: string; from: number; to: number };
+
+/** Collapse adjacent equal NON-EMPTY ids into runs. `from`/`to` are
+ *  inclusive positions into `ids`. "" entries are always singleton runs. */
+export function runsOfIds(ids: readonly string[]): IdRun[] {
+    const runs: IdRun[] = [];
+    for (let j = 0; j < ids.length; j++) {
+        const last = runs[runs.length - 1];
+        if (last !== undefined && ids[j] !== "" && ids[j] === last.id) last.to = j;
+        else runs.push({ id: ids[j]!, from: j, to: j });
+    }
+    return runs;
+}
+
+/** True when the id list carries at least one multi-item run (adjacent
+ *  equal non-empty ids) — the responses lane's fan-out signal. */
+export function hasIdRuns(ids: readonly string[]): boolean {
+    for (let j = 1; j < ids.length; j++) if (ids[j] !== "" && ids[j] === ids[j - 1]) return true;
+    return false;
+}
+
+/** Run-form validation (no groups): per-entry format rules + per-DISTINCT-
+ *  RUN uniqueness. Used by the responses-lane envelope parser, where the
+ *  entry list is 1:1 with wire items and adjacent repeats are meaningful. */
+export function validateRunIds(raw: unknown, allowEmpty = false): MsgIdValidation {
+    if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
+    for (const v of raw) {
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue; // §14 idless sentinel: no prefix/dup checks — repeats fine
+        }
+        if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
+        if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
+    }
+    const seen = new Set<string>();
+    for (const r of runsOfIds(raw as string[])) {
+        if (r.id === "") continue; // idless sentinel carries no identity
+        if (seen.has(r.id)) return { ok: false, reason: "duplicate" };
+        seen.add(r.id);
+    }
+    return { ok: true, ids: raw as string[] };
+}
+
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {
     return msgs.map((m, i) => ({ ...m, id: renderCoreId(ids[i]!, 0) }));
 }
@@ -220,22 +275,69 @@ export function wireElementIds(ledgerIds: readonly string[]): string[] {
  *  ids and the egress gate 400'd it (egress_identity — the exact
  *  degradation the stage0 §14 comment warns about, 2026-12-15 eg-profile
  *  field repro). */
-export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false): MsgIdValidation {
+export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false, opts?: { runs?: boolean }): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, groups.size, allowEmpty);
+    if (opts?.runs !== true) return validateIdEntries(raw, groups.size, allowEmpty);
+    // #8732 run form: length stays ITEM-granular (one entry per wire item /
+    // group), per-entry format rules apply, uniqueness applies per distinct
+    // run of adjacent equal ids.
+    if (raw.length !== groups.size) return { ok: false, reason: "length-mismatch" };
+    for (const v of raw) {
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue;
+        }
+        if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
+        if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
+    }
+    const seen = new Set<string>();
+    for (const r of runsOfIds(raw as string[])) {
+        if (r.id === "") continue;
+        if (seen.has(r.id)) return { ok: false, reason: "duplicate" };
+        seen.add(r.id);
+    }
+    return { ok: true, ids: raw as string[] };
 }
 
 /** Wire-form pinning: each group's head core takes the host id for its
  *  wireIndex; siblings derive `<head>#p<k>` in core order. Deterministic
  *  and lane-neutral — the same logical split pins the same ids on every
  *  lane, so a lane switch keeps the flow's ids (the op-log swap matches by
- *  id). Pinning copies — the source messages keep their derived ids. */
+ *  id). Pinning copies — the source messages keep their derived ids.
+ *
+ *  #8732: run-aware. Id position j ↔ the groups in ascending wireIndex
+ *  order (wirePinGroups guarantees contiguity). Adjacent equal non-empty
+ *  ids form ONE run = one element spanning those groups, and part ordinals
+ *  run continuously across the run's groups (a split item's siblings and
+ *  the run's later items share one message's part sequence). Without runs
+ *  every run is a singleton and this is byte-identical to the per-group pos
+ *  pin — every other lane validates without runs, so their ids never carry
+ *  adjacent repeats past this function. */
 export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, ids: string[]): BiliMessage[] {
+    const coreCount: number[] = [];
+    for (let j = 0; j < ids.length; j++) coreCount.push(groups.groups.get(groups.min + j)?.length ?? 0);
+    // Ordinal base per group position: 0 at the run's first group, then the
+    // running core count across the run so far.
+    const base: number[] = new Array(ids.length).fill(0);
+    let j = 0;
+    while (j < ids.length) {
+        let end = j;
+        while (end + 1 < ids.length && ids[j] !== "" && ids[end + 1] === ids[j]) end++;
+        let acc = 0;
+        for (let k = j; k <= end; k++) {
+            base[k] = acc;
+            acc += coreCount[k]!;
+        }
+        j = end + 1;
+    }
     return msgs.map((m, i) => {
         const w = m.wireIndex as number;
         const g = groups.groups.get(w)!;
         const pos = g.indexOf(i);
-        return { ...m, id: renderCoreId(ids[w - groups.min]!, pos) };
+        const gp = w - groups.min;
+        return { ...m, id: renderCoreId(ids[gp]!, (base[gp] ?? 0) + pos) };
     });
 }
 

@@ -360,16 +360,24 @@ function responsesContentToks(content: unknown): string[] | null {
 /** Client ids for one RESPONSES-WIRE `input` array, or undefined when
  *  alignment cannot be proven. Same all-or-nothing contract as
  *  alignedMsgIdsForWire, with two responses-specific wrinkles:
- *   - ONE assistant host message splits into SEVERAL wire items (a message
- *     item per text block + a function_call item per tool call), so ids are
- *     ELEMENT-aligned (one per wire item) and the call items ride on the
- *     owning assistant's id via an fc budget — mirroring pi's
+ *   - ONE assistant host message splits into SEVERAL wire items (a reasoning
+ *     item + a message item per text block + a function_call item per tool
+ *     call + a function_call_output item per tool result), and EVERY item of
+ *     one assistant step carries THAT STEP'S host id. The returned `ids`
+ *     array is therefore ELEMENT-aligned 1:1 with `input` but contains a RUN
+ *     of one repeated id per host message — the run is the element signal the
+ *     server consumes (run-aware envelope validation + pinning: one ledger
+ *     element per host message, part rows under it). The call items ride on
+ *     the owning assistant's id via an fc budget, and the output items ride
+ *     the same owner after proving call-id membership — mirroring pi's
  *     laneMsgIdsForResponsesWire/walkSlots, but token-proven against the
- *     harvest instead of positionally;
+ *     harvest instead of positionally.
  *   - the leading system/developer run rides the `instructions` field, never
- *     the entries — a system/developer MESSAGE item in `input` has no harvest
- *     counterpart and bails (the kernel's zipWireEntries does not skip a lead
- *     run for the responses wire).
+ *     the entries — a system/developer MESSAGE item in `input` mid-conversation
+ *     has no harvest counterpart and bails (the kernel's zipWireEntries DOES
+ *     skip a lead system/developer run for the responses wire, envelope-
+ *     attach.ts, exactly like the openai wire — this prover skips it too via
+ *     the leading-run branch below).
  *  Reasoning items carry no content fingerprint, so they prove nothing — but
  *  each still takes an id slot (riding the current assistant entry's id) so
  *  `ids` stays 1:1 with `input` for zipWireEntries; a reasoning-only assistant
@@ -477,7 +485,7 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
         }
         if (type === "function_call_output" || type === "custom_tool_call_output") {
             const entry = p < entries.length ? entries[p] : undefined;
-            if (entry === undefined || entry.id === "" || entry.shape === null) return undefined;
+            if (entry === undefined || entry.shape === null) return undefined;
             if (entry.shape.role !== "user") return undefined; // tool results normalize to user
             const rToks = entry.shape.toks.filter((t) => t.startsWith(`r${T}`));
             if (rToks.length !== 1) return undefined; // one tool result per entry (merged results bail)
@@ -488,7 +496,21 @@ export function alignedMsgIdsForResponsesWire(sid: string, input: unknown): stri
             // match on the call-id anchor only (same contract as the openai
             // wire's tool message via openAiTokMatches).
             if (!openAiTokMatches(`r${T}${callId}`, rToks[0])) return undefined;
-            ids.push(entry.id);
+            // A fn_output item has NO host id of its own: opencode's tool
+            // messages carry no id (the harvest stores ""), and the review
+            // ledger counts an empty msgid as a divergence — so the output
+            // rides the id of the assistant step that ISSUED the call. Prove
+            // the issuance against the owner's c␀ tokens (call-id membership
+            // among the calls proven so far) — that both ties the output to
+            // fcOwnerId by proof instead of by ordering trust, and makes an
+            // out-of-order output (before its call, or after the owner was
+            // replaced) a bail. The resulting ids array is a run of equal
+            // adjacent ids per assistant step; runs are the element signal
+            // the server's run-aware validation consumes.
+            if (fcOwnerId === null) return undefined;
+            const cPrefix = `c${T}${callId}${T}`;
+            if (!curCToks.slice(0, curCIdx).some((c) => c.startsWith(cPrefix))) return undefined;
+            ids.push(fcOwnerId);
             p++;
             fcBudget = 0;
             continue;
