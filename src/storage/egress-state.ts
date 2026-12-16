@@ -257,6 +257,16 @@ export interface EgressViewRow {
      *  the structural match. Set by buildEgressViewRows; rows read from the
      *  store never need it (their rid IS their identity). */
     declaredRid?: number;
+    /** #8780: TRANSIENT (never persisted) — the rid the row's SERVER-ISSUED
+     *  wire id carries (the `r<rid>` root stampEgressRids minted from the row's
+     *  flow number, #8781). Idless rows have NO acp tag (declaredRid stays
+     *  undefined — stampEgressCitation exempts them so their bytes stay
+     *  golden-pin stable), so this is their identity claim: the rid-first pass
+     *  claims `declaredRid ?? issuedRid`, so an idless row is identified by the
+     *  rid it already carries instead of being re-matched by bytes — one
+     *  identity system for plugin and idless rows alike. Set by
+     *  buildEgressViewRows; rows read from the store never need it. */
+    issuedRid?: number;
 }
 
 export type EgressDirection = "req" | "res";
@@ -634,9 +644,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // groups by arrival order — a rid declared at a different rank pairs with
     // a DIFFERENT ledger row than freeze does, the bytes then necessarily
     // differ, and the resulting U is a 500 on an armed turn / a dropped
-    // stray on record-only). Untagged rows (idless/proxy lanes never get
-    // tags; incremental clients send only new messages) skip this pass
-    // entirely — they keep the structural matching below.
+    // stray on record-only).
+    // #8780: the identity claim is `declaredRid ?? issuedRid`. An idless row
+    // carries no acp tag, but #8781 gave its wire id the server-issued
+    // `r<rid>` form — issuedRid is that rid, so the row is claimed here by
+    // the number it already carries. Rows with NEITHER a tag nor an r-root
+    // (incremental clients sending only new messages) skip this pass entirely
+    // — they keep the structural matching below.
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -702,8 +716,15 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         let lastBound = -1;
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
-            if (r.declaredRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const i = prevByRid.get(r.declaredRid);
+            // #8780: the row's identity claim is its declared rid (acp tag) OR
+            // its server-issued rid (the `r<rid>` wire id #8781 minted for
+            // idless rows). Both feed the SAME rid-first binding below; an
+            // idless row is identified by the rid it carries, never re-matched
+            // by bytes. forceRetire still keys on declaredRid alone (a server
+            // stamp must not suppress a create's retire-everything).
+            const claimRid = r.declaredRid ?? r.issuedRid;
+            if (claimRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            const i = prevByRid.get(claimRid);
             if (i === undefined || consumed.has(i) || i <= lastBound) continue;
             if (nextKeys[j] !== prevKeys[i]) continue; // foreign tag: rid collision across elements
             // #8774: identity never crosses DIRECTION — a 'req' row is not an

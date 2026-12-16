@@ -879,6 +879,20 @@ function egressDeclaredRid(text: string): number | undefined {
     return typeof rid === "number" && Number.isInteger(rid) && rid >= 1 ? rid : undefined;
 }
 
+/** #8780: the rid a row's SERVER-ISSUED wire id DECLARES — the `r<rid>` root
+ *  stampEgressRids minted from the row's flow number (#8781). This is the
+ *  idless row's identity claim: it carries no acp tag (declaredRid stays
+ *  undefined), so the rid-first pass reads this off the wire id instead of
+ *  re-matching the row by bytes. The `r<rid>` namespace is reserved
+ *  client-side (validateIdEntries rejects it), so a match is by construction
+ *  server-minted. Undefined for any non-r-root element (host ids, h_ hashes). */
+function egressIssuedRid(elementId: string): number | undefined {
+    const m = /^r([1-9]\d*)$/.exec(elementId);
+    if (m === null) return undefined;
+    const rid = Number(m[1]);
+    return Number.isInteger(rid) && rid >= 1 ? rid : undefined;
+}
+
 /** Build this turn's view rows: [system?] + one row per conversation
  * message. Deterministic over (ids, roles, texts): same inputs → same rows
  * (byte-equal), which is what makes the next diff sparse. `tokens` is a
@@ -980,6 +994,11 @@ export function buildEgressViewRows(
             // #8759). Transient — never recorded: the diff's rid-first pass
             // reads it before any content comparison.
             declaredRid: egressDeclaredRid(text),
+            // #8780: the rid this row's SERVER-ISSUED wire id declares (the
+            // `r<rid>` root #8781 minted). Idless rows carry no acp tag, so
+            // this is their identity claim for the rid-first pass — one
+            // identity system, no byte re-matching. Transient, never recorded.
+            issuedRid: egressIssuedRid(elementId),
             bytes: JSON.stringify(record),
         });
     }

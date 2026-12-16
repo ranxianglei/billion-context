@@ -44,11 +44,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, EgressIdentityFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, buildEgressViewRows, EgressIdentityFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 import { stampEgressRids, stampEgressCitations } from "../src/server/egress-lane-io.ts";
 import { validateMsgIds } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { diffEgressView, egressReplay, type EgressViewRow } from "../src/storage/egress-state.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -298,6 +299,51 @@ test("10: stampEgressCitations exempts r-root rows — idless bytes stay byte-id
     assert.equal(out[0], rRow, "the r-root row is exempt — byte-identical (golden-pin clients)");
     assert.equal(out[1], partRow, "the part form is exempt too");
     assert.match(out[2]!.text!, /^<acp tokens="\d+" type="text">m00003<\/acp>\nz$/, "a host-id row still gets its citation tag");
+});
+
+// ---------------------------------------------------------------------------
+// 11. #8780 — buildEgressViewRows reads the SERVER-ISSUED rid off an idless
+//     row's r<rid> wire id into the transient `issuedRid`. This is the row's
+//     identity DECLARATION (a tag is not required): the rid-first pass claims
+//     idless rows by it, so identity stops depending on byte re-matching.
+// ---------------------------------------------------------------------------
+
+test("11: buildEgressViewRows reads the issued rid off an r<rid> wire id (#8780)", { timeout: 60_000 }, () => {
+    const rows = buildEgressViewRows([
+        M("r5", "hello"),
+        M("r5#p1", "part", "assistant"),
+        M(H(1), "hash-id row"),
+        M("client-1", "host row"),
+        M("r0", "not a namespace"),
+    ], undefined);
+    assert.equal(rows[0]!.issuedRid, 5, "r<rid> root → issuedRid");
+    assert.equal(rows[1]!.issuedRid, 5, "part form carries the head rid");
+    assert.equal(rows[2]!.issuedRid, undefined, "a content hash is not an issued rid");
+    assert.equal(rows[3]!.issuedRid, undefined, "a host id is not an issued rid");
+    assert.equal(rows[4]!.issuedRid, undefined, "r0 is outside the rid namespace");
+});
+
+// ---------------------------------------------------------------------------
+// 12. #8780 — the rid-first pass claims an idless row by its issued rid even
+//     when a byte re-match would bind it to the WRONG row. Two idless text rows
+//     swap bytes: rid-first (via issuedRid) keeps each row's rid (U ops); the
+//     byte-matching fallback would mis-bind one and re-insert the other (D+I).
+// ---------------------------------------------------------------------------
+
+test("12: the rid-first pass claims an idless row by its issued rid (#8780)", { timeout: 60_000 }, () => {
+    const rowA: EgressViewRow = { msgid: "", tokens: 1, type: "text", direction: "req", bytes: "X", rid: 1 };
+    const rowB: EgressViewRow = { msgid: "", tokens: 1, type: "text", direction: "req", bytes: "Y", rid: 2 };
+    const nextA: EgressViewRow = { msgid: "", tokens: 1, type: "text", direction: "req", bytes: "Y", issuedRid: 1 };
+    const nextB: EgressViewRow = { msgid: "", tokens: 1, type: "text", direction: "req", bytes: "X", issuedRid: 2 };
+    const ops = diffEgressView([rowA, rowB], [nextA, nextB], 2);
+    // Both rows keep their rid — the U op is the edit, never a retire+reinsert.
+    assert.ok(ops.every((o) => o.type === "U"), `identity held — U ops only, got ${JSON.stringify(ops.map((o) => o.type))}`);
+    assert.deepEqual(ops.map((o) => (o as { rid: number }).rid), [1, 2]);
+    // And the diff replays to exactly the next view.
+    const replayed = egressReplay([rowA, rowB], ops);
+    assert.equal(replayed.length, 2);
+    assert.equal(replayed[0]!.bytes, "Y");
+    assert.equal(replayed[1]!.bytes, "X");
 });
 
 test.after(() => {
