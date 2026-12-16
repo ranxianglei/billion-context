@@ -3476,7 +3476,8 @@ async function handleRequest(
             let runPreparedPipeline: ((
                 respondFailFast: boolean,
                 overflowWindow?: number,
-            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                isReprepare?: boolean,
+            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare) => {
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #8469: capture the declared msg ids on the first prepare and
                     // re-stamp them on every re-prepare — prepare-* deletes
@@ -3682,7 +3683,7 @@ async function handleRequest(
                     // one-wall-per-request window the preflight folds on.
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
-                prepared = await runPrepare();
+                prepared = await runPrepare(isReprepare);
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained
@@ -4031,7 +4032,18 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
+                          // #8784: this re-prepare is a SERVER-side re-prepare (the
+                          // same kind the preflight fold rebuild issues via
+                          // runPrepare(true)) — mark it as one so the envelope
+                          // captured on the first prepare is re-injected and the
+                          // create fence / replay fence stay skipped. Without the
+                          // mark the re-run loses the envelope (the first prepare
+                          // stripped it off the shared body), the lane re-prepares
+                          // an envelope-less turn, recordEgressTurn faults on the
+                          // missing client id channel, and relay swallows the fault
+                          // — the client eats the original overflow 400 and the
+                          // first message that needs folding can never ship.
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
