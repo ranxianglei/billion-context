@@ -1417,9 +1417,12 @@ export function recordEgressGenerationOrphan(args: {
         if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
     }
     args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
-    // #8751: the rid this capture mints. The reply is tagged with it on the wire
-    // so the client can read the rid back and report {rid, msgid} for the future
-    // backfill. null when nothing was recorded (idempotent skip / empty row).
+    // #8759: the rid this capture mints into the flow-table row (the row's
+    // op-log identity). The wire reply stays clean — #8751's serve-time tag stamp
+    // is retired; echoes are matched by req/res structure, not read off the wire.
+    // Returned so save() can tell whether the reply was captured (the
+    // response-time recordEgressReply fallback fires only when this is null).
+    // null when nothing was recorded (idempotent skip / empty row).
     for (const op of ops) {
         if (op.type === "I" && op.rid > 0) return op.rid;
     }

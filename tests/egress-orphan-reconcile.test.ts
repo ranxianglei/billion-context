@@ -212,10 +212,10 @@ test("wiring: reply.save() records the generated reply via getStore() — the ho
     reply.append("0", "text", "the answer");
     const captureRid = reply.save();
     const rows = flowRows(st, sid);
-    // #8751 wiring: save() RETURNS the capture rid so the non-streaming response
-    // path (plugin/relay lanes) stamps it into the wire body via
-    // stampEgressReplyTag. A non-null return is exactly what makes the wire tag fire.
-    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid for wire stamping, got ${captureRid}`);
+    // save() RETURNS the capture rid (the rid assigned to the recorded orphan row).
+    // #8759: the wire no longer carries a tag — the rid is minted into the flow-table
+    // bytes, not stamped onto the wire. A non-null return confirms the capture pass ran.
+    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid, got ${captureRid}`);
     const orphans = rows.filter((r) => r.msgid === "");
     assert.ok(orphans.length >= 1, `save() should record the generated reply as an egress orphan via getStore(), got ${JSON.stringify(rows)}`);
     assert.equal(captureRid, orphans[orphans.length - 1]!.rid, "save() returns the same rid as the recorded capture row");
@@ -246,9 +246,10 @@ test("policy (#8751): a host session records a capture-time reply row (msgid=\"\
     const capture = rows[rows.length - 1]!;
     assert.equal(capture.msgid, "", "the capture row carries an empty msgid (the client echo has not arrived yet)");
     assert.ok(capture.rid! > 0, "the capture row is assigned a server rid at capture time");
-    // #8751 wiring: save() returns the capture rid so the response path stamps it
-    // into the wire body (stampEgressReplyTag) — non-null is what fires the tag.
-    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid for wire stamping, got ${captureRid}`);
+    // #8759: save() returns the capture rid (the flow-table row's rid). The wire no
+    // longer carries a serve-time stamp; a non-null captureRid is what keeps the
+    // record-side fallback from double-recording the reply.
+    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid, got ${captureRid}`);
     assert.equal(captureRid, capture.rid, "save() returns the same rid as the recorded capture row");
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id must never reach the log: ${r.msgid}`);
 });

@@ -579,17 +579,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : outputIndex, contentIndex: obj.content_index };
                         const clean = tagFilter.push(delta);
                         if (clean.length > 0) {
-                            // #8751: the first visible text frame carries the rid stamp
-                            // (wire only). The round-2+ unmapped branch has no raw frame
-                            // — the loop stamps that one via emitText; don't consume the
-                            // stamp there or it would be burned without a wire frame.
                             if (mapped) {
-                                const stamp = opts?.getReplyStampTag?.() ?? "";
-                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...obj, delta: stamp + clean }, mapped) } as ParsedStreamEvent;
+                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...obj, delta: clean }, mapped) } as ParsedStreamEvent;
                             } else if (round === 1) {
-                                const stamp = opts?.getReplyStampTag?.() ?? "";
-                                const text = stamp + clean;
-                                const raw = text === delta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: text });
+                                const raw = clean === delta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
                                 yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                             } else {
                                 yield { kind: "text", delta: clean } as ParsedStreamEvent;
