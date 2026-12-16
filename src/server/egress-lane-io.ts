@@ -676,11 +676,16 @@ export function stampEgressSeqs(
  *
  * MECHANISM: build the prospective view of THIS turn's conversation and run
  * the real diff against the materialized view — the same function and the
- * same inputs (same view, same ridHighWater = the flow frontier) that
- * recordEgressTurn runs a moment later, so the rids the diff allocates to
- * NEW rows are the ones their I ops will claim. Existing rows keep the
- * rids the diff reads from the materialized view. No second source of
- * truth, no guesswork: the number minted here IS the number recorded.
+ * same inputs (same view, same ridHighWater = the flow frontier, same
+ * reanchor flag) that recordEgressTurn runs a moment later, so the rids the
+ * diff allocates to NEW rows are the ones their I ops will claim. Existing
+ * rows keep the rids the diff reads from the materialized view. No second
+ * source of truth, no guesswork: the number minted here IS the number
+ * recorded — INCLUDING the create/reanchor round, where the diff's
+ * force-retire retires the preflight round's rows and mints fresh rids
+ * (#8774 review F2: without the flag here, a re-prepare round would stamp
+ * the OLD rids into the response while the record force-retires them —
+ * every citation the client echoes back would anchor on a retired row).
  *
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
@@ -691,6 +696,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
+    opts?: { reanchor?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -703,7 +709,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0);
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {

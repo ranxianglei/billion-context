@@ -436,7 +436,7 @@ export async function prepareAnthropic(
         // outbound messages carry the exact numbers the egress log will give
         // their rows (system row = sentinel rid 0; live and cold rebuild are
         // one number space, no restart re-tagging). Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.

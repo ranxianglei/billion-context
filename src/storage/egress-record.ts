@@ -1310,9 +1310,14 @@ export function recordEgressTurn(args: {
     // table is an error). The freeze above is SUPPOSED to drop every
     // non-system byte drift before the diff, but the freeze pairs rows by
     // structural-key arrival cursor while the diff pairs by its own two-pass
-    // spine (global monotone pointer + unmatched-bytes exclusion); on an
-    // idless session — where every non-tool row shares one structural key —
-    // the two pairings can diverge and a U survives (run3: 17 such turns).
+    // spine (global monotone pointer + unmatched-bytes exclusion); the two
+    // pairings can diverge and a U survives (run3: 17 such turns, all on an
+    // idless session where every non-tool row shares one structural key).
+    // #8774 closed the two known divergence classes — the rank guard keeps a
+    // rid-declared binding out of freeze's arrival pairing, and the
+    // composite-spine repair drops crossing bindings — so this drop is now
+    // the RESIDUAL safety net for any PASS-2 divergence, not the primary
+    // defense.
     // The old tripwire THREW here, and run3 measured the cost: the whole
     // record batch died, the request failed open ("forwarding unchanged"),
     // and every user / tool-result I row of the turn was silently lost while
@@ -1338,7 +1343,7 @@ export function recordEgressTurn(args: {
                 EGRESS_U_DROP_LOGGED.add(key);
                 loggerLog(
                     "warn",
-                    `[storage] egress session=${sessionId}: record-only diff produced a non-system U op (rid ${u.rid}) — the freeze/diff structural pairing diverged on an idless key; batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
+                    `[storage] egress session=${sessionId}: record-only diff produced a non-system U op (rid ${u.rid}) — the freeze/diff pairing diverged (residual: #8774's rank guard + composite-spine repair close the known classes); batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
                 );
             }
         }

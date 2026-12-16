@@ -653,6 +653,24 @@ test("fork: whole-table copy — the child inherits the parent number space and 
         ], 4_000);
         assert.equal(egressStateView(H.db, P).find((r) => r.msgid === "p2")!.rid, 4, "parent numbering independent of the fork");
 
+        // #8774: the fork copies the direction column verbatim — a captured
+        // 'res' row stays 'res' in the child, never re-derived from content;
+        // the D range's NULL direction stays NULL.
+        egressStateAppend(H.db, P, [
+            { type: "I", direction: "res", rid: 5, msgid: "", after: 4, tokens: 1, typeTag: "text", bytes: "h_res" },
+        ], 5_000);
+        const C2 = "child2";
+        egressFork(H.db, P, C2);
+        const dirs2 = (H.db.prepare("SELECT rid, direction FROM egress_state WHERE session_id = ? ORDER BY rid").all(C2) as Array<{ rid: number; direction: string }>).map((r) => ({ rid: r.rid, direction: r.direction }));
+        assert.deepEqual(dirs2, [
+            { rid: 3, direction: "req" },
+            { rid: 4, direction: "req" },
+            { rid: 5, direction: "res" },
+        ], "the second fork carries the captured 'res' direction verbatim");
+        const flowDirs = H.db.prepare("SELECT row_type, direction FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(C) as Array<{ row_type: string; direction: string | null }>;
+        // 4 copied ops (3 I + the D range) + the child's OWN append at rid 4
+        assert.deepEqual(flowDirs.map((r) => r.direction), ["req", "req", "req", null, "req"], "the first child's flow carries birth directions; the D range stays NULL; the child's own append follows");
+
         // no-op without egress rows
         const none = egressFork(H.db, "stranger", C);
         assert.equal(none, 0, "fork from a session without egress rows is a no-op");

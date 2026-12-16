@@ -607,16 +607,22 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // row whose text carries the server-issued rid in its own leading acp
     // tag (the tag stampEgressCitations mints from the row's rid, #8759) IS
     // the live prev row with that rid — a rid hit means "same row, compare
-    // the bytes", never "retire + re-insert". Three guards keep a foreign
-    // tag (client ref-space collision) from binding the wrong row: the
-    // structural key must agree too (a rid hit on a different element falls
-    // through to the structural passes), the binding stays monotonic (the
-    // spine remains an order-preserving subsequence — the replay reproduces
-    // `next` exactly), a consumed occurrence never binds twice, and a tag
-    // never binds across the req/res direction boundary. Untagged
-    // rows (idless/proxy lanes never get tags; incremental clients send only
-    // new messages) skip this pass entirely — they keep the structural
-    // matching below.
+    // the bytes", never "retire + re-insert". Five guards keep a foreign tag
+    // (client ref-space collision) or a freeze-disagreeing tag from binding
+    // the wrong row: the structural key must agree too (a rid hit on a
+    // different element falls through to the structural passes), the binding
+    // stays monotonic within the pass (the COMPOSITE spine's order-preserving
+    // guarantee is finished by the repair below — together they make the
+    // replay reproduce `next` exactly), a consumed occurrence never binds
+    // twice, a tag never binds across the req/res direction boundary, and
+    // the declared rid must sit at the row's own occurrence RANK inside the
+    // structural-key group (review F1: applyEgressFreeze pairs collision
+    // groups by arrival order — a rid declared at a different rank pairs with
+    // a DIFFERENT ledger row than freeze does, the bytes then necessarily
+    // differ, and the resulting U is a 500 on an armed turn / a dropped
+    // stray on record-only). Untagged rows (idless/proxy lanes never get
+    // tags; incremental clients send only new messages) skip this pass
+    // entirely — they keep the structural matching below.
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -647,6 +653,38 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             const r = prev[i];
             if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
         }
+        // #8774 review F1: occurrence RANK of every row inside its own
+        // structural-key group (arrival order — the same order applyEgressFreeze
+        // pairs a group in). The rid-first guard below only binds a declared
+        // rid when the row sits at the rid's own rank: freeze and rid-first
+        // then pair the group IDENTICALLY, so the bytes rid-first compares are
+        // the bytes freeze left behind (a rank mismatch falls through to the
+        // structural passes, which agree with freeze by construction).
+        const prevRank = new Map<number, number>();
+        {
+            const seen = new Map<string, number>();
+            for (let i = 0; i < prev.length; i++) {
+                const k = prevKeys[i]!;
+                const r = seen.get(k) ?? 0;
+                prevRank.set(i, r);
+                seen.set(k, r + 1);
+            }
+        }
+        const nextRank = new Map<number, number>();
+        {
+            const seen = new Map<string, number>();
+            for (let j = 0; j < next.length; j++) {
+                const k = nextKeys[j]!;
+                const r = seen.get(k) ?? 0;
+                nextRank.set(j, r);
+                seen.set(k, r + 1);
+            }
+        }
+        // Every binding the three passes make, tagged by pass strength:
+        // 0 = rid-first (a client-declared identity — strongest), 1 = PASS 1
+        // bytes-equal pin, 2 = PASS 2 fallback. The composite monotonicity
+        // repair at the end of this branch consumes it.
+        const bindings: Array<{ j: number; i: number; pass: number }> = [];
         let lastBound = -1;
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
@@ -660,9 +698,16 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // the structural passes (the freeze / D-gate protect it downstream).
             const pd = prev[i].direction;
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+            // #8774 review F1: rank guard — the declared rid must be the SAME
+            // structural-key occurrence as this row's arrival rank (see the
+            // rank maps above). A mismatch means freeze pairs this group in a
+            // DIFFERENT order than the rid claims; binding anyway would emit a
+            // U on bytes freeze never saw (armed 500 / record-only stray drop).
+            if (prevRank.get(i) !== nextRank.get(j)) continue;
             spinePrev.set(j, i);
             consumed.add(i);
             lastBound = i;
+            bindings.push({ j, i, pass: 0 });
         }
         // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
         // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
@@ -699,6 +744,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
                     spinePrev.set(j, i);
                     consumed.add(i);
                     p = i;
+                    bindings.push({ j, i, pass: 1 });
                     break;
                 }
             }
@@ -721,6 +767,50 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             if (match !== -1) {
                 spinePrev.set(j, match);
                 consumed.add(match);
+                bindings.push({ j, i: match, pass: 2 });
+            }
+        }
+        // COMPOSITE-SPINE MONOTONICITY REPAIR (#8774 review M1): each pass
+        // guards its OWN order (rid-first: lastBound; PASS 1: the greedy
+        // pointer; PASS 2: occurrence claims), but the COMPOSITE spine can
+        // cross — a PASS 1 pin may re-point a row BELOW a rid-first claim
+        // (the swap shape: a tagged reorder would otherwise emit ZERO ops and
+        // the replay diverges from `next` permanently — silent, no fault, no
+        // self-heal), and a PASS 2 fallback can bind below an earlier pin.
+        // The contract is the composite: the spine stays an order-preserving
+        // subsequence so the replay reproduces `next` exactly. Fast path: one
+        // O(n) monotonicity check (the normal append-only shape never trips
+        // it — the repair never runs). On a violation, re-select by strength:
+        // rid-first (a client-declared identity) outranks the structural
+        // passes; among equals the earlier j wins. A dropped binding's row
+        // re-enters as I and its prev occurrence retires through the D-run
+        // (move = D+I) — exactly the untagged path's move semantics.
+        let lastI = -1;
+        let crossed = false;
+        for (let j = 0; j < next.length; j++) {
+            const i = spinePrev.get(j);
+            if (i === undefined) continue;
+            if (i <= lastI) { crossed = true; break; }
+            lastI = i;
+        }
+        if (crossed) {
+            const sorted = [...bindings].sort((a, b) => a.j - b.j);
+            const accepted: Array<{ j: number; i: number; pass: number }> = [];
+            for (const b of sorted) {
+                // Evict weaker tails until b fits or the chain is empty; a
+                // weaker (or same-pass-later) b is dropped instead.
+                while (accepted.length > 0 && b.i <= accepted[accepted.length - 1]!.i) {
+                    const tail = accepted[accepted.length - 1]!;
+                    if (b.pass >= tail.pass) break; // b is weaker: drop b
+                    accepted.pop();                 // b is stronger: evict the tail, retry b
+                }
+                if (accepted.length === 0 || b.i > accepted[accepted.length - 1]!.i) accepted.push(b);
+            }
+            spinePrev.clear();
+            consumed.clear();
+            for (const a of accepted) {
+                spinePrev.set(a.j, a.i);
+                consumed.add(a.i);
             }
         }
     }
