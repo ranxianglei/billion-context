@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { configFile, sessionsDir, sessionsDirRelocated } from "../src/paths.js";
+import { configFile, dataDir, sessionsDir, sessionsDirRelocated } from "../src/paths.js";
 import { rmrf } from "./tmp-rm.js";
 
 process.env.NODE_ENV = "test";
@@ -38,7 +38,9 @@ process.env.XDG_STATE_HOME = path.join(ROOT, "state");
 delete process.env.BILI_CONFIG_FILE;
 delete process.env.BILI_SESSIONS_DIR;
 
-const DEFAULT_SESSIONS = path.join(DATA_HOME, "billion-context", "sessions");
+// #8167: the default data root is channel-suffixed under local builds
+// (channel "dev" from src/); the assertion must follow dataDir().
+const DEFAULT_SESSIONS = path.join(dataDir(), "sessions");
 // configDir() appends its own "billion-context" subdir (paths.ts header):
 // $XDG_CONFIG_HOME/billion-context/billion-context.json.
 const CFG = path.join(CONFIG_HOME, "billion-context", "billion-context.json");

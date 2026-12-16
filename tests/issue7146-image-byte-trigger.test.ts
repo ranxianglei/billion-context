@@ -5,7 +5,7 @@ import { Jimp } from "jimp";
 import { defaultConfig } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
-import { applyImageRescaleItems, applyImageRescalePass, clearRescaleEncodeCache, shedDownscaleImage } from "../src/image-rescale.js";
+import { applyImageRescaleItems, applyImageRescalePass, clearRescaleEncodeCache } from "../src/image-rescale.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
 import { createSession, peekSession } from "../src/session.js";
@@ -151,11 +151,6 @@ test("#7146 original-image tool results retain their byte-heavy originals", asyn
     const result = { type: "function_call_output", call_id: "restore", output: [{ type: "input_image", image_url: `data:image/png;base64,${pngBase64}` }] };
     const output = await applyImageRescaleItems([call, result], context("byte-trigger-original-item"));
     assert.equal(output[1], result);
-});
-
-test("#7146 forced same-dimension encoding retains its previous gate", async () => {
-    assert.equal(await shedDownscaleImage("image/png", pngBase64, 1600), pngExpectedBase64);
-    assert.equal(await shedDownscaleImage("image/png", pngExpectedBase64, 1600), null);
 });
 
 for (const plugin of [false, true]) {

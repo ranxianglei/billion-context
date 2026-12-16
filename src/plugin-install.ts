@@ -93,9 +93,17 @@ export const PLUGIN_AGENTS = ["pi", "omp", "claude", "codex", "opencode", "dsh",
 export type PluginAgent = (typeof PLUGIN_AGENTS)[number];
 
 export function selfPackageRoot(): string {
-    // dist/plugin-install.js -> package root two levels up.
-    const here = fileURLToPath(import.meta.url);
-    return path.resolve(path.dirname(here), "..");
+    // #8131 / KDD #26: chunk-safe — this function now lives in a shared
+    // dist/chunks/*.js, so the old fixed `dirname/..` (written for a flat
+    // dist/plugin-install.js) resolved to dist/, not the package root.
+    // Walk up until package.json (bounded); dev checkouts land at the repo
+    // root, which carries it too.
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 6; hops++) {
+        if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+        dir = path.dirname(dir);
+    }
+    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 }
 
 function homeFile(rel: string, envOverride?: string): string {
@@ -231,13 +239,33 @@ function isBiliPiString(p: unknown, root: string): boolean {
     return typeof p === "string" && isPiEntry(p, root);
 }
 
-function piInstall(): string {
+export type LaneInstallSpec =
+    | { kind: "version"; value: string }
+    | { kind: "git"; root: string; ref: string; label: string };
+
+function piInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     const file = piSettingsFile();
     const settings = readJson(file);
     const rawPackages = Array.isArray(settings.packages) ? (settings.packages as unknown[]) : [];
     const strings = piPackageStrings(settings.packages);
-    const entry = piEntryFor(root);
+    let entry: string;
+    let specNote = "";
+    if (spec?.kind === "version") {
+        // pi-managed PINNED spec: pi installs billion-context@<ver> itself at
+        // startup and `pi update` honors the pin (it keeps the @ver suffix),
+        // so the lane stays on the chosen version across node prefix moves.
+        entry = `npm:billion-context@${spec.value}`;
+        specNote = ` (pinned npm spec — pi installs billion-context@${spec.value} at startup; \`pi update\` keeps the pin)`;
+    } else if (spec?.kind === "git") {
+        if (!fs.existsSync(path.join(spec.root, "package.json"))) {
+            throw new Error(`pi: git spec copy not found or incomplete: ${spec.root} (rebuild it — the lane copy is missing package.json)`);
+        }
+        entry = path.resolve(spec.root);
+        specNote = ` (git pin: ${spec.label} -> ${entry}; machine-local, like a checkout install)`;
+    } else {
+        entry = piEntryFor(root);
+    }
     if (strings.includes(entry)) return `pi: already installed (${file})`;
     const removed = strings.filter((p) => isPiEntry(p, root));
     const kept = rawPackages.filter((p) => !isBiliPiString(p, root));
@@ -254,7 +282,7 @@ function piInstall(): string {
           + "\npi: also check <project>/.pi/settings.json — a project-scope billion-context-pi entry (pi install -l) lives there, not in this global settings"
         : "";
     const form = entry === PI_NPM_ENTRY ? " (pi-managed — pi installs it; the proxy self-refreshes it via `pi update --extension npm:billion-context`, or run that manually)" : "";
-    return `pi: installed -> ${file} packages += ${entry}${form}${note}`;
+    return `pi: installed -> ${file} packages += ${entry}${specNote}${form}${note}`;
 }
 
 function piRemove(): string {
@@ -1395,6 +1423,11 @@ export function isNpmInstallForm(root: string): boolean {
 
 export const OPENCODE_NPM_ENTRY = "billion-context";
 
+// #NNNN: a pinned npm-spec entry (`billion-context@<spec>`) written by
+// `bili plugin install opencode <spec>` — same resolution class as the bare
+// name (host npm slot `npm/billion-context@<spec>`), just version-pinned.
+const OPENCODE_PIN_RE = /^billion-context@[\w.+-]+$/;
+
 const DEV_FORM_NOTE = "dev form: machine-local shim, not portable across machines — an npm install writes the bare package name instead";
 
 const V2_NPM_SHIM_NOTE = "OpenCode 2.x host: machine-local shim dir instead of the bare package name — 2.x loads bare names via the package main field, which is not the plugin (#3976)";
@@ -1416,15 +1449,23 @@ const V2_NPM_SHIM_NOTE = "OpenCode 2.x host: machine-local shim dir instead of t
 // main field (dist/index.js — the CLI, no default export) on 2.x hosts such
 // as Windows and loads no plugin at all. 1.x keeps the portable bare name
 // for npm-form installs; dev form always shims (no published entry).
-export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; root: string; shimDir: string; agentJs: string; key?: "plugin" | "plugins"; touched?: Set<string> }): string[] {
+export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; root: string; shimDir: string; agentJs: string; key?: "plugin" | "plugins"; touched?: Set<string>; entryOverride?: string; forceShim?: boolean }): string[] {
     const { data, root, shimDir, agentJs } = args;
     const key = args.key ?? "plugin";
     const touched = args.touched ?? new Set<string>();
+    // #NNNN: an explicit spec (pinned npm entry, or a git pin via forceShim)
+    // takes precedence over the default form and owns the WHOLE bili entry
+    // set — other pins included — so a spec change REPLACES instead of
+    // duplicating. Default installs claim only their own forms (bare name +
+    // shim) and never silently rewrite a user's manual pin (§7.3).
+    const pinned = args.entryOverride !== undefined;
+    const wideOurs = pinned || args.forceShim === true;
     const ours = [OPENCODE_NPM_ENTRY, shimDir];
     const npmForm = isNpmInstallForm(root);
-    const useShim = !npmForm || key === "plugins";
-    const entry = useShim ? shimDir : OPENCODE_NPM_ENTRY;
-    const isOurs = (x: unknown): boolean => typeof x === "string" && ours.includes(x);
+    const useShim = !pinned && (args.forceShim === true || !npmForm || key === "plugins");
+    const entry = pinned ? args.entryOverride! : useShim ? shimDir : OPENCODE_NPM_ENTRY;
+    const isOurs = (x: unknown): boolean =>
+        typeof x === "string" && (ours.includes(x) || (wideOurs && OPENCODE_PIN_RE.test(x)));
     const raw = data[key];
     const oursIn = (): string[] => {
         if (Array.isArray(raw)) return raw.filter((x): x is string => isOurs(x));
@@ -1432,6 +1473,18 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
         return [];
     };
     const replaced = oursIn();
+    // #NNNN single-owner guard: a PINNED entry (written by a spec install or
+    // hand-pinned by the user) already owns this lane. A default install must
+    // not stack the bare/shim entry next to it — two bili plugins loading at
+    // once = two compression owners in one host. Leave the key untouched.
+    const pinIn = ((): string[] => {
+        if (Array.isArray(raw)) return raw.filter((x): x is string => OPENCODE_PIN_RE.test(x));
+        if (raw !== null && typeof raw === "object") return Object.keys(raw as Record<string, unknown>).filter((k) => OPENCODE_PIN_RE.test(k));
+        return [];
+    })();
+    if (!wideOurs && pinIn.length > 0) {
+        return [`${key} present (pinned ${pinIn.join(", ")}) — left in place; reinstall with a spec to change the version`];
+    }
     if (!useShim && replaced.includes(shimDir)) fs.rmSync(shimDir, { recursive: true, force: true });
     if (useShim) {
         fs.mkdirSync(shimDir, { recursive: true });
@@ -1457,10 +1510,15 @@ export function applyOpencodePluginEntry(args: { data: Record<string, unknown>; 
     }
     touched.add(key);
     if (!useShim) {
-        if (replaced.length === 0) return [`${key} -> ${OPENCODE_NPM_ENTRY}`];
-        return [`${key} -> ${OPENCODE_NPM_ENTRY} (replaced ${replaced.join(", ")})`];
+        const formNote = pinned
+            ? " (pinned npm spec — resolves through the pre-seeded host cache slot; reinstall without a spec to go back to host-managed upgrades)"
+            : "";
+        if (replaced.length === 0) return [`${key} -> ${entry}${formNote}`];
+        return [`${key} -> ${entry}${formNote} (replaced ${replaced.join(", ")})`];
     }
-    const note = npmForm ? V2_NPM_SHIM_NOTE : DEV_FORM_NOTE;
+    const note = args.forceShim === true
+        ? "git pin: machine-local copy under the bili cache (lane-copies) — deleting that dir breaks the shim, same as deleting a checkout"
+        : npmForm ? V2_NPM_SHIM_NOTE : DEV_FORM_NOTE;
     if (replaced.length === 0) return [`${key} -> ${shimDir}`, note];
     return [`${key} -> ${shimDir} (replaced ${replaced.join(", ")})`, note];
 }
@@ -1565,7 +1623,7 @@ function removeOpencodeClaudeAgentEntry(data: Record<string, unknown>, touched: 
     notes.push("claude-agent baseURL removed");
 }
 
-function opencodeInstall(withMcp = false): string {
+function opencodeInstall(withMcp = false, spec?: LaneInstallSpec): string {
     const file = opencodeTargetFile();
     const { original, data } = loadOpencodeConfig(file);
     const notes: string[] = [];
@@ -1629,14 +1687,28 @@ function opencodeInstall(withMcp = false): string {
     // (host-managed, portable); every 2.x install and any dev-form install →
     // local shim dir (bare names do not load under 2.x hosts, #3976).
     const root = selfPackageRoot();
-    const agentJs = path.join(root, "dist", "agent", "opencode-native.js");
+    let agentJs = path.join(root, "dist", "agent", "opencode-native.js");
+    let entryOverride: string | undefined;
+    let forceShim = false;
+    if (spec?.kind === "version") {
+        // Pinned npm spec: entry `billion-context@<value>` resolves through
+        // the host cache slot `npm/billion-context@<value>` which the CLI
+        // pre-seeds — no network hop at host startup, version fixed.
+        entryOverride = `billion-context@${spec.value}`;
+    } else if (spec?.kind === "git") {
+        // Git pin: the host loads the built lane copy directly via the shim
+        // (same mechanism as a checkout install).
+        agentJs = path.join(spec.root, "dist", "agent", "opencode-native.js");
+        requireDistFile(agentJs);
+        forceShim = true;
+    }
     requireDistFile(agentJs);
     // Single compression owner FIRST: drop any opencode-acp entry before
     // adding ours, so both never load armed in one host (#918). The write
     // below snapshots the original config to .bili-bak (first write only).
     stripLegacyOpencodeAcp(data, notes, touched);
     // #927 entry key for this host + #925 entry form for this install form.
-    notes.push(...applyOpencodePluginEntry({ data, root, shimDir: opencodePluginDir(file), agentJs, key: pickPluginKey(detectOpencodeMajor()), touched }));
+    notes.push(...applyOpencodePluginEntry({ data, root, shimDir: opencodePluginDir(file), agentJs, key: pickPluginKey(detectOpencodeMajor()), touched, entryOverride, forceShim }));
 
     // Single compression owner: with the native plugin installed, ACP owns
     // compression — disable host auto-compaction (merge-preserving; the key is
@@ -1683,7 +1755,7 @@ function opencodeRemove(): string {
     const removed: string[] = [];
     for (const key of PLUGIN_KEYS) {
         const v = data[key];
-        const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir;
+        const hit = (x: string): boolean => x === OPENCODE_NPM_ENTRY || x === dir || OPENCODE_PIN_RE.test(x);
         if (Array.isArray(v)) {
             const survivors = v.filter((x) => !(typeof x === "string" && hit(x)));
             if (survivors.length === v.length) continue;
@@ -1746,7 +1818,7 @@ function opencodeStatus(): string {
     const { data } = loadOpencodeConfig(file);
     const mcp = data.mcp;
     const dir = opencodePluginDir(file);
-    const listed = PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || p === dir));
+    const listed = PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || p === dir || OPENCODE_PIN_RE.test(p)));
     return (isPlainMcpObject(mcp) && "bili" in mcp) || listed ? "installed" : "not installed";
 }
 
@@ -1762,19 +1834,47 @@ function opencodeStatus(): string {
 // bili was installed (#925 rule): npm form → bare package name (registry),
 // checkout/dev → absolute path (pnpm link:, tracks the live source).
 
-function dshInstall(): string {
+function dshInstall(spec?: LaneInstallSpec): string {
     const root = selfPackageRoot();
     requireDistFile(path.join(root, "dist", "agent", "dsh-native.js"));
+    let depSpec: string;
+    let specNote = "";
+    if (spec?.kind === "version") {
+        depSpec = `${DSH_PACKAGE}@${spec.value}`;
+        specNote = ` — pinned: dsh resolves ${depSpec} through its registry channel; a plain reinstall restores the default`;
+    } else if (spec?.kind === "git") {
+        if (!fs.existsSync(path.join(spec.root, "dist", "agent", "dsh-native.js"))) {
+            throw new Error(`dsh: git spec copy not found or incomplete: ${spec.root} (missing dist/agent/dsh-native.js)`);
+        }
+        depSpec = path.resolve(spec.root);
+        specNote = ` — git pin: ${spec.label} -> ${depSpec} (machine-local, like a checkout install)`;
+    } else {
+        // #925 spec rule: npm-form install → registry name (the forwarder resolves
+        // it through the registry channel); checkout/dev build → abs path (the
+        // forwarder turns it into a link: dep). No managed blocks, no patch
+        // rewriting — dsh plugin is the channel.
+        depSpec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
+    }
     const dirs = dshProfileDirs();
     const notes: string[] = [];
     for (const dir of dirs) {
         if (stripLegacyManagedBlock(dir)) notes.push(`${path.basename(dir)}: legacy managed block stripped`);
     }
-    const spec = isNpmInstallForm(root) ? DSH_PACKAGE : path.resolve(root);
+    // A spec change must REPLACE the previous dep (dsh has no in-place dep
+    // update): remove the exact spec the profile currently declares first.
+    const replacing = spec !== undefined;
     for (const dir of dirs) {
-        runDshPlugin(["plugin", "--profile", path.basename(dir), "add", spec]);
+        const name = path.basename(dir);
+        if (replacing) {
+            const cur = dshProfileDepSpec(dir);
+            if (cur !== undefined) {
+                runDshPlugin(["plugin", "--profile", name, "remove", cur]);
+                notes.push(`${name}: previous dep ${cur} removed (spec change)`);
+            }
+        }
+        runDshPlugin(["plugin", "--profile", name, "add", depSpec]);
     }
-    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${spec}'${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
+    return `installed ${DSH_PACKAGE} into ${dirs.length} dsh profile(s) under ${path.join(resolveDshHome(process.env), "profiles")} via 'dsh plugin --profile <name> add ${depSpec}'${specNote}${notes.length > 0 ? ` (${notes.join("; ")})` : ""} — restart dsh to load it`;
 }
 
 function dshRemove(): string {
@@ -2619,7 +2719,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         const file = opencodeTargetFile();
         const { data } = loadOpencodeConfig(file);
         const dir = opencodePluginDir(file);
-        const listed = PLUGIN_KEYS.flatMap((k) => pluginEntries(data, k)).filter((p) => p === OPENCODE_NPM_ENTRY || p === dir);
+        const listed = PLUGIN_KEYS.flatMap((k) => pluginEntries(data, k)).filter((p) => p === OPENCODE_NPM_ENTRY || p === dir || OPENCODE_PIN_RE.test(p));
         const hasMcp = isPlainMcpObject(data.mcp) && "bili" in data.mcp;
         if (listed.length === 0 && !hasMcp) return laneAbsent();
         const out: LanePresence = { installed: true, pointers: [...listed], targets: [], form: "none" };
@@ -2751,8 +2851,18 @@ export function isPluginAgent(value: string): value is PluginAgent {
     return (PLUGIN_AGENTS as readonly string[]).includes(value);
 }
 
-export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean } = {}): string {
-    return agent === "pi" ? piInstall() : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall() : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true);
+export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean; spec?: LaneInstallSpec } = {}): string {
+    if (opts.spec !== undefined) {
+        const supported: PluginAgent[] = ["opencode", "pi", "dsh"];
+        if (!supported.includes(agent)) {
+            throw new Error(
+                `${agent}: per-lane spec is not supported — this lane is PATH-BASED: it loads the dist/ of the ACTIVE global bili install (see #925), ` +
+                `so its version follows the global one. Change it with \`bili update [version]\` (published) or \`bili install <ref>\` (git). ` +
+                `Lanes with their own version channel: ${supported.join(", ")}.`,
+            );
+        }
+    }
+    return agent === "pi" ? piInstall(opts.spec) : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall(opts.spec) : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true, opts.spec);
 }
 
 export function pluginRemove(agent: PluginAgent): string {
@@ -2952,7 +3062,7 @@ async function updateLane(agent: PluginAgent, opts: PluginUpdateOpts, log: (leve
         const file = opencodeTargetFile();
         const { data } = loadOpencodeConfig(file);
         const dir = opencodePluginDir(file);
-        if (PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY))) {
+        if (PLUGIN_KEYS.some((k) => pluginEntries(data, k).some((p) => p === OPENCODE_NPM_ENTRY || OPENCODE_PIN_RE.test(p)))) {
             const root = opencodeCacheCopyRoot();
             const ver = root !== undefined ? pkgVersionAt(root) : undefined;
             const where = root !== undefined ? ` (${root})` : "";

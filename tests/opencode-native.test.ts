@@ -267,7 +267,10 @@ test("setup(route): header stamping applies to the REPLACED request, tools regis
     };
     const setup = createOpencodeV2Setup({ route: createNativeRoute(state, { probe: async () => true }) });
     const cleanup = await setup(ctx);
-    assert.deepEqual(hooks.map((h) => h.name), ["http.request", "experimental.ws.handshake", "context", "compaction", "title", "generate"]);
+    // http.response (2026-12-05): the ack seam is registered unconditionally —
+    // the envelope noteResponse runs in EVERY mode, hosts without a response
+    // event simply never fire it (create-mode envelope stays the degrade).
+    assert.deepEqual(hooks.map((h) => h.name), ["http.request", "http.response", "experimental.ws.handshake", "context", "compaction", "title", "generate"]);
     assert.deepEqual(tools.sort(), [...EXPECTED_TOOLS].sort());
     const e: V2HttpRequestEvent = {
         sessionID: "ses_abc",

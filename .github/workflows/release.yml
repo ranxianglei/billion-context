@@ -114,7 +114,8 @@ jobs:
           else
             npm test
           fi
-          npm run build
+          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          BILI_DATA_CHANNEL=main npm run build
 
       - name: Read version
         if: steps.check.outputs.is_release == 'true'

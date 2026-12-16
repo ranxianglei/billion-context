@@ -4,6 +4,12 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig, type Config } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -947,7 +953,11 @@ test("x-bili-plugin-compression: proxy keeps plugin identity, moves compression 
         )).json()) as { ok: boolean; contextLimit: number | null; pluginAgent: string | null; requests: number };
         assert.equal(status.ok, true, "the hermes session id resolves — /acp works in fallback mode");
         assert.equal(status.pluginAgent, "hermes");
-        assert.equal(status.contextLimit, 500000, "the plugin-reported window still sizes the budget");
+        // min semantics (gate S4, #8055): the plugin-reported window (500000) is capped by the
+        // operator's per-model configured window (harness: claude-test context=400000) — the
+        // lower of the two declarations sizes the budget. The uncapped plugin-wins case is pinned
+        // in tests/configured-window-caps-plugin.test.ts.
+        assert.equal(status.contextLimit, 400000, "the operator-configured window caps the plugin-reported window (min)");
         assert.equal(status.requests, 1);
 
         // B: partial snapshot (one ACP name present) — nothing is injected twice.

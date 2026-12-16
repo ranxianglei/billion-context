@@ -22,6 +22,10 @@ import { _resetSessionsForTest } from "../src/session.js";
 import { _resetPluginStateForTest } from "../src/plugin.js";
 import { resetToolRingForTest } from "../src/tool-ring.js";
 import { __resetThreadsLaneForTests, type ThreadsMirrorMeta } from "../src/server/threads-lane.js";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the anthropic Threads lane (#2926 mirror/reforge/fail-open), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const testRoot = mkdtempSync(path.join(os.tmpdir(), "bili-threads-lane-"));
 
@@ -318,7 +322,10 @@ for (const reloadMirror of [false, true]) {
 
 test("threads lane: plugin mode keeps ownership of its compression", async () => {
     process.env.BILI_ROLLOUT_ANTHROPIC_THREADS_REFORGE = "1";
-    const h = await harness("full", { window: 5000, pluginHeader: "pi" });
+    // window 6000 (was 5000): the compress-prompt sections (philosophy +
+    // when-not-to-compress gate + how-to-compress) add ~450 tokens of system
+    // content to every request; 5000 left the turn over the preflight window.
+    const h = await harness("full", { window: 6000, pluginHeader: "pi" });
     const sid = "threads-plugin-owned";
     try {
         await h.post(createBody([

@@ -146,12 +146,12 @@ const FOLDS: Array<{ id: string; at: number; S: number; sigmaChars: number; star
 // A: storage layer
 // ---------------------------------------------------------------------------
 
-test("A1: a fresh eg-mode database carries the egress_usage table (the 8th egress table)", () => {
+test("A1: a fresh eg-mode database carries the egress_usage table (the 9th egress table)", () => {
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const store = openEgStore(dir);
     const db = (store as unknown as { db: Parameters<typeof egressUsageAppend>[0] }).db;
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'egress%'").all() as { name: string }[]).map((r) => r.name).sort();
-    assert.deepEqual(tables, ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage"].sort());
+    assert.deepEqual(tables, ["egress_block_flow", "egress_block_state", "egress_debug", "egress_flow", "egress_state", "egress_usage"].sort());
     const idx = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_egress_usage_at'").all() as unknown[]).length;
     assert.equal(idx, 1, "the (session_id, at, op_seq) index exists");
 });

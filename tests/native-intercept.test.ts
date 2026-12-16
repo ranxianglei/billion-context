@@ -1295,6 +1295,33 @@ test("#2924 takeoverGate `refuse-oversized`: local protocol-shaped 422, upstream
     assert.deepEqual(dispatches, ["refused", "refused"]);
 });
 
+test("#8051 takeoverGate `refuse-host-dying`: local protocol-shaped 422 with the restart remedy, upstream never called", async () => {
+    const dispatches: string[] = [];
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        takeoverGate: (_url, _body) => "refuse-host-dying",
+        onDispatch: (_u, action) => dispatches.push(action),
+    };
+    const { sink } = await withPatch(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:8199/v1/messages", { method: "POST", body: JSON.stringify({ prompt: "x" }) });
+        assert.equal(res.status, 422, "a dying-host verdict must fail the request locally");
+        assert.equal(res.headers.get("x-bili-gate"), "host-dying-refusal");
+        const body = (await res.json()) as { type: string; error: { type: string; message: string } };
+        assert.equal(body.type, "error");
+        assert.equal(body.error.type, "invalid_request_error");
+        assert.match(body.error.message, /quit and reopen/);
+        // openai-shaped wire gets the openai error envelope
+        const res2 = await fetch("http://127.0.0.1:8199/v1/chat/completions", { method: "POST", body: JSON.stringify({ prompt: "x" }) });
+        assert.equal(res2.status, 422);
+        const body2 = (await res2.json()) as { error: { type: string; code: string; retryable: boolean } };
+        assert.equal(body2.error.code, "bili_gate_host_dying_refusal");
+        assert.equal(body2.error.retryable, false);
+    });
+    assert.deepEqual(sink, [], "a dying-host refusal must never reach the network");
+    assert.deepEqual(dispatches, ["refused", "refused"]);
+});
+
 test("#2924 takeoverGate may return a Promise (threw settle-retry): awaited verdict drives the lane", async () => {
     // A pending verdict (dsh-native retrying a `threw` attribution) resolves
     // before the lane decides — the sync-boolean contract is unchanged, and

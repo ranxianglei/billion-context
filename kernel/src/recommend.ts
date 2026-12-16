@@ -33,7 +33,8 @@ import {
   isNeverPreserveRecent,
   lastUserAnchor,
 } from "./protected.js";
-import { countMessageTokens } from "./tokenize.js";
+import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
@@ -46,12 +47,6 @@ import { BoundaryNotFoundError } from "./boundaries.js";
 import type { UnitProjection } from "./unit-projection.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Default token estimate (chars/4) used when the caller doesn't inject a
- *  countTokens — preserves the historical behavior for backwards compat. */
-function estimateTextTokens(text: string): number {
-  return Math.ceil(text.length / 4);
-}
 
 // Precompute the covered-id set once per call (#498): the old per-message
 // `state.blocks.some(...)` scan made both recommend paths O(visible × blocks ×
@@ -88,7 +83,10 @@ export function computeProtectedRefs(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
-  countTokens: (text: string) => number = estimateTextTokens,
+  // #8434 F-4: unified on the production estimator — every entry point that
+  // classifies or budgets tokens now shares defaultCountTokens as its
+  // default, so a forgotten parameter can never reopen the Finding-A drift.
+  countTokens: (text: string) => number = defaultCountTokens,
 ): Set<string> {
   const preserveN = config.preserveRecentMessages;
   const preserveTokens = config.preserveRecentTokens;
@@ -151,6 +149,20 @@ export function computeProtectedRefs(
     const anchor = lastUserAnchor(messages, covered, config);
     if (anchor) {
       const ref = state.messageRefs.byRaw[anchor.id];
+      if (ref && ref !== "BLOCKED") result.add(ref);
+    }
+  }
+
+  // Rule 4 (#8432): turn-aligned mode — every turn-anchor user message joins
+  // the soft zone, so recommended ranges never span a turn boundary and the
+  // #3953 truncation keeps anchors out of manual ranges too. Gated by
+  // turnAligned ALONE (not by preserveN): the mode is an independent opt-in.
+  // Mid-turn appends (steers) are NOT zone members — they are span-safe
+  // carve members (buildCompressibleRanges / filterProtectedToolMessages).
+  if (config.turnAligned === true) {
+    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
+    for (const id of anchors) {
+      const ref = state.messageRefs.byRaw[id];
       if (ref && ref !== "BLOCKED") result.add(ref);
     }
   }
@@ -266,7 +278,10 @@ export function buildCompressibleRanges(
   state: CompressionState,
   config: Config,
   protectedZoneRefs?: Set<string>,
-  countTokens: (text: string) => number = estimateTextTokens,
+  // #8434 F-4: unified on the production estimator — every entry point that
+  // classifies or budgets tokens now shares defaultCountTokens as its
+  // default, so a forgotten parameter can never reopen the Finding-A drift.
+  countTokens: (text: string) => number = defaultCountTokens,
   /** #2663: the array class the fold gate judges at apply time (the full
    *  resent log — compress.ts passes input.messages). Turn grouping and
    *  call/result pairing are array-dependent, so integrity withdrawal must be
@@ -298,6 +313,16 @@ export function buildCompressibleRanges(
   }[] = [];
 
   const covered = coveredMessageIds(state);
+
+  // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
+  // ranges like protected exchanges — span-safe, stay visible, never a fold
+  // boundary. Turn ANCHORS are not handled here: they are zone members via
+  // computeProtectedRefs Rule 4 and hit the protectedZoneRefs hard-gap
+  // branch below.
+  const turnSteers =
+    config.turnAligned === true
+      ? classifyTurnMessages(messages, covered, config, countTokens).steers
+      : undefined;
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
@@ -420,6 +445,23 @@ export function buildCompressibleRanges(
       skipSinceCompressible = true;
       skipSinceProtected = true;
       hardGapSinceCompressible = true;
+      continue;
+    }
+
+    // #8432: mid-turn append (steer) — span-safe carve class: listed under
+    // protected (the nudge names it explicitly), the range may span it, and
+    // the apply-side carve keeps it visible. hardGapSinceCompressible stays
+    // untouched — same class as the protected-exchange branch above.
+    if (turnSteers?.has(msg.id)) {
+      protectedMsgs.push({
+        ref,
+        gapBefore: skipSinceProtected,
+        tokens: countMessageTokens(msg, countTokens),
+        tools: ["user (mid-turn append)"],
+        index: msgIndex,
+      });
+      skipSinceProtected = false;
+      skipSinceCompressible = true;
       continue;
     }
 
@@ -742,6 +784,13 @@ export function screenRecommendedUnits(
   state: CompressionState,
   config: Config,
   protectedRefs: Set<string>,
+  /** #7791: inherited from createCore's Ports. Omitted = the screen's legacy
+   *  `console.warn` leg, so direct callers keep working unchanged. */
+  warn: WarnSink = consoleWarnSink,
+  /** #8434: the production token estimator, threaded into the shared
+   *  projection so the turn-aligned protection cap is judged with the same
+   *  estimator apply will use. Omitted = tokenize.ts default. */
+  countTokens: (text: string) => number = defaultCountTokens,
 ): CompressibleRange[] {
   if (units.length === 0) return units;
   const coverage = collectCoverage(state);
@@ -750,7 +799,7 @@ export function screenRecommendedUnits(
   // to be rebuilt INSIDE projectUnit for every screened unit — O(units x n).
   // Build them once here and share across all units in this pass; the
   // judgment itself is unchanged.
-  const shared = buildProjectionShared(source, state, config);
+  const shared = buildProjectionShared(source, state, config, countTokens);
   return units.filter((unit) => {
     let projection: UnitProjection | undefined;
     try {
@@ -775,6 +824,7 @@ export function screenRecommendedUnits(
       // still return false, the unit is never advertised.
       if (!(err instanceof BoundaryNotFoundError)) {
         warnScreenDrop(
+          warn,
           `dropped unit ${unit.startRef}..${unit.endRef} after projection error: ${
             err instanceof Error ? err.message : String(err)
           }`,
@@ -790,6 +840,7 @@ export function screenRecommendedUnits(
       // projection-error warn above) so a total screen wipe is attributable.
       if (projection?.fatal) {
         warnScreenDrop(
+          warn,
           `dropped unit ${unit.startRef}..${unit.endRef}: ${projection.fatal.error.message}`,
         );
       }
@@ -800,6 +851,7 @@ export function screenRecommendedUnits(
       projection.consumedBlockIds.length === 0
     ) {
       warnScreenDrop(
+        warn,
         `dropped unit ${unit.startRef}..${unit.endRef}: nothing foldable in span (filteredIds=0, consumedBlocks=0)`,
       );
       return false;
@@ -821,6 +873,7 @@ export function screenRecommendedUnits(
       evaluateRefold(state, unit).kind !== "refold"
     ) {
       warnScreenDrop(
+        warn,
         `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s), not a refold`,
       );
       return false;
@@ -829,21 +882,43 @@ export function screenRecommendedUnits(
   });
 }
 
+export type WarnSink = (message: string) => void;
+
+/** The pre-#7791 console leg, named so guarded files can reference it without
+ *  an in-file `console` access (verif/subset-guard.ts treats console as an
+ *  environment read; the sink itself is an injected, uninterpreted port). */
+export const consoleWarnSink: WarnSink = (message: string) => console.warn(message);
+
+/** #8016: a FRESH console sink per call. `createCore` without a `warn` port
+ *  used to fall back to the module-level `consoleWarnSink` singleton, so every
+ *  such core shared ONE screen-drop budget — the counter in `warnScreenDrop`
+ *  is keyed by the sink OBJECT, and the singleton is one object for the whole
+ *  process. A busy core exhausted the 40 and silently dropped a sibling core's
+ *  diagnostics (shadow core, parallel tests, multi-session host). Each core now
+ *  gets its own sink, so budgets are per-core. The singleton `consoleWarnSink`
+ *  stays for direct callers of `screenRecommendedUnits` that pass no sink (the
+ *  documented legacy leg, which keeps its historical shared budget). */
+export function createConsoleWarnSink(): WarnSink {
+  return (message: string) => console.warn(message);
+}
+
 // Budgeted warn channel for screen-stage drops: the first SCREEN_DROP_WARN_BUDGET
-// drops in the process are logged verbatim, afterwards only every Nth (a run of
-// doomed units over a long session must stay observable without flooding the
-// host log — the production incident produced 28 no-range events/day). Exported
-// for the recommend pipeline node's funnel-zero warn (same channel, same budget).
+// drops are logged verbatim, afterwards only every Nth (a run of doomed units
+// over a long session must stay observable without flooding the host log — the
+// production incident produced 28 no-range events/day). Exported for the
+// recommend pipeline node's funnel-zero warn (same channel, same budget).
+//
+// #7791: the counter is keyed by SINK, not by module. It used to be a plain
+// module global, so two cores in one process (tests, or a host that keeps a
+// second core alive) shared one budget and each could silence the other's
+// diagnostics.
 const SCREEN_DROP_WARN_BUDGET = 40;
 const SCREEN_DROP_WARN_STRIDE = 100;
-let screenDropWarnCount = 0;
-export function warnScreenDrop(detail: string): void {
-  screenDropWarnCount += 1;
-  if (
-    screenDropWarnCount > SCREEN_DROP_WARN_BUDGET &&
-    screenDropWarnCount % SCREEN_DROP_WARN_STRIDE !== 0
-  ) {
-    return;
-  }
-  console.warn(`[acp-kernel] screenRecommendedUnits ${detail}`);
+const screenDropWarnCounts = new WeakMap<WarnSink, number>();
+
+export function warnScreenDrop(warn: WarnSink, detail: string): void {
+  const n = (screenDropWarnCounts.get(warn) ?? 0) + 1;
+  screenDropWarnCounts.set(warn, n);
+  if (n > SCREEN_DROP_WARN_BUDGET && n % SCREEN_DROP_WARN_STRIDE !== 0) return;
+  warn(`[acp-kernel] screenRecommendedUnits ${detail}`);
 }

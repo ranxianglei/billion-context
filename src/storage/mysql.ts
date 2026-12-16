@@ -58,11 +58,12 @@ import type {
 
 /** The mysql2/promise driver module, injected by openBackend() at open time.
  *  THIS FILE MUST NEVER HOLD A TOP-LEVEL VALUE IMPORT OF THE DRIVER (#4008):
- *  under tsup's single-file bundle (splitting:false) any value import here
- *  hoists to the top of dist/index.js and resolves at MODULE LOAD — crashing
- *  every install without a node_modules tree with ERR_MODULE_NOT_FOUND even
- *  when sqlite is selected. Type imports erase at compile time and are safe.
- *  Same discipline as the jimp lazy load (src/image-rescale.ts, #3516). */
+ *  a value import would resolve when this module's chunk loads, bypassing
+ *  openBackend's lazy injection + degrade path — on an install without a
+ *  node_modules tree (dsh profile bare copies, #4008's crash class) that is
+ *  ERR_MODULE_NOT_FOUND the moment the mysql backend is opened. Type imports
+ *  erase at compile time and are safe. Same discipline as the jimp lazy load
+ *  (src/image-rescale.ts, #3516). */
 export type Mysql2Module = typeof import("mysql2/promise");
 
 /** v11 (#5539): FK-child indexes on every content(hash)-referencing column

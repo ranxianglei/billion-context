@@ -23,9 +23,12 @@ import { log as loggerLog, muteStderrLeg } from "./logger.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
 
 /** Pseudo-origin of the inline lane. Never DNS-resolved: any request reaching
- *  this host is served in-process by installInlineTransport before egress. */
-export const INLINE_ORIGIN = "http://billion-context.inline";
-const INLINE_HOSTNAME = new URL(INLINE_ORIGIN).hostname;
+ *  this host is served in-process by installInlineTransport before egress.
+ *  Defined in ./agent/inline-origin.js so light modules can read the marker
+ *  without importing this file (which bundles the whole server graph);
+ *  re-exported here for callers and tests that import it directly. */
+import { INLINE_ORIGIN, INLINE_HOSTNAME } from "./agent/inline-origin.js";
+export { INLINE_ORIGIN, INLINE_HOSTNAME };
 
 type FetchInput = string | URL | Request;
 

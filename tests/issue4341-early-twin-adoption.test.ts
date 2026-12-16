@@ -8,6 +8,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
+import type { Readable } from "node:stream";
 import { findVerifiedSameLaneTwin, type InstanceShape, type RegistryEntry } from "../src/instance.ts";
 import { assertPortDead } from "./port-race.ts";
 
@@ -124,6 +125,15 @@ async function killChild(child: ChildProcess): Promise<void> {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
+/** The 'exit' event fires before the parent has necessarily drained the
+ *  child's stdio pipes — on a loaded runner the last chunk can still be in
+ *  the pipe. A stream's 'close' fires only after the full drain, so awaiting
+ *  it makes the captured output complete. */
+function stdioClosed(stream: Readable | null): Promise<void> {
+    if (!stream || stream.closed) return Promise.resolve();
+    return new Promise((resolve) => stream.once("close", resolve));
+}
+
 test("verified twin: matching health identity permits the early adopt", async () => {
     const entry = holder();
     const peer = await findVerifiedSameLaneTwin([entry], BASE, "pi", OWN_FP, sameShape(ownShape()), async (origin) => {
@@ -236,6 +246,7 @@ test("real CLI: verified twin exits before unified SQLite initialization", { tim
             child.once("exit", resolve);
         });
         clearTimeout(timer);
+        await Promise.all([stdioClosed(child.stdout), stdioClosed(child.stderr)]);
 
         assert.equal(code, 3, output);
         assert.match(output, /exiting before persistence initialization/);
@@ -321,6 +332,7 @@ test("real CLI: duplicate-start burst keeps the serving process in unified mode"
             return { child, timer, sink };
         });
         const codes = await Promise.all(dups.map((dup) => new Promise<number | null>((resolve) => dup.child.once("exit", resolve))));
+        await Promise.all(dups.map((dup) => Promise.all([stdioClosed(dup.child.stdout), stdioClosed(dup.child.stderr)])));
         dups.forEach((dup, i) => {
             clearTimeout(dup.timer);
             assert.equal(codes[i], 3, `duplicate ${i} must exit with the adopt code:\n${dup.sink.out}`);

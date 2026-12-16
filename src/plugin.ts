@@ -31,7 +31,7 @@ import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
-import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { captureHandoffJson, stampEgressReplyTag, egressStreamTagString, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -77,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -87,13 +87,17 @@ import { isExternalSummaryBlock } from "./external-summary-marker.js";
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
 // billion-context-pi's `billion-context-pi@<version>` format.
 const PROXY_VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 // Cooperative plugin protocol ("内外呼应", issue #1): an agent-side plugin
@@ -178,6 +182,21 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+// #7497: line-format compress args header — "m00150–m0220 optional topic" per
+// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
+// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
+// normalizeLineRef): anchored at line start, m/b refs, the separator set the
+// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
+// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
+// makes `^` match the start of EACH line (the kernel applies it to one entry's
+// head at a time; here we scan the whole content string for all range blocks).
+const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+function normalizeLineRef(raw: string): string {
+    const lower = raw.toLowerCase();
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
 /** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
 export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
     const blocks = new Map<string, typeof session.state.blocks>();
@@ -191,11 +210,30 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const calls = new Map<string, Set<string>>();
     const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
     for (const message of messages) {
-        if (message.contentType !== "tool-call" || message.toolName !== "compress" || !message.toolCallId) continue;
+        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
         try {
             const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            for (const range of Array.isArray(args?.content) ? args.content : [args]) {
-                if (!range || typeof range.startId !== "string" || typeof range.endId !== "string") continue;
+            const ranges: Array<{ startId: string; endId: string }> = [];
+            if (Array.isArray(args?.content)) {
+                for (const range of args.content) {
+                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
+                        ranges.push({ startId: range.startId, endId: range.endId });
+                    }
+                }
+            } else if (typeof args?.content === "string") {
+                // #7497: line format — content is a plain string of line blocks
+                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
+                // header line (aligned with the kernel's parseLineEntry surface).
+                // Previously this fell through to the flat {startId,endId} branch
+                // and matched nothing, so line-format plugin_ blocks were never
+                // reconciled and the kernel judged their re-sent carriers orphans.
+                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
+                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
+                }
+            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
+                ranges.push({ startId: args.startId, endId: args.endId });
+            }
+            for (const range of ranges) {
                 const key = JSON.stringify([range.startId, range.endId]);
                 if (!blocks.has(key)) continue;
                 const ids = calls.get(key) ?? new Set<string>();
@@ -220,13 +258,16 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
 }
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe, same depth ladder as PROXY_VERSION above.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
@@ -1545,7 +1586,37 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    return view.length > 0 ? rebuildCoreFromLog(view) : null;
+    // #8751: capture-time reply rows (msgid="") are server replies recorded at
+    // generation time. They are NOT part of the client's conversation and carry
+    // no kernel ref (never presented to the kernel — refs are minted only for
+    // request messages during prepare), so forkSnapshot's ref check would 409
+    // the whole snapshot route on them. NOT every "" row is a capture row,
+    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
+    // stale-harvest exemption) ARE presented request messages and carry kernel
+    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
+    // pluginSnapshot (which includes them) and a degenerate fork silently drops
+    // tool history. So only the un-echoed capture reply rows stay out, told
+    // apart by content shape (the same isToolForm the record path and the
+    // citation overlay use). This keeps the op-log source consistent with the
+    // in-memory pluginSnapshot, which deliberately never appends the reply
+    // (handoff-response save()). The client's conversation is the host-msgid
+    // rows plus tool continuations; only the trailing un-echoed capture row
+    // stays out of the fork identity source.
+    const conversation = view.filter((r) => {
+        if (r.msgid !== "") return true;
+        try {
+            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
+            return (
+                m.contentType === "tool-call" ||
+                m.contentType === "tool-result" ||
+                m.role === "tool" ||
+                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+            );
+        } catch {
+            return false; // not core JSON — not a tool continuation either
+        }
+    });
+    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -2976,15 +3047,44 @@ export async function pipePluginChatWithStrip(
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
-    const appendReply = (field: string, index: number, text: string) => {
-        if (!reply || !text || (protocol !== "anthropic" && index !== 0)) return;
+    // #8751 streaming stamp: the wire tag's rid is predicted at the first
+    // recorded TEXT part — one-shot per turn, the tag rides that one frame and
+    // the recorded bytes stay clean (wire-only). replyPartsFed counts every
+    // part fed before the first text part (text/reasoning entries AND tool
+    // calls — reply.tool() records unconditionally), because save() records
+    // parts in feed order and each recorded part consumes one rid ahead of the
+    // flow frontier.
+    let streamStampTag: string | null | undefined; // undefined = not fired yet
+    let replyPartsFed = 0;
+    const fireStreamStamp = (): string | null => {
+        if (streamStampTag !== undefined) return null; // fired (or fired empty) — never again this turn
+        streamStampTag = null;
+        if (reply) {
+            const rid = reply.peekStreamTagRid(replyPartsFed);
+            if (rid !== null) {
+                reply.noteStreamTag(rid);
+                streamStampTag = egressStreamTagString(rid);
+            }
+        }
+        return streamStampTag;
+    };
+    const appendReply = (field: string, index: number, text: string, noStamp = false): string | null => {
+        if (!reply || !text || (protocol !== "anthropic" && index !== 0)) return null;
         const base = `${index}:${field}`;
-        if (lastReplyEntry !== base) replyPart++;
+        const stamp = !noStamp && (field === "content" || field === "text") ? fireStreamStamp() : null;
+        if (lastReplyEntry !== base) {
+            replyPart++;
+            replyPartsFed++;
+        }
         lastReplyEntry = base;
         reply.append(`text_${replyPart}`, field === "content" || field === "text" ? "text" : "reasoning", text);
+        return stamp;
     };
     const setReplyTool = (key: string, name: string, id: string, args: string, start = false) => {
-        if (start) lastReplyEntry = "";
+        if (start) {
+            lastReplyEntry = "";
+            replyPartsFed++;
+        }
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
@@ -3496,9 +3596,11 @@ export async function pipePluginChatWithStrip(
         for (const s of streams.values()) {
             const tail = s.filter.flush();
             if (tail.length > 0) {
-                out += syntheticTail(s, tail);
                 const replyIndex = protocol === "anthropic" ? s.index + (inRetry ? retryIndexOffset : 0) : s.index;
-                appendReply(s.field, replyIndex, tail);
+                // #8751: a held tail released here is the turn's first visible
+                // text — the stamp (if any) rides the synthetic wire frame only.
+                const stamp = appendReply(s.field, replyIndex, tail) ?? "";
+                out += syntheticTail(s, stamp + tail);
                 proseAcc += tail;
                 if (s.field === "content" || s.field === "text") {
                     visibleTextChars += tail.length;
@@ -3702,11 +3804,19 @@ export async function pipePluginChatWithStrip(
                 if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
                     if (v.length > 0) {
                         keptText = true;
-                        appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v);
+                        // #8751: the stamp (if any) rides the wire frame only —
+                        // the recorded bytes fed above stay clean.
+                        const stamp = appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v) ?? "";
                         proseAcc += v;
                         // #2190: residue audit — bytes that bypassed the state
                         // machine must be observable, not silent.
                         if (containsEchoResidue(v)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${v.slice(0, 80).replace(/\n/g, " ")}`);
+                        if (stamp !== "") {
+                            if (!rebuilt) {
+                                rebuilt = { ...ev, choices: choices.map((c) => ({ ...(c as Record<string, unknown>), delta: { ...((c as Record<string, unknown>)["delta"] as Record<string, unknown>) } })) };
+                            }
+                            (rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] = { ...((rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] as Record<string, unknown>), [field]: stamp + v };
+                        }
                     }
                     if (field === "content") {
                         visibleTextChars += v.length;
@@ -3728,7 +3838,9 @@ export async function pipePluginChatWithStrip(
                         proseAcc += tail;
                     }
                 }
-                appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, clean);
+                // #8751: the stamp (if any) rides the rebuilt wire frame only —
+                // the recorded bytes (clean) stay as they are.
+                const stamp = appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, clean) ?? "";
                 if (clean.length === 0) droppedText = true;
                 else {
                     keptText = true;
@@ -3758,11 +3870,11 @@ export async function pipePluginChatWithStrip(
                         else if (tailLen > 0) answerProse += clean.slice(released.length);
                     }
                 }
-                if (changed) {
+                if (changed || stamp !== "") {
                     if (!rebuilt) {
                         rebuilt = { ...ev, choices: choices.map((c) => ({ ...(c as Record<string, unknown>), delta: { ...((c as Record<string, unknown>)["delta"] as Record<string, unknown>) } })) };
                     }
-                    (rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] = { ...((rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] as Record<string, unknown>), [field]: clean };
+                    (rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] = { ...((rebuilt["choices"] as Record<string, unknown>[])[ci]["delta"] as Record<string, unknown>), [field]: stamp + clean };
                 }
             }
         }
@@ -3814,7 +3926,15 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
-            if (field && typeof cb?.[field] === "string") appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            if (field && typeof cb?.[field] === "string") {
+                // #8751: a start block carrying text puts it on the wire here —
+                // the stamp (if any) rides this frame only, recorded bytes stay clean.
+                const stamp = appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]) ?? "";
+                if (stamp !== "") {
+                    auditRawForward(rawEvent);
+                    return (anyPending() ? flushTails() : "") + rebuildEvent(rawEvent, { ...ev, content_block: { ...(cb as Record<string, unknown>), [field]: stamp + (cb[field] as string) } });
+                }
+            }
             // #2248: raw exit — content_block_start payloads never enter the filter.
             auditRawForward(rawEvent);
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
@@ -3881,8 +4001,11 @@ export async function pipePluginChatWithStrip(
         // (m00885): the filter's field-start hold decides on the complete
         // field, so the fast path must not pre-empt it.
         if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
+            let stamp = "";
             if (raw.length > 0) {
-                appendReply(field, index, raw);
+                // #8751: the stamp (if any) rides the wire frame only — the
+                // recorded bytes fed here stay clean.
+                stamp = appendReply(field, index, raw) ?? "";
                 proseAcc += raw;
                 // #2190: residue audit — see the twin above.
                 if (containsEchoResidue(raw)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${raw.slice(0, 80).replace(/\n/g, " ")}`);
@@ -3891,16 +4014,21 @@ export async function pipePluginChatWithStrip(
                 visibleTextChars += raw.length;
                 answerProse += raw;
             }
+            if (stamp !== "") {
+                return rebuildEvent(rawEvent, { ...ev, delta: { ...d, [field]: stamp + raw } });
+            }
             return rawEvent + "\n\n";
         }
         const [clean, changed] = pushField(field, index, raw);
-        appendReply(field, index, clean);
+        // #8751: the stamp (if any) rides the rebuilt wire frame only — the
+        // recorded bytes (clean) stay as they are.
+        const stamp = appendReply(field, index, clean) ?? "";
         if (!changed) {
             if (field === "text" && raw.length > 0) {
                 visibleTextChars += raw.length;
                 answerProse += raw;
             }
-            return rawEvent + "\n\n";
+            return stamp !== "" ? rebuildEvent(rawEvent, { ...ev, delta: { ...d, [field]: stamp + clean } }) : rawEvent + "\n\n";
         }
         if (field === "text" && clean.length > 0) {
             visibleTextChars += clean.length;
@@ -3914,7 +4042,7 @@ export async function pipePluginChatWithStrip(
             }
         }
         if (clean.length === 0 && Object.keys(d ?? {}).length <= 2) return "";
-        return rebuildEvent(rawEvent, { ...ev, delta: { ...d, [field]: clean } });
+        return rebuildEvent(rawEvent, { ...ev, delta: { ...d, [field]: stamp + clean } });
     };
     /** Tag-echo state machine for the Gemini wire: prose AND reasoning live in
      *  `candidates[*].content.parts[*].text` (a `thought:true` part is the
@@ -3935,6 +4063,28 @@ export async function pipePluginChatWithStrip(
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
         }
         let rebuilt: Record<string, unknown> | null = null;
+        // #8751: replace a part's wire text at (ci, pi) — clones the frame's
+        // candidates lazily so a stamped fast-path part rides the same rebuild
+        // as the slow path's.
+        const setPartText = (ci: number, pi: number, text: string): void => {
+            if (!rebuilt) {
+                rebuilt = {
+                    ...ev,
+                    candidates: candidates.map((c) => {
+                        if (!c || typeof c !== "object") return c;
+                        const cand = { ...(c as Record<string, unknown>) };
+                        const cont = cand["content"];
+                        if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
+                            const cc = cont as Record<string, unknown>;
+                            cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
+                        }
+                        return cand;
+                    }),
+                };
+            }
+            const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
+            rparts[pi] = { ...rparts[pi], text };
+        };
         let droppedText = false;
         let keptText = false;
         let hadText = false;
@@ -3996,10 +4146,15 @@ export async function pipePluginChatWithStrip(
                 if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
-                        appendReply(field, index, raw);
+                        // #8751: signed parts are never stamped — their signature
+                        // binds the text bytes (#1960), same rule as the relay lane.
+                        const stamp = appendReply(field, index, raw, signed) ?? "";
                         proseAcc += raw;
                         // #2190: residue audit — see the twin above.
                         if (containsEchoResidue(raw)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${raw.slice(0, 80).replace(/\n/g, " ")}`);
+                        if (stamp !== "") {
+                            setPartText(ci, pi, stamp + raw);
+                        }
                     }
                     if (field === "text") {
                         visibleTextChars += raw.length;
@@ -4022,7 +4177,9 @@ export async function pipePluginChatWithStrip(
                         proseAcc += tail;
                     }
                 }
-                appendReply(field, index, clean);
+                // #8751: the stamp (if any) rides the rebuilt wire frame only —
+                // the recorded bytes (clean) stay as they are.
+                const stamp = appendReply(field, index, clean) ?? "";
                 if (clean.length === 0) droppedText = true;
                 else {
                     keptText = true;
@@ -4048,27 +4205,8 @@ export async function pipePluginChatWithStrip(
                         else if (tailLen > 0) answerProse += clean.slice(released.length);
                     }
                 }
-                if (changed) {
-                    // Deep enough clone of the frame's candidates that the
-                    // rebuilt part's text can be replaced without mutating the
-                    // parsed event (callers keep `ev` for logs/usage).
-                    if (!rebuilt) {
-                        rebuilt = {
-                            ...ev,
-                            candidates: candidates.map((c) => {
-                                if (!c || typeof c !== "object") return c;
-                                const cand = { ...(c as Record<string, unknown>) };
-                                const cont = cand["content"];
-                                if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
-                                    const cc = cont as Record<string, unknown>;
-                                    cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
-                                }
-                                return cand;
-                            }),
-                        };
-                    }
-                    const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
-                    rparts[pi] = { ...rparts[pi], text: clean };
+                if (changed || stamp !== "") {
+                    setPartText(ci, pi, stamp + clean);
                 }
             }
         }
@@ -4623,22 +4761,59 @@ export async function pipePluginResponsesWithStrip(
     const replyItems = new Map<number, Record<string, unknown>>();
     let replyBytes = 0;
     let replyDropped = false;
-    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false) => {
-        if (!reply || replyDropped || !text) return;
+    // #8751 streaming stamp: the wire tag's rid is predicted at the first
+    // recorded TEXT part — one-shot per turn, the tag rides that one frame,
+    // recorded bytes stay clean (wire-only). responsesRecordableAdded counts
+    // recordable NON-message items added before that point: each maps to
+    // exactly one core part (assistant role) that save() records ahead of the
+    // first text part. Message items contribute 0 — an earlier message item
+    // with visible text would have carried the first text delta (and the
+    // stamp) itself. Best-effort by design: capture uses the completed
+    // frame's own output when present; the replyItems fallback omits call
+    // items — a miss lands the drift warn in save(), never a renumber
+    // (append-only rid space).
+    let responsesRecordableAdded = 0;
+    // Item types that map to exactly one recorded core part ahead of the first
+    // text part in responsesToCore (assistant role): reasoning → reasoning,
+    // the call/search family → reasoning or tool-call. function_call_output /
+    // custom_tool_call_output are role "tool" (filtered from capture) and
+    // message items are excluded per the rule above.
+    const RESPONSES_STAMP_ITEM_TYPES = new Set([
+        "reasoning", "function_call", "custom_tool_call", "computer_call", "computer_call_output",
+        "file_search_call", "web_search_call", "image_generation_call", "code_interpreter_call", "mcp_call",
+    ]);
+    let streamStampTag: string | null | undefined; // undefined = not fired yet
+    const fireResponsesStamp = (): string | null => {
+        if (streamStampTag !== undefined) return null; // fired (or fired empty) — never again this turn
+        streamStampTag = null;
+        if (reply) {
+            const rid = reply.peekStreamTagRid(responsesRecordableAdded);
+            if (rid !== null) {
+                reply.noteStreamTag(rid);
+                streamStampTag = egressStreamTagString(rid);
+            }
+        }
+        return streamStampTag;
+    };
+    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): string | null => {
+        if (!reply || replyDropped || !text) return null;
         const index = Number(meta["output_index"] ?? 0);
         const existing = replyItems.get(index);
         replyBytes += Buffer.byteLength(text) + (existing ? 0 : 128);
-        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) { replyDropped = true; replyItems.clear(); reply.discard(); return null; }
         const item = existing ?? (reasoning ? { type: "reasoning", summary: [] } : { type: "message", role: "assistant", content: [] });
         const field = reasoning ? "summary" : "content";
         const parts = (Array.isArray(item[field]) ? item[field] : []) as Array<{ type: string; text: string }>;
         const at = Number(meta[reasoning ? "summary_index" : "content_index"] ?? 0);
-        if (!Number.isInteger(at) || at < 0 || at > 10000) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (!Number.isInteger(at) || at < 0 || at > 10000) { replyDropped = true; replyItems.clear(); reply.discard(); return null; }
         const part = parts[at] ?? { type: reasoning ? "summary_text" : "output_text", text: "" };
         part.text += text;
         parts[at] = part;
         item[field] = parts;
         replyItems.set(index, item);
+        // #8751: the first recorded text delta fires the stamp — it rides the
+        // wire frame only, the recorded text above stays clean.
+        return reasoning ? null : fireResponsesStamp();
     };
     let replyCompleted = false;
     // #2328 Q2/Q4 — see the chat-pipe twin.
@@ -4850,8 +5025,10 @@ export async function pipePluginResponsesWithStrip(
             visibleTextChars += tail.length;
             answerProse += tail;
             const meta = inRetry && heldItemId !== undefined ? { ...lastDeltaMeta, item_id: heldItemId, output_index: heldOutputIndex } : (lastDeltaMeta ?? {});
-            appendReplyDelta(meta, tail);
-            return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n` + after;
+            // #8751: a released tail can be the turn's first visible text —
+            // the stamp (if any) rides the synthetic wire frame only.
+            const stamp = appendReplyDelta(meta, tail) ?? "";
+            return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: stamp + tail })}\n\n` + after;
         }
         return after;
     };
@@ -5150,6 +5327,12 @@ export async function pipePluginResponsesWithStrip(
                             const item = ev["item"] as Record<string, unknown> | undefined;
                             const it = item?.["type"];
                             if (it === "function_call" || it === "custom_tool_call") sawFunctionCall = true;
+                            // #8751: count recordable non-message items for the
+                            // stamp prediction. Runs BEFORE retryFraming consumes
+                            // a retry's own added frames — a retried attempt's
+                            // items still count, because capture records the
+                            // completed frame's output (those items included).
+                            if (type === "response.output_item.added" && typeof it === "string" && RESPONSES_STAMP_ITEM_TYPES.has(it)) responsesRecordableAdded++;
                             if (it === "function_call") {
                                 const key = typeof item?.["id"] === "string" && item["id"] ? item["id"] as string : `oi:${typeof ev["output_index"] === "number" ? ev["output_index"] as number : 0}`;
                                 const wc = witnessedCalls.get(key) ?? { name: "", args: "", named: false };
@@ -5248,6 +5431,9 @@ export async function pipePluginResponsesWithStrip(
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
+                            // #8751: the retry records only the retried attempt's
+                            // items — restart the stamp prediction count with it.
+                            responsesRecordableAdded = 0;
                             continue;
                         }
                         const tailFrame = flushTail("");
@@ -5298,9 +5484,15 @@ export async function pipePluginResponsesWithStrip(
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
                             answerProse += delta;
-                            appendReplyDelta(ev, delta);
+                            const stamp = appendReplyDelta(ev, delta) ?? "";
                             // #2190: residue audit — see the twin above.
                             if (delta.length > 0 && containsEchoResidue(delta)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${delta.slice(0, 80).replace(/\n/g, " ")}`);
+                            // #8751: the first recorded text delta carries the acp
+                            // tag on the wire; the recorded bytes above stay clean.
+                            if (stamp !== "") {
+                                await write(rebuildEvent(rawEvent, { ...ev, delta: stamp + delta }));
+                                continue;
+                            }
                             await write(rawEvent + "\n\n");
                             continue;
                         }
@@ -5317,12 +5509,14 @@ export async function pipePluginResponsesWithStrip(
                         visibleTextChars += clean.length;
                         proseAcc += clean;
                         answerProse += clean;
-                        appendReplyDelta(ev, clean);
-                        if (clean === delta && !retryRewritePending()) {
+                        const stamp = appendReplyDelta(ev, clean) ?? "";
+                        if (clean === delta && !retryRewritePending() && stamp === "") {
                             await write(rawEvent + "\n\n");
                             continue;
                         }
-                        const rebuilt = { ...ev, delta: clean };
+                        // #8751: the first recorded text delta carries the acp
+                        // tag on the wire; the recorded bytes above stay clean.
+                        const rebuilt = { ...ev, delta: stamp + clean };
                         rewriteRetryIds(rebuilt);
                         await write(rebuildEvent(rawEvent, rebuilt));
                         continue;
@@ -5571,9 +5765,17 @@ export async function pipePluginJson(
             : stripOpenaiChatText(json, dropEmission, requestText);
         mutated = true;
     }
+    let captureRid: number | null | undefined;
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
-        reply?.save();
+        captureRid = reply?.save();
+    }
+    // #8751: stamp the server-issued rid into the assistant text on the way back
+    // (this is the non-streaming JSON lane; the streaming lanes stamp inline as
+    // deltas flow). The client's bili adapter reads the rid from the reply body.
+    if (json && captureRid !== undefined && captureRid !== null) {
+        stampEgressReplyTag(json, protocol, captureRid);
+        mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
