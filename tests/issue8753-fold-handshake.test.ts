@@ -1,13 +1,13 @@
 /**
- * #8753 (review F1/F9): the base handshake's prefix scan against a REAL
+ * #8753 (review F1/F9): the base handshake's prefix alignment against a REAL
  * post-fold flow — no fakes. A fold RETIRES view rows but never removes flow
  * rows, and the client's branch keeps the raw (unfolded) history, so the
- * prefix egressFlowElementsUpToRid returns MUST:
+ * prefix rows egressFlowRowsUpToRid returns MUST:
  *   - KEEP the retired elements (they are positional members of the client's
  *     branch — dropping them desyncs every later position);
  *   - EXCLUDE the fold CARRIER (msgid acp_summary_*, a RESERVED_PREFIX a
- *     client can never mint — carrying it into the prefix desyncs the
- *     positional scan, which is exactly the post-fold brick review F1 found:
+ *     client can never mint — carrying it into the prefix desyncs the element
+ *     alignment, which is exactly the post-fold brick review F1 found:
  *     a carrier recorded BEFORE the anchor row sits inside `op_seq <= anchor`
  *     and every post-fold handshake 400'd envelope_base_mismatch).
  * The flow shape is produced by the real record path: recording the
@@ -71,6 +71,13 @@ function ackedBaseRid(store: UnifiedStore, sid: string): number {
     return 0;
 }
 
+/** The element msgids of a row prefix (#8796: the handshake aligns the
+ *  client's id-runs against these elements — head rows open elements, part
+ *  rows belong to their head). */
+function elementMsgids(rows: { msgid: string; partNum: number | null }[] | null): string[] {
+    return (rows ?? []).filter((r) => r.partNum === null).map((r) => r.msgid);
+}
+
 test("post-fold handshake prefix: retired elements stay, the carrier is excluded (review F1)", () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-8753-fold-"));
     const store = openStore(dir);
@@ -100,7 +107,7 @@ test("post-fold handshake prefix: retired elements stay, the carrier is excluded
         // excludes the carrier (server-minted; a client can never hold that
         // id). Before the GLOB exclusion this returned
         // [u1, a1, u2, acp_summary_b1, u3] and every post-fold handshake 400'd.
-        const prefix = store.egressFlowElementsUpToRid(S, baseRid);
+        const prefix = elementMsgids(store.egressFlowRowsUpToRid(S, baseRid));
         assert.deepEqual(prefix, ["u1", "a1", "u2", "u3"], "raw history, carrier excluded");
         assert.ok(!prefix.includes("acp_summary_b1"), "the carrier never enters the prefix");
     } finally {
@@ -128,12 +135,12 @@ test("a fold retiring the TAIL: the acked base IS the carrier rid — the prefix
         // The anchor row IS the carrier I row — inside the op_seq cut — but
         // the GLOB exclusion drops it: the prefix is the raw pre-fold history
         // the client's branch still holds.
-        const prefix = store.egressFlowElementsUpToRid(S, baseRid);
+        const prefix = elementMsgids(store.egressFlowRowsUpToRid(S, baseRid));
         assert.deepEqual(prefix, ["u1", "a1", "u2"], "the carrier rid anchors, the carrier itself is excluded");
 
         // Later turns (rows AFTER the anchor) never leak into the prefix.
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three")]);
-        assert.deepEqual(store.egressFlowElementsUpToRid(S, baseRid), ["u1", "a1", "u2"], "rows after the anchor stay excluded");
+        assert.deepEqual(elementMsgids(store.egressFlowRowsUpToRid(S, baseRid)), ["u1", "a1", "u2"], "rows after the anchor stay excluded");
     } finally {
         store.close();
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -156,9 +163,15 @@ test("a base rid on an element's PART row still counts the element once (review 
         // PART row, and the op_seq cut ends inside the element.
         const baseRid = partRow.rid!;
         store.setEgressBaseRid(S, baseRid);
-        // The prefix counts the element ONCE (head row, part_num NULL); the
-        // part row is skipped; u2 (after the anchor) is excluded.
-        assert.deepEqual(store.egressFlowElementsUpToRid(S, baseRid), ["u1", "a4"], "the split element counts once, anchored on its part row");
+        // The prefix rows carry the element's head + its part row (the
+        // element counts ONCE for alignment); u2 (after the anchor) excluded.
+        const rows = store.egressFlowRowsUpToRid(S, baseRid);
+        assert.deepEqual(rows, [
+            { msgid: "u1", partNum: null },
+            { msgid: "a4", partNum: null },
+            { msgid: "a4", partNum: 1 },
+        ], "the anchor row is the element's part row; its head rides with it");
+        assert.deepEqual(elementMsgids(rows), ["u1", "a4"], "the split element counts once, anchored on its part row");
     } finally {
         store.close();
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -205,11 +218,11 @@ test("fold + the FULL handshake chain on the real store: parse → prefix scan �
 
         // The client NEVER saw the fold — its branch is the raw history plus
         // one new element. A restarted (ack-less) client rides the handshake:
-        // the FULL chain runs on the real store — parseEnvelope → prefix scan
-        // (carrier excluded, retired elements kept) → append rewrite. If the
-        // prefix ever regressed to live-view rows (carrier included), the
-        // positional scan would diverge at the carrier slot and this would
-        // throw instead of resolving (review MINOR-2's mutation).
+        // the FULL chain runs on the real store — parseEnvelope → prefix
+        // alignment (carrier excluded, retired elements kept) → append
+        // rewrite. If the prefix ever regressed to live-view rows (carrier
+        // included), the run alignment would diverge at the carrier slot and
+        // this would throw instead of resolving (review MINOR-2's mutation).
         const env = parseEnvelope({
             v: 1,
             cmd: "base",
@@ -231,7 +244,7 @@ test("fold + the FULL handshake chain on the real store: parse → prefix scan �
         assert.ok(store.egressStateView(S).some((r) => r.msgid === "u4"), "u4 landed in the live view");
         // The flow is append-only: the old anchor still resolves to the same
         // recorded prefix (nothing was re-cut or re-issued).
-        assert.deepEqual(store.egressFlowElementsUpToRid(S, base2), ["u1", "a1", "u2", "u3"], "the prefix is append-only");
+        assert.deepEqual(elementMsgids(store.egressFlowRowsUpToRid(S, base2)), ["u1", "a1", "u2", "u3"], "the prefix is append-only");
     } finally {
         _resetStoreForTest();
         store.close();
