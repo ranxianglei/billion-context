@@ -262,7 +262,7 @@ test("8: the server-issued reply is recorded at return time and survives a resta
     assert.ok(survived.some((r) => r.role === "assistant" && r.bytes!.includes(H(2))), "the recorded reply is still there after the restart");
 });
 
-test("9: a server reply is NOT recorded on a HOST-id ledger — op-log reply persistence is idless-only (the host re-sends its conversation on restart; a \"\" reply row would collide with the idless sentinel and break fork/fold)", { timeout: 60_000 }, () => {
+test("9: the return-time recordEgressReply never re-bases a HOST ledger under a content-hash reply id — #8751 records the host reply at CAPTURE time instead (msgid=\"\" + server rid, via reply.save(); see egress-orphan-reconcile \"policy (#8751)\")", { timeout: 60_000 }, () => {
     const sid = "s-host-9";
     const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
     stores.push(store1);
@@ -274,29 +274,27 @@ test("9: a server reply is NOT recorded on a HOST-id ledger — op-log reply per
     const before = st1.egressStateView(sid);
     assert.ok(before.some((r) => r.msgid === "host-u1"), "the request row carries its host id");
 
-    // The server returns a reply. On a HOST ledger it is deliberately NOT
-    // recorded in the op log: the host re-sends its whole conversation
-    // (replies included) on restart, so the reply is not lost — it lives in the
-    // host's own history. Recording a msgid "" reply row here would collide
-    // with the idless sentinel: fork copies the op log verbatim and tail-drops
-    // by msgid, and fold indexes rows positionally, so the extra "" row every
-    // turn produces breaks both (egress-fork-host-e2e T2/T4/T10/T11,
-    // egress-fold-coords-e2e, egress-switch-fold-db). recordEgressReply
-    // detects a host ledger (any host-id row) and skips — the reply is the
-    // host's to keep. Reply persistence in the op log is for IDLESS sessions
-    // (proxy/MCP), which have no other durable record (test 8).
+    // #8751: a host reply IS recorded — but at CAPTURE time (reply.save() calls
+    // recordEgressGenerationOrphan), landing a msgid="" row with a server rid;
+    // see egress-orphan-reconcile "policy (#8751)". This test pins the OTHER
+    // path: the return-time recordEgressReply re-base. Called standalone with a
+    // content-hash (h_) reply on a host ledger it must record NOTHING — the
+    // re-base guard refuses to re-base a host ledger under hash ids (the
+    // permanent client-id loss it exists to prevent). In the live flow the
+    // capture pass lands the reply first and this path is idempotent, so it
+    // never reaches the re-base guard; standalone it faults safe (returns false).
     const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
     const ok = recordEgressReply(sid, reply, undefined, st1);
-    assert.equal(ok, false, "a host-ledger reply is NOT recorded in the op log (idless-only persistence)");
+    assert.equal(ok, false, "the return-time re-base path records nothing on a host ledger (the capture-time pass owns the host reply)");
 
-    // The host ledger is untouched — no "" reply row, no re-base, no extra row.
+    // The host ledger is untouched by THIS path — no "" reply row, no re-base.
     const after = st1.egressStateView(sid);
     assert.deepEqual(
         after.map((r) => [r.msgid, r.rid, r.bytes]),
         before.map((r) => [r.msgid, r.rid, r.bytes]),
-        "the host ledger is unchanged — no reply row was appended",
+        "the host ledger is unchanged — the return-time path appended nothing",
     );
-    assert.ok(!after.some((r) => r.msgid === ""), "no \"\" reply row leaked into the host ledger");
+    assert.ok(!after.some((r) => r.msgid === ""), "no \"\" reply row from the return-time path");
     assert.equal(after.length, before.length, "the row count is unchanged");
 });
 

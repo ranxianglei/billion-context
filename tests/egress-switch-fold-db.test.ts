@@ -6,7 +6,7 @@
  *   turn 1  /v1/chat/completions  (MA)  bootstrap c0..c3
  *   turn 2  /v1/chat/completions  (MA)  30 long d0..d29 (each carries all 12
  *            GATE-MARK-xx markers — a content-survival canary)
- *   FOLD 1  plugin tool channel: refs of d0..d14  -> flow-space [5,19]
+ *   FOLD 1  plugin tool channel: refs of d0..d14  -> flow-space [6,20]
  *   turn 3  /v1/messages          (MB)  post-fold view (summary + tail + z0)
  *            -> the SWITCH turn: model AND wire change; D-ops delete d0..d14
  *   FOLD 2  plugin tool channel: refs of c0..c3   -> flow-space [1,4]
@@ -25,7 +25,7 @@
  *   - exactly 3 [lane-switch] lines, correct directions, 0 for the
  *     model-only turn
  *   - the blocks table AND the egress block table hold EXACTLY two rows:
- *     [1,4] and [5,19] — the two folds, nothing else (2026-11-29: the system
+ *     [1,4] and [6,20] — the two folds, nothing else (2026-11-29: the system
  *     row is sentinel rid 0, so c0..c3 = rids 1..4 and d0..d14 = rids 5..19)
  */
 import assert from "node:assert/strict";
@@ -160,7 +160,9 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
             assert.equal(r.status, 200, `plugin tool channel fold -> ${r.status}: ${lastFoldText.slice(0, 300)}`);
             await settle();
         };
-        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.msgid !== "egress-system").map((v) => v.msgid);
+        // #8751: "" rows are server-side capture replies (recorded at generation
+        // time in every mode), not client conversation — exclude from the live set.
+        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
         const expectLive = (expected: string[], label: string): void => {
             const now = live();
             const missing = expected.filter((id) => !now.includes(id));
@@ -196,15 +198,15 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         expectLive(["c0", "c1", "c2", "c3", ...long.map((_, i) => `d${i}`)], "after turn 2");
         assert.equal(switchLines(0).length, 0, `model-only stays silent (no lane-switch lines: ${switchLines(0)})`);
 
-        // ---- FOLD 1: d0..d14 (flow [5,19]) via the plugin channel ---------
+        // ---- FOLD 1: d0..d14 (flow [6,20]) via the plugin channel ---------
         const refs2 = refsByMarkers(lastUpstreamBody, ["long 0: ", "long 14: "]);        assert.ok(refs2.get("long 0: ") && refs2.get("long 14: "), `refs for the fold ends rendered on the upstream body`);
         const m1 = switchMark();
         await fold(refs2.get("long 0: ")!, refs2.get("long 14: ")!, "pre-switch fold", summaryText("d0..d14"));
         const peekBlocks = (): Array<{ blockId: string; startSeq?: number; endSeq?: number }> =>
             (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number }>;
-        const kf1 = peekBlocks().find((b) => b.startSeq === 5 && b.endSeq === 19);
-        assert.ok(kf1, `fold 1 attested [5,19] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
-        console.log(`  ✓ fold 1 (pre-switch) attested [5,19]`);
+        const kf1 = peekBlocks().find((b) => b.startSeq === 6 && b.endSeq === 20);
+        assert.ok(kf1, `fold 1 attested [6,20] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
+        console.log(`  ✓ fold 1 (pre-switch) attested [6,20]`);
 
         // ---- turn 3: THE SWITCH — anthropic wire + model B, post-fold view -
         // the host's post-fold view keeps everything it still holds: c0..c3
@@ -298,7 +300,7 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const dbv = openSqliteDatabase(join(dir, "sessions", "index.db")).db;
         const blockRows = dbv.prepare("SELECT start_seq, end_seq, active FROM blocks WHERE session_id = ? ORDER BY start_seq").all(SID) as Array<{ start_seq: number; end_seq: number; active: number }>;
         dbv.close();
-        assert.deepEqual(blockRows.map((r) => [r.start_seq, r.end_seq]), [[1, 4], [5, 19]], `the blocks table holds EXACTLY the two fold rows, nothing else (rows: ${JSON.stringify(blockRows)})`);
+        assert.deepEqual(blockRows.map((r) => [r.start_seq, r.end_seq]), [[1, 4], [6, 20]], `the blocks table holds EXACTLY the two fold rows, nothing else (rows: ${JSON.stringify(blockRows)})`);
         // active: the kernel deactivates a block whose folded messages are gone
         // AND whose summary is not visible under the kernel's summary binding
         // (kernel/src/sync.ts stillPresent check). A synthetic host re-sends its
@@ -310,7 +312,7 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         console.log(`  ✓ blocks table: exactly ${JSON.stringify(blockRows.map((r) => [r.start_seq, r.end_seq, r.active]))}`);
 
         const eview = [...(store!.egressOpLogStore()!.egressBlockView(SID).values())].map((b) => [b.startSeq, b.endSeq] as [number, number]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-        assert.deepEqual(eview, [[1, 4], [5, 19]], `the egress block table matches: exactly the two folds (rows: ${JSON.stringify(eview)})`);
+        assert.deepEqual(eview, [[1, 4], [6, 20]], `the egress block table matches: exactly the two folds (rows: ${JSON.stringify(eview)})`);
         console.log(`  ✓ egress block table: exactly ${JSON.stringify(eview)}`);
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";

@@ -514,7 +514,11 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                         lastTextIndex = ci;
                         const clean = tagFilter.push(delta.text);
                         if (clean.length > 0) {
-                            const raw = clean === delta.text ? remapIndexInEvent(eventStr, ci) : rewriteTextDeltaEvent(eventStr, ci, clean);
+                            // #8751: the first visible text frame carries the rid stamp
+                            // (wire only; the event's delta stays clean).
+                            const stamp = opts?.getReplyStampTag?.() ?? "";
+                            const text = stamp + clean;
+                            const raw = text === delta.text ? remapIndexInEvent(eventStr, ci) : rewriteTextDeltaEvent(eventStr, ci, text);
                             yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                         }
                     } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
