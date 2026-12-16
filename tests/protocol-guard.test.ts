@@ -421,6 +421,37 @@ test("allowlist keeps the DSH 0.3 DeepSeek adapter attribution headers (exact na
     );
 });
 
+test("inspectProtocolHeaders tolerates the DSH 0.3 DeepSeek account auth + identity headers", () => {
+    // DSH 0.3's DeepSeek account adapter sends the account inference credential
+    // as x-dsh-auth-token plus x-client-platform / x-client-version on
+    // account-token model requests. The egress protocol guard 400'd the real
+    // 0.3 account lane with "Non-protocol header(s) rejected:
+    // x-client-platform, x-client-version, x-dsh-auth-token". They must pass
+    // through to the inference origin (authorization-style credential header).
+    const tolerated: Record<string, string> = {
+        "x-dsh-auth-token": "account-token",
+        "x-client-platform": "desktop-win",
+        "x-client-version": "0.3.0-rc.2",
+    };
+    assert.deepEqual(inspectProtocolHeaders(tolerated), []);
+});
+
+test("allowlist keeps the DSH 0.3 DeepSeek account auth + identity headers (exact names only)", () => {
+    const mustKeep = [
+        "x-dsh-auth-token",
+        "x-client-platform",
+        "x-client-version",
+    ];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
+    // No prefix tolerance: sibling x-client-* / x-dsh-* names stay rejected.
+    assert.deepEqual(
+        inspectProtocolHeaders({ "x-client-other": "x", "x-dsh-auth-other": "y" }),
+        ["x-client-other", "x-dsh-auth-other"],
+    );
+});
+
 test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () => {
     // Negative direction of #3617: a header that merely CONTAINS a family name
     // but does not START with it (or is not the exact x-query-id entry) is still
