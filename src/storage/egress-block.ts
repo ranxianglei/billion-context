@@ -350,6 +350,18 @@ export function rebuildEgressKstateOverlay(
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
+    // #8751: a host session's "" rows are capture-time reply rows (server
+    // replies recorded at generation time, msgid deliberately empty — the
+    // client has not minted an id yet). They must NOT pre-seed the citation
+    // space: the reply's number is minted once, when the host's echo gives it
+    // a real msgid identity. Pre-seeding it under its content hash here would
+    // create a phantom citation and — once the echo re-enters under a fresh
+    // rid — a second number for the same reply (tag drift). An IDLESS session's
+    // "" rows ARE the conversation (no host msgid ever arrives), so they stay
+    // keyed by their bytes' kernel id (2026-12-10 server-issued identity).
+    // Distinguish by the view's contents: any real host msgid row means this
+    // is a host session.
+    const hostSession = view.some((r) => r.msgid !== "" && r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("acp_summary_"));
     for (const row of view) {
         // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
         // derived here and never stored; the system row stays outside the
@@ -364,6 +376,7 @@ export function rebuildEgressKstateOverlay(
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
         if (idKey === "") {
+            if (hostSession) continue; // #8751: capture row on a host session — not citable, stays out of the citation space
             try {
                 const parsed = JSON.parse(row.bytes) as { id?: unknown };
                 idKey = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;

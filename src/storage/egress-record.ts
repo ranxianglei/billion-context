@@ -1071,11 +1071,14 @@ export function recordEgressTurn(args: {
     // identity loss it would cause is exactly what the 2026-12-09 flow-write
     // gate existed to prevent. Fail it here — before the diff, atomically,
     // nothing recorded — with the same 400-class fault the gate threw
-    // (recovery: the client re-anchors with a fresh create). Server-issued
-    // REPLIES never reach this guard: recordEgressReply records only on
-    // idless ledgers (a host ledger is skipped — the host re-sends its
-    // conversation on restart), so an idless ledger has no host ids and the
-    // guard below cannot fire for a reply.
+    // (recovery: the client re-anchors with a fresh create).
+    // Server-issued REPLIES are reconcilable here, not exempt: since #8751 the
+    // record-at-generation pass lands the captured reply as an empty-msgid
+    // orphan (bytes.id = canonical base hash) BEFORE any re-base can see it, so
+    // the reply's h_ id matches orphanBases below and demotes to "" — the echo
+    // shape #8452 always allowed. An h_ id with NO recorded orphan counterpart
+    // (a degraded turn's self-hash) still faults atomically — the #8098 bottom
+    // line is unchanged.
     // Server-issued ids are NOT client proof (see egressHasHostMsgid): the
     // fold's acp_summary_<blockId> carrier must not arm this gate on a session
     // that never carried a client id, or a pure idless session bricks after its
@@ -1322,20 +1325,27 @@ export function recordEgressGenerationOrphan(args: {
      *  an empty-msgid row with this id in bytes. */
     message: EgressSourceMsg;
     nowMs: number;
-}): void {
+}): number | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
-    if (orphanRow === undefined) return;
+    if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact
     // orphan (same canonical id + content bytes) is already in the flow, skip.
-    if (prev.some((r) => r.bytes === orphanRow.bytes)) return;
+    if (prev.some((r) => r.bytes === orphanRow.bytes)) return null;
     const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
-    if (ops.length === 0) return;
+    if (ops.length === 0) return null;
     for (const op of ops) {
         if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
     }
     args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
+    // #8751: the rid this capture mints. The reply is tagged with it on the wire
+    // so the client can read the rid back and report {rid, msgid} for the future
+    // backfill. null when nothing was recorded (idempotent skip / empty row).
+    for (const op of ops) {
+        if (op.type === "I" && op.rid > 0) return op.rid;
+    }
+    return null;
 }
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE

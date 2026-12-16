@@ -232,7 +232,9 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 - **无 id 匹配是结构化的,绝不靠哈希。** `diffEgressView` 的 occurrence-aware 脊按到达位置 + element 形状 + `contentType`(tool 行按 `toolCallId`)匹配一行,所以一行无 id 行以相同内容重发会保留其 `rid`(零 `U` op),同一行上的编辑内容则是该 rid 上的一条 `U`。`stampEgressRids` 从同一 rid 空间 stamp 活路径,所以活编号与冷重建编号按构造一致。
 - **冷加载 tag 保持稳定。** `rebuildEgressKstateOverlay`(`src/storage/egress-block.ts`)用一行 `""` 行所记字节内的内核 id 来键它,所以一条消息携带的 `m`+`rid` tag 在重启后存活,即便该行没有 msgid。
 
-**这还不做什么(暂时)。** 回显提取——客户端把服务端派发的 id 回显回来(经由 ACP tag `m`+`rid`),好让服务端仅凭 id 匹配——需要 reply 在返回客户端途中被打 tag,这是一处 wire 可见的改动。无 id 客户端目前依赖结构化匹配,它对相同重发与编辑(同一 rid 上的 `U`)都是正确的;tag-echo 精细化是未来工作。
+**现在做什么（#8751——reply 在返回途中被打 tag）。** 服务端在返回响应时，把派发的那个 `rid` 以 ACP tag（`m`+`rid`，内核 `acpTag` 同一种渲染）盖进 reply 正文，好让客户端能从 reply 正文里读出自己的 `rid`、之后上报。盖章覆盖**非流式** JSON 响应路径；记录的 op-log 字节保持 **raw**——tag 是 serve 时从行的 `rid` 派生的 wire 装饰，从不持久化（所以从不扰动 `h_` 内容哈希身份或下面的结构化匹配）。
+
+**这还不做什么（暂时）。** 完整回显提取——客户端把带 tag 的 `rid` 回显回来、服务端仅凭 id 匹配以*保留* capture 行的 `rid`（这样回显重新挂到同一行，而不是把它退役成 `D` 再以新 `rid` 重插成 `I`）——仍是未来工作，需要 op 字母表支持原地改一行的 `msgid`/`rid`（`U` 从不重编号，且 replay 交叉校验 `U.msgid`）。无 id 客户端目前依赖结构化匹配，它对相同重发与编辑（同一 rid 上的 `U`）都是正确的；tag-echo 精细化（按 id 匹配，然后 `{rid, msgid}` 回填）是未来工作。
 
 **局限与已知边界。**
 - **身份升级的重基是单向的。** 前置检查拒绝危险方向(host-id 账本在 `h_` 内容哈希下重基 → 400);反方向——无 id(`""`)账本收到 host-id 对话——把升级记为合法 re-anchor(`""` 行退役 `D`、host-id 行插入 `I`),客户端*获得*身份通道。对称 gate 需要逐账本 mode tracking(超出本 PR 范围)。推论:host-id 账本的 host 行全删后(只剩 system + `""`)不再注册为 host-id,故后续 `h_` 轮在 `""` 下 re-anchor——同一形态。

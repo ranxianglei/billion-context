@@ -750,24 +750,18 @@ export function recordEgressReply(
         // also land here: their view is empty, so the metadata stash stays the
         // persistence path for them.)
         if (view.length === 0) return false;
-        // Reply persistence in the op log is for IDLESS sessions (proxy/MCP/
-        // no-msgid), which have no other durable record — without it the last
-        // reply is lost on restart and the model's view goes stale. Host
-        // (pluginMode) sessions are deliberately NOT recorded here: the host
-        // re-sends its whole conversation on restart (replies included), and a
-        // msgid "" reply row would collide with the idless sentinel — fork
-        // copies the op log verbatim and tail-drops by msgid, and fold
-        // coordinates index rows positionally, so extra "" rows break both
-        // (every turn's reply would shift lengths and re-light dropped tails).
-        // A ledger holding any host-id row IS a host session; skip it.
-        // #8514 defense: sticky — a session that EVER held a real msgid is a
-        // host session even if a fold retired those rows from the view (the
-        // view-based check alone would wrongly record a "" reply onto such a
-        // session and collide with the idless sentinel — the exact corruption
-        // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
-            || (st.egressHasHostMsgid?.(sessionId) ?? false);
-        if (ledgerIsHost) return false;
+        // 2026-12-16 (#8751): capture-time reply recording now runs for EVERY
+        // mode — host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The
+        // reply is recorded with the server-issued "" msgid and an issued rid
+        // the moment the server returns it, so the flow table holds the reply
+        // (rid + acp tag) before the client ever echoes it — the seam a later
+        // explicit {rid, msgid} report backfills onto. The old host-skip (the
+        // reply "lives in the host's own history") is gone: the host echo no
+        // longer needs to be the FIRST durable record. A captured "" reply row
+        // is retired by the suffix-run D exemption when the host re-sends the
+        // conversation (the reply leaves the tail as the next request's rows
+        // enter), and the echoed row re-enters under the host's own msgid —
+        // the same D+I shape any moved row takes.
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
         // SEQUENCE identical to the ledger's current tail (same count, same role
         // + same kernel id at every position) is a re-continuation or a retry —
@@ -813,11 +807,13 @@ export function recordEgressReply(
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
-            // and an append never trips the armed U/D/I invariants. Keeping it
-            // unarmed also lets generic (proxy/MCP/no-msgid) clients record.
-            // The narrowing above already restricted this to IDLESS ledgers, so
-            // the request re-base guard in recordEgressTurn cannot fire here
-            // (an idless ledger has no host ids) — no bypass is needed.
+            // and an append never trips the armed U/D/I invariants. Since
+            // #8751 this runs for EVERY mode (host included) — the request
+            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
+            // against the orphan rows the record-at-generation pass already
+            // landed (bytes.id carry the canonical base), so a captured reply
+            // never faults a host ledger; the idempotency guard above usually
+            // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;
     } catch (err) {

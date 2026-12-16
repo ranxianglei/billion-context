@@ -31,7 +31,7 @@ import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
-import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { captureHandoffJson, stampEgressReplyTag, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -1586,7 +1586,17 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    return view.length > 0 ? rebuildCoreFromLog(view) : null;
+    // #8751: capture-time reply rows (msgid="") are server replies recorded at
+    // generation time. They are NOT part of the client's conversation and carry
+    // no kernel ref (never presented to the kernel — refs are minted only for
+    // request messages during prepare), so forkSnapshot's ref check would 409
+    // the whole snapshot route on them. This keeps the op-log source consistent
+    // with the in-memory pluginSnapshot, which deliberately never appends the
+    // reply (handoff-response save()). The client's conversation is the
+    // host-msgid rows — a re-sent reply is a host row too; only the trailing
+    // un-echoed capture row stays out of the fork identity source.
+    const conversation = view.filter((r) => r.msgid !== "");
+    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -5612,9 +5622,17 @@ export async function pipePluginJson(
             : stripOpenaiChatText(json, dropEmission, requestText);
         mutated = true;
     }
+    let captureRid: number | null | undefined;
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
-        reply?.save();
+        captureRid = reply?.save();
+    }
+    // #8751: stamp the server-issued rid into the assistant text on the way back
+    // (non-streaming only — the SSE pipes stream deltas before save() assigns the
+    // rid). The client's bili adapter reads the rid from the reply body.
+    if (json && captureRid !== undefined && captureRid !== null) {
+        stampEgressReplyTag(json, protocol, captureRid);
+        mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));

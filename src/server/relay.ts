@@ -1,5 +1,5 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
-import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { createHandoffReply, captureHandoffJson, stampEgressReplyTag } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2961,7 +2961,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
                 captureHandoffJson(reply, prepared.protocol, json);
-                reply?.save();
+                // #8751: save() mints the reply's rid (capture-time, empty msgid);
+                // stamp that rid into the wire body as an acp tag so the client can
+                // read it back and report {rid, msgid} for the future backfill.
+                const captureRid = reply?.save();
+                stampEgressReplyTag(json, prepared.protocol, captureRid);
                 res.end(JSON.stringify(json));
             } catch {
                 res.end(text);
