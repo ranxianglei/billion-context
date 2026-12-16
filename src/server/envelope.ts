@@ -83,7 +83,7 @@ type EnvelopeCmd = "create" | "append" | "base";
 /** The envelope AFTER parse-time normalization: a "base" handshake (#8753 ③)
  *  is resolved into the create/append it stands for, so everything downstream
  *  (splices, fences, debug) never sees "base". */
-export type ResolvedEnvelope = Omit<Envelope, "cmd"> & { cmd: "create" | "append" };
+type ResolvedEnvelope = Omit<Envelope, "cmd"> & { cmd: "create" | "append" };
 
 /** One entry: the client's stable ELEMENT id + the OpenAI WIRE message
  *  (verbatim — the server never stores client bytes; openaiToCore
@@ -517,7 +517,7 @@ export function currentBaseRid(sessionId: string): number {
  *  STORED value (not re-deriving from egress_state) is the whole point: a
  *  future retract re-points the base at an earlier message, and the stored
  *  column is the single source of truth. */
-export function readEgressBase(sessionId: string): number | null {
+function readEgressBase(sessionId: string): number | null {
     const st = getStore()?.egressOpLogStore();
     if (!st) return null;
     try { return st.getEgressBaseRid(sessionId); } catch { return null; }
