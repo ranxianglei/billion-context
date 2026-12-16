@@ -1540,10 +1540,32 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // bili-ps-N slots on the openai wire; the separate `system` field on
     // anthropic), which never aligns 1:1 to a non-leading wire element.
     const entries: Array<Record<string, unknown>> = [];
+    let leadRun = true; // leading system/developer run → hoisted, never a wire slot
     for (const m of hostMessages) {
         if (m === null || typeof m !== "object") return;
         const mm = m as Record<string, unknown>;
-        if (mm.role === "system" || mm.role === "developer") continue;
+        if (mm.role === "system" || mm.role === "developer") {
+            if (leadRun) continue;
+            // Mid-conversation host system/developer message (dsh runtime
+            // notices: "The following replaces the earlier instructions from
+            // tools:sdk", subagent mailbox instructions). dsh-llm-pi-ai
+            // appendSharedHistory converts it to a USER wire element framed
+            // as <system-reminder> when the upstream has no mid-conversation
+            // system support (openai-completions), so it IS a store message
+            // with a stable id that occupies a wire slot. Skipping every
+            // sysdev entry left the pool one short → resolveEnvelopeMsgIds
+            // bailed → no envelope and no biliMsgIds → 400 envelope_required
+            // on subagent turns after their first tool round-trip
+            // (session-4e951896, 2026-12-16: host[11]=system vs wire[11]=user).
+            // Map it to a user candidate positionally; empty content emits no
+            // wire element (appendSharedHistory drops it), so skip those.
+            const content = mm.content;
+            const empty = content == null || (typeof content === "string" && content.length === 0) || (Array.isArray(content) && content.length === 0);
+            if (empty) continue;
+            entries.push({ type: "message", id: mm.id, message: { role: "user", content: dshFpContent(content), toolCallId: mm.toolCallId } });
+            continue;
+        }
+        leadRun = false;
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
