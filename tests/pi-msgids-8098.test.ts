@@ -156,20 +156,20 @@ test("#8098 dsh: flat host entries (no nested pi shape quirks) walk the openai w
 
 // --- T1 review findings (regression) ------------------------------------
 
-test("#8098 responses: signed thinking+text entry splits into reasoning+message items → bail (unstampable by design — both id channels reject duplicate ids; T1 review finding 2)", () => {
+test("#8098 responses: signed thinking+text entry splits into reasoning+message items → reasoning rides a derived id, message keeps the entry id", () => {
     // pi-stable-ai splits one signed assistant entry into a reasoning item
-    // AND a message item. Two items for one journal entry can never map to
-    // unique ids (coreAlignEnvelopeIds and validateMsgIds both reject
-    // duplicates), so the lane bails — same as the fingerprint era. The
-    // server's hard gates then decide the turn's fate; the session is never
-    // silently re-hashed.
+    // AND a message item. The reasoning element carries a derived unique id
+    // (`a1-rs0`) and does NOT consume the candidate, so the message element
+    // stamps the entry id itself — no duplicate, no whole-turn bail.
+    // (Was bail-by-design under T1 finding 2; field repro 2026-12-16 showed
+    // the bail bricks egress sessions into an envelope_required 400 loop.)
     const signed = mAsst("a1", [{ type: "thinking", thinking: "t", thinkingSignature: "sig" }, txt("ok")]);
     const wire = [
         { type: "message", role: "user", content: [{ type: "input_text", text: "q" }] },
         { type: "reasoning", summary: [] },
         { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
     ];
-    assert.equal(laneMsgIdsForResponsesWire(wire, [mUser("u1", "q"), signed]), undefined);
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, [mUser("u1", "q"), signed]), ["u1", "a1-rs0", "a1"]);
 });
 
 test("#8098 degen: a thinking-only assistant entry (no text, no tool call) produces NO candidate (the openai-completions converter skips it — the t1-final silent h_ rebase)", () => {

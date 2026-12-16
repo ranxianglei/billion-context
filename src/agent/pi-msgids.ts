@@ -291,7 +291,7 @@ type SlotSpec =
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
     | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
-    | { kind: "norm"; cls: CandidateCls; k: number }; // consume k candidates, stamp k slots
+    | { kind: "norm"; cls: CandidateCls; k: number; reasoning?: boolean }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
  *  positional candidate pool. Returns the per-element id array (K-part
@@ -316,6 +316,7 @@ function walkSlots(
 ): string[] | undefined {
     const slots: (string | null)[] = [];
     const srvCounts = new Map<string, number>(); // #IR-CB: disambiguate byte-identical opaque items
+    const rsCounts = new Map<string, number>(); // derived reasoning-element ids per owner entry
     let p = 0;
     let fcBudget = 0;
     let fcOwnerId: string | null = null;
@@ -390,6 +391,29 @@ function walkSlots(
         }
         if (spec.k === 1) {
             const c = p < cands.length ? cands[p] : undefined;
+            if (spec.reasoning === true && c !== undefined && c.cls === "asst" && c.id !== null) {
+                // A reasoning item rides ahead of its entry's message/fc
+                // items on the responses wire. When one follows, the
+                // reasoning element must NOT consume the candidate — the
+                // message/fc element still needs it — so it stamps a
+                // derived unique id (`<owner>-rsN`, same family as `-fcN`)
+                // and leaves the candidate for its owner element. Field
+                // repro 2026-12-16: reasoning-first turns bailed whole-turn
+                // to content-derived ids and the egress gate 400'd them.
+                let follows = false;
+                for (let j = i + 1; j < wire.length; j++) {
+                    const ns = classify(wire[j], j);
+                    if (ns.kind === "norm" && ns.reasoning === true) continue;
+                    follows = ns.kind === "fc" || (ns.kind === "norm" && ns.cls === "asst");
+                    break;
+                }
+                if (follows) {
+                    const n = rsCounts.get(c.id) ?? 0;
+                    rsCounts.set(c.id, n + 1);
+                    slots.push(`${c.id}-rs${n}`);
+                    continue;
+                }
+            }
             if (c !== undefined && c.cls === spec.cls && c.id !== null) {
                 slots.push(c.id);
                 fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
@@ -653,7 +677,7 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         // the #8452 egress gate rejects it (the dsh-responses red). Drop the
         // signature requirement — the positional asst candidate IS the thinking's
         // owner; signed models match identically.
-        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1 };
+        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, reasoning: true };
         // #IR-CB: server-side opaque items — no journal source, but real wire
         // elements the envelope must cover 1:1. Bail-on-them degraded the whole
         // turn to h_ (the #8452 gate then rejects, and the next turn's anchor
