@@ -8,6 +8,13 @@ import test, { after } from "node:test";
 
 process.env.NODE_ENV = "test";
 
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused instead of served on
+// the #309 prefix-affinity lane. The anonymous e2e probe below exercises
+// the legacy lane, so pin it OFF (the plane-ON refusal is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // Hermetic state dir per repo convention (91 sibling suites): without it this
 // suite's anonymous-chain writes land in the machine-global
 // prefix-affinity.json and cross-contaminate other suites running in parallel.

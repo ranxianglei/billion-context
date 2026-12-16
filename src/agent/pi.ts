@@ -676,7 +676,7 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // the legacy full-resend stamp uses (resolveEnvelopeIdsForFullResend), so a
 // mispaired session falls to the legacy path before the minimal body is
 // ever built. The server re-canonicalizes (openaiToCore) and aligns against
-// its egress ledger, acking the tail in `x-bili-ack` ("<op_seq>,<element
+// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>,<element
 // count>"). The shared protocol half (gate mirror, openai-only wire gate,
 // minimal body, system extraction, ack state machine) lives in
 // ./envelope-attach.ts (the envelope client SDK — pi/omp ride it, dsh rides
@@ -744,14 +744,15 @@ function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<stri
 
 export { attachEnvelope as _attachEnvelopeForTest };
 
-/** Record (or reset) the ack from a response. Only consulted for the sid
- *  that just sent an envelope — a concurrent legacy response never stamps
- *  the state. 200 + well-formed ack → remember; anything else → forget
- *  (the next turn re-sends `create`, which converges the ledger). */
-// 2026-12-04 ruling (no legacy fallback): a session that 400s with
-// envelope_malformed retries `create` EVERY turn — it must be visible, not
-// a silent legacy lane (there is none). The state machine surfaces the
-// fault through client.lastError; log it once per (sid, fault).
+/** Record the ack from a response. Only consulted for the sid that just
+ *  sent an envelope — a concurrent legacy response never stamps the state.
+ *  200 + well-formed ack → remember; anything else → keep the prior ack
+ *  (#8738) and surface the fault via `lastError`; the next turn re-appends
+ *  from the retained boundary (a mid-session `create` is fenced, 2026-12-15). */
+// 2026-12-04 ruling (no legacy fallback): a session that 400s keeps its ack
+// and the fault recurs visibly through client.lastError — no silent legacy
+// lane (there is none) and no quiet create-resend (removed, #8738). Log it
+// once per (sid, fault).
 const loggedEnvelopeFaults = new Set<string>();
 function noteEnvelopeResponse(event: unknown, sid: string): void {
     const e = event as { status?: unknown; headers?: Record<string, unknown> };

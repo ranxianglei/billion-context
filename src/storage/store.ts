@@ -3170,13 +3170,19 @@ export class UnifiedStore {
      *  #8514 idless session would then 400 every subsequent legitimate
      *  kernel-minted message (a session-level false-positive brick). The
      *  `acp_summary_` prefix is the kernel's reserved anchor namespace (see
-     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. */
+     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. The
+     *  `acp_turn_sep_*` Responses ordering separator (turn-separator.ts, #2627)
+     *  is the same kind of kernel-minted, outbound-only protocol artifact — it
+     *  never reaches a client's resent history, so counting it would arm this
+     *  sticky gate on a pure record-only / idless lane the moment a fold or an
+     *  ordering repair mints one (the opencode2proxyreview brick). */
     egressHasHostMsgid(sessionId: string): boolean {
         const row = this.db.prepare(
             `SELECT 1 AS hit FROM egress_flow
               WHERE session_id = ? AND row_type = 'I'
                 AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
                 AND msgid NOT GLOB 'acp_summary_*'
+                AND msgid NOT GLOB 'acp_turn_sep_*'
               LIMIT 1`,
         ).get(sessionId);
         return row !== undefined;
@@ -3221,6 +3227,18 @@ export class UnifiedStore {
      *  the allocator for a session's next row ids. */
     egressStateMaxRid(sessionId: string): number {
         return egressRowHighWater(this.db, sessionId);
+    }
+
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  survives a fold retiring the row from the live view. Uses the
+     *  (session_id, rid) index. I rows only — U rows carry their target's rid,
+     *  D rows carry NULL, so the I row is the birth identity. */
+    egressFlowMsgidByRid(sessionId: string, rid: number): string | null {
+        const row = this.db
+            .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
+            .get(sessionId, rid) as { msgid: string | null } | undefined;
+        return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
     /** 7773: truncate the flow past op_seq — and REBUILD the materialized

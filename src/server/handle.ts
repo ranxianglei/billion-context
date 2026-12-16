@@ -68,7 +68,7 @@ import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, 
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
-import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
+import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
@@ -1916,7 +1916,9 @@ async function handleRequest(
         // #286 hard 400. Resolution is content-only (#286 lesson): protocol,
         // upstream and credentials are mutable mid-conversation and MUST NOT
         // fork the session. Requests with no usable conversation signal
-        // (empty / system-only) keep the explicit 400.
+        // (empty / system-only) keep the explicit 400. With the egress plane
+        // ON this whole lane is refused instead (owner ruling 2026-12-14,
+        // gate below) — pfa-* ids cannot survive a restart under the plane.
         // #1486: the conversation message list for hashing — extracted lazily
         // once per request and shared by the anonymous resolver below and the
         // identified-session tracking / resume detection further down. Lazy on
@@ -1938,6 +1940,28 @@ async function handleRequest(
         // so the pfa-* ledger's producer stays attributable after the fact.
         let anonProvenance: AnonymousProvenance | undefined;
         if (!clientProvided) {
+            // Owner ruling 2026-12-14: with the egress plane ON the #309
+            // anonymous lane is REFUSED instead of served. A content-derived
+            // pfa-* session records no lineage and cannot survive a proxy
+            // restart — every restart silently re-registers the conversation
+            // as a NEW anonymous session (depth reset, fold ledger orphaned;
+            // the gate-local lane B fork-bug evidence). Fail loudly BEFORE
+            // any affinity work, so refused traffic never touches the
+            // affinity index. The exemptions are exactly the
+            // zero-conversation-state requests the egress seam itself skips:
+            // side requests (title / one-shot sidecars), the count-tokens and
+            // responses-compact utilities, and the #6548 single-shot
+            // server-tool relay (which cannot carry an identity at all).
+            if (egressPlaneGateOn() && !sideRequestLike && !countTokens && !responsesCompact
+                && !(protocol === "responses" && isResponsesServerToolSingleShot(parsed))) {
+                log("warn", `400: egress plane ON + no client-provided conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing the anonymous prefix-affinity lane (#309) — owner ruling 2026-12-14`);
+                loggerLog("warn", `[identity] anonymous ${protocol} request refused while the egress plane is ON (${maskUrlsInText(upstreamOrigin)}) — send a conversation identity or set BILI_ROLLOUT_EGRESS_PLANE=0 to run the anonymous lane`);
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify(protocol === "anthropic"
+                    ? { type: "error", error: { type: "invalid_request_error", message: NO_IDENTITY_EGRESS_MESSAGE } }
+                    : { error: { type: "invalid_request_error", message: NO_IDENTITY_EGRESS_MESSAGE } }));
+                return;
+            }
             anonAffinity = prefixAffinity.resolve(affinityMessageList());
             if (!anonAffinity) {
                 // #6548: a single-shot server-tool-only Responses call (the

@@ -326,3 +326,46 @@ test("one-shot gate: epoch replacement (latched) → the new epoch's over-window
         await env.close();
     }
 });
+
+// F (POSITIVE, restart continuation): the kill→respawn restart case. A
+// compression-managed session (committed fold) is restored after the kill with
+// its trusted usage evidence ABSENT (the egress stream's lastInputTokens did
+// not survive the kill). The regrown over-window payload must re-arm the
+// bounded fold instead of being forwarded as-is and killed by the host with
+// CONTEXT_WINDOW_EXCEEDED (dsh restart-lanes R0/R1/R2). This is the exact
+// discriminating pair of case B2: B2 keeps the trusted usage (fits), so the
+// gate still holds; here the usage is lost, so the re-arm lets the fold run.
+test("one-shot gate: restart continuation — managed session, usage lost on restart, regrown over-window → re-arms the fold", async () => {
+    const env = await startPair();
+    try {
+        // Shot one commits a fold (the session is now compression-managed).
+        const r1 = await post(env.proxyPort, env.upstreamPort, "oneshot-rearm", overWindowPayload());
+        assert.equal(r1.status, 200, r1.body.slice(0, 300));
+        const s = getSession("oneshot-rearm");
+        assert.ok((s.state.stats?.compressionCount ?? 0) > 0, "shot one committed (precondition: the session is compression-managed)");
+
+        // Simulate the restart cold-load: the trusted usage evidence did not
+        // survive the kill. The one-shot fold is spent (compressionCount>0),
+        // but there is no usage saying the current payload fits.
+        s.stats.lastInputTokens = 0;
+        s.stats.lastInputTokensSource = undefined;
+
+        // Shot two: the regrown over-window payload. WITHOUT the re-arm the
+        // gate blocks (compression-managed, exactly like case B2) and the turn
+        // goes out unfolded — the host kills it. WITH the re-arm the fold fires.
+        const summaryCallsBefore = env.calls.filter((c) => !c.stream).length;
+        const r2 = await post(env.proxyPort, env.upstreamPort, "oneshot-rearm", [
+            { role: "user", content: "start the task" },
+            { role: "user", content: "A".repeat(24000) },
+            { role: "user", content: "A".repeat(24000) },
+            { role: "user", content: "C".repeat(60000) },
+        ]);
+        assert.equal(r2.status, 200, "the regrown over-window payload is folded and forwarded, not withheld (r.status=" + r2.status + " " + r2.body.slice(0, 300) + ")");
+        assert.ok(env.calls.filter((c) => !c.stream).length > summaryCallsBefore, "the re-arm fired: a new summarization call (the restart continuation folds instead of being stranded)");
+        assert.equal(getSession("oneshot-rearm").stats.overflowRearms, 1, "the re-arm counter incremented");
+        const forwarded = env.calls.filter((c) => c.stream).at(-1);
+        assert.ok(forwarded && forwarded.body.includes("SUMMARY: the large recent messages"), "the re-armed summary is in the forwarded payload");
+    } finally {
+        await env.close();
+    }
+});

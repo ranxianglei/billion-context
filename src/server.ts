@@ -846,7 +846,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             // Plugin envelope fault (discussions/7978): malformed envelope
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
-            // client's recovery is to re-send cmd=create (full branch).
+            // client keeps its ack (#8738) and re-appends from the retained
+            // boundary — a mid-session cmd=create is fenced (2026-12-15).
             if (err instanceof EnvelopeRejectError) {
                 // The 400 body goes to the client only — without this line a
                 // drifting client (malformed / gate-off / wrong-lane) leaves
@@ -2393,6 +2394,18 @@ export const armJudgingWallLogged = new Set<string>();
  *  Process-lifetime like armJudgingWallLogged; never cleared. Not exported:
  *  used only inside preflightCompressIfNeeded (unused-exports gate #1440 P6). */
 const preflightGateBlockedLogged = new Set<string>();
+
+/** dsh restart continuation (kill→respawn): how many times the preflight one-shot gate will
+ *  let an ALREADY-FOLDED session fold again while its payload provably overflows
+ *  the effective window. The gate is one-fold-per-session-life by design (#726/
+ *  #4079); a kill→respawn restart can strand such a session over the window with
+ *  the shot spent, and every continuation turn then gets CONTEXT_WINDOW_EXCEEDED
+ *  from the host. Bounding the re-arm keeps recovery possible (a fold that DOES
+ *  shrink the payload clears the condition and resets the counter) while a fold
+ *  that cannot shrink the payload still stops after this many attempts instead of
+ *  looping the #726 abort class. Not exported: used only inside
+ *  preflightCompressIfNeeded (unused-exports gate #1440 P6). */
+const OVER_WINDOW_REARM_BUDGET = 2;
 
 // #1840: best-known OUTPUT ceiling for the request's model, resolved through
 // the SAME source chain (and rank order) the output-headroom fallback uses
@@ -4332,6 +4345,13 @@ export async function preflightCompressIfNeeded(
             return { failFast: true, status: 413, message: countMessage, retryable: false, respond: !res.writableEnded };
         }
     }
+    // Restart continuation: the payload fits (the trigger no longer fires) — the over-window
+    // episode is over. Reset the re-arm budget so a future episode starts
+    // fresh and a healthy session never accumulates re-arms.
+    if (!triggerFires && (session.stats.overflowRearms ?? 0) > 0) {
+        session.stats.overflowRearms = 0;
+        markDirty(session);
+    }
     if (limit <= 0 || !model || !triggerFires) return prepared;
     // One-shot fold gate: proxy-driven preflight folding gets exactly ONE
     // effective attempt per session lifecycle. Once the session has been
@@ -4362,11 +4382,40 @@ export async function preflightCompressIfNeeded(
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
     if (compressionCommitted || preflightSpent) {
-        if (!preflightGateBlockedLogged.has(session.id)) {
-            preflightGateBlockedLogged.add(session.id);
-            log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted by a client disconnect"}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
+        // dsh restart continuation (kill→respawn): the one-shot gate must not strand a
+        // session whose payload provably overflows the effective window. A
+        // kill→respawn restart can leave compressionCount>0 (the fold shot
+        // spent) while the restored payload already exceeds the window — every
+        // continuation turn then forwards as-is and the host kills it with
+        // CONTEXT_WINDOW_EXCEEDED (dsh-specific: pi folds on its own). Re-arm:
+        // let such a session fold AGAIN, bounded by OVER_WINDOW_REARM_BUDGET.
+        // "Provably overflows" = the restart cold-load case ONLY: we hold NO
+        // trusted upstream reality at all (the usage evidence was lost across the
+        // kill), so the over-window estimate stands uncontradicted. This is the
+        // dsh restart-continuation stranding this re-arm exists to fix. A session
+        // that DOES carry trusted usage is NOT re-armed in either direction:
+        // usage that FITS (only the estimate says over) is the #2313 estimate-only
+        // case the gate deliberately forwards, and usage already AT/OVER the window
+        // is the #1195 in-request-refold + egress-fuse case — re-arming it here
+        // re-enters a preflight fold whose re-prepare can mint a self-generated
+        // content-hash id and trip the #8452 egress_identity gate (hard 400; this
+        // is what crashed dsh-IR-IR-S0-CB t5a). Falling through re-enters the
+        // normal path below (#2313/#2490 arbitration + fit judgment before any
+        // fold); the reset fires when the payload fits again (the trigger stops
+        // firing), so a healthy session never accumulates re-arms and a fold that
+        // cannot shrink the payload stops after BUDGET attempts (#726 abort class).
+        const rearms = session.stats.overflowRearms ?? 0;
+        if (!hasUpstreamReality && rearms < OVER_WINDOW_REARM_BUDGET) {
+            session.stats.overflowRearms = rearms + 1;
+            markDirty(session);
+            log("warn", `[${session.id}] preflight trigger fired and the one-shot fold is spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted"}) — payload over window ${limit}, trusted reality absent (restart cold-load): re-arming the fold (${rearms + 1}/${OVER_WINDOW_REARM_BUDGET}, dsh restart continuation)`);
+        } else {
+            if (!preflightGateBlockedLogged.has(session.id)) {
+                preflightGateBlockedLogged.add(session.id);
+                log("warn", `[${session.id}] preflight trigger fired but the session's one-shot fold is already spent (${compressionCommitted ? `session compression-managed (${session.state.stats?.compressionCount} committed fold(s))` : "an earlier fold attempt was aborted by a client disconnect"}) — forwarding as-is; overflow recovery stays with #1195 in-request refold and the egress fuse`);
+            }
+            return prepared;
         }
-        return prepared;
     }
     // #3846: an earlier local 413 for THIS origin+model at an equal or wider
     // window is independent evidence the payload cannot fit here — the

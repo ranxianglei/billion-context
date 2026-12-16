@@ -459,7 +459,14 @@ async function main() {
   // only for Lane E (pass ENVELOPE_ROLLOUT explicitly) so Lanes A/B keep
   // measuring the baseline (plane-off) behavior.
   const ENVELOPE_ROLLOUT = { egressPlane: true, pluginEnvelope: true };
-  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : null) =>
+  // Default (no --snapbase-full): EXPLICIT egressPlane:false. The knob
+  // flipped to DEFAULT-ON with the 2026-12-09 ruling (unset config key =
+  // ON), and the 2026-12-14 identity ruling refuses anonymous requests
+  // under the plane — so "key absent" is no longer the plane-off baseline
+  // Lanes A/B measure. Writing false explicitly keeps the documented
+  // default-gate semantics (plane-off baseline, byte-comparable to
+  // pre-plane runs) instead of silently inheriting the ON default.
+  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : { egressPlane: false }) =>
     fs.writeFileSync(
       biliConfig,
       JSON.stringify(
@@ -479,8 +486,9 @@ async function main() {
           // --snapbase-full: run the egress op-log plane fully ON for the
           // WHOLE invocation (rollout.features.egressPlane — the retired
           // snapBase v2 key would be a silent no-op now). Absent flag =
-          // plane off (the shipped default), so a normal gate run stays
-          // byte-identical to pre-plane. --envelope alone keeps Lanes A/B
+          // EXPLICIT egressPlane:false — the knob is DEFAULT-ON since the
+          // 2026-12-09 ruling, so the baseline must be written out, not
+          // implied by an absent key. --envelope alone keeps Lanes A/B
           // plane-off too (baseline-comparable): Lane E rewrites this file
           // with egressPlane+pluginEnvelope ON and restarts the proxy for
           // its own legs (the envelope is gated under egressPlane by
@@ -842,9 +850,11 @@ async function main() {
     // The single id protocol on the REAL model, with database assertions.
     // Client: a scripted pi-wire envelope client (x-bili-plugin: pi +
     // x-acp-session: <SID> -> the egress ledger key IS the SID). This is
-    // the reference client shape from discussions/7978: create on cold
-    // start, append only after a 200 + well-formed x-bili-ack, the ONLY
-    // recovery from a 400 envelope fault is re-creating the full branch.
+    // the reference client shape from discussions/7978: create ONLY as the
+    // session's first message (the 2026-12-15 fence: a create on a live
+    // ledger is refused, envelope_create_not_first), append only after a
+    // 200 + well-formed x-bili-ack. There is NO mid-session create recovery
+    // anymore — a 400 envelope fault mid-session spends the session (new sid).
     // Real harness clients (pi via src/agent/pi.ts; dsh/opencode later)
     // share the same state machine (EnvelopeClientState) — the wire shape
     // and the ledger are what this lane pins.
@@ -864,9 +874,9 @@ async function main() {
       //     state is the branch's surviving subsequence (head + contiguous
       //     client-id tail, h_ re-derivation allowed on content-changed
       //     rows — the fold compresses and re-derives ids);
-      //   - zero U ops PRE-FOLD (steady-state convergence is via
-      //     reanchor/create — never in-place byte drift; post-fold
-      //     create-convergence may U the fold's re-derived rows);
+      //   - zero U ops PRE-FOLD (steady-state convergence is via append —
+      //     never in-place byte drift; post-fold the fold's re-derived rows
+      //     may legally be U'd);
       //   - egress_debug ids plane: the row matching THIS request (cmd +
       //     entry count + anchorId — 400'd attempts and the egress probe
       //     leave empty rows that shadow the last-row) carries
@@ -898,8 +908,8 @@ async function main() {
           // segment + a contiguous tail of client ids (newest content is
           // verbatim), with content-changed rows re-derived to h_ ids between
           // them (the fold compresses — id re-derivation is legitimate fold
-          // behavior; the next client create re-pins ids where content
-          // matches, proven by the E3/E4 convergence legs). Checkable form:
+          // behavior; the client's subsequent appends carry the surviving
+          // tail forward, proven by the E3/E4 convergence legs). Checkable form:
           // Contract: non-h_ elements form an order-preserving subsequence of
           // sentIds with GAPS ALLOWED (the fold drops rows — e.g. a25 — and the
           // dropped ids legitimately vanish from the surviving state), and the
@@ -908,8 +918,8 @@ async function main() {
           // asserted: h_ rows + the summary carrier legitimately add rows.
           // A fold can fire DURING this request (preflight window shrink):
           // the turn's recording is then the fold batch itself (D-all +
-          // I h_/summary rows) and none of this request's ids go live until
-          // the NEXT create re-pins them (one-turn convergence — the
+          // I h_/summary rows) and the request's ids go live with the
+          // following appends (one-turn convergence — the
           // following request's check is the proof; gate #8 E2 req#1 measured
           // the pure h_ fold state after exactly this turn).
           const curMaxOp = Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0);
@@ -918,16 +928,16 @@ async function main() {
           if (els.length === 0) {
             problems.push("post-fold state is empty");
           } else if (foldThisTurn) {
-            checks.warns.push("fold fired THIS turn (D ops since this client's start) — turn's recording is the fold itself; sent ids re-pin on the next create (one-turn convergence, checked there)");
+            checks.warns.push("fold fired THIS turn (D ops since this client's start) — turn's recording is the fold itself; convergence is proven by the following request's check");
           } else {
             const nonH = els.filter((x) => !x.startsWith("h_"));
             // State rows OUTSIDE this request's branch: the egress plane also
             // records the MODEL RESPONSE of turns whose reply the client never
             // re-sent (e.g. a leg's final question) — those carry server-side
-            // row ids and are re-pinned by the next client create. Not a
-            // protocol failure: warn, and exclude them from the ordering proof.
+            // row ids. Not a protocol failure: warn, and exclude them from
+            // the ordering proof.
             const foreign = nonH.filter((x) => !sentIds.includes(x));
-            if (foreign.length) checks.warns.push(`req: ${foreign.length} state element(s) outside this request's branch (server-recorded, re-pinned by the next create): ${JSON.stringify(foreign.slice(0, 3))}`);
+            if (foreign.length) checks.warns.push(`req: ${foreign.length} state element(s) outside this request's branch (server-recorded): ${JSON.stringify(foreign.slice(0, 3))}`);
             let si = 0, okSub = true;
             for (const x of nonH) {
               if (!sentIds.includes(x)) continue; // foreign (warned above)
@@ -943,10 +953,10 @@ async function main() {
           }
         }
         // Zero-U is the STEADY-STATE invariant (appends are pure I ops);
-        // post-fold create-convergence may legally U the fold's re-derived
-        // rows (7439 ruling 5: server bytes win).
+        // post-fold the fold's re-derived rows may legally be U'd
+        // (7439 ruling 5: server bytes win).
         const u = db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${sid}' AND row_type='U'`);
-        if (u !== "0" && !isFolded) problems.push(`U ops present (${u}) pre-fold — envelope convergence must be reanchor/create, never in-place drift`);
+        if (u !== "0" && !isFolded) problems.push(`U ops present (${u}) pre-fold — envelope convergence must be append/reanchor, never in-place drift`);
         // The last egress_debug row is NOT necessarily this request's: 400'd
         // attempts and the egress probe leave empty-ids-plane rows that
         // shadow it. Scan recent rows for the one matching THIS request
@@ -990,25 +1000,35 @@ async function main() {
       };
 
       // Scripted envelope client v5 — mirrors EnvelopeClientState (pi.ts):
-      // create until a 200+x-bili-ack acks a non-first entry, then append
-      // the tail after the ack anchor; any 400 envelope fault (or missing
-      // ack) resets to create. Fresh instance = restarted client process
-      // (no in-memory ack memory).
+      // create ONLY as the session's first message (owner ruling 2026-12-15
+      // "封死": a create on a live ledger dies 400 envelope_create_not_first),
+      // then append the tail after the ack anchor forever after. A fresh
+      // instance = restarted client process: it must inherit the acked
+      // boundary (seedAckedId) or the fence spends the session — a restarted
+      // client WITHOUT a persisted ack cannot prove its boundary and its
+      // create is correctly refused.
       // Wire contract (discussions/7978 v5): entries are OpenAI WIRE messages
       // — [{id, msg}] where msg is the wire element itself, agentic shapes
       // included (v4's text-only entries 400'd on any real tool session).
       // EVERY successful request runs perReqCheck() right after its response.
-      const envClient = (sid, seed = []) => {
+      const envClient = (sid, seed = [], seedAckedId = null) => {
         const entries = seed.map((e) => ({ id: e.id, msg: { ...e.msg } }));
         const checks = { n: 0, fails: [], warns: [], lastOpSeq: Number(db(`SELECT COALESCE(MAX(op_seq),0) FROM egress_flow WHERE session_id='${sid}'`) ?? 0) };
-        let ackedId = null;
+        // A restarted client inherits the acked boundary — WITHOUT it the next
+        // request is a create, which the 2026-12-15 fence refuses on a live
+        // ledger (envelope_create_not_first): the session would be spent.
+        let ackedId = seedAckedId;
         // Restarted clients inherit the seed's ids — the fresh counter must
         // continue PAST them or new ids collide with seeded ones (duplicate
-        // -> 400 envelope_malformed on every re-create).
+        // ids 400 envelope_malformed on every request).
         let n = seed.reduce((m, e) => Math.max(m, Number(String(e.id).replace(/\D/g, "")) || 0), 0);
         const shape = () => {
           const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
-          if (ackedId !== null && at > 0 && at < entries.length - 1)
+          // at >= 0 (not > 0): the acked element at index 0 is a valid anchor
+          // — the tail after it is everything else. (at > 0 would send a
+          // create on turn 2, which the 2026-12-15 fence refuses on a live
+          // ledger.) create is the FIRST-MESSAGE bootstrap only.
+          if (ackedId !== null && at >= 0 && at < entries.length - 1)
             return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
           return { v: 1, cmd: "create", entries: entries.slice() };
         };
@@ -1040,8 +1060,13 @@ async function main() {
           });
           const text = await resp.text();
           if (resp.status === 400 && resp.headers.get("x-bili-env-fault")) {
-            // The ONLY recovery: re-create the full branch. Cap the streak —
-            // a persistently malformed create must fail the lane, not livelock.
+            // 400 envelope fault → the scripted client's old recovery was a
+            // full re-create. Under the 2026-12-15 fence that recovery only
+            // exists while the ledger is EMPTY: mid-session a re-create dies
+            // envelope_create_not_first and the faultStreak throws — the lane
+            // goes red loudly instead of silently re-seeding. Cap the streak
+            // so a persistently malformed first-message create fails, not
+            // livelocks.
             if (++faultStreak > 3) throw new Error(`envelope fault 400 x${faultStreak} (${resp.headers.get("x-bili-env-fault")}): ${text.slice(0, 300)}`);
             ackedId = null;
             return post(url, model);
@@ -1063,7 +1088,7 @@ async function main() {
           const elsNow = () => stateRows(sid).filter((m) => m !== "egress-system");
           // A pure fold view (no sent id live, rows all h_/summary) is a
           // TERMINAL state for this turn — the fold batch IS the recording;
-          // sent ids only go live on the next create. Don't burn the 30s.
+          // sent ids go live with the following appends. Don't burn the 30s.
           const isFoldView = (els) =>
             els.length > 0 && !els.some((x) => sentIds.includes(x)) &&
             els.every((x) => x.startsWith("h_") || x.startsWith("acp_summary_"));
@@ -1089,7 +1114,7 @@ async function main() {
           push({ role: "assistant", content: text || "…", reasoning_content: reasoning || "", tool_calls: [{ id: tcId, type: "function", function: { name: toolName, arguments: JSON.stringify(args ?? {}) } }] });
           push({ role: "tool", tool_call_id: tcId, content: result || "" });
         };
-        return { entries, checks, user, assistant, toolExchange };
+        return { entries, checks, user, assistant, toolExchange, get ackedId() { return ackedId; } };
       };
       // The relay (18081) serves the OpenAI endpoint at the ROOT
       // /chat/completions (no /v1) — same shape Lane B's dsh profile uses
@@ -1157,8 +1182,12 @@ async function main() {
       const maxRidBefore = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);
 
       // Shrink the window + RESTART the proxy (server-side restart leg) and
-      // use a FRESH client instance (client-side restart leg: no in-memory
-      // ack memory -> create). The ledger persists in the DB, so numbering
+      // use a FRESH client instance (client-side restart leg) that INHERITS
+      // the acked boundary (c1.ackedId) — the host persisted it across the
+      // process restart. A fresh client WITHOUT the boundary would send a
+      // create, which the 2026-12-15 fence refuses on a live ledger (the
+      // session would be spent — that is the ruling, and E2 witnesses the
+      // converged path instead). The ledger persists in the DB, so numbering
       // continues; the now-oversized history must fold.
       biliConfigFor(G.smallWindow, ENVELOPE_ROLLOUT);
       await killProxy();
@@ -1172,7 +1201,7 @@ async function main() {
       let e2Retried = false;
       let c2;
       try {
-        c2 = envClient(SID, c1?.entries ?? []);
+        c2 = envClient(SID, c1?.entries ?? [], c1?.ackedId ?? null);
         finalE2 = await c2.user("Without sending anything new, reply with ONLY the TITLE line of section S07. Do not re-send any chunk.");
         if (!has(finalE2, CODEWORDS[6])) {
           // model nondeterminism guard: the S07 marker is byte-verified in the
@@ -1186,7 +1215,7 @@ async function main() {
       }
       const sE2 = slice(mE2);
       record("E", "E2 turn completes after window shrink + proxy + client restart", e2ok, e2ok ? "" : e2why);
-      record("E", "post-restart turn speaks the envelope again (fresh client process -> create)", /envelope: create entries=/.test(sE2), "");
+      record("E", "post-restart turn speaks the envelope again (fresh client process -> append on the inherited ack)", /envelope: append anchor=/.test(sE2), "");
       record("E", "S07 recalled from FOLDED context", has(finalE2, CODEWORDS[6]), `final="${finalE2.trim().slice(0, 80)}"`);
       record("E", "fold fired (D ops in the ledger)", db(`SELECT COUNT(*) FROM egress_flow WHERE session_id='${SID}' AND row_type='D'`) !== "0", "");
       record("E", "post-fold per-request DB alignment (state = surviving tail, zero U, egress_debug ids plane)", e2ok && c2.checks.fails.length === 0, c2.checks.fails[0] ?? (c2.checks.warns.length ? `${c2.checks.n} checked — ${c2.checks.warns.length} warn(s): ${c2.checks.warns[0]}` : `${c2.checks.n} requests checked`));
@@ -1231,30 +1260,30 @@ async function main() {
       await killProxy();
       if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg 3)"));
 
-      // E3: yet another fresh client AFTER the fold — create must converge
-      // over the FOLDED ledger (retired rows gone, summary row live) without
-      // dying; this is the #7884-class guarantee: restart + compression can
-      // never wedge the numbering.
+      // E3: yet another fresh client AFTER the fold — the append (on the
+      // inherited ack) must converge over the FOLDED ledger (retired rows
+      // gone, summary row live) without dying; this is the #7884-class
+      // guarantee: restart + compression can never wedge the numbering.
       let e3ok = true, e3why = "", finalE3 = "";
       let c3;
       try {
-        c3 = envClient(SID, c2?.entries ?? []);
+        c3 = envClient(SID, c2?.entries ?? [], c2?.ackedId ?? null);
         finalE3 = await c3.user("Reply with exactly: OK");
       } catch (err) {
         e3ok = false;
         e3why = String(err?.message ?? err).slice(0, 160);
       }
-      record("E", "E3 turn completes post-fold (create converges over folded ledger)", e3ok, e3ok ? "" : e3why);
+      record("E", "E3 turn completes post-fold (append converges over folded ledger)", e3ok, e3ok ? "" : e3why);
       record("E", "E3 per-request DB alignment", e3ok && c3.checks.fails.length === 0, c3?.checks.fails[0] ?? (c3?.checks.warns.length ? `${c3?.checks.n ?? 0} checked — ${c3?.checks.warns.length} warn(s): ${c3?.checks.warns[0]}` : `${c3?.checks.n ?? 0} requests checked`));
 
-      // RESTART #3 + E4: a full in-turn create→APPEND cycle on the folded
+      // RESTART #3 + E4: a full in-turn append→append cycle on the folded
       // ledger — post-fold in-turn appends must also align per-request.
       await killProxy();
       if (!(await startProxy(ctx))) throw new Error(proxyFailHint("proxy restart failed (envelope leg 4)"));
       let e4ok = true, e4why = "", finalE4 = "";
       let c4;
       try {
-        c4 = envClient(SID, c3?.entries ?? c2?.entries ?? []);
+        c4 = envClient(SID, c3?.entries ?? c2?.entries ?? [], c3?.ackedId ?? c2?.ackedId ?? null);
         const rE4 = await c4.user("Reply with exactly: OK");
         c4.assistant(rE4);
         finalE4 = await c4.user("Reply with exactly: FINE");
@@ -1262,7 +1291,7 @@ async function main() {
         e4ok = false;
         e4why = String(err?.message ?? err).slice(0, 160);
       }
-      record("E", "E4 create→append pair completes after the THIRD restart (post-fold in-turn append)", e4ok && /FINE/.test(finalE4), e4ok ? `final="${finalE4.trim().slice(0, 40)}"` : e4why);
+      record("E", "E4 in-turn append pair completes after the THIRD restart (post-fold in-turn append)", e4ok && /FINE/.test(finalE4), e4ok ? `final="${finalE4.trim().slice(0, 40)}"` : e4why);
       record("E", "E4 post-fold in-turn append aligned per-request", e4ok && c4.checks.fails.length === 0, c4?.checks.fails[0] ?? (c4?.checks.warns.length ? `${c4?.checks.n ?? 0} checked — ${c4?.checks.warns.length} warn(s): ${c4?.checks.warns[0]}` : `${c4?.checks.n ?? 0} requests checked`));
 
       const maxRidAfter = Number(db(`SELECT COALESCE(MAX(rid),0) FROM egress_flow WHERE session_id='${SID}'`) ?? 0);

@@ -124,6 +124,12 @@ const WAIVERS = new Map([
     // consume them through applyEgressTransforms' parameter types); keep the
     // exports so the user-plugin contract stays named at its definition site.
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
+    // #8732 review lane: IdRun is the element-run id shape returned by the
+    // EXPORTED runsOfIds(); stage0.ts and tests/opencode2-run-seam.test.ts
+    // consume it structurally off the return value (no nominal import of IdRun
+    // itself), so the export stays for declaration emit. Remove when IdRun
+    // gains a nominal cross-file import.
+    ["src/msgid-pin.ts", new Set(["IdRun"])],
 ]);
 
 const findings = [];

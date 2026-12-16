@@ -27,8 +27,9 @@
  *     is a controlled update, the armed gate's only allowed U);
  *  4. declared identical resend (zero-op diff) → records nothing, no fault;
  *  5. declared chain turn on an EMPTY ledger (bootstrap) → records;
- *  6. undeclared tail-only turn → permissive diff as before (the guard is
- *     declaration-driven; generic clients may edit their own history);
+ *  6. undeclared tail-only turn → records without a chain fault (the guard is
+ *     declaration-driven), and the replacement is FROZEN — no U (the
+ *     2026-12-16 no-U ruling; the permissive "edit = +U" contract is gone);
  *  7. host-id ledger + declared h_ tail → EgressIdentityFaultError FIRST
  *     (the re-base guard keeps precedence — identity loss outranks anchor);
  *  8. host-id ledger + declared msgid tail-only (D-run diff) →
@@ -168,16 +169,25 @@ test("5: declared chain turn on an EMPTY ledger (bootstrap) → records", { time
     );
 });
 
-test("6: UNDECLARED tail-only turn → permissive diff as before (the guard is declaration-driven)", { timeout: 60_000 }, () => {
+test("6: UNDECLARED tail-only turn → records without a chain fault; the replacement is FROZEN, no U (2026-12-16 no-U ruling)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-6";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    // No previous_response_id declaration: a generic client may edit/replace
-    // its own history (the rollout gate must not brick it — recordEgressTurn
-    // armed-doc). The fault fires on the DECLARATION, not on the diff shape.
+    // No previous_response_id declaration: the chain fault fires on the
+    // DECLARATION, not on the diff shape — an undeclared tail-only turn
+    // must not fault (the rollout gate must not brick a generic client).
+    // What the 2026-12-16 no-U ruling CHANGED: the replacement no longer
+    // overwrites anything. The h_ ids blank to the server-issued "" identity,
+    // the row pairs with the ledger's first ""-row by occurrence and is
+    // FROZEN to the accepted bytes; the row that vanished ("the answer")
+    // retires as a D. A U row is an error now, in every mode.
     const view = turn(st, sid, [M(H(3), "replaced history")]);
-    assert.equal(view.length, 2, "the permissive diff still records (U + D-run); only declared chain turns fault");
-    assert.ok(view.some((r) => r.bytes === JSON.stringify(M(H(3), "replaced history"))), "the new bytes are in the view");
+    assert.equal(view.length, 2, "system + the frozen survivor — the turn recorded without faulting");
+    assert.ok(view.some((r) => r.bytes.includes("hello")), "the survivor carries the LEDGER's accepted bytes");
+    assert.ok(!view.some((r) => r.bytes.includes("replaced history")), "the replacement never overwrote the accepted row");
+    const db = dbOf(st);
+    const uCount = Number((db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { c: number }).c);
+    assert.equal(uCount, 0, "no U row exists — the no-U contract holds for undeclared turns too");
 });
 
 test("7: host-id ledger + declared h_ tail → EgressIdentityFaultError FIRST (identity outranks anchor)", { timeout: 60_000 }, () => {
