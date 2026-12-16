@@ -8,9 +8,10 @@
 //
 //   R1  opencode.db messages <-> egress_flow msgids: deduped (first
 //       occurrence), count AND order strictly equal. The system sentinel
-//       (msgid='egress-system') is excluded from the flow side; '' /
-//       acp_summary_* rows are KEPT (they are divergences) but reported
-//       separately, with a secondary "real messages only" comparison.
+//       (msgid='egress-system') is excluded from the flow side; '' (transient
+//       pre-echo, #8751) and acp_summary_* (fold carrier) rows are non-host
+//       kernel artifacts — excluded from the reconciliation and reported by
+//       count, with a secondary "real messages only" comparison.
 //   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
 //       (I splices after payload.after, D removes the pos span
 //       payload.{start,end}, U rewrites the write clock) compared row-for-
@@ -166,9 +167,11 @@ if (proxy) {
   // messages and, per the commit contract, "never fault a host ledger". The host-message
   // reconciliation below must therefore exclude them; counting them made R1 false-FAIL
   // the moment #8751 landed on master (run12 native ckpt1-3: ''-rows 40/47/60 while the
-  // real-messages-only comparison stayed MATCH). This brings the primary verdict in line
-  // with the real-messages-only comparison below, which already filters msgid !== "".
-  const flowAll = dedup(flowI.filter((r) => !sysSentinel(r) && r.msgid !== "").map((r) => r.msgid));
+  // real-messages-only comparison stayed MATCH). Fold carriers (acp_summary_*, minted by
+  // the kernel at a compression point) are non-host kernel artifacts in the same class —
+  // never host messages either — so the primary verdict excludes them too, bringing it
+  // fully in line with the real-messages-only comparison below (identical filter).
+  const flowAll = dedup(flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !String(r.msgid).startsWith("acp_summary_")).map((r) => r.msgid));
   const emptyRows = flowI.filter((r) => r.msgid === "").length;
   const carrierRows = flowI.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_")).length;
   let firstDiv = -1;

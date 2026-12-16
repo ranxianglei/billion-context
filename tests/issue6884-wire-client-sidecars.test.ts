@@ -300,4 +300,8 @@ test("isOpencodeTitleRequest: opencode 2.x pins the title identity in the SYSTEM
     assert.equal(isOpencodeTitleRequest("openai", { tools: [{ type: "function", function: { name: "bash" } }], system: TITLE_SYSTEM, messages: [{ role: "user", content: "x" }] }), false, "tools veto beats the carrier");
     // A main-agent prompt is NOT the title carrier.
     assert.equal(isOpencodeTitleRequest("openai", { system: "You are an AI agent running in OpenCode, a coding agent harness.", messages: [{ role: "user", content: "x" }] }), false, "main prompt is not the title carrier");
+    // head-scope: the phrase quoted DEEPER inside a carrier does not identify it (#6104).
+    assert.equal(isOpencodeTitleRequest("openai", { system: "preamble\n\nYou are a title generator quoted here", messages: [{ role: "user", content: "x" }] }), false, "mid-carrier quote is not head-scoped");
+    // trimStart: leading whitespace on the carrier is the same prompt.
+    assert.equal(isOpencodeTitleRequest("openai", { system: "   You are a title generator. x", messages: [{ role: "user", content: "x" }] }), true, "leading whitespace trimmed");
 });
