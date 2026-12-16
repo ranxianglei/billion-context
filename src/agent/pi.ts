@@ -676,8 +676,8 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // the legacy full-resend stamp uses (resolveEnvelopeIdsForFullResend), so a
 // mispaired session falls to the legacy path before the minimal body is
 // ever built. The server re-canonicalizes (openaiToCore) and aligns against
-// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>,<element
-// count>"). The shared protocol half (gate mirror, openai-only wire gate,
+// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>"). The
+// shared protocol half (gate mirror, openai-only wire gate,
 // minimal body, system extraction, ack state machine) lives in
 // ./envelope-attach.ts (the envelope client SDK — pi/omp ride it, dsh rides
 // the same instance shape); this module supplies pi's host-specific piece:

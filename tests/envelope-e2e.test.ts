@@ -152,7 +152,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         const r1 = await post(mbody({ v: 1, cmd: "create", entries: [entry("u1", "user", "hello")] }));
         assert.equal(r1.status, 200, `create turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         const ack1 = r1.header("x-bili-ack");
-        assert.match(ack1 ?? "", /^\d+,1$/, `create acks the branch count (got ${String(ack1)})`);
+        assert.match(ack1 ?? "", /^\d+$/, `create acks its record (got ${String(ack1)})`);
         assert.equal(r1.header("x-bili-env-fault"), null);
         await settle();
         assert.ok(stateMsgids().includes("u1"), `client id must land in the ledger (got ${JSON.stringify(stateMsgids())})`);
@@ -168,7 +168,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.equal(r2.status, 200, `append turn must succeed (got ${r2.status}: ${r2.body.slice(0, 200)})`);
         await settle();
         const ack2 = r2.header("x-bili-ack");
-        assert.match(ack2 ?? "", /^\d+,3$/, `append acks the grown branch (got ${String(ack2)})`);
+        assert.match(ack2 ?? "", /^\d+$/, `append acks the grown branch (got ${String(ack2)})`);
         await settle();
         const ids2 = stateMsgids();
         for (const id of ["u1", "a1", "u2"]) assert.ok(ids2.includes(id), `ledger holds ${id} (got ${JSON.stringify(ids2)})`);
@@ -216,7 +216,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             mbody({ v: 1, cmd: "append", anchorId: "u2", entries: [entry("u3", "user", "third")] }),
         );
         assert.equal(r4a.status, 200, `the follow-up append must succeed (got ${r4a.status}: ${r4a.body.slice(0, 200)})`);
-        assert.match(r4a.header("x-bili-ack") ?? "", /^\d+,4$/);
+        assert.match(r4a.header("x-bili-ack") ?? "", /^\d+$/);
         await settle();
         const ids4a = stateMsgids();
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4a.includes(id), `ledger holds ${id} after the append (got ${JSON.stringify(ids4a)})`);
@@ -228,7 +228,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         //     behind diverges → 400. (The matching-base pass is covered by the
         //     unit test + every other append here carries no base = skip.)
         {
-            const currentBase = Number((r4a.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            const currentBase = Number(r4a.header("x-bili-ack") ?? "0");
             assert.ok(currentBase > 1, `sanity: the ledger advanced past rid 1 (got base ${currentBase})`);
             const r4d = await post(
                 mbody({ v: 1, cmd: "append", anchorId: "u3", base: currentBase - 1, entries: [entry("u4", "user", "fourth")] }),
@@ -302,7 +302,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             }),
         );
         assert.equal(r6.status, 200, `the agentic append must succeed (got ${r6.status}: ${r6.body.slice(0, 200)})`);
-        assert.match(r6.header("x-bili-ack") ?? "", /^\d+,8$/, "the ack counts ELEMENTS (8), not cores (10)");
+        assert.match(r6.header("x-bili-ack") ?? "", /^\d+$/, "the ack carries the base rid (element granularity is pinned by the stateElements assertion below)");
         await settle();
         assert.equal(residues().length, 1, `exactly one captured-reply residue after the turn (got ${JSON.stringify(stateElements())})`);
         assert.deepEqual(
@@ -374,7 +374,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             }),
         );
         assert.equal(r6c.status, 200, `the run-building append must succeed (got ${r6c.status}: ${r6c.body.slice(0, 200)})`);
-        assert.match(r6c.header("x-bili-ack") ?? "", /^\d+,13$/, "13 ELEMENTS (the run is two elements in the ledger)");
+        assert.match(r6c.header("x-bili-ack") ?? "", /^\d+$/, "the ack carries the base rid");
         await settle();
         assert.deepEqual(
             clientElements(),
@@ -394,7 +394,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             mbody({ v: 1, cmd: "append", anchorId: "u7", entries: [{ id: "u8", msg: { role: "user", content: "and one more" } }] }),
         );
         assert.equal(r6d.status, 200, `append across a merged assistant run must NOT 400 (got ${r6d.status}: ${r6d.body.slice(0, 200)})`);
-        assert.match(r6d.header("x-bili-ack") ?? "", /^\d+,14$/);
+        assert.match(r6d.header("x-bili-ack") ?? "", /^\d+$/);
         await settle();
         assert.deepEqual(
             clientElements(),
@@ -427,7 +427,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             const text = await resp.text();
             assert.equal(resp.status, 200, `x_bili_env on ${path} must be accepted by that lane (got ${resp.status}: ${text.slice(0, 200)})`);
             assert.equal(resp.headers.get("x-bili-env-fault"), null, `an accepted lane carries no fault (got ${resp.headers.get("x-bili-env-fault")})`);
-            assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+,\d+$/, `the lane acks its envelope turn (got ${resp.headers.get("x-bili-ack")})`);
+            assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+$/, `the lane acks its envelope turn (got ${resp.headers.get("x-bili-ack")})`);
         }
 
         // 7b. 4-LANE FENCE — a create on the now-non-empty session is refused
@@ -506,10 +506,10 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             //      session's create (the client never mints a create itself).
             const r10a = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello")] });
             assert.equal(r10a.status, 200, `the bootstrap handshake must 200 (got ${r10a.status})`);
-            assert.match(r10a.header("x-bili-ack") ?? "", /^\d+,1$/, "the resolved create acks the one element");
+            assert.match(r10a.header("x-bili-ack") ?? "", /^\d+$/, "the resolved create acks");
             await settle();
             assert.deepEqual(elements2(), ["r1"], "the resolved create recorded the branch");
-            const baseAfter1 = Number((r10a.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            const baseAfter1 = Number(r10a.header("x-bili-ack") ?? "0");
             assert.ok(baseAfter1 > 0, "the ack carries the base rid");
             assert.equal(storedBase2(), baseAfter1, "①: the ack PERSISTED the base on sessions.egress_base_rid");
 
@@ -519,7 +519,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             assert.equal(r10b.status, 200, `the append must 200 (got ${r10b.status})`);
             await settle();
             assert.deepEqual(elements2(), ["r1", "a1"], "the append recorded its tail");
-            const baseAfter2 = Number((r10b.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            const baseAfter2 = Number(r10b.header("x-bili-ack") ?? "0");
             assert.ok(baseAfter2 > baseAfter1, "the stored base advanced with the ack");
             assert.equal(storedBase2(), baseAfter2, "①: every ack re-persists the base");
 
@@ -532,10 +532,10 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             //      fence rejects on a live ledger (session spent).
             const r10c = await post2({ v: 1, cmd: "base", entries: [entry("r1", "user", "hello"), entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] });
             assert.equal(r10c.status, 200, `the restart handshake must resolve, not fence (got ${r10c.status})`);
-            assert.match(r10c.header("x-bili-ack") ?? "", /^\d+,3$/, "the resolved append acks the whole 3-element branch");
+            assert.match(r10c.header("x-bili-ack") ?? "", /^\d+$/, "the resolved append acks the boundary");
             await settle();
             assert.deepEqual(elements2(), ["r1", "a1", "u2"], "③: the restart appended exactly the remainder past the stored base");
-            assert.equal(storedBase2(), Number((r10c.header("x-bili-ack") ?? "0,0").split(",")[0]), "the resolved ack advanced the stored base");
+            assert.equal(storedBase2(), Number(r10c.header("x-bili-ack") ?? "0"), "the resolved ack advanced the stored base");
 
             // 10d. ACK-LOSS IDEMPOTENCE — the restart client retries with the
             //      WHOLE branch already recorded (it never saw the ack): the

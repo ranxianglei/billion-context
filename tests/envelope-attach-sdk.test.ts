@@ -302,7 +302,7 @@ test("ack state machine through the SDK seam: base handshake → append → 500/
 
     // 200 + ack (Headers instance — the dsh/pi shape) → the next turn APPENDS
     // from the anchor u2 (the last sent entry).
-    sdk.noteResponse("conv-7", 200, new Headers({ "x-bili-ack": "12,3" }));
+    sdk.noteResponse("conv-7", 200, new Headers({ "x-bili-ack": "12" }));
     env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
     assert.equal(env.cmd, "append");
     assert.equal(env.anchorId, "u2");
@@ -350,7 +350,7 @@ test("a restarted SDK (fresh process, no persistence) rides the base handshake �
     let env = sdk1.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; base?: number; anchorId?: string; entries: { id: string }[] };
     assert.equal(env.cmd, "base");
     assert.deepEqual(env.entries.map((e) => e.id), ["u1", "a1", "u2"]);
-    sdk1.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "12,3" }));
+    sdk1.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "12" }));
 
     // Process 2 (the dsh one-shot restart): a FRESH SDK — nothing in memory,
     // nothing on disk. Its first turn must ride the handshake with the whole
@@ -363,7 +363,7 @@ test("a restarted SDK (fresh process, no persistence) rides the base handshake �
     assert.equal(env.cmd, "base", "a restarted SDK re-sends the whole branch as the handshake — never a fenced create");
     assert.deepEqual(env.entries.map((e) => e.id), ["u1", "a1", "u2", "a2"]);
     // and once the handshake is acked, the same process appends incrementally
-    sdk2.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "13,4" }));
+    sdk2.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "13" }));
     env = sdk2.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2"), E("a2"), E("u3")])!["x_bili_env"] as { cmd: string; base?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "append");
     assert.equal(env.base, 13, "the append echoes the acked base back (the server's divergence fence)");
@@ -381,7 +381,7 @@ test("in-process ack state still promotes appends after the first ack (no persis
     const sdk = createEnvelopeAttach();
     const E = (id: string) => ({ id, msg: { role: "user", content: id } });
     sdk.attach(openAiBody(), "conv-10", () => [E("u1"), E("u2")]);
-    sdk.noteResponse("conv-10", 200, new Headers({ "x-bili-ack": "2,2" }));
+    sdk.noteResponse("conv-10", 200, new Headers({ "x-bili-ack": "2" }));
     const env = sdk.attach(openAiBody(), "conv-10", () => [E("u1"), E("u2"), E("u3")])!["x_bili_env"] as { cmd: string };
     assert.equal(env.cmd, "append", "in-memory boundary still appends within one process");
 });

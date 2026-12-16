@@ -9,8 +9,9 @@
 > what must be proven, by which test, on which lane, for which client.
 >
 > Anchored to the rid-anchor work: issue #8716, PR #8718 (`Closes #8716`),
-> docs fix #8719. Read those first for the `anchorRid` / `x-bili-ack:
-> <base_rid>,<count>` semantics this plan exercises.
+> docs fix #8719, and #8753 (the base moves to the server; the ack is the
+> bare `<base_rid>`). Read those first for the `anchorRid` / `x-bili-ack`
+> semantics this plan exercises.
 
 ---
 
@@ -21,7 +22,7 @@
 | **Wire lane** | openai `/chat/completions` · anthropic `/v1/messages` · google `:generateContent`/`:streamGenerateContent` · responses `/v1/responses` | `src/server/prepare-{openai,anthropic,google,responses}.ts` |
 | **Envelope command** | `create` (full branch — FIRST MESSAGE only; a create on a non-empty ledger is refused `400 envelope_create_not_first`, owner ruling 2026-12-15 "封死") · `append` (tail after anchor) | `src/agent/envelope-client.ts` (`shape`), `src/server/envelope.ts` (`checkCreateNotFirst`) |
 | **Anchor** | `anchorRid` (server rid, **preferred**, #8716) · `anchorId` (legacy msgid, `""` allowed, rides only for the stage-0 pin handoff) | `src/server/envelope.ts` (`resolveAnchorIndexByRid`) |
-| **Ack** | `x-bili-ack: <base_rid>,<count>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); `count` = format check only, the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
+| **Ack** | `x-bili-ack: <base_rid>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); #8753 ④ removed the `count` field (a server view observation the client never consumed); the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
 | **Attach path** | envelope (`x_bili_env`) · legacy stamp (`x-bili-msg-ids`) · plain proxy (no id channel) | per-host seams, spec §4 / §6 |
 | **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental, pluginFullResendWatermark}` | `~/system/billion-context` profile config |
 | **Recovery** | NONE inside the protocol since 2026-12-15: `create` is the first-message bootstrap only and is fenced on a live ledger; the `disabled`-set legacy escape was retired 2026-12-04. A session that loses its acked boundary (or takes a terminal 400) is spent — a new sid is the only way forward | spec §3 |
@@ -43,8 +44,8 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| A1 | First request, no ack yet (EMPTY ledger — the only context `create` is accepted) | `create`, full branch recorded, ack `<rid>,<count>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
-| A2 | Second request, ack from turn 1 | `append` with `anchorRid`=acked base_rid, tail=`entries.slice(count)` only; **zero U ops** on the ledger; anchor bytes never re-sent | all 4 | `envelope-e2e.test.ts` ✅, `incremental-ack-pull.test.ts` ✅ |
+| A1 | First request, no ack yet (EMPTY ledger — the only context `create` is accepted) | `create`, full branch recorded, ack `<rid>` returned | all 4 | `envelope-e2e.test.ts`, `envelope-unit.test.ts` ✅ |
+| A2 | Second request, ack from turn 1 | `append` with `anchorRid`=acked base_rid, tail=`entries.slice(acked boundary)` only; **zero U ops** on the ledger; anchor bytes never re-sent | all 4 | `envelope-e2e.test.ts` ✅, `incremental-ack-pull.test.ts` ✅ |
 | A3 | Per-request ledger alignment | after EVERY request: element ids exact (one-not-more, one-not-less), rid numbering strictly advances | all 4 | gate lane E `release-gate-local.mjs --envelope` ✅ |
 | A4 | Minimal body (no vendor `messages`) | conversation lives ONLY in `x_bili_env.entries`; `x_bili_system` carries the system run; sending both = malformed | all 4 | `envelope-forwarded-body.test.ts`, `envelope-unit.test.ts` ✅ |
 | A5 | Split elements get server-derived cores | one wire element → several `#pN` core rows under the same element id (reasoning/text/tool-call) | all 4 | `envelope-wire-roundtrip.test.ts`, `egress-split-text-pairing.test.ts` ✅ |
@@ -84,7 +85,7 @@ that proves it. ✅ = covered today, ⚠️ = partial / gap (see §5).
 
 | # | Scenario | Must hold | Lane | Test |
 |---|---|---|---|---|
-| E1 | record succeeds | ack stamped `<base_rid>,<count>` | all 4 | `envelope-e2e.test.ts` ✅ |
+| E1 | record succeeds | ack stamped `<base_rid>` | all 4 | `envelope-e2e.test.ts` ✅ |
 | E2 | **record swallowed** (concurrent-write / corrupt log → `recordEgressTurnSafely` returns null) | **NO ack stamped** → client KEEPS its acked boundary (2026-12-15) → next request re-ships the same tail as an `append` → converges (the element is NOT permanently lost; a mid-session `create` would be fenced) | all 4 | `envelope-ack-gating.test.ts` ✅ (race-flag seam lifted to HTTP; red-green verified — removing the gate fails with `got 1,1`) |
 | E3 | identity / chain anchor fault | rethrow → `400` (self-heal via `envelope_required` / chain path), no ack | all 4 | `envelope-required.test.ts`, `egress-authority-rethrow.test.ts` ✅ |
 | E4 | invariant fault | rethrow → `500`, no ack | all 4 | `egress-authority-ladder.test.ts` ✅ |
@@ -252,10 +253,11 @@ The unit + gate tests prove the protocol; a real run proves the deployed build.
 3. Drive a **tool-call** conversation (the original bug class): ask the model
    to run a bash command, so a tool result with `msgid=""` must record.
 4. Inspect the `egress_debug` rows in the session DB:
-   - `resp.x-bili-ack` must be in **rid format** (`<base_rid>,<count>` where
-     base_rid is the element's rid, NOT its op_seq). E.g. ack `"1,1"` for a
-     turn-1 user row at rid=1 (the old seq format would be `"2,1"`) — this is
-     the decisive proof the new build is live.
+   - `resp.x-bili-ack` must be in **rid format** (the bare `<base_rid>`, the
+     element's rid, NOT its op_seq — #8753 ④ removed the count field). E.g. ack
+     `"1"` for a turn-1 user row at rid=1 (the old seq format `"2,1"` and the
+     two-field `"1,1"` are both malformed now) — this is the decisive proof the
+     new build is live.
    - the tool-result row (`msgid=""`) must record under its rid with **no
      `egress_identity` / `envelope_required`**.
 

@@ -697,7 +697,7 @@ export async function prepareGoogle(
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps the prior
+    // ack (<base_rid>); absent/unparseable on a 200 → it keeps the prior
     // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
     // fenced — never a silent re-create).
     let googleResponseHeaders: Record<string, string> | undefined;

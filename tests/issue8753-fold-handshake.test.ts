@@ -191,7 +191,7 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         record(store, S, [M("u1", "one"), M("a1", "assistant-one", "assistant"), M("u2", "two")]);
         const ack1 = buildAck(S);
         assert.ok(ack1, "turn 1 acks");
-        const base1 = Number(ack1!.split(",")[0]);
+        const base1 = Number(ack1!);
         assert.equal(store.getEgressBaseRid(S), base1, "the ack persisted the base");
         // Turn 2: the kernel folded [u1, a1, u2] into block b1; the recorded
         // conversation is the post-fold history [carrier, u3] â€” the same
@@ -199,7 +199,7 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three")]);
         const ack2 = buildAck(S);
         assert.ok(ack2, "the post-fold turn acks");
-        const base2 = Number(ack2!.split(",")[0]);
+        const base2 = Number(ack2!);
         assert.ok(base2 > base1, "the base advanced past the fold");
         assert.equal(store.getEgressBaseRid(S), base2, "the persisted base followed");
 
@@ -225,7 +225,7 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three"), M("u4", "four")]);
         const ack3 = buildAck(S);
         assert.ok(ack3, "the tail turn acks");
-        const base3 = Number(ack3!.split(",")[0]);
+        const base3 = Number(ack3!);
         assert.ok(base3 > base2, "the tail turn acked a further base");
         assert.equal(store.getEgressBaseRid(S), base3, "the persisted base followed");
         assert.ok(store.egressStateView(S).some((r) => r.msgid === "u4"), "u4 landed in the live view");

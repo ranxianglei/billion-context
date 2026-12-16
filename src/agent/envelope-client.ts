@@ -6,15 +6,16 @@
 // The client ships its wire elements (one entry per non-system wire
 // element; ids proven by the host's own id seam) in the body under
 // `x_bili_env`; the server re-canonicalizes, aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<base_rid>,<element count>").
+// ledger and acks the tail in `x-bili-ack` ("<base_rid>").
 //
 // #8716 — the anchor is the SERVER-ISSUED message number (rid), not the
-// client's msgid. The ack's first field is the rid of the LAST recorded
-// element (dense, one-shot, never re-issued); the second is the element
-// count. The client anchors its next append on that rid (universal: a
-// client with no msgid of its own can still anchor) and cuts its tail at the
-// acked element count (the client ships the full branch; the server records
-// the tail). The legacy `anchorId` (a client msgid) still rides along for the
+// client's msgid. The ack IS the rid of the LAST recorded element (dense,
+// one-shot, never re-issued; #8753 ④ removed the element-count field — a
+// server view observation the client only format-validated, never consumed).
+// The client anchors its next append on that rid (universal: a client with no
+// msgid of its own can still anchor) and cuts its tail at its OWN branch length
+// at the ack (#8718; the client ships the full branch, the server records the
+// tail). The legacy `anchorId` (a client msgid) still rides along for the
 // stage-0 incremental-pin handoff, which is msgid-anchored; it degrades to
 // "" for a client that has no msgid (the pin then append-all-falls, safe).
 //
@@ -81,9 +82,10 @@ export class EnvelopeClientState {
      *  the server-issued rid of the last acked element (the next append's
      *  anchor, echoed from the ack) and `count` is the CLIENT'S OWN branch
      *  length at that ack — the tail boundary the next append cuts at. `count`
-     *  is deliberately the client's branch length, NOT the server's view element
-     *  count: a fold collapses K covered elements into one summary carrier, so
-     *  the server's view count SHRINKS while the client's branch is untouched.
+     *  is deliberately the client's branch length, NOT a server view count
+     *  (#8753 ④ removed that field from the wire): a fold collapses K covered
+     *  elements into one summary carrier, so a server view count SHRINKS while
+     *  the client's branch is untouched.
      *  Cutting at the server's count would re-ship the fold's tail as "new"
      *  (#8718 blocker — duplicate wire elements + duplicate ledger rows). The
      *  client's branch length is fold-immune: the server records exactly what
@@ -219,7 +221,7 @@ export class EnvelopeClientState {
             return;
         }
         const ack = headers?.["x-bili-ack"];
-        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) {
+        if (typeof ack !== "string" || !/^\d+$/.test(ack)) {
             // 200 WITHOUT a well-formed ack. Two cases share this shape and we
             // must NOT consume `sent` for either:
             //  (a) #8718 swallowed write — the turn was served but its record
@@ -240,11 +242,11 @@ export class EnvelopeClientState {
             //      shape() for this sid.
             return;
         }
-        const base = Number(ack.split(",")[0]);
-        // The server's element count (ack field 2) is a server observation of
-        // its (possibly folded) view — NOT the client's tail boundary. The
+        const base = Number(ack);
+        // The ack is the bare base rid (#8753 ④ removed the element-count
+        // field — a server view observation the client never consumed). The
         // boundary is the client's own branch length at this ack (`sentLen`),
-        // which a fold cannot shrink (#8718). Field 2 is format-validated only.
+        // which a fold cannot shrink (#8718).
         if (!Number.isInteger(base) || base <= 0) {
             // Well-formed envelope response with a malformed base: this WAS the
             // envelope dispatch, so consume `sent` — but KEEP the ack (#8738:

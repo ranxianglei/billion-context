@@ -1092,7 +1092,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
-        // this ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps
+        // this ack (<base_rid>); absent/unparseable on a 200 → it keeps
         // the prior boundary and re-appends (#8738 keeps the ack; a create on a
         // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {

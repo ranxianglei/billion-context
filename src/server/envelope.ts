@@ -19,7 +19,7 @@
  * append = the ledger's OWN rows up to and including the anchor, rebuilt
  * byte-exact, + the new tail), then flows through the normal openaiToCore
  * + stage-0 pin path. The response carries the ack
- * (`x-bili-ack: <base_rid>,<element count>`).
+ * (`x-bili-ack: <base_rid>`).
  *
  * Two commands:
  *   create — entries = the FULL branch, and ONLY as the session's FIRST
@@ -67,7 +67,7 @@
 
 import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, validateRunIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { validateMsgIds, validateRunIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
@@ -643,7 +643,11 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     };
 }
 
-/** The ack the response carries: `<base_rid>,<non-system ELEMENT count>`.
+/** The ack the response carries: the bare `<base_rid>` (#8753 ④ — the
+ *  element-count field is GONE: it was a server observation of the server's
+ *  (possibly folded) view that the client only format-validated and never
+ *  consumed; the client's tail boundary is its own branch length (#8718), and
+ *  #8756's rid-tag rendering supersedes element counting altogether).
  *  base_rid (#8716) is the SERVER-ISSUED message number (rid) of the LAST
  *  non-system view element IN VIEW ORDER — the universal anchor a client echoes
  *  back on its next append (a client with no msgid of its own can still anchor;
@@ -652,11 +656,7 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
  *  carries a max rid) but lands where the retired run was — usually at the FRONT
  *  of the view — so the max rid can belong to a row that is not last, and
  *  anchoring there would truncate the append's rebuilt prefix to the carrier
- *  alone, silently dropping every live row after it (#8718). The count is the
- *  element-granular view size (Path A part-rows share one element msgid —
- *  wireElementIds collapses them) including the fold-summary carrier; the client
- *  aligns by ANCHOR (base_rid), not by count (the count is a server observation,
- *  and a fold shrinks it — the client's tail boundary is its own branch length). */
+ *  alone, silently dropping every live row after it (#8718). */
 export function buildAck(sessionId: string): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
@@ -688,7 +688,7 @@ export function buildAck(sessionId: string): string | undefined {
     } catch (err) {
         loggerLog("warn", `[envelope][${sessionId}] persisting the acked base rid ${baseRid} failed: ${err instanceof Error ? err.message : String(err)} — the echo check will fall back to the live view walk until it succeeds`);
     }
-    return `${baseRid},${wireElementIds(rows.map((r) => r.msgid)).length}`;
+    return `${baseRid}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

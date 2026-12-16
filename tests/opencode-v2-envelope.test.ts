@@ -221,7 +221,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             // the server acks on the envelope turn; the host delivers it via http.response
             await h.respond({
                 request: e1.request,
-                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
             });
             // turn 2: one more message — the anchor is the last-acked entry.
             // Harvest the full 3-id list (the context hook re-fires each turn).
@@ -359,7 +359,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             await h.fire(e1);
             await h.respond({
                 request: e1.request,
-                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
             });
             // turn 2: append from the anchor — the server rejects it with a hard
             // 400 + env fault (no x-bili-ack header on a failure response).

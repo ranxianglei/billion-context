@@ -1289,7 +1289,7 @@ export async function prepareOpenai(
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
     }
-    // Envelope ack (discussions/7978, #8718): `<base_rid>,<server element count>`
+    // Envelope ack (discussions/7978, #8718): `<base_rid>` (#8753 ④ dropped the count field)
     // — base_rid (the last view row's server-issued message number) is the anchor
     // for the client's next append. Stamped only when the gate acted on the field
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a

@@ -197,7 +197,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>,<count>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it); `count` = the server's view **element** count, a format check only — the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
+| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
@@ -270,7 +270,7 @@ for reviewers:
    (#8753 ⑤); the pre-2026-12-15 "go back to create, it re-aligns
    idempotently" contract is equally dead.
 2. **Append only when all hold**: the last response was `200` + a
-   well-formed `x-bili-ack` (`<base_rid>,<count>` with `base_rid > 0`), and
+   well-formed `x-bili-ack` (the bare `<base_rid>` with `base_rid > 0`), and
    the acked element count is a real prefix of the branch (`0 < count <
    entries.length`, so there is a non-empty tail). Then send `cmd: append`
    with `anchorRid` (= the acked `base_rid`), the legacy `anchorId` (= the

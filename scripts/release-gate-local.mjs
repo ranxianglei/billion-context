@@ -881,7 +881,7 @@ async function main() {
       //     entry count + anchorId — 400'd attempts and the egress probe
       //     leave empty rows that shadow the last-row) carries
       //     body.x_bili_env {cmd, anchorId?, entries} and
-      //     resp.x-bili-ack "<seq>,<count>" matching what was sent
+      //     resp.x-bili-ack "<base_rid>" matching what was sent
       //     (count = live non-system element count).
       // pos = the served conversation order (fold re-I'd rows get new rids; rid
       // order is allocation order, not view order). Pre-fold the two agree.
@@ -1076,7 +1076,7 @@ async function main() {
           const j = JSON.parse(text);
           const out = j.choices?.[0]?.message?.content ?? "";
           const ack = resp.headers.get("x-bili-ack");
-          if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+          if (/^\d+$/.test(ack ?? "") && Number(ack ?? "") > 0) ackedId = lastId;
           // Bounded wait until THIS request's rows are visible in
           // egress_state. Stop condition = the newest sent element is live
           // (the turn batch's last row), NOT merely "state changed": a

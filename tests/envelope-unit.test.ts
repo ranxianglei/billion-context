@@ -477,10 +477,10 @@ test("checkCreateNotFirst: no egress store, and an unreadable ledger, cannot pro
     } finally { _resetStoreForTest(); }
 });
 
-test("buildAck: '<base_rid>,<non-system count>' — system rows excluded (#8716: the anchor is the server-issued rid)", () => {
+test("buildAck: the bare '<base_rid>' — system rows excluded (#8716: the anchor is the server-issued rid)", () => {
     // maxSeq is 99 (≠ any rid) so this proves the anchor is the rid, not the
     // op_seq page cursor: master's buildAck (which echoed egressStateMaxSeq)
-    // would answer "99,3" here, the rid anchor answers "12,3".
+    // would answer "99" here, the rid anchor answers "12".
     const restore = fakeEgressStore(99, [
         { msgid: "egress-system", rid: 9 },
         { msgid: "u1", rid: 10 },
@@ -489,14 +489,14 @@ test("buildAck: '<base_rid>,<non-system count>' — system rows excluded (#8716:
     ]);
     try {
         // base_rid = the last view row's rid (u2 = 12); egress-system excluded
-        assert.equal(buildAck(SID), "12,3");
+        assert.equal(buildAck(SID), "12");
     } finally {
         restore();
         _resetStoreForTest();
     }
 });
 
-test("buildAck: v5 element count — Path A part rows (one element msgid across cores) count once", () => {
+test("buildAck: a base rid on an element's PART row is that part row's rid — the element counts once for the base (#8753 ④: no count field)", () => {
     const restore = fakeEgressStore(7, [
         { msgid: "egress-system", rid: 4 },
         { msgid: "u1", rid: 5 },
@@ -504,8 +504,8 @@ test("buildAck: v5 element count — Path A part rows (one element msgid across 
         { msgid: "a1", rid: 7 },
     ]);
     try {
-        // base_rid = 7 (the last part row); count collapses the split element's two rows to one
-        assert.equal(buildAck(SID), "7,2");
+        // base_rid = 7 (the last part row — the split element counts once for the base)
+        assert.equal(buildAck(SID), "7");
     } finally {
         restore();
         _resetStoreForTest();
@@ -534,9 +534,8 @@ test("buildAck: the anchor is the LAST view row's rid, not the max rid — a fol
         { msgid: "u12", rid: 12 }, // last view row → the anchor
     ]);
     try {
-        // base_rid = 12 (the last view row u12), NOT 13 (the carrier's max rid);
-        // count = 9 (carrier + u5..u12, all distinct elements)
-        assert.equal(buildAck(SID), "12,9");
+        // base_rid = 12 (the last view row u12), NOT 13 (the carrier's max rid)
+        assert.equal(buildAck(SID), "12");
     } finally {
         restore();
         _resetStoreForTest();
