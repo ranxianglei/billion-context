@@ -2830,7 +2830,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (res.destroyed || res.writableEnded) break;
                 {
                     const s = chunk.toString("utf8");
-                    if (s.includes("\x3cacp ") || s.includes("\x3c/acp")) {
+                    // #8751: the stream stamp is the server's own tag — strip it before
+                    // the echo detector so it does not warn every turn. A genuine echo
+                    // from an earlier turn carries a different rid, so it still fires.
+                    const ownStamp = reply?.ownStreamStamp();
+                    const scanned = ownStamp ? s.split(ownStamp).join("") : s;
+                    if (scanned.includes("\x3cacp ") || scanned.includes("\x3c/acp")) {
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains \x3cacp tag`);
                     } else if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
                         protocolFragmentWarned = true;

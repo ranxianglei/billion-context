@@ -87,6 +87,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
     let bytes = 0;
     let discarded = false;
+    // #8751: the rid the streaming stamp predicted at first-delta time and put
+    // on the wire (null when no stream stamp fired). save() compares it against
+    // the recorded first-text rid and warns on drift; the relay's tag-echo
+    // detector reads ownStreamStamp() so the server's own stamp never warns.
+    let streamTagRid: number | null = null;
     const discard = () => { discarded = true; messages.clear(); };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
@@ -120,6 +125,38 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             for (const [i, m] of next.entries()) put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
         },
         discard,
+        // #8751 streaming stamp: the loop asks for the rid the FIRST text delta
+        // will be tagged with BEFORE any byte of it goes out — suffix stamping
+        // is impossible because raw passthrough already forwarded the upstream's
+        // finish + [DONE] by save() time. The prediction: parts fed before the
+        // first text part (replyPart = k at call time) each claim one rid ahead
+        // of the flow frontier when save() records them in arrival order, so the
+        // first text part lands on maxRid + 1 + k. Null when the egress plane is
+        // off, the view is empty (save() would record nothing — a predicted rid
+        // would be a phantom tag), or the frontier is unreadable.
+        peekStreamTagRid(partsBefore: number): number | null {
+            if (discarded) return null;
+            try {
+                if (!egressPlaneGateOn()) return null;
+                const egressStore = getStore()?.egressOpLogStore?.();
+                if (egressStore == null) return null;
+                if (egressStore.egressStateView(session.id).length === 0) return null;
+                const maxRid = egressStore.egressStateMaxRid?.(session.id) ?? 0;
+                if (maxRid < 1) return null;
+                return maxRid + 1 + partsBefore;
+            } catch {
+                return null; // best-effort: a failed prediction just means no stream stamp
+            }
+        },
+        noteStreamTag(rid: number): void {
+            streamTagRid = rid;
+        },
+        // #8751: the exact tag string the server put on this turn's wire (for the
+        // relay's tag-echo detector to exclude its own stamp), null when no
+        // stream stamp fired.
+        ownStreamStamp(): string | null {
+            return streamTagRid === null ? null : egressStreamTagString(streamTagRid);
+        },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
@@ -183,6 +220,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // #8751: the wire stamp lands on the FIRST text part, so the tag's
             // value is that part's rid (first text wins over any later text part).
             if (firstTextRid !== null) captureRid = firstTextRid;
+            // #8751: the streaming stamp predicted this rid at first-delta time
+            // and put it on the wire. If the recorded first-text part got a
+            // different rid (an idempotency-skipped twin, a frontier that moved,
+            // a tool part claiming the slot), wire and flow disagree — log it;
+            // never renumber (the tag is already out, the rid space is
+            // append-only).
+            if (streamTagRid !== null && firstTextRid !== streamTagRid) {
+                loggerLog("warn", `[handoff-response] session=${session.id}: stream stamp rid ${streamTagRid} vs recorded first-text rid ${firstTextRid} — wire tag drift (append-only rid space; no renumber)`);
+            }
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
@@ -323,6 +369,19 @@ function egressReplyAcpTag(rid: number, text: string): string {
     const tokens = Math.max(1, Math.ceil(text.length / 4));
     const ref = "m" + String(rid).padStart(5, "0");
     return EGRESS_REPLY_TAG_LT + "acp tokens=\"" + formatEgressReplyTagTokens(tokens) + "\" type=\"text\"" + EGRESS_REPLY_TAG_GT + ref + EGRESS_REPLY_TAG_LT + "/acp" + EGRESS_REPLY_TAG_GT;
+}
+
+/**
+ * #8751 streaming: the tag rides the FIRST text delta, before the full reply
+ * length exists — the tokens attribute can only be the floor (1; the kernel's
+ * ACP_TAG_RE requires a valid number). The rid is the payload a client reads
+ * back; the non-streaming stamp (egressReplyAcpTag) carries the real length
+ * estimate. Rendered as tag + "\n" so the first delta follows on its own line,
+ * matching the non-streaming wire shape exactly.
+ */
+export function egressStreamTagString(rid: number): string {
+    const ref = "m" + String(rid).padStart(5, "0");
+    return EGRESS_REPLY_TAG_LT + "acp tokens=\"1\" type=\"text\"" + EGRESS_REPLY_TAG_GT + ref + EGRESS_REPLY_TAG_LT + "/acp" + EGRESS_REPLY_TAG_GT + "\n";
 }
 
 /**
