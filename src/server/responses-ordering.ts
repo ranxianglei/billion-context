@@ -50,8 +50,8 @@
  * carrier-shape check is validation of a claim, never evidence of ownership.
  */
 
-import type { BiliMessage, ResponseInputItem } from "acp-kernel/wire";
-import { RESPONSES_TURN_SEPARATOR_ID_PREFIX } from "../turn-separator.js";
+import type { ResponseInputItem } from "acp-kernel/wire";
+import { makeResponsesTurnSeparator } from "../turn-separator.js";
 import { isSeparatorCarrier, RESPONSES_TURN_SEPARATOR } from "./responses-separator.js";
 import { CoreMessage } from "acp-kernel";
 
@@ -153,30 +153,18 @@ export function repairResponsesAssistantOrdering(
     let sepSeq = 0;
     const pushSeparator = (): void => {
         sepSeq++;
-        const id = `${RESPONSES_TURN_SEPARATOR_ID_PREFIX}${sepSeq}`;
         // The canonical carrier, allocated HERE so the producer — not the codec
         // and not a later reader — is the sole author of this object. It rides
         // the core's existing `rawResponsesItem` sidecar, which `coreToResponses`
         // (single-user-run branch) pushes unchanged once its display text matches
         // the core text, and which `patchResponsesInput` reaches through the same
         // code path for newly inserted cores.
-        const carrier: ResponseInputItem = {
-            type: "message",
-            role: "user",
-            content: RESPONSES_TURN_SEPARATOR,
-        };
-        const marker: BiliMessage = {
-            id,
-            role: "user",
-            contentType: "text",
-            text: RESPONSES_TURN_SEPARATOR,
-            rawResponsesItem: carrier,
-        };
+        const marker = makeResponsesTurnSeparator(sepSeq);
         out.push(marker);
         // Record the marker's identities in the same statement sequence that
         // allocates them. No index is recorded here: the wire index is measured
         // against the final array at send time (see the module header).
-        slots.push({ id, core: marker, carrier });
+        slots.push({ id: marker.id, core: marker, carrier: marker.rawResponsesItem });
         phase = -1;
         seenReasoning = false;
     };
