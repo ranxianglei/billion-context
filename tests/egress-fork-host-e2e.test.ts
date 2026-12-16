@@ -250,8 +250,11 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         const parentView = ustore.egressStateView("p2");
         const parentHighWater = Math.max(...parentView.map((r) => r.rid!));
         // view index 0 is the system row; the 3-cell prefix is indices 1-3
-        // (p2-id-0..2), so the dropped tail starts at index 4.
-        const tailMsgids = new Set(parentView.slice(4).map((r) => r.msgid));
+        // (p2-id-0..2), so the dropped tail starts at index 4. The tail's
+        // trailing "" row is the parent's capture-time reply (#8751) — the
+        // child mints its OWN capture row too, so msgid "" is ambiguous now;
+        // the "dropped tail not live" check covers the host-msgid cells.
+        const tailMsgids = new Set(parentView.slice(4).map((r) => r.msgid).filter((m) => m !== ""));
 
         const snap = await snapshot(h.origin, "p2");
         assert.equal(snap.orderedMessages.length, 5);
@@ -279,7 +282,10 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         const childView = ustore.egressStateView("c2");
         const childMsgids = new Set(childView.map((r) => r.msgid));
         for (const t of tailMsgids) assert(!childMsgids.has(t), `dropped parent tail msgid ${t} must not be live in the child`);
-        assert.equal(childView.length, 5, "child view = system + 3-cell prefix + 1 new tail cell");
+        // #8751: the child's view also carries its own capture-time reply row
+        // (msgid=""), so it is system + 3-cell prefix + 1 new tail cell + 1
+        // captured reply.
+        assert.equal(childView.length, 6, "child view = system + 3-cell prefix + 1 new tail cell + 1 captured reply");
         assert(childMsgids.has("c2-new-0"), "the fresh tail cell rides its host id");
         const nums = childView.map((r) => r.rid!).sort((a, b) => a - b);
         for (const n of nums.slice(0, 3)) assert(n <= parentHighWater, `prefix numbers are inherited, not re-issued (${n})`);
@@ -298,7 +304,7 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         await turn(h.base, "c2", [...childMsgs, m("assistant", 7)], [...childIds, "c2-new-1"]);
         const childView2 = ustore.egressStateView("c2");
         const num2 = childView2.find((r) => r.msgid === "c2-new-1")?.rid;
-        assert.equal(childView2.length, 6, "second turn adds exactly one cell");
+        assert.equal(childView2.length, 7, "second turn adds one cell + captures its reply");
         assert.equal(num2, fresh + 1, `the second tail cell takes the next number (${num2} after ${fresh})`);
     } finally {
         await h.close(h.store);

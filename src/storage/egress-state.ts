@@ -154,9 +154,12 @@ export const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  * contract is broken (a content-derived id minted into a host-id session, or
  * a wire id reused for a DIFFERENT message, or — 2026-12-09 ruling — ANY
  * self-generated h_ id reaching the egress_flow write). The lane catch maps
- * it to a hard 400 + x-bili-env-fault:egress_identity; the client's recovery
- * is to forget its ack and reanchor (one create next turn) — recoverable, and
- * NOTHING is recorded (the whole op batch is rejected before the write).
+ * it to a hard 400 + x-bili-env-fault:egress_identity; the client keeps its
+ * ack (#8738 removed the forget-ack self-heal) and re-anchors on a later turn
+ * — a create on a live ledger is fenced (envelope_create_not_first,
+ * 2026-12-15), so recovery is a re-append from the retained anchor, never a
+ * silent re-create — recoverable, and NOTHING is recorded (the whole op batch
+ * is rejected before the write).
  * Defined HERE (the low layer) because the flow write chokepoint throws it;
  * re-exported by egress-record.ts for the existing importers. */
 export class EgressIdentityFaultError extends Error {
@@ -473,9 +476,15 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * text row's key — the call's bytes get replaced by the text's and the call
  * D's out of the ledger (the #8351 lost-call bug; the summary carrier dies).
  *
- * Tool calls and results carry a unique toolCallId, so that is their identity.
- * Text and reasoning use their element, whether the element is currently one
- * row or several parts, and their contentType. Rows in the same group pair by
+ * Tool calls and results carry a unique toolCallId that ties their identity
+ * together — but a call and its result are two different messages, so the
+ * key also carries their family (role: tool-result vs tool-call). Without
+ * the family a call and its result share one key whenever the msgid is the
+ * "" placeholder (a captured tool-call reply's orphan vs the client's tool
+ * result collide and the diff pairs them as one message — the
+ * e2e-native-opencode egress_identity 400). Text and reasoning use their
+ * element, whether the element is currently one row or several parts, and
+ * their contentType. Rows in the same group pair by
  * arrival order, with a byte-identical preference in the diff. Removing
  * reasoning therefore does not re-key a later text/tool row. The single/split
  * shape remains part of non-tool identity: a one-row element becoming parts is
@@ -510,7 +519,14 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
         const toolCallId = typeof parsed?.["toolCallId"] === "string" && parsed["toolCallId"].length > 0
             ? parsed["toolCallId"]
             : null;
-        if (toolCallId !== null) return `${row.msgid}\u0000tool\u0000tc:${toolCallId}`;
+        // tool-call and tool-result are TWO messages: under a placeholder
+        // msgid "" they would otherwise share one key for the same toolCallId
+        // — a captured tool-call reply's orphan (role=assistant) colliding
+        // with the client's tool result (role=tool), which the diff then
+        // pairs as one message and freezes the wrong bytes into (the
+        // e2e-native-opencode egress_identity 400). role splits the family;
+        // the toolCallId still ties result to call.
+        if (toolCallId !== null) return `${row.msgid}\u0000${row.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const shape = shapeByElement.get(row.msgid) ?? "single";
         const contentType = typeof parsed?.["contentType"] === "string" && parsed["contentType"].length > 0
             ? parsed["contentType"]
@@ -665,6 +681,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         }
     }
     let last: number | null = null;
+    // Rows that came from `prev` must not be renumbered by the stamp below —
+    // callers are allowed to pass the SAME row objects in both arrays (the
+    // diff tests do: `next = [prev[1], prev[0]]`), and a move's I-copy would
+    // otherwise clobber the prev row's rid (the D op then references a number
+    // the state never issued). Production callers never alias: `prev` comes
+    // from the DB view, `next` from buildEgressViewRows.
+    const prevRows = new Set<EgressViewRow>(prev);
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
         const pi = spinePrev.get(j);
@@ -675,6 +698,12 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // message — it consumes no number, 2026-11-29); everything else
             // gets the next free rid.
             const insRid = r.msgid === EGRESS_SYSTEM_MSGID ? 0 : ++rid;
+            // Stamp the fresh row itself: the match loop above promises callers
+            // (the live stamp) can read EVERY row's number straight off the
+            // diffed array — "new rows get theirs in the I loop below". Without
+            // this the fresh rows come back unnumbered, stampEgressRids never
+            // sets their ledgerSeq, and they record without citation refs.
+            if (!prevRows.has(r)) r.rid = insRid;
             const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, bytes: r.bytes };
             if (r.role !== undefined) ins.role = r.role;
             if (r.partNum !== undefined) ins.partNum = r.partNum;

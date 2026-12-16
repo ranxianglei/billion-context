@@ -1047,7 +1047,23 @@ export function coreToResponses(
         });
       } else if (message.contentType === "tool-call") {
         const callId = message.toolCallId ?? `call_${message.id}`;
-        if (customToolCallIds.has(callId)) {
+        // Raw-sidecar discipline (same as the reasoning branch below and the
+        // user-run flush above): when the source wire item is present and
+        // matches this core, re-emit it VERBATIM. Hosts that rewrite
+        // `text` after parse (citation-tag stamping, #8732 review lane) must
+        // not leak the rewrite into upstream tool-call arguments — arguments
+        // are structured JSON and the wire shape is golden-pinned.
+        const rawCall = raw as
+          | { type?: string; call_id?: unknown; name?: unknown }
+          | undefined;
+        const rawMatches =
+          rawCall != null &&
+          (rawCall.type === "function_call" ||
+            rawCall.type === "custom_tool_call") &&
+          rawCall.call_id === callId;
+        if (rawMatches) {
+          out.push(raw as ResponseInputItem);
+        } else if (customToolCallIds.has(callId)) {
           out.push({
             type: "custom_tool_call",
             call_id: callId,
