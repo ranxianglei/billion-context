@@ -2460,9 +2460,20 @@ const WATCHER_IDLE_GRACE_MS = 5_000;
 const WATCHER_TICK_MS = 2_000;
 
 // #3544: how long a heartbeat-opted owner may go silent before the watchdog
-// counts it dead even though its pid still exists (recycled). 3 missed beats
-// at the 5s client interval, tolerant of scheduler skew on a busy host.
-const WATCHER_HEARTBEAT_GRACE_MS = 15_000;
+// counts it dead even though its pid still exists (recycled). Sized by the
+// FALSE-DEATH failure, not by the beat cadence: the beat lives on a worker
+// thread so a pinned host MAIN thread cannot starve it (#5152), but an OS-level
+// stall of the whole owner PROCESS — scheduler starvation under several large
+// sessions, a stop-the-world heap pause — freezes every thread at once while
+// the proxy's own loop stays healthy, so nothing the proxy measures can widen
+// the window (#7871: 28s stall on OpenCode; dsh 24s with a 1.5GB heap, and a
+// 61s stall on a freshly restarted host — pid alive throughout, beating again).
+// 36 missed beats at the 5s client interval (~190s end-to-end with the
+// confirmation below) covers the measured stalls with ~3x margin. Cost is
+// bounded: a genuinely dead owner is still retired by the kill-0 axis in ~6s
+// (WATCHER_DEAD_CONFIRM_TICKS) — this window only delays the PID-REUSE branch,
+// the one case kill-0 cannot see.
+export const WATCHER_HEARTBEAT_GRACE_MS = 180_000;
 
 /** #3544: pure liveness verdict for one watched pid. A pid is dead when
  *  kill(pid,0) says so, OR when it opted into heartbeats and went quiet past
