@@ -2405,6 +2405,18 @@ export class SessionStore {
         }
     }
 
+    /** #8631 self-check: live msg_ids bound to more than one identity (see
+     *  UnifiedStore.identityClaimCollisions). Null when the unified ledger is
+     *  disabled/unavailable — the CLI reports "cannot check" rather than
+     *  "clean". */
+    identityClaimCollisions(): import("./storage/store.js").IdentityClaimCollision[] | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.identityClaimCollisions();
+        } catch {
+            return null;
+        }
+    }
     /** #3928: read-only prediction of unifiedGc for `bili storage gc --dry-run`.
      *  Same mode gate as unifiedGc (null on legacy-only); DB-driven by design —
      *  the plan must predict what the real run does, and the real run sees only
@@ -2650,6 +2662,14 @@ export class SessionStore {
         return this.liveShadow().snapPinLiveIds(sessionId);
     }
 
+    /** #8631: pin-time identity claims for the incoming full-list ids (see
+     *  UnifiedStore.snapPinClaims). Null when the unified store is
+     *  unavailable — the caller skips the screen instead of guessing, so the
+     *  pre-#8631 behavior is preserved on every degraded lane. */
+    snapPinClaims(sessionId: string, msgIds: readonly string[]): Map<string, Set<string>> | null {
+        if (!this.replicasAvailable()) return null;
+        return this.liveShadow().snapPinClaims(sessionId, msgIds);
+    }
     /** #7398 seg 3: egress op-log surface (dual tables egress_state/
      *  egress_flow). Null when the sqlite lane is unavailable (legacy mode,
      *  network backends) — callers skip recording for the turn (shadow lane,

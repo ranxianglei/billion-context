@@ -117,6 +117,9 @@ Usage:
                                      --apply reversibly archives them, --restore
                                      <sid>:<bid> brings one back). Catches legacy
                                      cross-session fold blocks that linger after upgrade
+   bili sessions identity-check      scan the unified ledger for LIVE msg_ids claimed
+                                     by more than one (role, kind) identity (#8631);
+                                     read-only, exit 1 when any is found
    bili storage gc                   run the storage sweep now (#3911): archive sessions
                                     older than storage.archiveAfterDays (default 365),
                                     release unreferenced content, shrink index.db
@@ -296,7 +299,7 @@ type Parsed = {
     acpCacheLog?: string;
     acpCacheNoLog?: boolean;
     acpCacheSession?: string;
-    sessionsSub?: "ls" | "rm" | "archive" | "restore" | "foreign-blocks";
+    sessionsSub?: "ls" | "rm" | "archive" | "restore" | "foreign-blocks" | "identity-check";
     sessionsTarget?: string;
     sessionsNoVacuum?: boolean;
     sessionsApply?: boolean;
@@ -702,7 +705,7 @@ export function parseArgs(argv: string[]): Parsed {
         } else if (cmd === "sessions") {
             command = "sessions";
             const sub = positional[1];
-            if (sub === "ls" || sub === "foreign-blocks") {
+            if (sub === "ls" || sub === "foreign-blocks" || sub === "identity-check") {
                 sessionsSub = sub;
             } else if (sub === "rm" || sub === "archive" || sub === "restore") {
                 sessionsSub = sub;
@@ -712,7 +715,7 @@ export function parseArgs(argv: string[]): Parsed {
                     process.exit(2);
                 }
             } else {
-                console.error(`bili sessions: unknown action "${sub ?? ""}" (try "bili sessions ls|rm|archive|restore|foreign-blocks")`);
+                console.error(`bili sessions: unknown action "${sub ?? ""}" (try "bili sessions ls|rm|archive|restore|foreign-blocks|identity-check")`);
                 process.exit(2);
             }
         } else if (cmd === "pack" || cmd === "packs") {

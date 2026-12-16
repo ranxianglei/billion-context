@@ -25,7 +25,7 @@
 
 ## 主要エントリ
 
-`src/session-id.ts`（セッションキー + ペルソナフォーク） · `src/prefix-affinity.ts`（匿名解決） · `src/server/snapshot-render.ts`（D レーン） · `src/fold-reconcile.ts`（調整ラダー） · `src/agent/incremental-client.ts`（msgid エンベロープ）
+`src/session-id.ts`（セッションキー + ペルソナフォーク） · `src/prefix-affinity.ts`（匿名解決） · `src/server/snapshot-render.ts`（D レーン） · `src/fold-reconcile.ts`（調整ラダー） · `src/agent/incremental-client.ts`（msgid エンベロープ） · `src/pin-claims.ts`（フルリスト pin の同一性スクリーニング）
 
 ## 関連
 

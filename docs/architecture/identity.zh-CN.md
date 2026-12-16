@@ -25,7 +25,7 @@
 
 ## 关键入口
 
-`src/session-id.ts`（会话键 + persona 分叉） · `src/prefix-affinity.ts`（匿名解析） · `src/server/snapshot-render.ts`（D-lane） · `src/fold-reconcile.ts`（reconcile 阶梯） · `src/agent/incremental-client.ts`（msgid 信封）
+`src/session-id.ts`（会话键 + persona 分叉） · `src/prefix-affinity.ts`（匿名解析） · `src/server/snapshot-render.ts`（D-lane） · `src/fold-reconcile.ts`（reconcile 阶梯） · `src/agent/incremental-client.ts`（msgid 信封） · `src/pin-claims.ts`（整表 pin 身份筛查）
 
 ## 相关
 

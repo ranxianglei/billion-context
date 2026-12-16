@@ -5,6 +5,7 @@ import { recordNudgeInject } from "../cache-ledger.js";
 import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { claimConflictSummary, pinClaimConflicts } from "../pin-claims.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { currentCalibrationFactor } from "../util.js";
@@ -285,11 +286,21 @@ export async function prepareGoogle(
                     ? validateWireMsgIds(incomingMsgIds, wireG!, true)
                     : validateMsgIds(incomingMsgIds, msgs.length, true);
                 if (v.ok) {
-                    msgs = wireHit
-                        ? applyWireMsgIdPin(msgs, wireG!, v.ids)
-                        : applyMsgIdPin(msgs, v.ids);
-                    originalMessages = msgs;
-                    msgidPinned = true;
+                    // #8631: the full-list pin is the ONLY pin form that may
+                    // re-claim an id the ledger already holds; screen the
+                    // live identity claims first (a mismatching pair would
+                    // append a second row for one msg_id). Degrade the WHOLE
+                    // field, never a partial pin, never a 400.
+                    const claimConflicts = pinClaimConflicts(sessionId, msgs, v.ids, wireHit ? wireG : null);
+                    if (claimConflicts.length > 0) {
+                        log("warn", `[${sessionId}] [msgid] google-wire pin claim conflict (${claimConflictSummary(claimConflicts)}) — falling back to content-derived ids (#8631)`);
+                    } else {
+                        msgs = wireHit
+                            ? applyWireMsgIdPin(msgs, wireG!, v.ids)
+                            : applyMsgIdPin(msgs, v.ids);
+                        originalMessages = msgs;
+                        msgidPinned = true;
+                    }
                 } else {
                     log("warn", `[${sessionId}] [msgid] google-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#6525)`);
                 }

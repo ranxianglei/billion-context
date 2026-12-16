@@ -1341,6 +1341,18 @@ export class UnifiedShadow {
         return this.sync.snapPinLiveIds(sessionId);
     }
 
+    /** #8631: pin-time identity claims for the incoming full-list ids (see
+     *  UnifiedStore.snapPinClaims). Null on network backends (mysql): those
+     *  lanes do not run the pin at all, so the caller skips the screen. */
+    snapPinClaims(sessionId: string, msgIds: readonly string[]): Map<string, Set<string>> | null {
+        if (this.sync === null) return null;
+        return this.sync.snapPinClaims(sessionId, msgIds);
+    }
+    /** #8631 self-check (see UnifiedStore.identityClaimCollisions). */
+    identityClaimCollisions(): import("./store.js").IdentityClaimCollision[] | null {
+        if (this.sync === null) return null;
+        return this.sync.identityClaimCollisions();
+    }
     /** #7398 seg 3: the sqlite UnifiedStore behind this shadow — the egress
      *  op-log recorder's narrow seam. Null on network backends (mysql): the
      *  shadow tables are sqlite-lane only, and the recorder skips the turn
