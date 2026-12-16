@@ -635,9 +635,12 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
         else if (elements.length > 0) elements[elements.length - 1]!.rows += 1;
         else elements.push({ msgid: row.msgid, rows: 1 });
     }
-    // A rid anchored on a row the direction filter excludes (e.g. a 'res'
-    // capture row) leaves no counted elements: the client's whole branch is
-    // then the tail, anchored on the rid.
+    // The anchor-row lookup carries no direction filter (store.ts
+    // egressFlowRowsUpToRid), so a rid on a 'res' capture row still resolves
+    // to the REQ rows BEFORE it — the prefix groups exactly as it does for a
+    // req anchor. elements.length can only be 0 when the anchor rid has no
+    // req rows before it at all; that defensive case keeps the whole branch
+    // as the tail, anchored on "".
     const runs = runsOfIds(env.ids);
     if (elements.length > 0 && runs.length < elements.length) {
         reject(sessionId, "envelope_base_mismatch", `branch has ${runs.length} id-runs but the recorded prefix has ${elements.length} elements — the client restarted or forked this session`);
