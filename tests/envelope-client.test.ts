@@ -414,7 +414,7 @@ test("an empty-tail retry (no growth) still appends and echoes the base", () => 
     assert.equal(env.base, 1, "the empty-tail append echoes the base too");
 });
 
-test("#8753 ④: the wire ack is the bare base rid — a legacy '<base>,<count>' ack is malformed (KEEP ack, do not consume sent)", () => {
+test("#8753 ④: the wire ack is the bare base rid — a legacy '<base>,<count>' ack is malformed (no ack is set; a bare rid anchors the next append)", () => {
     const c = new EnvelopeClientState();
     c.shape("s1", [E("u1")]);
     // A pre-#8753 server answers "7,3": the new client format-validates it as
