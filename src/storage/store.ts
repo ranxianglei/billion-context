@@ -539,13 +539,35 @@ function egressRowPinId(row: EgressViewRow): string {
     if (typeof bytes === "string" && bytes.length > 0) {
         try {
             const m = JSON.parse(bytes) as { id?: unknown };
-            if (typeof m.id === "string" && m.id.length > 0) return m.id;
+            // The content-hash shape (deriveMessageId: "h_" + 16 hex, optional
+            // ClusterCounter _<N> suffix, optional #pN part ordinal) is a
+            // FINGERPRINT, never a client identity — the stored msgid already
+            // demoted it to "" (#8514/#8452: h_ ids are unrecordable on the
+            // log; record-at-generation orphans and id-less rows carry none).
+            // Returning it here would put a minted h_ into the pin ledger,
+            // which (a) breaks the #8692 contract the lane-pin tests pin
+            // ("no content-derived ids may survive the turn") and (b) lets a
+            // degraded view element whose minted id COLLIDES with an orphan's
+            // captured-reply hash match it at-rank in tryEgressPin's
+            // identity-at-rank check (which lacks the MINTED_ROW_RE guard the
+            // first check has) and get stamped with the orphan's fingerprint —
+            // the echo then never lands under its host msgid (the
+            // envelope-ack-gating append-convergence regression). Fall back to
+            // the stored msgid instead: "" for orphan/id-less rows (the
+            // server-issued rid is their identity), unchanged for host rows
+            // and for pre-#8514 rows whose stored msgid IS the h_ id.
+            if (typeof m.id === "string" && m.id.length > 0 && !EGRESS_MINTED_PIN_ID_RE.test(m.id)) return m.id;
         } catch {
             // Non-JSON payload (defensive; rows are core JSON) — fall back below.
         }
     }
     return row.msgid;
 }
+
+/** The kernel content-hash id shape (EGRESS_H_ROOT_RE) plus the #pN part
+ *  ordinal a split element's siblings derive — egressRowPinId sees the RAW
+ *  bytes.id, where EGRESS_H_ROOT_RE alone would miss the part form. */
+const EGRESS_MINTED_PIN_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
 
 /**
  * #4175: raised when PRAGMA quick_check fails at open. Migrations must never

@@ -476,9 +476,15 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * text row's key — the call's bytes get replaced by the text's and the call
  * D's out of the ledger (the #8351 lost-call bug; the summary carrier dies).
  *
- * Tool calls and results carry a unique toolCallId, so that is their identity.
- * Text and reasoning use their element, whether the element is currently one
- * row or several parts, and their contentType. Rows in the same group pair by
+ * Tool calls and results carry a unique toolCallId that ties their identity
+ * together — but a call and its result are two different messages, so the
+ * key also carries their family (role: tool-result vs tool-call). Without
+ * the family a call and its result share one key whenever the msgid is the
+ * "" placeholder (a captured tool-call reply's orphan vs the client's tool
+ * result collide and the diff pairs them as one message — the
+ * e2e-native-opencode egress_identity 400). Text and reasoning use their
+ * element, whether the element is currently one row or several parts, and
+ * their contentType. Rows in the same group pair by
  * arrival order, with a byte-identical preference in the diff. Removing
  * reasoning therefore does not re-key a later text/tool row. The single/split
  * shape remains part of non-tool identity: a one-row element becoming parts is
@@ -513,7 +519,14 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
         const toolCallId = typeof parsed?.["toolCallId"] === "string" && parsed["toolCallId"].length > 0
             ? parsed["toolCallId"]
             : null;
-        if (toolCallId !== null) return `${row.msgid}\u0000tool\u0000tc:${toolCallId}`;
+        // tool-call and tool-result are TWO messages: under a placeholder
+        // msgid "" they would otherwise share one key for the same toolCallId
+        // — a captured tool-call reply's orphan (role=assistant) colliding
+        // with the client's tool result (role=tool), which the diff then
+        // pairs as one message and freezes the wrong bytes into (the
+        // e2e-native-opencode egress_identity 400). role splits the family;
+        // the toolCallId still ties result to call.
+        if (toolCallId !== null) return `${row.msgid}\u0000${row.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const shape = shapeByElement.get(row.msgid) ?? "single";
         const contentType = typeof parsed?.["contentType"] === "string" && parsed["contentType"].length > 0
             ? parsed["contentType"]

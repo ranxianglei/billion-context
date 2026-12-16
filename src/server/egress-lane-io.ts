@@ -191,7 +191,9 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        // Same call/result family split as egressStructKeys (the diff side)
+        // — both sides must key identity exactly the same (see its comment).
+        if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
         return `${element}\u0000${shape}\u0000ct:${contentType}`;
