@@ -56,9 +56,9 @@ const M = (id: string, text: string, role = "user") => ({ id, role, contentType:
 
 /** Responses-lane wire entries (what the client's x_bili_env carries). */
 const USER = (id: string, text: string) => ({ id, msg: { role: "user", content: text } });
-const MSG = (id: string, text: string) => ({ id, msg: { role: "assistant", content: [{ type: "output_text", text }] } });
+const MSG = (id: string, text = "block") => ({ id, msg: { role: "assistant", content: [{ type: "output_text", text }] } });
 const THINK = (id: string) => ({ id, msg: { type: "reasoning", summary: [] } });
-const CALL = (id: string, callId: string) => ({ id, msg: { type: "function_call", name: "read", call_id: callId, arguments: "{}" } });
+const CALL = (id: string, callId = "call_1") => ({ id, msg: { type: "function_call", name: "read", call_id: callId, arguments: "{}" } });
 const OUTPUT = (id: string, callId: string) => ({ id, msg: { type: "function_call_output", call_id: callId, output: "ok" } });
 
 let now = 1_000;
@@ -240,7 +240,7 @@ test("#8796 the tail carries the anchor element's UNRECORDED continuation (a too
     }
 });
 
-test("#8796 the fences hold: fork at the head, a short branch, a diverged middle, and dropped items inside a matching element all 400", () => {
+test("#8796 the fences hold: fork at the head, a short branch, a diverged middle, dropped items inside a matching element, and an over-length middle run all 400", () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-8796-fence-"));
     const store = openStore(dir);
     installStore(store);
@@ -273,6 +273,44 @@ test("#8796 the fences hold: fork at the head, a short branch, a diverged middle
         //    one block): the element scan alone would pass it; the recorded
         //    item count fences it.
         expect400([USER("u1", "one"), THINK("mA"), CALL("mA"), MSG("mB", "part four"), MSG("mB", "part five"), USER("u2", "two")], "dropped items inside a matching element");
+        // e. over-length MIDDLE run — mA's run carries 4 entries against the
+        //    3 recorded rows and the branch continues (mB follows): the
+        //    extension form is legal on the LAST element only; in the middle
+        //    it means items were dropped or the branch was tampered with.
+        expect400([USER("u1", "one"), THINK("mA"), MSG("mA"), CALL("mA"), MSG("mA", "extra block"), MSG("mB", "part four"), MSG("mB", "part five"), USER("u2", "two")], "an over-length middle run");
+    } finally {
+        _resetStoreForTest();
+        store.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#8796 the multi-block split: a client entry consolidating an element's rows (1 entry = M rows, the openai lane's contract) consumes exactly that entry — the cut lands right after it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-8796-split-"));
+    const store = openStore(dir);
+    installStore(store);
+    try {
+        const S = "s8796-split";
+        seedSession(dir, S);
+        // prefix [u1, mA (3 rows: head + 2 parts), u2]. The client branch
+        // consolidates mA's three wire items into ONE entry (the openai
+        // lane's 1-entry-per-message contract) and adds a fresh tail message.
+        record(store, S, [
+            M("u1", "one"),
+            M("mA", "part zero", "assistant"),
+            M("mA#p1", "part one", "assistant"),
+            M("mA#p2", "part two", "assistant"),
+            M("u2", "two"),
+        ]);
+        store.setEgressBaseRid(S, ackedBaseRid(store, S));
+        const rv = parseEnvelopeForLane({
+            v: 1, cmd: "base",
+            entries: [USER("u1", "one"), MSG("mA", "consolidated"), USER("u2", "two"), USER("u3", "three")],
+        }, "responses", S);
+        assert.equal(rv.cmd, "append");
+        assert.equal(rv.anchorId, "u2", "the anchor is the last RECORDED element");
+        assert.deepEqual(rv.ids, ["u3"], "the split element consumed its single entry; the tail starts at the next entry — a row-count cut would have swallowed u2, a reject would have bricked the session");
+        assert.deepEqual(rv.entries.map((e) => e.id), ["u3"]);
     } finally {
         _resetStoreForTest();
         store.close();

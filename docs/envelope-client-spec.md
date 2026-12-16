@@ -150,13 +150,18 @@ sessions ship ONLY our fields — no vendor `messages`):
   the client branch is split into RUNS of equal element ids (`runsOfIds`),
   and runs align to elements one-for-one — each run consumes
   `min(run length, element row count)` entries, so an id run SHORTER than
-  its element rides a multi-block entry (the openai lane's 1 entry = M
-  rows) while a run LONGER than its element is a late-arriving tail item
-  (a tool output that lands after its call ack) that rides into the tail.
-  A recorded `""` element matches any client id (wildcard). A run shorter
-  than its element with more than one entry (dropped items) or more runs
-  than elements (a branch shorter than the prefix) → `400
-  envelope_base_mismatch`, the session is spent. The remainder past the
+  its element with a single entry rides the multi-block split (1 entry → M
+  rows, every lane's contract), while a run LONGER than its element rides
+  into the tail ONLY on the LAST element — a late-arriving tail item (a
+  tool output that lands after its call ack, the #8732 extension form);
+  the same over-length on a MIDDLE element is a 400. A recorded `""`
+  element matches any client id (wildcard). The `400
+  envelope_base_mismatch` fences (session spent): run ids diverge from a
+  recorded non-`""` element; FEWER runs than elements (a branch shorter
+  than the prefix — the client restarted or forked); a run shorter than
+  its element with more than one entry (dropped items inside the element);
+  a MIDDLE element whose run is longer than its recorded rows (items
+  dropped or the branch tampered with). The remainder past the
   cut is appended (an all-recorded branch resolves to an empty-tail append
   — the idempotent retry path when the client never saw its ack). The
   prefix is the RAW element history: fold-retired elements STAY (the
