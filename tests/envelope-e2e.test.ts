@@ -489,7 +489,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
             const elements2 = (): string[] => {
                 const db = new DatabaseSync(dbPath, { readOnly: true });
                 try {
-                    return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY rid").all(SID2) as { msgid: string }[])
+                    return (db.prepare("SELECT msgid FROM egress_state WHERE session_id = ? AND direction = 'req' ORDER BY rid").all(SID2) as { msgid: string }[])
                         .map((r) => r.msgid).filter((m) => m !== "egress-system");
                 } finally { db.close(); }
             };

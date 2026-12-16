@@ -3286,8 +3286,18 @@ export class UnifiedStore {
      *  later element) would sit inside `op_seq <= anchor` and desync the
      *  positional scan. Hence the explicit GLOB exclusion. Rows after the
      *  anchor (a later carrier, a later turn) stay excluded by op_seq.
-     *  A recorded "" msgid is the idless/orphan/h_-degraded slot (no
-     *  client-observable identity); the caller treats it as a wildcard.
+     *  DIRECTION: only the client's OWN sends ({@code direction='req'}) are
+     *  counted. The server's reply captures ({@code direction='res'} — the
+     *  empty-msgid orphan rows #8756 records at generation) are NOT part of
+     *  the client's branch: the client re-sends each reply as its own echoed
+     *  element next turn (a separate {@code 'req'} row), and the rid-first
+     *  absorption never binds across req/res (egress-state.ts direction
+     *  guard), so capture and echo are always distinct rows. Counting
+     *  captures here would double every reply slot and fence the next
+     *  handshake with a too-long prefix.
+     *  A recorded "" msgid among the counted rows is the idless/h_-degraded
+     *  slot (no client-observable identity); the caller treats it as a
+     *  wildcard.
      *  NULL = the rid was never recorded (never dispatched, or not an I
      *  row). */
     egressFlowElementsUpToRid(sessionId: string, rid: number): string[] | null {
@@ -3296,7 +3306,7 @@ export class UnifiedStore {
             .get(sessionId, rid) as { op_seq: number } | undefined;
         if (!anchor) return null;
         const rows = this.db
-            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
+            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
             .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
         const elements: string[] = [];
         for (const r of rows) {
