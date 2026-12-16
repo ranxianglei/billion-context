@@ -1149,6 +1149,12 @@ async function runReviewLane(agent, recipe) {
     return;
   }
   const { ctx, rec, laneDir, recOut } = await setupLane(agent, recipe);
+  // runReviewLane must honor the recipe's per-turn timeout the way runLane does:
+  // claudereview inherits turnTimeoutMs=600_000 from the claude recipe (the shared
+  // 300s budget SIGTERMs the CLI mid-preflight). Without this the review turns run
+  // at the default GATE_TURN_TIMEOUT_MS and can flake on cold start / full-history
+  // resends. Set once; every turn (rv1..rvN) reads ctx.TMO.
+  if (recipe.turnTimeoutMs) ctx.TMO = recipe.turnTimeoutMs(ctx, "rv1");
   const task = recipe.reviewTask;
   const ckptEvery = Number(task.checkpointEvery || 5);
   // prefix (PROXY) recipe: the host loads no plugin — the plane is record-only
@@ -1407,7 +1413,10 @@ async function startManualProxy(ctx, args) {
   ctx.proxyPort = args.port;
   const logFd = fs.openSync(path.join(ctx.laneDir, "proxy.log"), "a");
   ctx.proxy = spawn("node", [entry, "start", "--host", "127.0.0.1", "--port", String(args.port), "--no-auto-update"], {
-    env: { ...ctx.baseEnv, BILLION_CONTEXT_NO_AUTO_UPDATE: "1" },
+    // ctx.proxyEnv lets a lane hand the proxy hermetic env (e.g. CLAUDE_CONFIG_DIR
+    // so identity-harvest reads the lane's transcripts, not the operator's real
+    // ~/.claude). Lanes that set no proxyEnv are unaffected ({} merge).
+    env: { ...ctx.baseEnv, ...(ctx.proxyEnv || {}), BILLION_CONTEXT_NO_AUTO_UPDATE: "1" },
     stdio: ["ignore", logFd, logFd], detached: true,
   });
   for (let i = 0; i < 30; i++) {
@@ -2098,6 +2107,12 @@ export const RECIPES = {
         },
       }, null, 2));
       ctx.env = { ...ctx.baseEnv, CLAUDE_CONFIG_DIR: cfgDir, BILI_CLAUDE_NATIVE_PORT: String(port) };
+      // Pass the hermetic CLAUDE_CONFIG_DIR to the manual proxy as well (startManualProxy
+      // merges ctx.proxyEnv): the proxy's identity-harvest would otherwise fall back to the
+      // operator's REAL ~/.claude — a hermeticity leak, and the claudereview harvest would
+      // silently miss the lane's transcripts. The verdict is unchanged either way: the
+      // anthropic msgid pin is pluginMode-gated (#4491), so proxy claude records idless.
+      ctx.proxyEnv = { CLAUDE_CONFIG_DIR: cfgDir };
       ctx.proxyArgs = () => ({ port });
       await startManualProxy(ctx, { port });
     },

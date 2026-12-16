@@ -36,6 +36,9 @@
 //   H  flow has an EXTRA row not in the host ledger → R1 FAIL (prefix diverges,
 //      review round 1, B F4d — the "nothing extra" direction)
 //   I  proxy smoke (idless rows, --proxy)           → proxy R1/R6/R8 PASS
+//   J  identity smoke (lifted wire ids, --identity) → identity R1/R1b PASS +
+//      R1b subset teeth (review round 1, A F4 — identity mode had zero
+//      committed coverage before this leg)
 //
 // Review round 1 (A#1–A#5 / B F1–F3) tightened the checks these legs pin:
 // ordering-repair carriers (acp_summary_ AND acp_turn_sep_) are excluded
@@ -144,10 +147,13 @@ const captureOp = (rid, role, after) => ({
 });
 const sysOp = () => ({ t: "I", rid: 0, msgid: "egress-system", role: "system", after: null, bytes: JSON.stringify({ id: "egress-system", role: "system", text: "" }) });
 
-function runAssert({ ocPath, biliPath, proxy = false }) {
+function runAssert({ ocPath, biliPath, proxy = false, identity = false, rolloutPath = null }) {
   const jsonPath = path.join(path.dirname(ocPath), "verdict.json");
   const args = [ASSERT_MJS, "--oc-db", ocPath, "--bili-db", biliPath, "--session", SESS, "--json", jsonPath];
   if (proxy) args.push("--proxy");
+  // --identity is mutually exclusive with --proxy (review-db-assert rejects the
+  // combination); --rollout only applies with --identity (R1b reconciliation).
+  if (identity) { args.push("--identity"); if (rolloutPath) args.push("--rollout", rolloutPath); }
   const r = spawnSync("node", args, { encoding: "utf8", timeout: 30_000 });
   let results = [];
   try { results = JSON.parse(fs.readFileSync(jsonPath, "utf8")).results; } catch {}
@@ -406,6 +412,46 @@ try {
     ok(r6?.ok === true, "proxy R6 PASS (last assistant row carries a rid)", r6?.note);
     ok(r8?.ok === true, "proxy R8 PASS (egress_debug evidence, no plugin headers)", r8?.note);
     ok(r.status === 0, "exit 0 (all pass)", `status=${r.status} stderr=${r.stderr.slice(0, 200)}`);
+  }
+
+  // ---- leg J: identity mode smoke (--identity / codexreview path) -------------
+  // Covers the identity R1 + R1b branches that legs A–I never exercise (they
+  // are native or --proxy). Shape mirrors leg I (which passes every shared
+  // check R2–R8) but the request row carries a lifted wire id (msgid msg_…)
+  // instead of being idless, plus an idless reply row (recorded idless by
+  // design, #8514). R1b reconciles the wire ids against a codex rollout JSONL.
+  console.log("leg J: identity mode smoke — identity R1 + R1b must PASS (wire ids ride + reconcile):");
+  {
+    const dir = path.join(tmp, "j"); fs.mkdirSync(dir);
+    const { ocPath, biliPath } = buildFixture(dir, {
+      messages: [
+        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
+      ],
+      ops: [
+        sysOp(),
+        { t: "I", rid: 1, msgid: "msg_codex_u1", role: "user", after: 0, bytes: JSON.stringify({ id: "msg_codex_u1", role: "user", contentType: "text", text: "review this" }) },
+        { t: "I", rid: 2, msgid: "", role: "assistant", after: 1, bytes: JSON.stringify({ id: "h_reply_a1", role: "assistant", contentType: "text", text: "here is the review" }) },
+      ],
+      debug: true,
+    });
+    // rollout fixture: session_meta carries the THREAD UUID (skipped by R1b) +
+    // the wire item id the lift carried.
+    const rolloutOk = path.join(dir, "rollout-ok.jsonl");
+    fs.writeFileSync(rolloutOk, [
+      JSON.stringify({ type: "session_meta", payload: { id: "thread-uuid-0001" } }),
+      JSON.stringify({ type: "response_item", payload: { id: "msg_codex_u1", type: "message" } }),
+    ].join("\n") + "\n");
+    const r = runAssert({ ocPath, biliPath, identity: true, rolloutPath: rolloutOk });
+    const r1 = r.by("R1 wire-native identity"), r1b = r.by("R1b rollout reconciliation");
+    ok(r1?.ok === true && /wire=1/.test(r1?.note ?? "") && /degraded\(h_\)=0/.test(r1?.note ?? ""), "identity R1 PASS (lifted wire id rides, no h_)", r1?.note);
+    ok(r1b?.ok === true, "identity R1b PASS (wire ids ⊆ rollout item ids)", r1b?.note);
+    ok(r.status === 0, "exit 0 (all pass)", `status=${r.status} stderr=${r.stderr.slice(0, 200)}`);
+    // teeth: a wire id absent from the rollout must fail R1b (subset direction).
+    const rolloutMissing = path.join(dir, "rollout-missing.jsonl");
+    fs.writeFileSync(rolloutMissing, JSON.stringify({ type: "response_item", payload: { id: "msg_some_other", type: "message" } }) + "\n");
+    const r2 = runAssert({ ocPath, biliPath, identity: true, rolloutPath: rolloutMissing });
+    const r1b2 = r2.by("R1b rollout reconciliation");
+    ok(r1b2?.ok === false && /missing=1/.test(r1b2?.note ?? ""), "identity R1b FAIL (wire id missing from rollout)", r1b2?.note);
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
