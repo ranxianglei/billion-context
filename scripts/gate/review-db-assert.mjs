@@ -160,7 +160,15 @@ if (proxy) {
     `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + leaked.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}`,
   );
 } else {
-  const flowAll = dedup(flowI.filter((r) => !sysSentinel(r)).map((r) => r.msgid));
+  // #8751 (2026-12-16, "capture server replies at generation time"): every mode now
+  // records the server reply into egress_flow at generation time with msgid="" (the
+  // client has not minted an id yet) — transient pre-echo rows that are NOT host
+  // messages and, per the commit contract, "never fault a host ledger". The host-message
+  // reconciliation below must therefore exclude them; counting them made R1 false-FAIL
+  // the moment #8751 landed on master (run12 native ckpt1-3: ''-rows 40/47/60 while the
+  // real-messages-only comparison stayed MATCH). This brings the primary verdict in line
+  // with the real-messages-only comparison below, which already filters msgid !== "".
+  const flowAll = dedup(flowI.filter((r) => !sysSentinel(r) && r.msgid !== "").map((r) => r.msgid));
   const emptyRows = flowI.filter((r) => r.msgid === "").length;
   const carrierRows = flowI.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_")).length;
   let firstDiv = -1;
