@@ -258,14 +258,16 @@ export interface EgressViewRow {
      *  store never need it (their rid IS their identity). */
     declaredRid?: number;
     /** #8780: TRANSIENT (never persisted) — the rid the row's SERVER-ISSUED
-     *  wire id carries (the `r<rid>` root stampEgressRids minted from the row's
-     *  flow number, #8781). Idless rows have NO acp tag (declaredRid stays
-     *  undefined — stampEgressCitation exempts them so their bytes stay
-     *  golden-pin stable), so this is their identity claim: the rid-first pass
-     *  claims `declaredRid ?? issuedRid`, so an idless row is identified by the
-     *  rid it already carries instead of being re-matched by bytes — one
-     *  identity system for plugin and idless rows alike. Set by
-     *  buildEgressViewRows; rows read from the store never need it. */
+     *  wire id carries (the `r<rid>` root stampEgressRids minted from the
+     *  element's HEAD flow number, #8781). Idless rows have NO acp tag
+     *  (declaredRid stays undefined — stampEgressCitation exempts them so
+     *  their bytes stay golden-pin stable), so this is their identity claim:
+     *  the rid-first pass claims `declaredRid ?? issuedRid`. Only an element's
+     *  HEAD row claims (a part's wire id carries the head's rid, not its own
+     *  row number), and rows failing the key/rank/direction guards still fall
+     *  through to structural matching — retiring byte matching for good is
+     *  #8767②. Set by buildEgressViewRows; rows read from the store never
+     *  need it. */
     issuedRid?: number;
 }
 
@@ -717,11 +719,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
             // #8780: the row's identity claim is its declared rid (acp tag) OR
-            // its server-issued rid (the `r<rid>` wire id #8781 minted for
-            // idless rows). Both feed the SAME rid-first binding below; an
-            // idless row is identified by the rid it carries, never re-matched
-            // by bytes. forceRetire still keys on declaredRid alone (a server
-            // stamp must not suppress a create's retire-everything).
+            // its server-issued rid (the `r<rid>` wire id #8781 minted for an
+            // idless row's HEAD). Both feed the SAME rid-first binding below.
+            // Rows with no claim (incremental clients without a tag, part rows,
+            // guard fall-throughs) keep the structural passes — retiring byte
+            // matching entirely is #8767②. forceRetire still keys on
+            // declaredRid alone (a server stamp must not suppress a create's
+            // retire-everything).
             const claimRid = r.declaredRid ?? r.issuedRid;
             if (claimRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
             const i = prevByRid.get(claimRid);

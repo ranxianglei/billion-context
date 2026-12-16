@@ -774,11 +774,25 @@ export function stampEgressRids(
         const headRidByElement = new Map<string, number>();
         for (let i = 0; i < msgs.length; i++) {
             const el = elementOfCore(msgs[i].id).element;
-            if (!EGRESS_H_ROOT_RE.test(el) || headRidByElement.has(el) || legacyHashElements.has(el)) continue;
+            if (headRidByElement.has(el) || legacyHashElements.has(el)) continue;
             const n = next[i + sysOffset]?.rid;
-            if (typeof n === "number" && n >= 1) headRidByElement.set(el, n);
+            if (typeof n !== "number" || n < 1) continue;
+            // #8780 review (agent2 F1): collect FRESH h_ roots AND echoed
+            // r-roots whose wire number no longer matches the prospective rid.
+            // A create/reanchor turn re-mints the row under a fresh number; if
+            // the stale r<old> wire id is left in place, the row's wire id
+            // diverges from its ledger rid forever and the issuedRid claim
+            // misses on every later turn — the row silently falls back to byte
+            // matching, the very mechanism #8780 retires. Pass 2 re-mints both
+            // to r<prospective rid>, so the wire id always equals the number
+            // the diff allocated. A matching r-root (normal turn) is not
+            // collected and stays untouched.
+            const isFreshHash = EGRESS_H_ROOT_RE.test(el);
+            const isStaleRRoot = !isFreshHash && EGRESS_RID_ROOT_RE.test(el) && Number(el.slice(1)) !== n;
+            if (isFreshHash || isStaleRRoot) headRidByElement.set(el, n);
         }
-        // Pass 2: h_ root -> `r<rid>` (parts keep their `#p<k>` suffixes).
+        // Pass 2: collected root (fresh h_ or stale r<old>) -> `r<rid>` (parts
+        // keep their `#p<k>` suffixes).
         if (headRidByElement.size > 0) {
             out = out.map((m) => {
                 const { element, ordinal } = elementOfCore(m.id);

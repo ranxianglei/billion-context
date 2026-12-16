@@ -880,17 +880,19 @@ function egressDeclaredRid(text: string): number | undefined {
 }
 
 /** #8780: the rid a row's SERVER-ISSUED wire id DECLARES — the `r<rid>` root
- *  stampEgressRids minted from the row's flow number (#8781). This is the
- *  idless row's identity claim: it carries no acp tag (declaredRid stays
- *  undefined), so the rid-first pass reads this off the wire id instead of
- *  re-matching the row by bytes. The `r<rid>` namespace is reserved
- *  client-side (validateIdEntries rejects it), so a match is by construction
- *  server-minted. Undefined for any non-r-root element (host ids, h_ hashes). */
+ *  stampEgressRids minted from the element's head flow number (#8781; parts
+ *  carry the head's rid with their own `#p<k>` suffix). This is the idless
+ *  row's identity claim: it carries no acp tag (declaredRid stays undefined),
+ *  so the rid-first pass reads this off the wire id instead of re-matching the
+ *  row by bytes. The `r<rid>` namespace is reserved client-side
+ *  (validateIdEntries rejects the root AND the `#p<k>`-suffixed form), so a
+ *  match is by construction server-minted. Undefined for any non-r-root
+ *  element (host ids, h_ hashes). Only HEAD rows claim (see the call site): a
+ *  part's wire id carries the HEAD's rid, not its own row number. */
 function egressIssuedRid(elementId: string): number | undefined {
-    const m = /^r([1-9]\d*)$/.exec(elementId);
+    const m = EGRESS_RID_ROOT_RE.exec(elementId);
     if (m === null) return undefined;
-    const rid = Number(m[1]);
-    return Number.isInteger(rid) && rid >= 1 ? rid : undefined;
+    return Number(m[1]);
 }
 
 /** Build this turn's view rows: [system?] + one row per conversation
@@ -996,9 +998,15 @@ export function buildEgressViewRows(
             declaredRid: egressDeclaredRid(text),
             // #8780: the rid this row's SERVER-ISSUED wire id declares (the
             // `r<rid>` root #8781 minted). Idless rows carry no acp tag, so
-            // this is their identity claim for the rid-first pass — one
-            // identity system, no byte re-matching. Transient, never recorded.
-            issuedRid: egressIssuedRid(elementId),
+            // this is their identity claim for the rid-first pass. ONLY HEAD
+            // rows claim: a part's wire id carries the HEAD's rid (not its own
+            // row number), so a part would otherwise mis-bind the head's rid
+            // when the head is absent — parts keep structural matching exactly
+            // as before (retired with the rest of the byte matching in
+            // #8767②). Rows with neither a tag nor an r-root (incremental
+            // clients) and guard fall-throughs also keep structural matching.
+            // Transient, never recorded.
+            issuedRid: ordinal === 0 ? egressIssuedRid(elementId) : undefined,
             bytes: JSON.stringify(record),
         });
     }

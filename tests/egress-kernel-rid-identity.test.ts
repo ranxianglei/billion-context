@@ -315,12 +315,17 @@ test("11: buildEgressViewRows reads the issued rid off an r<rid> wire id (#8780)
         M(H(1), "hash-id row"),
         M("client-1", "host row"),
         M("r0", "not a namespace"),
+        M("r-1", "negative is not a namespace"),
+        M("rx1", "non-numeric is not a namespace"),
     ], undefined);
     assert.equal(rows[0]!.issuedRid, 5, "r<rid> root → issuedRid");
-    assert.equal(rows[1]!.issuedRid, 5, "part form carries the head rid");
+    assert.equal(rows[1]!.issuedRid, undefined,
+        "part rows do NOT claim (their wire id carries the HEAD's rid, not their own row number) — they keep structural matching");
     assert.equal(rows[2]!.issuedRid, undefined, "a content hash is not an issued rid");
     assert.equal(rows[3]!.issuedRid, undefined, "a host id is not an issued rid");
     assert.equal(rows[4]!.issuedRid, undefined, "r0 is outside the rid namespace");
+    assert.equal(rows[5]!.issuedRid, undefined, "r-1 is outside the rid namespace");
+    assert.equal(rows[6]!.issuedRid, undefined, "rx1 is outside the rid namespace");
 });
 
 // ---------------------------------------------------------------------------
@@ -344,6 +349,48 @@ test("12: the rid-first pass claims an idless row by its issued rid (#8780)", { 
     assert.equal(replayed.length, 2);
     assert.equal(replayed[0]!.bytes, "Y");
     assert.equal(replayed[1]!.bytes, "X");
+});
+
+// ---------------------------------------------------------------------------
+// 13. #8780 review F1 — a create/reanchor whose conversation ECHOES an r-root
+//     (what a cold-load overlay feeds the kernel) must re-mint the stale wire
+//     id onto the fresh rid; otherwise the wire id diverges from the ledger rid
+//     forever and the issuedRid claim misses every later turn.
+// ---------------------------------------------------------------------------
+
+test("13: a create/reanchor turn re-mints an echoed r-root onto the fresh rid (#8780 F1)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-8780-13";
+    // Turn 1: a fresh h_ row; the stamp mints r1 and the row records at rid 1.
+    turn(st, sid, stamp(st, sid, [M(H(1), "a")]));
+    // Turn 2: a create/reanchor whose conversation carries the echoed r-root.
+    // The create force-retires rid 1 and re-enters on a fresh rid; the stamp
+    // must re-mint the stale r1 onto the fresh number so the wire id never
+    // diverges from the ledger rid.
+    const stamped = stamp(st, sid, [M("r1", "a")], { reanchor: true });
+    assert.deepEqual(stamped.map((m) => m.ledgerSeq), [2], "the create round mints a fresh rid above the frontier");
+    assert.deepEqual(stamped.map((m) => m.id), ["r2"], "the echoed r-root is re-minted onto the fresh rid — wire id == ledger rid");
+    const view = turn(st, sid, stamped, { reanchor: true });
+    assert.deepEqual(view.map((r) => r.rid), [0, 2], "retired rid 1 stays spent; the row re-enters at rid 2");
+    assert.equal(bytesId(view.find((r) => r.rid === 2)!), "r2", "the re-entered row carries the fresh r-root");
+});
+
+// ---------------------------------------------------------------------------
+// 14. #8780 review F2 — the r<rid> reservation must also reject the PART form
+//     (r<rid>#p<k>): elementOfCore strips the suffix at record time, so such a
+//     host id would demote to msgid "" AND forge an issuedRid claim for a rid
+//     the server never minted for it.
+// ---------------------------------------------------------------------------
+
+test("14: validateMsgIds rejects the r-root PART form (r<rid>#p<k>) (#8780 F2)", { timeout: 60_000 }, () => {
+    assert.deepEqual(validateMsgIds(["r5#p1"], 1), { ok: false, reason: "reserved-prefix" },
+        "the part form would demote to msgid \"\" AND forge issuedRid 5");
+    assert.deepEqual(validateMsgIds(["r1#p99"], 1), { ok: false, reason: "reserved-prefix" },
+        "any #p<k> suffix on an r-root is rejected");
+    assert.deepEqual(validateMsgIds(["u1", "r7#p1"], 2), { ok: false, reason: "reserved-prefix" },
+        "the rejection holds inside a list");
+    assert.deepEqual(validateMsgIds(["client-1#p1"], 1), { ok: true, ids: ["client-1#p1"] },
+        "a non-r-root part-suffixed id is a legal client id");
 });
 
 test.after(() => {

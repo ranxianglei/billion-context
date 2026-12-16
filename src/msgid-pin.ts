@@ -70,7 +70,7 @@ export const SIBMARK = "x";
 // citation exemption / rewrite can never eat a real host id. The rewrite
 // itself only ever touches h_ roots, so this reservation is what makes the
 // whole scheme hold on its own instead of on a host promise.
-export const EGRESS_RID_ROOT_RE = /^r[1-9]\d*$/;
+export const EGRESS_RID_ROOT_RE = /^r([1-9]\d*)$/;
 
 function b64u(s: string): string {
     return Buffer.from(s, "utf8").toString("base64url");
@@ -127,8 +127,11 @@ function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = fal
         if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
         // #8781: `r<rid>` is the server-issued identity namespace — a host id
         // in it would be indistinguishable from a stampEgressRids rewrite and
-        // get demoted to msgid "" at record time (identity loss).
-        if (EGRESS_RID_ROOT_RE.test(v)) return { ok: false, reason: "reserved-prefix" };
+        // get demoted to msgid "" at record time (identity loss). The PART form
+        // (r<rid>#p<k>) is rejected too: elementOfCore strips the `#p<k>` suffix
+        // at record time, so a host id there would demote to msgid "" AND forge
+        // an issuedRid claim for a rid the server never minted for it (#8780).
+        if (EGRESS_RID_ROOT_RE.test(elementOfCore(v).element)) return { ok: false, reason: "reserved-prefix" };
         // whitespace/control chars make ids un-greppable and ambiguous in logs
         if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
         if (seen.has(v)) return { ok: false, reason: "duplicate" };
