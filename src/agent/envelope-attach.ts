@@ -286,30 +286,17 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
-/** Host-owned persistence of the ack boundary — an OPTIONAL optimization, NOT a
- *  requirement (#8753). The 2026-12-15 create fence made persistence mandatory
- *  for per-turn-restarting hosts (a restarted process whose in-memory boundary
- *  died shaped a `create`, which the fence rejects on a live ledger — session
- *  spent). #8753 made that persistence UNNECESSARY: the base now lives on the
- *  SERVER (sessions.egress_base_rid) and a client with no ack sends its whole
+/** NO client-side persistence (#8753 ⑤). The base lives on the SERVER
+ *  (sessions.egress_base_rid) and a client with no in-memory ack sends its whole
  *  branch as cmd "base" — the server resolves the continuation in that same
  *  request (create on an empty ledger, append of the remainder past the recorded
- *  prefix otherwise). The handshake is the universal fallback, so the SDK keeps
- *  no boundary state of its own and `createEnvelopeAttach()` takes nothing by
- *  default. A host MAY still pass a store to resume faster (an append instead of
- *  a whole-branch handshake); a stale persisted boundary self-heals through the
- *  handshake, so persistence never affects correctness. */
-export interface EnvelopePersist {
-    load(sid: string): { base: number; count: number } | undefined;
-    save(sid: string, boundary: { base: number; count: number }): void;
-}
-
-export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach {
+ *  prefix otherwise). Every host uses this one handshake; a per-turn-restarting
+ *  process needs no on-disk boundary (the 2026-12-15 create fence that once made
+ *  persistence mandatory is lifted by the handshake). `createEnvelopeAttach()`
+ *  takes nothing and the SDK keeps no boundary state of its own. */
+export function createEnvelopeAttach(): EnvelopeAttach {
     const client = new EnvelopeClientState();
     let lastBail = "";
-    /** sids already seeded from `persist` this process — a live ack always wins,
-     *  so this only skips the (cheap) re-read after the first hydrate. */
-    const hydrated = new Set<string>();
     return {
         get lastBail() { return lastBail; },
         client,
@@ -341,15 +328,6 @@ export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach 
             if (entries === undefined) {
                 lastBail = `entries unavailable on wire ${wire} (host id seam bail — pairing not provable or no session entries)`;
                 return undefined;
-            }
-            // OPTIONAL persistence (#8753): seed the boundary from the host store
-            // ONCE per sid, before shape, so a per-turn host that persists can
-            // resume with an append instead of a whole-branch handshake. Absent
-            // (the default) the handshake is the mechanism; a stale persisted
-            // boundary self-heals through it, so this is never load-bearing.
-            if (persist !== undefined && !hydrated.has(sid)) {
-                hydrated.add(sid);
-                client.hydrate(sid, persist.load(sid));
             }
             // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0):
             // no client-side role check here either. Whether a wire can carry an
@@ -393,12 +371,6 @@ export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach 
                 }
             }
             client.noteResponse(sid, status, rec);
-            // OPTIONAL persistence (#8753): write the boundary back so a per-turn
-            // host resumes faster next process. Only a LIVE boundary is saved.
-            if (persist !== undefined) {
-                const b = client.boundary(sid);
-                if (b !== undefined) persist.save(sid, b);
-            }
         },
     };
 }
