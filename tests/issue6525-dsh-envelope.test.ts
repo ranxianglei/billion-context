@@ -291,6 +291,71 @@ test("responses: byte-identical opaque items get distinct ids (-N suffix) (#IR-C
     assert.notStrictEqual(ids![1], ids![2]);
 });
 
+// Field repro (2026-12-16, fresh OPS session): an assistant entry carrying
+// text + a tool call projects to a message item PLUS a function_call item.
+// The walker stamped the owner id on both → coreAlign's duplicate floor
+// bailed the WHOLE turn to content-derived ids → the egress gate 400'd it
+// (envelope_required) on the very next request. The function_call element
+// now carries a derived unique id (owner + call ordinal, `-fcN`).
+test("responses: assistant text + function_call → fc element gets derived unique id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+    ];
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "a1-fc0", "t1"]);
+});
+
+// Same field repro, second half: host plugins deliver plain-text injected
+// user items (mnemon context, ops batching notices) that are NOT framed in
+// <system-reminder> — wire-only, or durable host messages whose entry
+// carries no id. Both shapes nulled a slot and bailed the turn; both now
+// stamp a derived stable id without consuming a real candidate.
+test("responses: plain injected user item (wire-only) → derived id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+        { type: "message", role: "user", content: "batching notice text" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+    ];
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade to undefined");
+    assert.deepStrictEqual(ids!.slice(0, 4), ["u1", "a1", "a1-fc0", "t1"]);
+    assert.match(ids![4], /^bilisrv-[0-9a-f]{24}$/);
+});
+
+test("responses: plain injected user item as id-less host message → derived id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+        { type: "message", role: "user", content: "batching notice text" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+        { role: "user", content: "batching notice text" },
+    ];
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade to undefined");
+    assert.deepStrictEqual(ids!.slice(0, 4), ["u1", "a1", "a1-fc0", "t1"]);
+    assert.match(ids![4], /^bilisrv-[0-9a-f]{24}$/);
+});
+
 test("degenerate inputs → undefined (never throws)", () => {
     assert.strictEqual(resolve({ model: "m" }, []), undefined);
     assert.strictEqual(resolve({ model: "m", messages: [] }, [user("u1", "a")]), undefined);

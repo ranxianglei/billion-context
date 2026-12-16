@@ -117,7 +117,9 @@ test("#8098 responses: one entry splits into message + K function_call items →
         { type: "function_call_output", call_id: "c2", output: "b" },
         { type: "message", role: "user", content: [{ type: "input_text", text: "n" }] },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2", "t3", "t4", "u5"]);
+    // fc elements carry derived unique ids (`a2-fc0`, `a2-fc1`): stamping
+    // the owner id on text + both calls duplicates it and coreAlign bails.
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2-fc0", "a2-fc1", "t3", "t4", "u5"]);
 });
 
 test("#8098 responses: call-only assistant entry → first function_call consumes the entry", () => {
@@ -274,7 +276,10 @@ test("#8452-restart responses: orphaned toolCall → function_call_output rides 
         { type: "function_call", name: "read", call_id: "c1" },
         { type: "function_call_output", call_id: "c1", output: "No result provided" },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2-sr0"]);
+    // The function_call element carries a derived unique id (`a2-fc0`), not
+    // a second `a2`: stamping the owner id twice trips coreAlign's duplicate
+    // floor and bails the whole turn (field repro 2026-12-16).
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2-fc0", "a2-sr0"]);
 });
 
 test("#8452-restart anthropic: orphaned toolCall → merged tool_result element stamps the derived synthetic id", () => {
