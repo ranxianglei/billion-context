@@ -236,7 +236,7 @@ test("record-only: wire id re-minted onto a different (role,type) → ledger ide
     }
 });
 
-test("record-only: freeze/diff pairing divergence on an idless key drops the stray U — fresh-row I survives the drop, U==0, converges (run3 vector, F2)", () => {
+test("record-only: freeze/diff pairing divergence on an idless key converges as a TRUE MOVE — no U row, fresh-row I survives, U==0 (run3 vector, F2)", () => {
     const H = open();
     try {
         const S = "sess-u-drop";
@@ -256,60 +256,48 @@ test("record-only: freeze/diff pairing divergence on an idless key drops the str
         const toolCall2 = { id: "h_000000000000000d", role: "assistant", contentType: "tool-call", toolCallId: "tc2", text: "call-args-2" };
         let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB, toolCall], systemText: "SYS", nowMs: 1000 });
         assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "turn-1 rids: sys 0, textA 1, textB 2, tool 3");
-        // The echo drops textB and moves the tool row ahead of the text rows:
-        // PASS 1 pins the tool row to ledger index 3 (the global pointer jumps
-        // past textA), so textA's byte-equal occurrence sits behind the
-        // pointer; PASS 2 then steals textB's occurrence (its bytes are not in
-        // unmatchedBytes) → a U op is born that the freeze never saw. The drop
-        // must remove the U; the paired D and the rest of the batch survive
-        // (the throw version of this guard killed the WHOLE batch → run3 lost
-        // every user/tool I row after its first hit).
+        const seqAfterT1 = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        // #8774 (composite-spine monotonicity repair): the echo drops textB
+        // and moves the tool row ahead of the text rows. PASS 1 pins the tool
+        // row to ledger index 3 (the global pointer jumps past textA); PASS 2
+        // would steal textB's occurrence for textA — but that binding CROSSES
+        // the PASS-1 one (i=1 behind the pinned i=3), and the repair drops the
+        // weaker crossing binding. No U op is ever born; textA re-enters as a
+        // fresh row carrying its OWN bytes — turn-2 becomes a true move
+        // (D{1,2} + I + I). The run3 contract holds in a STRONGER form: U==0
+        // + batch survival + convergence + nothing lost. (Pre-#8774 this
+        // vector pinned the divergent pairing's churn — D{1,1} + dropped-U +
+        // textA's content permanently lost; the round-4 review predicted
+        // exactly this reshaping.)
         view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 2000 });
-        const flow = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
+        const flow = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(S, seqAfterT1) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
         const uRows = flow.filter((r) => r.row_type === "U");
-        assert.equal(uRows.length, 0, "the stray U was dropped — no U row in the table (no-U contract)");
+        assert.equal(uRows.length, 0, "no U row — the divergent pairing resolves as a move, not an update (no-U contract)");
         const dRows = flow.filter((r) => r.row_type === "D");
-        // F3 (round-4 review): the EXACT D{1,1} / D{2,2}+I shapes pinned below
-        // are CURRENT-BEHAVIOR pins of the divergent pairing. The kernel fix
-        // for the freeze/diff divergence (follow-up F1: PASS 2 must not match
-        // a different-bytes occurrence when a byte-equal one exists in the
-        // group) would legitimately change them — turn-2 becomes a true move
-        // (D+I carrying the survivor's bytes) and still satisfies the
-        // CONTRACT assertions: U==0 + batch survival + convergence.
         assert.equal(dRows.length, 1, "the batch survived: the paired D op was recorded");
         const d = JSON.parse(dRows[0]!.payload) as { start: number; end: number };
         assert.equal(d.start, 1);
-        assert.equal(d.end, 1, "the D retires textA's original rid (the pairing artifact is visible, not hidden)");
-        // F2: the fresh row riding the SAME batch as the dropped U — its I op
-        // must survive the drop (run3's real harm: legitimate I rows died with
-        // the whole batch when the tripwire threw).
+        assert.equal(d.end, 2, "the move retires BOTH stale text rows in one D span (textA's old rid + textB)");
+        // F2: the fresh row riding the SAME batch — its I op must survive
+        // (run3's real harm: legitimate I rows died with the whole batch when
+        // the tripwire threw).
         const iFresh = flow.find((r) => r.row_type === "I" && r.bytes !== null && r.bytes.includes("tc2"));
-        assert.ok(iFresh, "the fresh tool row's I op survived alongside the dropped U (F2)");
-        assert.equal(iFresh.rid, 4, "the fresh row took rid 4 (turn-1 used 0..3)");
+        assert.ok(iFresh, "the fresh tool row's I op survived alongside the move (F2)");
+        assert.equal(iFresh.rid, 5, "the fresh row took rid 5 (turn-1 used 0..3; the re-entered textA took 4)");
+        const iTextA = flow.find((r) => r.row_type === "I" && r.bytes !== null && r.bytes.includes("aaa"));
+        assert.ok(iTextA, "the re-entered text row's I op is in the same batch");
+        assert.equal(iTextA.rid, 4, "textA re-enters under a fresh rid carrying its OWN bytes");
         const state = egressStateView(H.db, S);
-        assert.ok(state.some((r) => r.rid === 2 && r.bytes.includes("bbb")), "the ledger's surviving row is untouched");
-        assert.ok(!state.some((r) => r.rid === 1), "the retired rid left the state");
-        // The NEXT echo: the freeze rewrites textA's bytes to the ledger's
-        // (the survivor keeps the server's byte identity), the diff retires
-        // the stale occurrences as ONE D span, and re-enters BOTH the frozen
-        // survivor and the tool row the pointer jump pushed past PASS 1 —
-        // three ops, still no U, and the echo after that is silent again.
-        // F3 (round-4 review): the exact span / rid numbers below pin the
-        // CURRENT divergent pairing's churn; the F1 kernel fix would
-        // legitimately reshape them (the contract is U==0 + batch survival
-        // + convergence, which any correct pairing satisfies).
+        assert.ok(state.some((r) => r.rid === 4 && r.bytes.includes("aaa")), "the moved row kept its own content (nothing lost)");
+        assert.ok(state.some((r) => r.rid === 3 && r.bytes.includes("call-args")), "the untouched tool row kept its rid");
+        assert.ok(!state.some((r) => r.rid === 1 || r.rid === 2), "the retired rids left the state");
+        // The repeated echo now meets a ledger that AGREES with it: zero ops
+        // immediately — pre-#8774 the churn needed two more turns to converge.
         const seqBefore = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
         view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 3000 });
         const newOps = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(S, seqBefore) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
-        assert.equal(newOps.length, 3, "the repeated echo re-enters as D-span + frozen survivor + pushed-past tool row");
-        assert.deepEqual(JSON.parse(newOps[0]!.payload), { start: 2, end: 4 }, "the stale occurrences retire in one D span");
-        assert.equal(newOps[1]!.row_type, "I");
-        assert.equal(newOps[1]!.rid, 5, "the frozen survivor re-enters under a fresh rid (4 went to toolCall2 in turn 2)");
-        assert.ok(newOps[1]!.bytes!.includes("h_000000000000000b"), "the re-entered row carries the LEDGER's bytes (server identity wins)");
-        assert.ok(!newOps[1]!.bytes!.includes("aaa"), "the survivor's own text never entered — the freeze held");
-        assert.equal(newOps[2]!.row_type, "I", "the pushed-past tool row re-enters too");
-        assert.ok(newOps[2]!.bytes!.includes("h_000000000000000d"), "its bytes are unchanged (same tool call, fresh rid)");
-        // And then it goes quiet: the echo after re-entry is stable.
+        assert.equal(newOps.length, 0, "the repeated echo is silent: the move converged in one turn");
+        // And it stays quiet: the echo after re-entry is stable.
         const seq2 = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
         view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 4000 });
         const added = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > ?").get(S, seq2) as { c: number }).c;
