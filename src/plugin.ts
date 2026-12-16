@@ -2196,7 +2196,17 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // the same fix the HTML embed route carries (#3100 pre-flight).
     const jsonHeaders = (): Record<string, string> => {
         const h: Record<string, string> = { "content-type": "application/json" };
+        // #8791: echo the admitted Origin when the request carries one; when it
+        // carries NO Origin at all, fall back to "*". Same-site cross-port
+        // browser probes (the dsh web GUI page on another loopback port)
+        // arrive without an Origin — Chromium/Brave omit it there — and a
+        // plain curl/health client ignores the header entirely; either way the
+        // loopback + Host + anti-tunnel gate upstream already admitted this
+        // caller, so "*" grants a same-site browser reader nothing the gate
+        // withholds, and without it the browser rejects the 200 of an
+        // admitted request as "Failed to fetch".
         if (trustedOrigin !== undefined && trustedOrigin.length > 0) h["access-control-allow-origin"] = trustedOrigin;
+        else h["access-control-allow-origin"] = "*";
         return h;
     };
     let session = await resolveForkConversation(conversationId);
