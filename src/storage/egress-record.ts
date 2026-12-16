@@ -46,7 +46,7 @@ import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
-import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { elementOfCore, EGRESS_RID_ROOT_RE, renderCoreId } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
@@ -137,8 +137,15 @@ export class EgressInvariantFaultError extends Error {
  *
  * Rows absent from the ledger are left alone — the post-diff gates
  * (assertEgressOpsInvariants) check the ones that enter as I. */
-function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[], faults: boolean): void {
+function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[], faults: boolean, reanchor = false): void {
     if (prev.length === 0) return;
+    // #8781: mirror of the diff's force-retire condition (egress-state.ts —
+    // a reanchor turn that declares NO row identities retires every existing
+    // row and re-enters the create's rows fresh as I ops). Computed here so
+    // the idless exemption below can prove the kept bytes re-enter as a fresh
+    // I, never a U (a U row is an error under the 2026-12-16 no-U ruling).
+    const forceRetire = reanchor
+        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     // #8351: match rows by STRUCTURAL identity (msgid + toolCallId, or msgid +
     // element shape + contentType), NOT the positional (msgid, partNum). A
     // positional key shifts every following part's ordinal when a volatile
@@ -272,6 +279,18 @@ function applyEgressFreeze(sessionId: string, prev: EgressViewRow[], next: Egres
         const ckLed = egressContentKey(led.bytes);
         const ckNext = egressContentKey(row.bytes);
         if (ckLed !== undefined && ckLed === ckNext) {
+            // #8781: on a force-retire (reanchor) turn an idless row whose
+            // bytes carry a server-issued r-root id is the create's OWN row —
+            // the stamp pass minted that id from the same prospective diff
+            // this record is about to run, and the ledger row it would freeze
+            // to is retired by the same turn, so freezing would strand the
+            // re-entered row with a stale id under a fresh rid (the restart
+            // overlay keys byRaw by bytes.id; the next turn's mint would miss
+            // it and renumber — the incident class #8781 removes). The client
+            // sends no id on this lane: bytes.id is server-owned, so keeping
+            // the incoming bytes is not adopting client drift. The kept bytes
+            // re-enter as a fresh I (force-retire), never a U.
+            if (forceRetire && row.msgid === "" && egressBytesCarryServerIssuedRid(row.bytes)) continue;
             row.bytes = led.bytes;
             continue;
         }
@@ -505,6 +524,16 @@ function egressRowBytesId(bytes: string): string | undefined {
     if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return undefined;
     const id = (obj as Record<string, unknown>).id;
     return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+/** #8781: true when a recorded row's bytes carry a SERVER-ISSUED r-root id
+ *  (`r<rid>`, optionally `#p<N>`) — the identity the stamp pass minted for an
+ *  idless row from the same prospective diff the record runs. The r-root
+ *  namespace is reserved client-side (validateIdEntries rejects it), so a
+ *  match is by construction server-minted, never client drift. */
+function egressBytesCarryServerIssuedRid(bytes: string): boolean {
+    const id = egressRowBytesId(bytes);
+    if (id === undefined) return false;
+    return EGRESS_RID_ROOT_RE.test(elementOfCore(id).element);
 }
 /** The ClusterCounter-suffix-free BASE of a kernel h_ id: `h_<16hex>[_N]` →
  *  `h_<16hex>`. The generation-side orphan records the BASE id (baseIdOfCore),
@@ -920,7 +949,14 @@ export function buildEgressViewRows(
         // pass through unchanged; a host-id ledger stays protected from
         // re-basing under hash ids by the recordEgressTurn pre-check (a
         // degraded turn there is a 400, not a re-base).
-        const msgid = EGRESS_H_ROOT_RE.test(elementId) ? "" : elementId;
+        // #8781: the `r<rid>` root is the SAME server-issued identity in wire
+        // form — stampEgressRids replaced the transient h_ root with the row's
+        // ledger number on pure-idless lanes, so it demotes to "" exactly like
+        // h_ (the msgid column stays "no client identity"). The reservation in
+        // msgid-pin.ts (host ids matching the shape are rejected at validation)
+        // is what makes this demote unconditional: an r-root here is provably
+        // server-minted, never a host id.
+        const msgid = EGRESS_H_ROOT_RE.test(elementId) || EGRESS_RID_ROOT_RE.test(elementId) ? "" : elementId;
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
             // echoed them yet; the `h_…` self-hash is forbidden on the log by
@@ -1279,7 +1315,7 @@ export function recordEgressTurn(args: {
     // on an id reused for a different message (BEFORE any write); record-only
     // turns drop the drift / sync to the ledger identity instead of bricking
     // the generic client (#8450).
-    applyEgressFreeze(sessionId, prev, next, args.armed === true);
+    applyEgressFreeze(sessionId, prev, next, args.armed === true, args.reanchor === true);
     // ridHighWater: row ids (2026-11-28: = message numbers) continue from
     // the flow's MAX(rid) — ids never reuse, a retired row's rid stays
     // spent forever, and an I takes a FRESH number above every number ever
