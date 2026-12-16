@@ -67,7 +67,7 @@
 
 import type { BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
-import { validateMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { validateMsgIds, validateRunIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
@@ -420,12 +420,15 @@ export function checkAppendAnchor(env: Envelope, sessionId: string): void {
 }
 
 /** append's replay fence (the client echoes nothing since the seq was
- *  dropped from the protocol, 2026-11-29): if EVERY entry id is already a
- *  live ledger row, the whole append is a replay (lost ack / retry) —
- *  400 envelope_reanchor, the client re-syncs by keeping its acked boundary
- *  and re-appending only the new tail (or an empty tail when there is no
- *  growth) — a `create` is fenced on a live ledger, never a silent re-create.
- *  Partial drift passes: the content
+ *  dropped from the protocol, 2026-11-29; count-granular since #8732): if
+ *  EVERY entry id is a live ledger row AND every tail entry count fits the
+ *  element's ledger row count, the whole append is a replay (lost ack /
+ *  retry) — 400 envelope_reanchor, the client re-syncs by keeping its acked
+ *  boundary and re-appending only the new tail (or an empty tail when there
+ *  is no growth) — a `create` is fenced on a live ledger, never a silent
+ *  re-create. A tail that EXTENDS a live element (more entries than ledger
+ *  part rows — e.g. the fn_output items following a reply-time-recorded tool
+ *  step) is a new append and passes. Partial drift passes: the content
  *  diff converges it in this turn. A missing store cannot serve the
  *  envelope at all -> the same fault (never guess). */
 export function checkAppendReplay(env: Envelope, sessionId: string): void {
@@ -446,10 +449,27 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
     const live = new Set(view.map((r) => r.msgid));
     let known = 0;
     for (const id of env.ids) if (live.has(id)) known++;
-    if (known === env.ids.length) {
-        loggerLog("warn", `[envelope][${sessionId}] replay: all ${env.ids.length} append id(s) already in the ledger — 400, client re-syncs`);
-        reject(sessionId, "envelope_reanchor", `append replayed: every entry id is already recorded`);
+    if (known !== env.ids.length) return; // partial drift — the content diff converges it
+    // Every id live is NOT by itself a replay proof once reply-time recording
+    // exists (#8732): the reply of a tool step is recorded under the host id
+    // while the response completes, so the FOLLOW-UP request's tail re-lists
+    // that reply element (its fn_output items ride the same element id) — every
+    // id live, yet the tail carries the element's next part rows. The count
+    // check is the proof: an element's ledger rows ARE its part ordinals, and
+    // the tail's entries take part ordinals 0..tailCount-1, so the tail EXTENDS
+    // the element iff tailCount(id) > ledgerRows(id) for some id. When every
+    // count fits, the tail adds no part row — a true replay (a lost ack resends
+    // the identical tail) — and the fence holds. Fold-retired rows shrink the
+    // ledger counts, so a re-append after compaction still extends and passes.
+    const tailCounts = new Map<string, number>();
+    for (const id of env.ids) tailCounts.set(id, (tailCounts.get(id) ?? 0) + 1);
+    const ledgerCounts = new Map<string, number>();
+    for (const r of view) ledgerCounts.set(r.msgid, (ledgerCounts.get(r.msgid) ?? 0) + 1);
+    for (const [id, tailCount] of tailCounts) {
+        if (tailCount > (ledgerCounts.get(id) ?? 0)) return; // extends a live element — a new append
     }
+    loggerLog("warn", `[envelope][${sessionId}] replay: all ${env.ids.length} append id(s) already in the ledger with no new part rows — 400, client re-syncs`);
+    reject(sessionId, "envelope_reanchor", `append replayed: every entry id is already recorded`);
 }
 
 /** The ack the response carries: `<base_rid>,<non-system ELEMENT count>`.
@@ -605,7 +625,15 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         ids.push(id);
         kept.push({ id, msg: msg as Record<string, unknown> });
     }
-    if (!validateMsgIds(ids, ids.length, true).ok) reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    // #8732: the responses lane declares elements as RUNS of adjacent equal
+    // ids — one host message fans out into several wire items (reasoning /
+    // message / function_call×N / function_call_output×M all carry the
+    // assistant step's id). Per-entry format rules stand; uniqueness applies
+    // per DISTINCT run. Other lanes stay 1:1 per item — strict duplicate
+    // rejection unchanged.
+    if (!(lane === "responses" ? validateRunIds(ids, true) : validateMsgIds(ids, ids.length, true)).ok) {
+        reject(sessionId, "envelope_malformed", "entry ids failed validation (length/reserved prefix/control chars/duplicate)");
+    }
     return {
         cmd: o.cmd,
         anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,

@@ -415,7 +415,7 @@ export interface ExtractedTextTriggers {
  * adapter must then keep its legacy live-forward behavior: an unsigned relay
  * has no signature contract to violate.
  */
-interface ParseStreamOpts {
+export interface ParseStreamOpts {
     upstreamSignsThinking?: boolean;
 }
 
@@ -955,6 +955,8 @@ export async function* runCompressLoop(
                             recordReplyText("text", ev.delta);
                             if (ev.raw) yield fwd(ev.raw, true);
                         } else if (!ctx.textProtocol && round > 1 && ev.delta.length > 0) {
+                            // raw-less round-2+ text — rebuild the wire frame from
+                            // the delta (the adapter had no frame of its own).
                             recordReplyText("text", ev.delta);
                             yield fwd(adapter.emitText(ev.delta), true);
                         }

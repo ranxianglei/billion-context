@@ -52,6 +52,8 @@
 // available on all observed surfaces.
 
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
@@ -59,7 +61,8 @@ import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
-import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { createEnvelopeAttach, envelopeWireEntries, type EnvelopePersist } from "./envelope-attach.js";
+import { stateDir } from "../paths.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
@@ -413,7 +416,34 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // instance state: the SDK's ack machine (create/append shaping), plus
         // once-per-(session,reason) log dedup sets (cap 64, same discipline
         // as the pi/dsh lanes).
-        const envelopeAttach = createEnvelopeAttach();
+        // 2026-12-15 create fence + #8732: opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the envelope client's
+        // in-memory ack boundary dies with the process — a post-restart turn
+        // would shape a `create`, which the fence rejects on a live ledger
+        // (session spent, every turn). Persist the boundary per sid under the
+        // billion-context state dir (same pattern as dsh-native) so the next
+        // turn hydrates and appends.
+        const envAckDir = path.join(stateDir(), "opencode-envelope-acks");
+        const envAckFile = (sid: string) => path.join(envAckDir, Buffer.from(sid, "utf8").toString("base64url") + ".json");
+        const opencodeEnvelopePersist: EnvelopePersist = {
+            load(sid) {
+                try {
+                    const p = JSON.parse(readFileSync(envAckFile(sid), "utf8")) as { base?: unknown; count?: unknown };
+                    if (typeof p.base === "number" && Number.isInteger(p.base) && p.base > 0 &&
+                        typeof p.count === "number" && Number.isInteger(p.count) && p.count > 0) return { base: p.base, count: p.count };
+                    return undefined;
+                } catch { return undefined; }
+            },
+            save(sid, boundary) {
+                // best-effort: a failed save only costs the NEXT turn its append
+                // (a visible 400), never corrupts a live session.
+                try {
+                    mkdirSync(envAckDir, { recursive: true });
+                    writeFileSync(envAckFile(sid), JSON.stringify(boundary), "utf8");
+                } catch { /* best-effort */ }
+            },
+        };
+        const envelopeAttach = createEnvelopeAttach(opencodeEnvelopePersist);
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
         const envelopeStampedSids = new Set<string>();
@@ -539,6 +569,23 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (req === undefined || typeof req.headers?.get !== "function") return;
             const sid = req.headers.get("x-bili-plugin-conversation");
             if (sid === null || sid.length === 0) return;
+            // A SIDE request (agent "title") shares the conversation id but never
+            // sent an envelope — maybeAttachEnvelope skips it on the way out. Its
+            // response must not touch the ack state either. The title model is
+            // often absent, so the side dispatch 404s; that 404 hit
+            // noteResponse's non-200 branch and deleted the MAIN request's
+            // in-flight `sent`, so the main's real ack (same sid) landed on an
+            // empty `sent` and was dropped — the boundary never formed and the
+            // next request shaped a `create` the fence rejects
+            // (`envelope_create_not_first`), bricking every later turn. Mirrors
+            // the request-side skip above. The agent rides the stamped request
+            // header stampHeaders sets (x-bili-plugin-agent) — the same channel
+            // maybeAttachEnvelope reads e.agent from; e.agent on the response
+            // event is a belt-and-braces fallback.
+            const agentHdr = req.headers.get("x-bili-plugin-agent");
+            const evtAgent = typeof e.agent === "string" ? e.agent.trim() : "";
+            if ((agentHdr !== null && TITLE_SIDE_AGENTS.has(agentHdr.trim())) ||
+                (evtAgent.length > 0 && TITLE_SIDE_AGENTS.has(evtAgent))) return;
             envelopeAttach.noteResponse(sid, response.status, response.headers);
             const err = envelopeAttach.client.lastError;
             if (err.length === 0) return;

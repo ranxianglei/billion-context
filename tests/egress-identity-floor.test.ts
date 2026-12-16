@@ -454,3 +454,84 @@ test("15: NEG — an interleaved tool CALL (assistant) h_ off the tail is still 
         "an interleaved tool CALL h_ (not a tool result) is a lost id → fault",
     );
 });
+
+// ---------------------------------------------------------------------------
+// Responses ordering-repair separator is ALSO a server-issued carrier, not
+// client proof (2026-12-16, opencodeeg proxy-marathon egress_identity fault).
+// The Responses ordering repair (repairResponsesAssistantOrdering, #2627) mints
+// a SERVER-ISSUED `acp_turn_sep_<n>` turn-separator carrier (role=user / text)
+// into the send view. It is an OUTBOUND-ONLY protocol artifact (turn-separator.ts
+// :5-17: "protocol-ordering artifacts, not compressible raw history") — exactly
+// like the fold's acp_summary carrier, the SERVER mints it, so it must NOT count
+// as "the session ever held a real CLIENT msgid".
+//
+// Pre-fix it armed the sticky gate: a pure record-only / idless lane
+// (opencode2proxyreview — host never attaches msgids, plane never armed) that
+// NEVER carried a client id bricked the moment an ordering repair minted one
+// separator. Every subsequent legitimate kernel-minted h_ then 400'd "reached a
+// host-id ledger … the ledger is NOT re-based under hash ids" — a session-level
+// FALSE-POSITIVE brick (run4 proxy lane rv4-rv6: rid=147 msgid=acp_turn_sep_1
+// flipped egressHasHostMsgid to true). `egressHasHostMsgid` (op-log) and
+// `ledgerHasHostIds` (view fallback) now exclude the `acp_turn_sep_*` prefix
+// alongside `acp_summary_*`. The #8452 bottom line is unaffected — a REAL client
+// msgid still proves the session (test 13), and a proven session's h_ still
+// faults (tests 6/8).
+// ---------------------------------------------------------------------------
+
+test("16: the Responses ordering repair's server-issued acp_turn_sep carrier does NOT arm the gate — a record-only/idless session keeps recording after an ordering repair mints a separator (no false-positive brick)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-16";
+    // Turn 1: a pure idless client (no ids, declares nothing) records under "".
+    turn(st, sid, [M(H(1), "hello")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "idless session is not proven before any ordering repair");
+
+    // The ordering repair lands its SERVER-ISSUED turn-separator carrier
+    // (msgid=acp_turn_sep_1, role=user/text) into the op log — the only non-empty,
+    // non-system msgid in the session.
+    const sepBytes = JSON.stringify({ id: "acp_turn_sep_1", role: "user", contentType: "text", text: "\n\n" });
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 2, "acp_turn_sep_1", sepBytes, sepBytes, Date.now());
+
+    // The sticky op-log query must NOT count the server-issued separator: the
+    // session is STILL idless (this is the fix — pre-fix it flipped to true).
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "the acp_turn_sep carrier is server-issued, not client proof — the session stays idless");
+
+    // The recall turn: the client sends the reconciled echo + ONE NEW idless user
+    // message (the kernel legitimately mints h_ for it). The session is still
+    // idless → it records under ""+server-issued rid instead of 400.
+    // (Pre-fix: the separator had armed the gate → this threw EgressIdentityFaultError.)
+    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "final recall")]);
+    assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id entered the ledger");
+    const emptyRows = view.filter((r) => r.msgid === "");
+    assert.ok(emptyRows.length >= 2, `the echo + the NEW idless message both record under "" (got ${emptyRows.length})`);
+    assert.ok(
+        emptyRows.every((r) => typeof r.rid === "number" && r.rid > 0),
+        "each carries a server-issued rid",
+    );
+    assert.equal(st.egressHasHostMsgid?.(sid), false, "still not proven after the recall turn");
+});
+
+test("17: a REAL client msgid still proves the session even with an acp_turn_sep carrier present (the separator exclusion does not weaken the #8452 floor)", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const db = dbOf(st);
+    const sid = "s-floor-17";
+    // A host/client-id turn proves the session.
+    turn(st, sid, [M("host-u1", "what is 2+2?", "user")]);
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "a real client msgid proves the session");
+    // An ordering-repair separator lands too — but the session is ALREADY proven
+    // by the real client msgid, which the carrier exclusion does NOT touch.
+    const sepBytes = JSON.stringify({ id: "acp_turn_sep_1", role: "user", contentType: "text", text: "\n\n" });
+    db.prepare(
+        "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, NULL, ?, ?, ?)",
+    ).run(sid, 50, 5, "acp_turn_sep_1", sepBytes, sepBytes, Date.now());
+    assert.equal(st.egressHasHostMsgid?.(sid), true, "the real client msgid still proves the session with a separator present");
+    // A degraded h_ turn still faults (the #8452 bottom line — the carrier
+    // exclusion does not weaken the guard for a genuinely proven session).
+    assert.throws(
+        () => turn(st, sid, [M("host-u1", "what is 2+2?", "user"), M(H(1), "degraded re-send")]),
+        EgressIdentityFaultError,
+        "a proven session's degraded h_ still faults (separator exclusion does not weaken the floor)",
+    );
+});
