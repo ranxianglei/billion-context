@@ -104,6 +104,13 @@ export interface Envelope {
      *  client with no msgid of its own can still anchor. Takes precedence
      *  over `anchorId` when present. */
     anchorRid?: number;
+    /** The client's echoed base (owner ruling 2026-12-16 m02371): the base
+     *  (last-acked rid) the client saved from a previous response. The server
+     *  compares it against its own current base (currentBaseRid); a mismatch
+     *  means the client restarted or forked the session → 400
+     *  `envelope_base_mismatch` (the session is spent, mint a new sid). Absent
+     *  from a not-yet-upgraded client → the check is skipped (additive). */
+    base?: number;
     ids: string[];
     /** The wire messages verbatim (element order = branch order). */
     entries: EnvelopeEntry[];
@@ -169,7 +176,7 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  fires create after turn 1 lands here). No recovery exists by design: the
  *  session is spent, the host mints a new sid. The ledger is untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -182,7 +189,7 @@ export function envelopeGateOn(sessionId: string): boolean {
     return egressPlaneGateOn() && featureEnabled("pluginEnvelope");
 }
 
-function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first", detail: string): never {
+function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch", detail: string): never {
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 
@@ -275,6 +282,7 @@ export function parseEnvelope(raw: unknown, sessionId: string): Envelope {
         cmd: o.cmd,
         anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
         anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
+        base: typeof o.base === "number" && Number.isInteger(o.base) && o.base >= 0 ? o.base : undefined,
         ids,
         entries: kept,
     };
@@ -452,6 +460,45 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
     }
 }
 
+/** The server's CURRENT base for a session: the rid of the LAST non-system
+ *  view element IN VIEW ORDER — the same value buildAck returns as the ack's
+ *  first field, so the base a client echoes back and the base the server
+ *  checks against can never drift apart (one definition). 0 when the ledger
+ *  is empty/unreadable (no conversation row carries a rid yet). NOT the max
+ *  rid: a fold's summary carrier holds a max rid but sits at the FRONT of the
+ *  view (#8718), so the max can belong to a row that is not last. */
+export function currentBaseRid(sessionId: string): number {
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return 0;
+    let view: readonly { msgid: string; rid?: number }[];
+    try { view = st.egressStateView(sessionId); } catch { return 0; }
+    const rows = view.filter((r) => r.msgid !== "egress-system");
+    let baseRid = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i]!;
+        if (typeof r.rid === "number" && r.rid > 0) { baseRid = r.rid; break; }
+    }
+    return baseRid;
+}
+
+/** Base-echo consistency fence (owner ruling 2026-12-16 m02371: "服务端判断
+ *  客户端的base和当前的base不同则400,防止重启复用会话或者fork会话"). The client
+ *  saves the base from each response and echoes it on its next request; the
+ *  server compares it against its own current base. A mismatch means the
+ *  client's ledger view diverged from the server's — it restarted with a stale
+ *  base, or forked the session — so the turn is a hard 400
+ *  `envelope_base_mismatch` and the session is spent (mint a new sid), never
+ *  silently re-converged. A client that has not echoed a base yet (undefined,
+ *  pre-upgrade) skips the check — the field is additive. */
+export function checkBaseMatches(env: Envelope, sessionId: string): void {
+    if (env.base === undefined) return;
+    const current = currentBaseRid(sessionId);
+    if (env.base !== current) {
+        loggerLog("warn", `[envelope][${sessionId}] client echoed base ${env.base} but the server's current base is ${current} — 400: the client restarted or forked this session`);
+        reject(sessionId, "envelope_base_mismatch", `client base ${env.base} does not match the server's current base ${current} — the session was restarted or forked; the ledger cannot be safely continued, mint a new sid`);
+    }
+}
+
 /** The ack the response carries: `<base_rid>,<non-system ELEMENT count>`.
  *  base_rid (#8716) is the SERVER-ISSUED message number (rid) of the LAST
  *  non-system view element IN VIEW ORDER — the universal anchor a client echoes
@@ -473,14 +520,10 @@ export function buildAck(sessionId: string): string | undefined {
     const rows = view.filter((r) => r.msgid !== "egress-system");
     if (rows.length === 0) return undefined;
     // The anchor is the rid of the LAST element IN VIEW ORDER (so the next
-    // append's rebuilt prefix spans the whole view), walking back to the last
-    // row that carries a rid — NOT the max rid (a fold carrier can hold the max
-    // while sitting at the front of the view; see the doc comment).
-    let baseRid = 0;
-    for (let i = rows.length - 1; i >= 0; i--) {
-        const r = rows[i]!;
-        if (typeof r.rid === "number" && r.rid > 0) { baseRid = r.rid; break; }
-    }
+    // append's rebuilt prefix spans the whole view) — currentBaseRid is the
+    // single definition (NOT the max rid; a fold carrier can hold the max while
+    // sitting at the front of the view, see its doc comment).
+    const baseRid = currentBaseRid(sessionId);
     if (baseRid <= 0) return undefined;
     return `${baseRid},${wireElementIds(rows.map((r) => r.msgid)).length}`;
 }
@@ -610,6 +653,7 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
         cmd: o.cmd,
         anchorId: typeof o.anchorId === "string" ? o.anchorId : undefined,
         anchorRid: typeof o.anchorRid === "number" && Number.isInteger(o.anchorRid) && o.anchorRid > 0 ? o.anchorRid : undefined,
+        base: typeof o.base === "number" && Number.isInteger(o.base) && o.base >= 0 ? o.base : undefined,
         ids,
         entries: kept,
     };

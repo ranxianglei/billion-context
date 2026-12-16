@@ -53,6 +53,13 @@ export interface EnvPayload {
      *  handoff, which is msgid-anchored) — the client msgid of the
      *  last-acked element, or "" when the client has no msgid for it. */
     anchorId?: string;
+    /** The base the client SAVED from the last response (owner ruling
+     *  2026-12-16 m02371): the last-acked rid, echoed back so the server can
+     *  prove the client's ledger view has not diverged (restart/fork). A
+     *  mismatch with the server's current base is a hard 400
+     *  `envelope_base_mismatch`. Undefined on a fresh session (no ack yet) —
+     *  the server skips the check then. Equal to `anchorRid` on an append. */
+    base?: number;
     /** create: the full branch. append: ONLY the entries after the anchor
      *  (the anchor row's bytes stay in the server's ledger, never re-sent). */
     entries: EnvEntry[];
@@ -109,7 +116,7 @@ export class EnvelopeClientState {
             if (ack.count < entries.length) {
                 // The branch GREW: ship the entries after the acked boundary.
                 const tail = entries.slice(ack.count);
-                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, entries: tail };
+                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, base: ack.base, entries: tail };
             }
             if (ack.count === entries.length) {
                 // The branch did NOT grow — a retry after an empty/partial model

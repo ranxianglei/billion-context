@@ -12,7 +12,9 @@ import {
     buildAck,
     checkAppendAnchor,
     checkAppendReplay,
+    checkBaseMatches,
     checkCreateNotFirst,
+    currentBaseRid,
     envelopeGateOn,
     EnvelopeRejectError,
     parseEnvelope,
@@ -163,6 +165,60 @@ test("checkAppendAnchor: the anchor must be a LIVE ledger row (id lookup, no byt
         // create never anchor-checks
         checkAppendAnchor(mk("create", undefined, ["u1", "a1"]), SID);
     } finally { restore(); _resetStoreForTest(); }
+});
+
+test("currentBaseRid: the rid of the LAST non-system view row, not the max (#8718)", () => {
+    // the system carrier (rid 0) is excluded; the last conversation row's rid
+    // wins even when a fold carrier at the FRONT holds a higher rid.
+    let restore = fakeEgressStore(9, [
+        { msgid: "acp_summary_b1", rid: 50 }, // fold carrier at the front, max rid
+        { msgid: "u1", rid: 1 },
+        { msgid: "a1", rid: 2 },
+        { msgid: "egress-system", rid: 0 },
+    ]);
+    try {
+        assert.equal(currentBaseRid(SID), 2, "the last conversation row's rid, not the fold carrier's max");
+    } finally { restore(); _resetStoreForTest(); }
+    restore = fakeEgressStore(0, []);
+    try {
+        assert.equal(currentBaseRid(SID), 0, "empty ledger → base 0");
+    } finally { restore(); _resetStoreForTest(); }
+    restore = fakeEgressStore(0, [{ msgid: "egress-system", rid: 0 }]);
+    try {
+        assert.equal(currentBaseRid(SID), 0, "system-only view → base 0");
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("checkBaseMatches: echoed base must equal the server's current base (m02371 restart/fork fence)", () => {
+    const mk = (base: number | undefined): Envelope =>
+        ({ cmd: "append", anchorId: "a1", base, ids: ["u2"], entries: [{ id: "u2", msg: { role: "user", content: "x" } }] });
+    // a live ledger whose current base is 2 (last conversation row rid)
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }]);
+    try {
+        // matching base passes
+        checkBaseMatches(mk(2), SID);
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }]);
+    try {
+        // stale base (restart/fork) → 400 envelope_base_mismatch
+        assert.throws(() => checkBaseMatches(mk(1), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch");
+    } finally { restore(); }
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }]);
+    try {
+        // a not-yet-upgraded client echoes no base → the check is skipped
+        checkBaseMatches(mk(undefined), SID);
+    } finally { restore(); _resetStoreForTest(); }
+});
+
+test("parseEnvelope: base is parsed when a non-negative integer, else absent", () => {
+    const e = parseEnvelope({ v: 1, cmd: "append", anchorRid: 2, base: 2, entries: [{ id: "u2", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(e.base, 2);
+    const zero = parseEnvelope({ v: 1, cmd: "create", base: 0, entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(zero.base, 0, "base 0 (fresh session) is a valid echo");
+    const absent = parseEnvelope({ v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(absent.base, undefined, "no base → undefined (check skipped)");
+    const negative = parseEnvelope({ v: 1, cmd: "create", base: -1, entries: [{ id: "u1", msg: { role: "user", content: "x" } }] }, SID);
+    assert.equal(negative.base, undefined, "negative base is not a valid echo → undefined");
 });
 
 test("checkAppendReplay: full replay re-anchors, partial drift and create pass", () => {

@@ -19,6 +19,9 @@ test("first request is a create carrying the full branch", () => {
     assert.equal(env.entries.length, 3);
     assert.equal(env.anchorRid, undefined);
     assert.equal(env.anchorId, undefined);
+    // a fresh session has no saved base yet — the field is omitted so the
+    // server's checkBaseMatches skips (m02371).
+    assert.equal(env.base, undefined);
 });
 
 test("after a 200 + well-formed ack the next request appends from the acked rid", () => {

@@ -211,6 +211,24 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         const ids4a = stateMsgids();
         for (const id of ["u1", "a1", "u2", "u3"]) assert.ok(ids4a.includes(id), `ledger holds ${id} after the append (got ${JSON.stringify(ids4a)})`);
 
+        // 5d. BASE-ECHO FENCE (owner ruling 2026-12-16 m02371) — the client
+        //     echoes the base it saved from the last response; a stale base
+        //     (restart/fork) is a hard 400 envelope_base_mismatch, ledger
+        //     untouched. The ledger ends at u3 here, so echoing a base one step
+        //     behind diverges → 400. (The matching-base pass is covered by the
+        //     unit test + every other append here carries no base = skip.)
+        {
+            const currentBase = Number((r4a.header("x-bili-ack") ?? "0,0").split(",")[0]);
+            assert.ok(currentBase > 1, `sanity: the ledger advanced past rid 1 (got base ${currentBase})`);
+            const r4d = await post(
+                mbody({ v: 1, cmd: "append", anchorId: "u3", base: currentBase - 1, entries: [entry("u4", "user", "fourth")] }),
+            );
+            assert.equal(r4d.status, 400, `a stale echoed base must fail (got ${r4d.status}: ${r4d.body.slice(0, 200)})`);
+            assert.equal(r4d.header("x-bili-env-fault"), "envelope_base_mismatch");
+            await settle();
+            assert.ok(!stateMsgids().includes("u4"), `the base-mismatch 400 must record nothing (got ${JSON.stringify(stateMsgids())})`);
+        }
+
         // 5b. WIRE EVIDENCE — egress_debug's ids plane tracked the envelope channel
         //     (discussions/7978): identity only (cmd + anchorId + entry count),
         //     never folded into the header JSON, plus the matching x-bili-ack.
