@@ -35,6 +35,19 @@ const DEFAULTS: Required<Omit<TruncateOptions, "includeTextMessages">> = {
   protectRecentMessages: 3,
 };
 
+/** #3939 latch replay guard: true only when `clipped` is a clip that
+ *  truncateLargeToolOutputs could have cut from `original` — shorter, with the
+ *  marker, and the kept prefix/suffix still matching. A latch entry is keyed by
+ *  ref, and a host that keeps a message id while its text changes keeps the
+ *  ref too; replaying such an entry would substitute another text's clip. */
+export function isClipOf(original: string, clipped: string): boolean {
+  const head = clipped.indexOf(`\n\n...${TRUNCATION_MARKER}`);
+  if (head < 0 || clipped.length >= original.length) return false;
+  const tail = clipped.indexOf("]...\n\n", head + 5 + TRUNCATION_MARKER.length);
+  if (tail < 0) return false;
+  return original.startsWith(clipped.slice(0, head)) && original.endsWith(clipped.slice(tail + 6));
+}
+
 export function truncateLargeToolOutputs(
   messages: CoreMessage[],
   tokenCount: number,
