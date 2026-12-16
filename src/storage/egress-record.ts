@@ -1350,9 +1350,12 @@ export function recordEgressTurn(args: {
     // chain_anchor_unresolved on the in-pipeline re-prepare's force-retire
     // D-run — a false positive this PR introduced. The reachable re-prepare
     // is runPrepare(true) (the #5974 corrective probe / fold rebuild in
-    // src/server.ts — isReprepare=true bypasses the create fence); the
-    // overflow-refold re-run never reaches record (isReprepare unset → the
-    // fence kills such a create with envelope_create_not_first first).
+    // src/server.ts — isReprepare=true bypasses the create fence); since
+    // #8784 the overflow-refold re-run carries isReprepare=true too (the
+    // runPreparedPipeline thread in src/server/handle.ts), re-injecting its
+    // envelope so record sees the client id channel — pre-fix the re-run ran
+    // envelope-less and faulted envelope_required at record (the create fence
+    // was never the blocker; with env undefined the fence block is skipped).
     // Client-driven chain
     // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
     // demands.
