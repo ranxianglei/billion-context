@@ -112,6 +112,16 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         // v5 element-granular view — the same collapse buildAck uses: Path A
         // part rows share the element msgid across consecutive rows.
         const stateElements = (): string[] => wireElementIds(stateMsgids().filter((m) => m !== "egress-system"));
+        // #8751 capture-at-generation: every server reply is recorded the
+        // moment it is generated, as a msgid="" row; the NEXT turn's diff
+        // retires it (it is absent from the client's fresh view). A synthetic
+        // upstream reply that the host never echoes therefore leaves exactly
+        // one such residue after each request. The owner 2026-11-30 exact-
+        // alignment ruling predates capture-at-generation and governs the
+        // CLIENT branch ids — the residue is filtered out of those asserts
+        // and pinned separately: exactly one, never zero, never two.
+        const clientElements = (): string[] => stateElements().filter((m) => m !== "");
+        const residues = (): string[] => stateElements().filter((m) => m === "");
         const maxFlowSeq = (): number => {
             const db = new DatabaseSync(dbPath, { readOnly: true });
             try {
@@ -276,8 +286,9 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.equal(r6.status, 200, `the agentic append must succeed (got ${r6.status}: ${r6.body.slice(0, 200)})`);
         assert.match(r6.header("x-bili-ack") ?? "", /^\d+,8$/, "the ack counts ELEMENTS (8), not cores (10)");
         await settle();
+        assert.equal(residues().length, 1, `exactly one captured-reply residue after the turn (got ${JSON.stringify(stateElements())})`);
         assert.deepEqual(
-            stateElements(),
+            clientElements(),
             ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5"],
             `per-request exact alignment: ledger elements === client branch ids (got ${JSON.stringify(stateElements())})`,
         );
@@ -288,7 +299,11 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         );
         const ops6 = flowOpsSince(seqBefore);
         assert.ok(ops6.length > 0, "the append recorded ops");
-        assert.ok(ops6.every((op) => op === "I"), `an append only INSERTS — zero U ops (got ${JSON.stringify(ops6)})`);
+        // #8751: the turn's diff also RETIRES the previous turn's captured-
+        // reply residue (absent from this turn's client view → one D). Zero
+        // U stays inviolate — accepted bytes are frozen.
+        assert.ok(!ops6.includes("U"), `an append never UPDATEs — zero U ops (got ${JSON.stringify(ops6)})`);
+        assert.equal(ops6.filter((op) => op === "D").length, 1, `the one D retires the previous captured reply (got ${JSON.stringify(ops6)})`);
         const db6 = new DatabaseSync(dbPath, { readOnly: true });
         try {
             const all = db6.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
@@ -305,8 +320,10 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         );
         assert.equal(r6b.status, 200, `the follow-up append must succeed (got ${r6b.status}: ${r6b.body.slice(0, 200)})`);
         await settle();
-        assert.deepEqual(stateElements(), ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
-        assert.ok(flowOpsSince(seqBefore2).every((op) => op === "I"), "still zero U ops on append");
+        assert.deepEqual(clientElements(), ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6"], `alignment holds after every request (got ${JSON.stringify(stateElements())})`);
+        const ops6b = flowOpsSince(seqBefore2);
+        assert.ok(!ops6b.includes("U"), "still zero U ops on append");
+        assert.equal(ops6b.filter((op) => op === "D").length, 1, "the one D retires the previous captured reply");
 
         // 6c. CONSECUTIVE-ASSISTANT RUN IN THE LEDGER — a plain assistant
         //     reply immediately followed by the agentic tool-call assistant
@@ -342,7 +359,7 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.match(r6c.header("x-bili-ack") ?? "", /^\d+,13$/, "13 ELEMENTS (the run is two elements in the ledger)");
         await settle();
         assert.deepEqual(
-            stateElements(),
+            clientElements(),
             ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7"],
             `alignment holds across the consecutive-assistant run (got ${JSON.stringify(stateElements())})`,
         );
@@ -362,12 +379,13 @@ test("envelope e2e: create (first message only) → append → replay 400 → cr
         assert.match(r6d.header("x-bili-ack") ?? "", /^\d+,14$/);
         await settle();
         assert.deepEqual(
-            stateElements(),
+            clientElements(),
             ["u1", "a1", "u2", "u3", "a4", "t1", "u4", "a5", "u6", "a7", "a8", "t2", "u7", "u8"],
             `alignment holds after the merged-run append (got ${JSON.stringify(stateElements())})`,
         );
         const ops6d = flowOpsSince(seqBefore4);
-        assert.ok(ops6d.every((op) => op === "I"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
+        assert.ok(!ops6d.includes("U"), `no in-place drift across the merged run (got ${JSON.stringify(ops6d)})`);
+        assert.equal(ops6d.filter((op) => op === "D").length, 1, "the one D retires the previous captured reply");
         const db6d = new DatabaseSync(dbPath, { readOnly: true });
         try {
             const all = db6d.prepare("SELECT msgid, part_num FROM egress_state WHERE session_id = ?").all(SID) as { msgid: string; part_num: number | null }[];
