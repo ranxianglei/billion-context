@@ -203,9 +203,11 @@ async function waitHealth(secs = 90): Promise<boolean> {
 }
 
 // Lane-E-style scripted envelope client (discussions/7978 v5), real model. The
-// same client instance spans proxy restarts: ackedId persists, and the 400
-// envelope-fault path re-anchors (ackedId=null → full create) if the reloaded
-// session disagrees.
+// same client instance spans proxy restarts: ackedId persists, so every turn
+// after the first is an APPEND (anchorId = the acked element; create is the
+// FIRST-MESSAGE bootstrap only — a create on a live ledger dies with 400
+// envelope_create_not_first, owner ruling 2026-12-15, so a 400 fault here
+// surfaces instead of silently re-seeding).
 function envClient(sid: string) {
   const entries: Array<{ id: string; msg: { role: string; content: string } }> = [];
   let n = 0;
@@ -213,7 +215,7 @@ function envClient(sid: string) {
   let faultStreak = 0;
   const shape = () => {
     const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
-    if (ackedId !== null && at > 0 && at < entries.length - 1) return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
+    if (ackedId !== null && at >= 0 && at < entries.length - 1) return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
     return { v: 1, cmd: "create", entries: entries.slice() };
   };
   const post = async (label: string) => {

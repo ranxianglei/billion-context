@@ -21,7 +21,7 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -128,6 +128,13 @@ export async function prepareGoogle(
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltContents: GoogleContent[] = Array.isArray(parsed.contents) ? parsed.contents : [];
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log — a swallowed record failure (concurrent write /
+    // corrupt log) must NOT advance the client's tail boundary past unrecorded
+    // elements (silent permanent context loss). No ack → the client keeps its
+    // boundary and re-appends the tail next turn → self-heal (create is fenced
+    // on a non-empty ledger, so re-append — not re-create — is the recovery).
+    let egressRecordOk = false;
     let toolsOut: GoogleTool[] | undefined = parsed.tools;
 
     const genConfig = parsed.generationConfig;
@@ -191,7 +198,7 @@ export async function prepareGoogle(
             if (env.cmd === "create") {
                 parsed.contents = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
                 envSpliced = { prefixEls };
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
@@ -211,6 +218,10 @@ export async function prepareGoogle(
         // → [anchor, ...tail] — a SHORT list that routes to tryIncrementalPin
         // (anchor + width, the width = the tail elements), lane "google".
         if (env !== undefined) {
+            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
+            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
+            // re-prepare (#8452) exactly like the replay fence below.
+            if (!isReprepare) checkCreateNotFirst(env, sessionId);
             checkAppendAnchor(env, sessionId);
             // #8452 fold-rebuild: skip the replay fence for the internal
             // post-fold re-prepare (same envelope, tail already recorded);
@@ -571,6 +582,7 @@ export async function prepareGoogle(
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) {
@@ -642,7 +654,7 @@ export async function prepareGoogle(
         }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
@@ -681,9 +693,11 @@ export async function prepareGoogle(
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>,<count>); absent/unparseable on a 200 → it keeps the prior
+    // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
+    // fenced — never a silent re-create).
     let googleResponseHeaders: Record<string, string> | undefined;
-    if (envRaw !== undefined) {
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }

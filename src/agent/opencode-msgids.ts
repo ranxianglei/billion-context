@@ -157,6 +157,16 @@ export function harvestOpencodeMsgIds(sid: string | undefined, messages: unknown
     harvests.set(sid, { at: Date.now(), entries: messages.map(deriveOpencodeEntry) });
 }
 
+/** Diagnostic: current harvest state for one session — whether the context hook
+ *  has fired for it and what it captured. The envelope "entries unavailable"
+ *  bail conflates two distinct failures (harvest missing vs harvest/wire length
+ *  mismatch); this lets the bail diagnostic say which. */
+export function harvestState(sid: string): { exists: boolean; count: number; ageMs: number } {
+    const stored = harvests.get(sid);
+    if (stored === undefined) return { exists: false, count: 0, ageMs: -1 };
+    return { exists: true, count: stored.entries.length, ageMs: Date.now() - stored.at };
+}
+
 /** Token for one ANTHROPIC-WIRE content block, or null when the block type
  *  cannot be matched against a host part. */
 function wireBlockToken(block: unknown): string | null {

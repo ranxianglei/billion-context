@@ -121,6 +121,54 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
     assert.equal(egressAuthorityProbe(base, [M("m9", "fresh")], S, quiet), true, "all-fresh client rows pass");
 });
 
+// Server-issued identity lanes (#8514/#8716, opencodeeg 2026-12-15): tool results
+// and idless conversations are recorded with the placeholder id "" — it is NOT a
+// client-asserted identity, so several rows legitimately share it. The probe's
+// order check must not read an in-order echo of such rows as a reorder.
+const toolMsg = (id: string, text: string): BiliMessage => ({ id, role: "tool", contentType: "tool-result", text });
+
+test("egressAuthorityProbe: duplicate server-issued ids echoed in order pass (#opencodeeg flow-freeze)", () => {
+    const base = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
+    // A first-wins id index collapses both "" rows onto the FIRST base index, so
+    // the second "" client row matches the same index it already passed => i<=cursor
+    // => "reorder" => the probe fails and the flow freezes forever (opencodeeg:
+    // stuck at 7 rows, no ack, client re-creates every turn). An in-order echo of
+    // duplicate ids MUST pass.
+    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")], S, quiet), true, "in-order echo of duplicate ids passes");
+    // duplicate ids plus a fresh tail still pass
+    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), M("m9", "fresh")], S, quiet), true, "duplicate ids + fresh tail pass");
+    // a genuinely reordered unique-id echo still fails (the guard is not weakened)
+    assert.equal(egressAuthorityProbe([M("m1", "a"), M("m2", "b"), M("m3", "c")], [M("m2", "b"), M("m1", "a"), M("m3", "c")], S, quiet), false, "unique-id reorder still fails");
+});
+
+test("egress-lane-io: a flow with duplicate server-issued ids keeps advancing (#opencodeeg flow-freeze)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): a conversation whose two tool results carry the
+        // server-issued placeholder id "".
+        const c1 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordAuthorityTurn(H.store, S, a1, "sys", quiet);
+        // turn 2: the client echoes the two "" tool rows IN ORDER and adds one new
+        // message. The probe must pass, the seam must swap, and the flow must keep
+        // appending. Pre-fix the probe misread the in-order echo as a reorder,
+        // swappedCore stayed null, and the flow froze at the bootstrap rows forever.
+        const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), M("m2", "beta")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "an in-order echo of duplicate server-issued ids swaps");
+        const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
+        assert.ok(t2 !== null, "turn 2 serves");
+        assert.ok(t2.some((m) => m.id === "m2"), "the served core contains this turn's new message");
+        const rows = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        assert.ok(rows.n > 4, `the flow advanced past the bootstrap rows (rows: ${rows.n})`);
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
 test("egress-lane-io: authority seam records first, then serves the written view (#7439-4, P1-1 regression)", () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
