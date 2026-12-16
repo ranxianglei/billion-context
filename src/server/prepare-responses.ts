@@ -59,7 +59,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAckForTail, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -243,6 +243,9 @@ export async function prepareResponses(
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    // Last entry id this turn's envelope carried — the id the client promotes
+    // to its next append anchor on ack. Hoisted for the gated ack at return.
+    let envTailId: string | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -295,7 +298,7 @@ export async function prepareResponses(
         // (the lane's native system carrier). Legacy bodies (input present)
         // flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) { envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length }; envTailId = env.ids[env.ids.length - 1]; }
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
@@ -1078,7 +1081,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
         // this ack (op_seq + element count) — unparseable/absent → re-create.
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            const ack = envTailId !== undefined ? buildAckForTail(sessionId, envTailId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,

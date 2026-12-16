@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAckForTail, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -299,6 +299,9 @@ export async function prepareOpenai(
     // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    // Last entry id this turn's envelope carried — the id the client promotes
+    // to its next append anchor on ack. Hoisted for the gated ack at return.
+    let envTailId: string | undefined;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -314,7 +317,7 @@ export async function prepareOpenai(
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) { envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length }; envTailId = env.ids[env.ids.length - 1]; }
         // Set when the minimal-body splice runs (element counts for the
         // pin block below; a full-body append keeps the legacy loose check).
         let envSpliced: { prefixEls: number } | undefined;
@@ -1269,8 +1272,8 @@ export async function prepareOpenai(
     // fence + slice offset for the client's next append. Stamped only when
     // the gate acted on the field; the watermark headers (if any) ride
     // alongside.
-    if (envRaw !== undefined) {
-        const ack = buildAck(sessionId);
+    if (envTailId !== undefined) {
+        const ack = buildAckForTail(sessionId, envTailId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;

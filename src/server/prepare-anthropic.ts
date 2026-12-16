@@ -57,7 +57,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAckForTail, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -252,6 +252,9 @@ export async function prepareAnthropic(
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    // Last entry id this turn's envelope carried — the id the client promotes
+    // to its next append anchor on ack. Hoisted for the gated ack at return.
+    let envTailId: string | undefined;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
         // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
@@ -268,7 +271,7 @@ export async function prepareAnthropic(
         // returned anthropicSystem) sees it. Legacy bodies (messages
         // present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "anthropic", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        if (env !== undefined) { envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length }; envTailId = env.ids[env.ids.length - 1]; }
         let envSpliced: { prefixEls: number } | undefined;
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
@@ -955,8 +958,8 @@ export async function prepareAnthropic(
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
     // ack (op_seq + element count) — unparseable/absent → it re-creates.
     let ackHeaders = msgidModeHeaders;
-    if (envRaw !== undefined) {
-        const ack = buildAck(sessionId);
+    if (envTailId !== undefined) {
+        const ack = buildAckForTail(sessionId, envTailId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;

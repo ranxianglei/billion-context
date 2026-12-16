@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
     buildAck,
+    buildAckForTail,
     checkAppendAnchor,
     checkAppendReplay,
     envelopeGateOn,
@@ -228,6 +229,53 @@ test("buildAck: no store / empty flow -> undefined (client stays in create mode)
         restore();
         _resetStoreForTest();
     }
+});
+
+// envelope_reanchor regression (session-5db67cd3, 2026-12-16): a turn whose
+// record was SKIPPED (authority probe failed → recordCore null / side turn /
+// corrupt log / concurrent writer) still stamped x-bili-ack from the OLD
+// ledger. The client promoted its lastSent (the unrecorded tail id) to its
+// next append anchor → 400 "anchor not found in the live ledger". The ack is
+// now gated on the tail id resolving in the live view — same predicate the
+// next append's anchor check applies.
+test("buildAckForTail: acks only when this turn's tail id is live in the ledger", () => {
+    // recorded turn: tail landed → ack stamped AND the promise holds next turn
+    let restore = fakeEgressStore(12, [
+        { msgid: "egress-system" }, { msgid: "u1" }, { msgid: "a1" }, { msgid: "u2" }, { msgid: "a2" },
+    ]);
+    try {
+        assert.equal(buildAckForTail(SID, "a2"), "12,4");
+        const next = parseEnvelope({ v: 1, cmd: "append", anchorId: "a2", entries: [entry("u3", "user", "next")] }, SID);
+        checkAppendAnchor(next, SID);
+    } finally { restore(); _resetStoreForTest(); }
+
+    // record skipped: ledger still at the OLD rows, the tail id never landed →
+    // NO ack (the client forgets and re-creates next turn instead of appending
+    // onto a dead anchor). Control: a genuinely live id still acks.
+    restore = fakeEgressStore(12, [{ msgid: "egress-system" }, { msgid: "u1" }, { msgid: "a1" }]);
+    try {
+        assert.equal(buildAckForTail(SID, "never-recorded-tail"), undefined);
+        const stale = parseEnvelope({ v: 1, cmd: "append", anchorId: "never-recorded-tail", entries: [entry("u3", "user", "next")] }, SID);
+        assert.throws(() => checkAppendAnchor(stale, SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
+            "the suppressed ack is exactly the append that would have 400'd");
+        assert.equal(buildAckForTail(SID, "a1"), "12,2");
+        assert.equal(buildAckForTail(SID, ""), undefined);
+    } finally { restore(); _resetStoreForTest(); }
+
+    // fold-retired tail: folded into block b1 in the same turn → fold-aware
+    // resolution (identical to checkAppendAnchor) still acks
+    restore = fakeEgressStoreWithBlocks(
+        [{ msgid: "egress-system" }, { msgid: "u1" }, { msgid: "acp_summary_b1" }],
+        new Map([["b1", { effectiveMessageIds: ["a1", "folded-tail"] }]]),
+    );
+    try {
+        assert.equal(buildAckForTail(SID, "folded-tail"), "3,2");
+        assert.equal(buildAckForTail(SID, "not-in-any-block"), undefined);
+    } finally { restore(); _resetStoreForTest(); }
+
+    // no store → no ack (client stays in create mode)
+    _resetStoreForTest();
+    assert.equal(buildAckForTail(SID, "a1"), undefined);
 });
 
 test("envelopeGateOn: egress plane AND the pluginEnvelope feature", () => {

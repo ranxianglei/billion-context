@@ -346,6 +346,31 @@ export function buildAck(sessionId: string): string | undefined {
     return `${seq},${wireElementIds(rows.map((r) => r.msgid)).length}`;
 }
 
+/** Ack GATED on the id the client's next append will anchor on: the LAST entry
+ *  id it sent this turn (`tailId`). On 200 + a well-formed ack the client
+ *  promotes its lastSent to the append anchor (envelope-client noteResponse);
+ *  that is only honest when the tail actually landed in the live ledger. A
+ *  turn whose record was skipped (authority probe failed → recordCore null,
+ *  egress-side turn, corrupt log, concurrent writer) used to stamp the OLD
+ *  ledger's seq anyway — the client anchored on an id the ledger never saw →
+ *  400 envelope_reanchor. Emit the ack only when `tailId` resolves in the live
+ *  view by the SAME fold-aware rule checkAppendAnchor / rebuildAppendPrefix
+ *  apply next turn. No ack → the client drops it and re-creates (full branch) —
+ *  the protocol's own recovery. */
+export function buildAckForTail(sessionId: string, tailId: string): string | undefined {
+    if (tailId === "") return undefined;
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return undefined;
+    let view: readonly { msgid: string }[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch {
+        return undefined;
+    }
+    if (resolveAnchorIndex(st, sessionId, view, tailId) < 0) return undefined;
+    return buildAck(sessionId);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 4-LANE EXTENSION (2026-12-04, owner ruling: 四个协议都接入 — the envelope is
 // the single id protocol and it rides ALL FOUR wire lanes, not only openai
