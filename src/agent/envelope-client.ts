@@ -262,4 +262,27 @@ export class EnvelopeClientState {
             if (oldest !== undefined) this.acks.delete(oldest);
         }
     }
+
+    /** Seed one sid's ack boundary from a HOST-OWNED persistence store — an
+     *  OPTIONAL optimization, NOT a requirement (#8753). A per-turn host that
+     *  persists the boundary can resume with an append instead of re-sending
+     *  its whole branch as a `base` handshake. The handshake is the universal
+     *  fallback: a stale or missing boundary self-heals through it (a stale echo
+     *  is rejected with `envelope_base_mismatch`, the client drops the ack, and
+     *  the next request re-handshakes), so persistence is never required for
+     *  correctness. No-op when the sid already has a live ack (the live state
+     *  wins) or the boundary is malformed. */
+    hydrate(sid: string, boundary: { base: number; count: number } | undefined): void {
+        if (!sid || boundary === undefined) return;
+        if (!Number.isInteger(boundary.base) || boundary.base <= 0) return;
+        if (!Number.isInteger(boundary.count) || boundary.count <= 0) return;
+        if (!this.acks.has(sid)) this.acks.set(sid, { base: boundary.base, count: boundary.count });
+    }
+
+    /** The current ack boundary for `sid` (undefined when none) — the value a
+     *  persisting host writes back after each acked response. */
+    boundary(sid: string): { base: number; count: number } | undefined {
+        const a = this.acks.get(sid);
+        return a === undefined ? undefined : { base: a.base, count: a.count };
+    }
 }

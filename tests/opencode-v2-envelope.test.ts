@@ -275,7 +275,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e1);
             const body1 = await readSwapped(e1);
-            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "create");
+            assert.equal((body1.x_bili_env as { cmd: string }).cmd, "base");
             // opencode's session-title dispatch is a SIDE request on the SAME
             // conversation id (agent "title"). stampHeaders stamps
             // x-bili-plugin-agent=title; maybeAttachEnvelope skips it (no envelope).
@@ -298,7 +298,7 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             // the server acks the MAIN envelope turn; the host delivers it via http.response.
             await h.respond({
                 request: e1.request,
-                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1,2" } }),
+                response: new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }),
             });
             // turn 2: one more message. The ack survived the side 404, so the anchor
             // is the last-acked entry and this is an append — not a fenced create.
