@@ -431,6 +431,23 @@ jobs:
       - run: node scripts/gate/ledger/selftest-s4s6.mjs
       - run: node scripts/gate/ledger/selftest-s5.mjs
 
+  # #8778: RID-based ledger reconciliation selftest (offline, no model, no npm
+  # install — pure .mjs + node:sqlite fixtures). Locks the post-#8751 R1/R6
+  # shape: a pending reply tail covered by generation-time capture rows must
+  # pass, while a missing middle message, an uncovered pending tail, or a
+  # pending USER message must still fail (the teeth of both directions).
+  gate-rid-reconcile-selftest:
+    needs: [plan]
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/gate/ledger/selftest-rid-reconcile.mjs
+
   # #8117 / audit B-3: envelope reject-surface probe (gate-off 400 drift,
   # malformed 400, wrong-lane 400, well-formed 200+ack). Runs the real bili
   # build against an in-process stub upstream, so it needs a packed tarball.

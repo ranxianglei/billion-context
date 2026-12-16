@@ -7,11 +7,15 @@
 // reconciles the HOST's own message store against bili's egress op-log plane:
 //
 //   R1  opencode.db messages <-> egress_flow msgids: deduped (first
-//       occurrence), count AND order strictly equal. The system sentinel
-//       (msgid='egress-system') is excluded from the flow side; '' (transient
-//       pre-echo, #8751) and acp_summary_* (fold carrier) rows are non-host
-//       kernel artifacts — excluded from the reconciliation and reported by
-//       count, with a secondary "real messages only" comparison.
+//       occurrence), count AND order strictly equal — post-#8751 shape
+//       (#8778): the flow side is an exact PREFIX of the host ledger (every
+//       converged message echoed in order, nothing extra), and the pending
+//       tail (the current turn's replies — recorded idless at generation
+//       time, echoed only by the NEXT request) must be assistant messages
+//       covered by idless capture rows after every real row. The system
+//       sentinel (msgid='egress-system') is excluded from the flow side; ''
+//       (transient pre-echo, #8751) and acp_summary_* (fold carrier) rows
+//       are non-host kernel artifacts — excluded and reported by count.
 //   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
 //       (I splices after payload.after, D removes the pos span
 //       payload.{start,end}, U rewrites the write clock) compared row-for-
@@ -30,9 +34,12 @@
 //       src/storage/egress-block.ts:375). Measured as-is — the owner
 //       expects gaps today; the check reports which rids lack a tag.
 //   R6  reply-write timing (final turn): the LAST opencode assistant message
-//       is already in egress_flow with a rid assigned after the server
-//       responded (owner spec: flow must write the reply before the client's
-//       next request; per-turn intermediates are checked live by the lane).
+//       is in egress_flow with a rid assigned after the server responded —
+//       converged as an echo row (msgid lookup) or, the normal post-#8751
+//       final-turn shape (#8778), pending as idless generation-time capture
+//       row(s) after every real row (owner spec: flow must write the reply
+//       before the client's next request; per-turn intermediates are
+//       checked live by the lane).
 //   R7  the no-U contract (2026-12-16 owner ruling: a U row in the egress
 //       table is an error). Accepted rows are frozen — the ledger's bytes
 //       win and drift is dropped, never recorded as an update (the product
@@ -163,14 +170,19 @@ if (proxy) {
 } else {
   // #8751 (2026-12-16, "capture server replies at generation time"): every mode now
   // records the server reply into egress_flow at generation time with msgid="" (the
-  // client has not minted an id yet) — transient pre-echo rows that are NOT host
-  // messages and, per the commit contract, "never fault a host ledger". The host-message
-  // reconciliation below must therefore exclude them; counting them made R1 false-FAIL
-  // the moment #8751 landed on master (run12 native ckpt1-3: ''-rows 40/47/60 while the
-  // real-messages-only comparison stayed MATCH). Fold carriers (acp_summary_*, minted by
-  // the kernel at a compression point) are non-host kernel artifacts in the same class —
-  // never host messages either — so the primary verdict excludes them too, bringing it
-  // fully in line with the real-messages-only comparison below (identical filter).
+  // client has not minted an id yet); the reply's HOST msgid only appears in the NEXT
+  // request's echo rows. A strict count+order equality of the host ledger (the
+  // pre-#8751 shape) is therefore structurally unattainable for the PENDING tail — the
+  // current turn's replies, and in the final turn ALL trailing replies (no next request
+  // ever comes). Measured shape (out-20261216-master-oc2-fix3-merged, session
+  // ses_d818d2ff9ffezEMFavghJ8UsDD): echo rows precede the next user row, the flow
+  // msgid set is an exact prefix of the host ledger, and the uncovered tail is covered
+  // by idless capture rows after every real row. Post-#8751 reconciliation (#8778):
+  // the flow msgid set must be an exact PREFIX of the host ledger (converged messages
+  // echoed in order, nothing extra), and the pending tail must be assistant messages
+  // covered by idless capture rows (msgid="", rid non-null) after every real row. A
+  // missing middle message still fails (the prefix diverges); a pending tail without
+  // capture coverage still fails — the teeth of both directions are kept.
   const flowAll = dedup(flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !String(r.msgid).startsWith("acp_summary_")).map((r) => r.msgid));
   const emptyRows = flowI.filter((r) => r.msgid === "").length;
   const carrierRows = flowI.filter((r) => typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_")).length;
@@ -178,17 +190,18 @@ if (proxy) {
   for (let i = 0; i < Math.max(ocIds.length, flowAll.length); i++) {
     if (ocIds[i] !== flowAll[i]) { firstDiv = i; break; }
   }
-  const ok = ocIds.length === flowAll.length && firstDiv < 0;
-  // secondary: drop placeholder/carrier rows (they are not host messages)
-  const flowReal = dedup(flowI
-    .filter((r) => !sysSentinel(r) && r.msgid !== "" && !String(r.msgid).startsWith("acp_summary_"))
-    .map((r) => r.msgid));
-  const realOk = flowReal.length === ocIds.length && flowReal.every((x, i) => x === ocIds[i]);
-  const divNote = firstDiv < 0 ? "" : ` first divergence at position ${firstDiv}: opencode=${ocIds[firstDiv] ?? "(end)"} flow=${flowAll[firstDiv] ?? "(end)"}`;
+  const prefixOk = firstDiv < 0 || firstDiv === flowAll.length;
+  const pending = prefixOk ? ocIds.slice(flowAll.length) : [];
+  const typeOf = new Map(ocMsgs.map((r) => [r.id, r.type]));
+  const pendingNonAsst = pending.filter((id) => typeOf.get(id) !== "assistant");
+  const lastRealOpSeq = flowI.reduce((m, r) => (r.msgid !== "" && r.msgid != null && !sysSentinel(r) ? Math.max(m, r.op_seq) : m), 0);
+  const captureTail = flowI.filter((r) => r.msgid === "" && !sysSentinel(r) && r.op_seq > lastRealOpSeq);
+  const captureTailOk = pending.length === 0 || (captureTail.length > 0 && captureTail.every((r) => r.rid !== null && r.rid !== undefined));
+  const ok = prefixOk && pendingNonAsst.length === 0 && captureTailOk;
   record(
-    "R1 opencode.db messages == egress_flow msgids (deduped, count + order strict)",
+    "R1 opencode.db messages ⊆ egress_flow msgids (exact prefix + pending tail covered by capture rows)",
     ok,
-    `opencode=${ocIds.length} flow=${flowAll.length} (''-rows=${emptyRows} carriers=${carrierRows})${divNote} | real-messages-only comparison: ${realOk ? "MATCH" : "DIVERGE"} (flowReal=${flowReal.length})`,
+    `opencode=${ocIds.length} flow=${flowAll.length} (''-rows=${emptyRows} carriers=${carrierRows})${firstDiv < 0 ? "" : ` first divergence at position ${firstDiv}: opencode=${ocIds[firstDiv] ?? "(end)"} flow=${flowAll[firstDiv] ?? "(end)"}`} | pending=${pending.length} (non-assistant=${pendingNonAsst.length}) capture-tail=${captureTail.length}${prefixOk ? "" : " PREFIX DIVERGED"}${pendingNonAsst.length ? " [pending tail must be assistant replies]" : ""}`,
   );
 }
 
@@ -421,12 +434,24 @@ if (proxy) {
   } else {
     const row = flowI.find((r) => r.msgid === last.id);
     const ridOk = Boolean(row) && row.rid !== null && row.rid !== undefined;
+    // Post-#8751 final-turn shape (#8778): the last reply is NORMALLY still
+    // PENDING — recorded idless at generation time (msgid=""), echoed only by
+    // the next request, which never comes after the final response. Accept the
+    // idless capture tail after every real row as "written at response time";
+    // a reply with neither an echo row nor capture-tail coverage (e.g. a
+    // terminal error reply) is the honest failure — kept.
+    const lastRealOpSeq = flowI.reduce((m, r) => (r.msgid !== "" && r.msgid != null && !sysSentinel(r) ? Math.max(m, r.op_seq) : m), 0);
+    const captureTailOk = flowI.some((r) => r.msgid === "" && !sysSentinel(r) && r.op_seq > lastRealOpSeq && r.rid !== null && r.rid !== undefined);
     record(
       "R6 last opencode assistant reply in egress_flow with rid (final turn)",
-      ridOk,
-      row
-        ? (ridOk ? `reply ${last.id} at rid=${row.rid}` : `reply ${last.id} in flow but rid is NULL`)
-        : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow after the final server response`,
+      ridOk || captureTailOk,
+      ridOk
+        ? `reply ${last.id} at rid=${row.rid}`
+        : row
+          ? `reply ${last.id} in flow but rid is NULL and no idless capture tail`
+          : captureTailOk
+            ? `reply ${last.id} (seq ${last.seq}) pending echo (no next request after the final response) — recorded at generation time: idless capture rows after op_seq ${lastRealOpSeq}`
+            : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow after the final server response and no idless capture tail`,
     );
   }
 }
