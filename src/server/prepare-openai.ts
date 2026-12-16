@@ -571,7 +571,7 @@ export async function prepareOpenai(
         // m + rid are one space from the very first turn — no restart
         // re-tagging, no foreign-tag drift). Same reference when the plane
         // is off or nothing changes.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),

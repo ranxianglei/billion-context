@@ -42,11 +42,12 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { refToIndex } from "../../kernel/src/refs.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -529,7 +530,16 @@ function egressHBase(id: string): string {
  *  never reaches the log. Narrow by construction: an echoed `h_…` with no
  *  recorded orphan counterpart is left untouched, so the #8098-7/-8 hard
  *  fault (a degraded/disconnected turn's self-hash with nothing to reconcile
- *  against) still fires downstream. Mutates `next` in place. */
+ *  against) still fires downstream.
+ * 2026-12-16 (#8774): the `direction` column now carries the req/res meaning
+ * EXPLICITLY — the msgid "" sentinel means only "no client identity" (a
+ * server-generated orphan AND an idless client row alike). This pass stays
+ * exactly as narrow as before: an idless lane's rows never carry a rid tag,
+ * so bytes.id remains the only handle that recognizes an echoed row — and it
+ * must keep matching BOTH kinds (narrowing it to 'res' rows would fault every
+ * idless session's echo with a 400). The matched row keeps the orphan's
+ * recorded direction ('res') — the diff emits no op for it, so a row's birth
+ * direction is never rewritten. Mutates `next` in place. */
 function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): void {
     const orphanIds = new Set<string>();
     for (const row of prev) {
@@ -811,6 +821,33 @@ export interface EgressSourceMsg {
      *  structural-key match then keeps it a single row (no spurious U/I).
      *  Stripped from the recorded bytes, never serialized. */
     orphan?: boolean;
+    /** #8774: the row's SOURCE DIRECTION, decided at record time by where
+     *  the row came from — never inferred from a diff afterwards: 'req' =
+     *  the client sent the row (its request conversation), 'res' = the
+     *  server capture path generated it. Defaults: orphan rows are 'res',
+     *  every other row 'req'. Like `orphan`, a recording hint — stripped
+     *  from the recorded bytes, never serialized. */
+    direction?: EgressDirection;
+}
+
+/** #8774: the leading acp citation tag a message's text may carry — the
+ *  rid tag stampEgressCitations mints from the row's server-issued rid
+ *  (#8759), or a kernel-assigned ref (refs.ts). Written with \x3c/\x3e
+ *  escapes per the repo rule (XML tags never appear literally in source). */
+export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
+
+/** #8774: the rid a message's text DECLARES in its own leading acp tag —
+ *  undefined when untagged or the tag carries no parseable ref. The declared
+ *  rid is the row's identity claim: diffEgressView's rid-first pass binds it
+ *  to the live prev row with that rid BEFORE any content comparison —
+ *  identity first, change detection second. The tag is the CLIENT-VISIBLE
+ *  half of the rid contract (kernel/src/refs.ts: "assigned once and never
+ *  re-minted — byte churn cannot renumber citations"). */
+function egressDeclaredRid(text: string): number | undefined {
+    const m = LEADING_ACP_TAG_RE.exec(text);
+    if (m === null) return undefined;
+    const rid = refToIndex(m[1]);
+    return typeof rid === "number" && Number.isInteger(rid) && rid >= 1 ? rid : undefined;
 }
 
 /** Build this turn's view rows: [system?] + one row per conversation
@@ -848,9 +885,13 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
+        // #8774: direction is a RECORDING hint like orphan/ledgerSeq — the
+        // recorded bytes must stay byte-identical to what the serve path
+        // rebuilds, so it never rides into bytes.
+        delete (record as { direction?: string }).direction;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression/CCR need per-core
@@ -892,6 +933,17 @@ export function buildEgressViewRows(
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",
             role: m.role,
+            // #8774: the row's source direction, decided HERE at record time
+            // by where the row came from — never inferred from a diff, never
+            // from the msgid "" sentinel (that sentinel means only "no client
+            // identity"): the server capture path (orphan) produces 'res',
+            // everything the client sent is 'req'.
+            direction: m.direction ?? (m.orphan ? "res" : "req"),
+            // #8774: the rid this row's text DECLARES in its own leading acp
+            // tag (the tag stampEgressCitations mints from the row's rid,
+            // #8759). Transient — never recorded: the diff's rid-first pass
+            // reads it before any content comparison.
+            declaredRid: egressDeclaredRid(text),
             bytes: JSON.stringify(record),
         });
     }
@@ -1232,7 +1284,11 @@ export function recordEgressTurn(args: {
     // the flow's MAX(rid) — ids never reuse, a retired row's rid stays
     // spent forever, and an I takes a FRESH number above every number ever
     // issued — the old cited-number collision class is impossible.
-    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0);
+    // #8774: rid-first identity. A reanchor (create) turn that declares NO row
+    // identities retires every existing row and enters the create's rows fresh;
+    // a turn whose rows carry rid tags keeps their identity (tagged rows keep
+    // their rid, rows the create does not cite retire via the D-run).
+    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: args.reanchor === true });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
@@ -1242,8 +1298,24 @@ export function recordEgressTurn(args: {
     // controlled update (the armed gate's only allowed U), never corruption.
     // Precedes the armed gate: this precise 400-class fault supersedes the
     // invariant assertion's 500 for the chain-declaration case.
+    // #8774 (review B Minor-1): a REANCHOR turn is exempt. reanchor=true
+    // means the diff is the server-driven create bootstrap, not a
+    // client-driven tail-only chain record: the only reanchor turns that
+    // reach record with a non-empty prev are the internal re-prepare rounds
+    // (the create fence serializes genuine creates under the session lock,
+    // and a mid-session create faults envelope_create_not_first before
+    // record). Round 1 of such a turn was never served, so retiring its
+    // rows cannot break the client's chain view — and the guard's recovery
+    // ("resend without previous_response_id") is unactionable on a create
+    // anyway (the fence rejects the resend). Pre-fix, a create carrying
+    // previous_response_id whose own forward triggered an overflow refold
+    // faulted 400 chain_anchor_unresolved on the re-prepare's force-retire
+    // D-run — a false positive this PR introduced. Client-driven chain
+    // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
+    // demands.
     if (
         args.chainDeclared === true
+        && args.reanchor !== true
         && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID))
     ) {
         throw new EgressChainAnchorError(
@@ -1254,9 +1326,14 @@ export function recordEgressTurn(args: {
     // table is an error). The freeze above is SUPPOSED to drop every
     // non-system byte drift before the diff, but the freeze pairs rows by
     // structural-key arrival cursor while the diff pairs by its own two-pass
-    // spine (global monotone pointer + unmatched-bytes exclusion); on an
-    // idless session — where every non-tool row shares one structural key —
-    // the two pairings can diverge and a U survives (run3: 17 such turns).
+    // spine (global monotone pointer + unmatched-bytes exclusion); the two
+    // pairings can diverge and a U survives (run3: 17 such turns, all on an
+    // idless session where every non-tool row shares one structural key).
+    // #8774 closed the two known divergence classes — the rank guard keeps a
+    // rid-declared binding out of freeze's arrival pairing, and the
+    // composite-spine repair drops crossing bindings — so this drop is now
+    // the RESIDUAL safety net for any PASS-2 divergence, not the primary
+    // defense.
     // The old tripwire THREW here, and run3 measured the cost: the whole
     // record batch died, the request failed open ("forwarding unchanged"),
     // and every user / tool-result I row of the turn was silently lost while
@@ -1282,7 +1359,7 @@ export function recordEgressTurn(args: {
                 EGRESS_U_DROP_LOGGED.add(key);
                 loggerLog(
                     "warn",
-                    `[storage] egress session=${sessionId}: record-only diff produced a non-system U op (rid ${u.rid}) — the freeze/diff structural pairing diverged on an idless key; batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
+                    `[storage] egress session=${sessionId}: record-only diff produced a non-system U op (rid ${u.rid}) — the freeze/diff pairing diverged (residual: #8774's rank guard + composite-spine repair close the known classes); batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
                 );
             }
         }
