@@ -130,12 +130,6 @@ const WAIVERS = new Map([
     // itself), so the export stays for declaration emit. Remove when IdRun
     // gains a nominal cross-file import.
     ["src/msgid-pin.ts", new Set(["IdRun"])],
-    // #8732 review lane: EgressReplyIntentResult is the result shape of the
-    // EXPORTED handleEgressReplyIntent(); admin.ts consumes it structurally off
-    // the return value (no nominal import), so the export stays to keep the
-    // wire shape named at its definition site. Remove when it gains a nominal
-    // cross-file import.
-    ["src/server/egress-lane-io.ts", new Set(["EgressReplyIntentResult"])],
 ]);
 
 const findings = [];

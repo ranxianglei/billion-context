@@ -60,7 +60,7 @@ import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
-import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
@@ -191,7 +191,9 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        if (toolCallId !== null) return `${element}\u0000tool\u0000tc:${toolCallId}`;
+        // Same call/result family split as egressStructKeys (the diff side)
+        // — both sides must key identity exactly the same (see its comment).
+        if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
         return `${element}\u0000${shape}\u0000ct:${contentType}`;
@@ -877,130 +879,5 @@ export function recordEgressReply(
     } catch (err) {
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
-    }
-}
-
-// #8732 native review lane (R6 + the per-turn reply check): REPLY-TIME
-// recording for HOST sessions. recordEgressReply above deliberately skips
-// host ledgers (a "" reply row would collide with the idless sentinel), so
-// without this mechanism a host session's reply enters the flow only on the
-// NEXT request's resend — after the reply check's 1.5s window and after the
-// final turn entirely.
-//
-// The old pairing (stash at capture, host reports its id at session.step.
-// ended) had a structural race: opencode's CLI exits as soon as the turn's
-// execution completes, and the server treats that stdin EOF as the end of its
-// ownership lease and HARD-EXITS (index.ts process.exit) — in-flight reports
-// die mid-flight. Run10 won every tool step by 3-10ms of luck and lost the
-// margin entirely under load.
-//
-// Design S removes the post-response dependency. The host plugin reports the
-// reply INTENT at session.step.started — opencode fires that at the step's
-// FIRST provider event, i.e. while the response is still being generated.
-// The intent has the whole generation time as head start. At capture time
-// (response.completed, inside the relay pipeline, before the response is
-// delivered to the host) the server pairs the intent and records the reply
-// cores under the host id. Nothing races the process exit any more: the
-// recording happens inside the very request that produced the reply.
-//
-// One intent per session, overwritten at every step start: a step that
-// registers an intent but never captures (client died mid-stream) leaves a
-// stale intent, and the next step's start overwrites it before its capture.
-// Steps within a session are serialized, so the live step's intent is always
-// the one a capture finds.
-type PendingReplyIntent = {
-    assistantMessageId: string;
-    at: number;
-};
-const REPLY_INTENT_TTL_MS = 30 * 60 * 1000;
-const REPLY_INTENT_MAX_SESSIONS = 512;
-const pendingReplyIntents = new Map<string, PendingReplyIntent>();
-
-export interface EgressReplyIntentResult {
-    status: number;
-    body: Record<string, unknown>;
-}
-
-export function handleEgressReplyIntent(raw: unknown): EgressReplyIntentResult {
-    if (!egressPlaneGateOn()) return { status: 404, body: { ok: false, error: "egress-plane-off" } };
-    const input = (raw !== null && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const sessionId = typeof input.conversationId === "string" ? input.conversationId : "";
-    const assistantMessageId = typeof input.assistantMessageId === "string" ? input.assistantMessageId : "";
-    if (sessionId === "" || sessionId.length > 512 || /[\s\p{C}]/u.test(sessionId)
-        || assistantMessageId === "" || assistantMessageId.length > 512 || /[\s\p{C}]/u.test(assistantMessageId)) {
-        return { status: 400, body: { ok: false, error: "bad-intent" } };
-    }
-    const now = Date.now();
-    pendingReplyIntents.set(sessionId, { assistantMessageId, at: now });
-    if (pendingReplyIntents.size > REPLY_INTENT_MAX_SESSIONS) {
-        for (const key of pendingReplyIntents.keys()) {
-            pendingReplyIntents.delete(key);
-            if (pendingReplyIntents.size <= REPLY_INTENT_MAX_SESSIONS) break;
-        }
-    }
-    for (const [key, intent] of pendingReplyIntents) {
-        if (now - intent.at >= REPLY_INTENT_TTL_MS) pendingReplyIntents.delete(key);
-    }
-    return { status: 200, body: { ok: true } };
-}
-
-function takeEgressReplyIntent(sessionId: string): string | undefined {
-    const intent = pendingReplyIntents.get(sessionId);
-    if (intent === undefined) return undefined;
-    pendingReplyIntents.delete(sessionId);
-    if (Date.now() - intent.at >= REPLY_INTENT_TTL_MS) return undefined;
-    return intent.assistantMessageId;
-}
-
-// Called from the capture path (handoff-response.ts) for every responses-
-// wire response that has a session id. Records the reply cores under the
-// intent's host id. Everything that is not a host reply session skips:
-// idless lanes keep the response-time recordEgressReply path, and title /
-// side / compaction captures never have an intent (the host plugin only
-// reports intents for real conversation steps).
-export function recordEgressReplyWithIntent(sessionId: string, cores: readonly BiliMessage[]): void {
-    if (!egressPlaneGateOn() || sessionId === "" || cores.length === 0) return;
-    const assistantMessageId = takeEgressReplyIntent(sessionId);
-    if (assistantMessageId === undefined) return;
-    const st = getStore()?.egressOpLogStore();
-    if (!st) return;
-    let view: EgressViewRow[];
-    try {
-        view = st.egressStateView(sessionId);
-    } catch {
-        return;
-    }
-    if (view.length === 0) return;
-    // The host-ledger gate mirrors recordEgressReply's ledgerIsHost: this
-    // mechanism exists for HOST sessions; idless lanes keep their
-    // response-time recordEgressReply path untouched.
-    const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
-        || (st.egressHasHostMsgid?.(sessionId) ?? false);
-    if (!ledgerIsHost) return;
-    if (view.some((r) => r.msgid === assistantMessageId)) return;
-    try {
-        // wireIndex MUST be dropped: these rows were never part of a wire
-        // request, and a leftover wireIndex would join the NEXT turn's prefix
-        // restamp into a bogus group (element count collapse → the append
-        // count check 400s envelope_reanchor and bricks the session).
-        const stamped = cores.map((c, i) => ({ ...c, id: renderCoreId(assistantMessageId, i), wireIndex: undefined }));
-        const requestCore = rebuildCoreFromLog(view);
-        if (requestCore === null) return;
-        const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
-        const conversation = stampEgressCitations(stampEgressRids(st, sessionId, [...requestCore, ...stamped], systemText));
-        recordEgressTurn({
-            store: st,
-            sessionId,
-            prev: view,
-            baseSeq: st.egressStateMaxSeq(sessionId),
-            conversation,
-            systemText,
-            nowMs: Date.now(),
-        });
-    } catch {
-        // best-effort by contract: reply recording must never break the
-        // response (same contract as the recordEgressReply call sites above).
-        // A lost reply row surfaces as a red gate (R1 / the reply check),
-        // never as a broken turn.
     }
 }
