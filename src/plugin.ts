@@ -5458,7 +5458,7 @@ export async function pipePluginResponsesWithStrip(
                         if (type === "response.completed") {
                             const response = evOut["response"] as Record<string, unknown> | undefined;
                             const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
-                            captureHandoffJson(reply, "responses", { ...response, output }, session?.id);
+                            captureHandoffJson(reply, "responses", { ...response, output });
                             replyCompleted = true;
                         } else reply?.discard();
                         // Hosts finish on this frame, before EOF settles billing and late usage.
@@ -5767,7 +5767,7 @@ export async function pipePluginJson(
     }
     let captureRid: number | null | undefined;
     if (json && !res.destroyed) {
-        captureHandoffJson(reply, protocol, json, session?.id);
+        captureHandoffJson(reply, protocol, json);
         captureRid = reply?.save();
     }
     // #8751: stamp the server-issued rid into the assistant text on the way back
