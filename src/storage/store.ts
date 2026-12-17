@@ -3268,24 +3268,28 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #8753 ③: the element-msgid prefix of the flow UP TO (and including)
-     *  the element a rid was issued for — the "base" handshake's
-     *  continuation point. The rid anchors ONE flow row (I rows only —
-     *  every part row of an element carries its own rid, so the anchor row
-     *  may be a part row; the prefix is cut at its op_seq, which still ends
-     *  inside the same element). Elements are counted by HEAD rows
-     *  (part_num IS NULL): a multi-part element is ONE entry, exactly as
-     *  the client's branch carries it.
+    /** #8796: the RECORDED ROWS of the client's branch UP TO (and including)
+     *  the flow row a rid was issued for — the "base" handshake's
+     *  continuation point, at ROW granularity. The rid anchors ONE flow row
+     *  (I rows only — every part row of a fan-out element carries its own
+     *  rid, so the anchor row may be a part row; the cut at its op_seq still
+     *  ends inside the same element). ROWS, not head elements: every client
+     *  item ↔ exactly one recorded row (a fan-out element is a head row plus
+     *  its #p part rows, each its own row — the client's branch carries each
+     *  of them as its own entry under the SAME id, so an element-granular
+     *  prefix desyncs at the run's second item: #8796). The caller cuts the
+     *  client's branch at the ROW COUNT and fences the run structure against
+     *  the per-element row counts (head opens, parts increment).
      *  FOLD-SAFETY (review #8753 F1): a fold RETIRES view rows but never
      *  removes flow rows, and the client's branch keeps the raw (unfolded)
-     *  history — so retired elements MUST stay in the prefix (they are
+     *  history — so retired elements MUST stay in the count (they are
      *  positional members of the client's branch). What must NOT appear is
      *  the fold CARRIER: the carrier is server-minted (RESERVED_PREFIX
      *  "acp_summary_", msgid-pin.ts — a client can never hold that id), and
      *  a carrier recorded BEFORE the anchor row (a post-fold turn acked a
      *  later element) would sit inside `op_seq <= anchor` and desync the
-     *  positional scan. Hence the explicit GLOB exclusion. Rows after the
-     *  anchor (a later carrier, a later turn) stay excluded by op_seq.
+     *  count. Hence the explicit GLOB exclusion. Rows after the anchor (a
+     *  later carrier, a later turn) stay excluded by op_seq.
      *  DIRECTION: only the client's OWN sends ({@code direction='req'}) are
      *  counted. The server's reply captures ({@code direction='res'} — the
      *  empty-msgid orphan rows #8756 records at generation) are NOT part of
@@ -3294,13 +3298,13 @@ export class UnifiedStore {
      *  absorption never binds across req/res (egress-state.ts direction
      *  guard), so capture and echo are always distinct rows. Counting
      *  captures here would double every reply slot and fence the next
-     *  handshake with a too-long prefix.
+     *  handshake with a too-long cut.
      *  A recorded "" msgid among the counted rows is the idless/h_-degraded
-     *  slot (no client-observable identity); the caller treats it as a
-     *  wildcard.
+     *  slot (no client-observable identity); it still counts as a row (the
+     *  client's branch carries its own "" entry there — §14 msgid OPTIONAL).
      *  NULL = the rid was never recorded (never dispatched, or not an I
      *  row). */
-    egressFlowElementsUpToRid(sessionId: string, rid: number): string[] | null {
+    egressFlowRowsUpToRid(sessionId: string, rid: number): { msgid: string; partNum: number | null }[] | null {
         const anchor = this.db
             .prepare(`SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
             .get(sessionId, rid) as { op_seq: number } | undefined;
@@ -3308,13 +3312,9 @@ export class UnifiedStore {
         const rows = this.db
             .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
             .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
-        const elements: string[] = [];
-        for (const r of rows) {
-            if (r.msgid === "egress-system") continue;
-            if (r.part_num !== null) continue; // part row: belongs to the element its head opened
-            elements.push(r.msgid ?? "");
-        }
-        return elements;
+        return rows
+            .filter((r) => r.msgid !== "egress-system")
+            .map((r) => ({ msgid: r.msgid ?? "", partNum: r.part_num }));
     }
 
     /** 7773: truncate the flow past op_seq — and REBUILD the materialized
