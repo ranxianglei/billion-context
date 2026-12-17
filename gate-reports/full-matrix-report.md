@@ -1,7 +1,8 @@
 # bili gate 全矩阵报告 — 2026-12-03 全矩阵（含 S4 pi/omp 窗口修复验证批 + P1/P2 门禁位）
 
 > 生成: `scripts/gate/ledger/full-report.mjs --manifest /home/dog/tmp/batch-a/manifest.tsv --manifest /home/dog/tmp/batch-d/manifest.tsv --manifest /home/dog/tmp/batch-envelope/manifest.tsv --manifest /home/dog/tmp/batch-resume/manifest.tsv`（多个 manifest 按顺序合并，每格取最后一行；scratch verdicts.json 提供逐位明细）。
-> 模型 8299 `qwen3.8-27b-w8a16`（262k 窗）· 矩阵 **928 raw / 232 有效**（主流 182 + 扩展 50）· N-A 696（4×4 保线代理裁定 NA3/NA4）。
+> 模型 8299 `qwen3.8-27b-w8a16`（262k 窗）· 矩阵 **872 raw / 218 有效**（主流 168 + 扩展 50，axes v3）· N-A 654（4×4 保线代理裁定 NA3/NA4）。
+> **axes v3（2026-12-04）**：dsh GA 入站门移除 — dsh 0.2.0-rc.2 的 cordis SDK 无 google-generative-ai 适配器，dsh-GA 门 cell 实测崩于 `no adapter registered for provider`（此前记为 ENV-BLOCKED 系误诊，真因是宿主不会说 GA 入站）；14 格（11 对角稳态 + 3 S6 非对角）移出矩阵（本快照中它们记为 ENV-BLOCKED/preflight，即误诊记录）。下方结果分布是 2026-12-03 批跑的历史快照（按旧 232 格集计算）。
 
 **结果分布**（有效格 232）：✅ pass 2 · 🔴 fail 47 · ⚠ warn 2 · 🚫 ENV-BLOCKED 19 · not-built 150 · preflight 7 · crash 5 · ⬜ 未跑 0
 

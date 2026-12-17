@@ -227,6 +227,15 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
     };
 }
 
+/** Position-independent ingest dedupe identity of a CoreMessage (#4390/#8206).
+ *  Matches the `messages.identity` column written by planIngest without
+ *  touching ingestSerializations instrumentation. */
+export function coreMessageIdentity(m: CoreMessage): string {
+    const raw = serializeForStore(m);
+    const split = splitMediaContent(raw);
+    return identityOfStoredContent(split.content);
+}
+
 /** Builds rows + pointer sequences. Pure: no database touched, so tests can
  *  assert the mapping itself. seq assignment: first-seen over the ordered
  *  union (pluginSnapshot first — frozen raw prefix — then fresh tail ids). */

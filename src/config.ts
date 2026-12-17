@@ -387,6 +387,15 @@ export type CompressSettings = {
     preserveRecentMessages?: number;
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
+    /** Turn-aligned folding (kernel `turnAligned`, opt-in, default off).
+     *  Fold boundaries align to user turns: every turn-anchor user message
+     *  joins the soft-protected zone (no range may span a turn boundary, and
+     *  user text stays verbatim on the wire), while mid-turn user appends
+     *  ("steers") are carved like protected exchanges. A user message larger
+     *  than the kernel cap (TURN_ANCHOR_MAX_TOKENS) stays foldable so a pasted
+     *  log cannot pin un-reclaimable context. Unset = byte-identical legacy
+     *  behavior. See issue #8432. */
+    turnAligned?: boolean;
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
      *  ~1-2 chars per token, so the same number is ~4× more permissive for
@@ -2695,7 +2704,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
     "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens",
+    "preserveRecentMessages", "preserveRecentTokens", "turnAligned",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
@@ -3551,6 +3560,12 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
         if (!(key in obj)) continue;
         if (typeof obj[key] !== "boolean") ok = false;
         else out[key] = obj[key];
+    }
+    // #8432: turn-aligned folding mode — plain boolean, off unless explicitly
+    // enabled (an explicit false at a deeper level disables).
+    if ("turnAligned" in obj) {
+        if (typeof obj.turnAligned !== "boolean") ok = false;
+        else out.turnAligned = obj.turnAligned;
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.

@@ -1586,7 +1586,37 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    return view.length > 0 ? rebuildCoreFromLog(view) : null;
+    // #8751: capture-time reply rows (msgid="") are server replies recorded at
+    // generation time. They are NOT part of the client's conversation and carry
+    // no kernel ref (never presented to the kernel — refs are minted only for
+    // request messages during prepare), so forkSnapshot's ref check would 409
+    // the whole snapshot route on them. NOT every "" row is a capture row,
+    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
+    // stale-harvest exemption) ARE presented request messages and carry kernel
+    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
+    // pluginSnapshot (which includes them) and a degenerate fork silently drops
+    // tool history. So only the un-echoed capture reply rows stay out, told
+    // apart by content shape (the same isToolForm the record path and the
+    // citation overlay use). This keeps the op-log source consistent with the
+    // in-memory pluginSnapshot, which deliberately never appends the reply
+    // (handoff-response save()). The client's conversation is the host-msgid
+    // rows plus tool continuations; only the trailing un-echoed capture row
+    // stays out of the fork identity source.
+    const conversation = view.filter((r) => {
+        if (r.msgid !== "") return true;
+        try {
+            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
+            return (
+                m.contentType === "tool-call" ||
+                m.contentType === "tool-result" ||
+                m.role === "tool" ||
+                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+            );
+        } catch {
+            return false; // not core JSON — not a tool continuation either
+        }
+    });
+    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -3017,15 +3047,19 @@ export async function pipePluginChatWithStrip(
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
-    const appendReply = (field: string, index: number, text: string) => {
+    const appendReply = (field: string, index: number, text: string): void => {
         if (!reply || !text || (protocol !== "anthropic" && index !== 0)) return;
         const base = `${index}:${field}`;
-        if (lastReplyEntry !== base) replyPart++;
+        if (lastReplyEntry !== base) {
+            replyPart++;
+        }
         lastReplyEntry = base;
         reply.append(`text_${replyPart}`, field === "content" || field === "text" ? "text" : "reasoning", text);
     };
     const setReplyTool = (key: string, name: string, id: string, args: string, start = false) => {
-        if (start) lastReplyEntry = "";
+        if (start) {
+            lastReplyEntry = "";
+        }
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
@@ -3537,9 +3571,9 @@ export async function pipePluginChatWithStrip(
         for (const s of streams.values()) {
             const tail = s.filter.flush();
             if (tail.length > 0) {
-                out += syntheticTail(s, tail);
                 const replyIndex = protocol === "anthropic" ? s.index + (inRetry ? retryIndexOffset : 0) : s.index;
                 appendReply(s.field, replyIndex, tail);
+                out += syntheticTail(s, tail);
                 proseAcc += tail;
                 if (s.field === "content" || s.field === "text") {
                     visibleTextChars += tail.length;
@@ -3855,7 +3889,9 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
-            if (field && typeof cb?.[field] === "string") appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            if (field && typeof cb?.[field] === "string") {
+                appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            }
             // #2248: raw exit — content_block_start payloads never enter the filter.
             auditRawForward(rawEvent);
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
@@ -3976,6 +4012,28 @@ export async function pipePluginChatWithStrip(
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
         }
         let rebuilt: Record<string, unknown> | null = null;
+        // #8751: replace a part's wire text at (ci, pi) — clones the frame's
+        // candidates lazily so a fast-path part rides the same rebuild as the
+        // slow path's.
+        const setPartText = (ci: number, pi: number, text: string): void => {
+            if (!rebuilt) {
+                rebuilt = {
+                    ...ev,
+                    candidates: candidates.map((c) => {
+                        if (!c || typeof c !== "object") return c;
+                        const cand = { ...(c as Record<string, unknown>) };
+                        const cont = cand["content"];
+                        if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
+                            const cc = cont as Record<string, unknown>;
+                            cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
+                        }
+                        return cand;
+                    }),
+                };
+            }
+            const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
+            rparts[pi] = { ...rparts[pi], text };
+        };
         let droppedText = false;
         let keptText = false;
         let hadText = false;
@@ -4090,26 +4148,7 @@ export async function pipePluginChatWithStrip(
                     }
                 }
                 if (changed) {
-                    // Deep enough clone of the frame's candidates that the
-                    // rebuilt part's text can be replaced without mutating the
-                    // parsed event (callers keep `ev` for logs/usage).
-                    if (!rebuilt) {
-                        rebuilt = {
-                            ...ev,
-                            candidates: candidates.map((c) => {
-                                if (!c || typeof c !== "object") return c;
-                                const cand = { ...(c as Record<string, unknown>) };
-                                const cont = cand["content"];
-                                if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
-                                    const cc = cont as Record<string, unknown>;
-                                    cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
-                                }
-                                return cand;
-                            }),
-                        };
-                    }
-                    const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
-                    rparts[pi] = { ...rparts[pi], text: clean };
+                    setPartText(ci, pi, clean);
                 }
             }
         }
@@ -4664,7 +4703,7 @@ export async function pipePluginResponsesWithStrip(
     const replyItems = new Map<number, Record<string, unknown>>();
     let replyBytes = 0;
     let replyDropped = false;
-    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false) => {
+    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
         const index = Number(meta["output_index"] ?? 0);
         const existing = replyItems.get(index);
@@ -5614,6 +5653,11 @@ export async function pipePluginJson(
     }
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
+        // #8759: save() still mints the reply's rid and records the captured row
+        // in the flow table. The serve-time wire stamp is retired — the reply body
+        // goes out clean, and the rid lives in the flow table (a row's acp tag is
+        // derived from that rid, not stamped onto the wire), so the client reads the
+        // rid from the flow table, not the reply.
         reply?.save();
     }
     if (mutated && json) {

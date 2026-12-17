@@ -298,7 +298,7 @@ export async function createCtx({ cell, G, baseDir }) {
     const failed = [];
     const chain = [
       ["ledger.mjs", ["--recorder", path.join(baseDir, "upstream.jsonl"), "--bililog", biliLog, "--scenario", scenarioPath, "--out", path.join(baseDir, "run.jsonl"), "--cell", cell.id]],
-      ["assert.mjs", ["--ledger", path.join(baseDir, "run.jsonl"), "--cell", cell.id, "--baseline", path.join(REPO, "gate-reports", "baseline.json"), "--storage", ctx.storageRoots, "--scenario", scenarioPath, "--out", path.join(baseDir, "verdicts.json")]],
+      ["assert.mjs", ["--ledger", path.join(baseDir, "run.jsonl"), "--cell", cell.id, "--baseline", path.join(REPO, "gate-reports", "baseline.json"), "--storage", ctx.storageRoots, "--scenario", scenarioPath, "--out", path.join(baseDir, "verdicts.json"), ...(G.stub ? ["--stub"] : [])]],
       ["report.mjs", ["--verdicts", path.join(baseDir, "verdicts.json"), "--run-dir", baseDir, ...(chainOpts.commitReport ? ["--commit-report", ...(chainOpts.commitTag ? [chainOpts.commitTag] : [])] : [])]],
     ];
     for (const [script, a] of chain) {

@@ -169,14 +169,14 @@ test("the materialized state is healed by a full-history replay; a state row the
         const max = H.store.egressStateMaxSeq(S);
         // 1. the state alone is damaged (an orphan row): the self-healing
         //    read replays the flow and rebuilds the state in place
-        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)")
+        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)")
             .run(S);
         assert.deepEqual(ids(H.store.egressStateView(S)), good, "the read answers from the flow, healed");
         assert.equal(H.store.egressStateMaxSeq(S), max, "the flow is untouched");
         assert.deepEqual(shape(H, S).state, good, "the orphan row was removed when the state was rebuilt");
         // 2. the state alone runs AHEAD of the flow (a write that reached
         //    one table): the row the flow does not carry is not served
-        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 1, 'text', 'user', 0, 0, 'x', 9)")
+        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 1, 'text', 'req', 'user', 0, 0, 'x', 9)")
             .run(S);
         assert.deepEqual(ids(H.store.egressStateView(S)), good, "a row the flow does not have is not served");
         assert.deepEqual(shape(H, S).state, good, "the state is the flow, row for row");
@@ -195,7 +195,7 @@ test("the rebuild replays the flow row for row and leaves nothing of the old sta
         const S = "s-rebuild";
         const view = recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 });
         H.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(S);
-        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'user', 0, 0, 'x', 9)")
+        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)")
             .run(S);
         const rebuilt = egressRebuildState(H.db, S);
         const stripOp = (xs: Array<Record<string, unknown>>) => xs.map(({ opSeq: _o, ...r }) => r);

@@ -136,7 +136,9 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         const r1 = await post({ model: MODEL, stream: false, max_tokens: 1024, messages: t1, biliMsgIds: ["c0", "c1", "c2", "c3"] });
         assert.equal(r1.status, 200, `turn 1 -> ${r1.status}: ${r1.body.slice(0, 200)}`);
         await settle();
-        const v1 = live().filter((v) => v.msgid !== "egress-system");
+        // #8751: "" rows are server-side capture replies (recorded at generation
+        // time in every mode), not client conversation — exclude from the pinned-id set.
+        const v1 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
         assert.deepEqual(v1.map((v) => v.msgid), ["c0", "c1", "c2", "c3"], `the pinned ids are the flow (${v1.map((v) => v.msgid).join(",")})`);
         const sys = live().find((v) => v.msgid === "egress-system");
         assert.equal(sys?.rid, 0, `the system row is sentinel rid 0 (2026-11-29 re-cut: live and cold rebuild share one space) (got ${sys?.rid})`);
@@ -177,10 +179,11 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         // that interval onto the block when it executed the call on the
         // stamped cores. Pre-fix the same fold landed [-1,-1] because
         // those ids never existed in the frozen unified-index table.
-        const v3 = live().filter((v) => v.msgid !== "egress-system");
+        // #8751: exclude server-side capture reply rows (msgid="") from the client-id set.
+        const v3 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
         const numOf = new Map(v3.map((v) => [v.msgid, v.rid]));
-        assert.equal(numOf.get("d0"), 5, `d0 holds rid 5 (got ${numOf.get("d0")})`);
-        assert.equal(numOf.get("d14"), 19, `d14 holds rid 19 (got ${numOf.get("d14")})`);
+        assert.equal(numOf.get("d0"), 6, `d0 holds rid 6 (got ${numOf.get("d0")})`);
+        assert.equal(numOf.get("d14"), 20, `d14 holds rid 20 (got ${numOf.get("d14")})`);
 
         // While the plane is ON the session's live authority is the kernel
         // state itself (the unified-index projection is FROZEN — #7474 P2):
@@ -192,8 +195,8 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         if (kernelBlocks.length === 0 || (kernelBlocks[0]?.startSeq ?? -1) < 1) {
             console.log("FOLD-COORDS-DEBUG kernel blocks:", JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq, b.active, b.directMessageIds?.length])));
         }
-        const kblk = kernelBlocks.find((b) => b.startSeq === 5 && b.endSeq === 19);
-        assert.ok(kblk, `the fold attested the EXACT flow-space interval of d0..d14 — [5,19] (kernel blocks: ${JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq]))})`);
+        const kblk = kernelBlocks.find((b) => b.startSeq === 6 && b.endSeq === 20);
+        assert.ok(kblk, `the fold attested the EXACT flow-space interval of d0..d14 — [6,20] (kernel blocks: ${JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq]))})`);
         console.log(`  ✓ plugin-channel fold attested flow-space interval [${kblk.startSeq},${kblk.endSeq}] over ${kblk.directMessageIds.length} direct messages`);
 
         // ---- turn 3: the host resends the post-fold view (summary + tail) -
@@ -227,14 +230,14 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         };
         const rows = readBlocksTable();
         assert.ok(rows.length >= 1, `the rollback re-ingest kept the fold block in the blocks table (rows: ${JSON.stringify(rows)})`);
-        assert.ok(rows.some((r) => r.start_seq === 5 && r.end_seq === 19), `the table row carries the SAME flow-space coordinates the fold attested ([5,19]; rows: ${JSON.stringify(rows)})`);
+        assert.ok(rows.some((r) => r.start_seq === 6 && r.end_seq === 20), `the table row carries the SAME flow-space coordinates the fold attested ([6,20]; rows: ${JSON.stringify(rows)})`);
         console.log(`  ✓ rollback re-ingest: blocks table keeps the flow-space coordinates (${JSON.stringify(rows)})`);
         const eview = [...(store!.egressOpLogStore()!.egressBlockView(SID).values())];
         if (eview.length === 0) {
             console.log("FOLD-COORDS-DEBUG egressBlockView empty | logs:", logs.filter((l) => /fold|compress|block|ingest|egress/i.test(l)).slice(-12).join(" | ").slice(0, 1400));
         }
-        const blk = eview.find((b) => b.startSeq === 5 && b.endSeq === 19);
-        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([5,19]; egress blocks: ${JSON.stringify(eview.map((b) => [b.startMsgid, b.startSeq, b.endMsgid, b.endSeq]))})`);
+        const blk = eview.find((b) => b.startSeq === 6 && b.endSeq === 20);
+        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([6,20]; egress blocks: ${JSON.stringify(eview.map((b) => [b.startMsgid, b.startSeq, b.endMsgid, b.endSeq]))})`);
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         setLogCapture(null);

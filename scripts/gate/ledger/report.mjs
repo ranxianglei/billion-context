@@ -59,6 +59,10 @@ function updateCov(verdicts) {
   }
   prev.lastRun = verdicts.ts;
   prev.lastOverall = verdicts.overall;
+  // Stub (Tier-1 model-free) verdicts stay distinguishable from real-model
+  // ones in the coverage bitmap — the stub's mind is canned, so only
+  // mechanism bits are lit.
+  prev.lastMode = verdicts.stub ? "stub" : "model";
   cov[verdicts.cell] = prev;
   fs.writeFileSync(covPath, JSON.stringify(cov, null, 2) + "\n");
   return cov;

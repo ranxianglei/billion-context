@@ -28,7 +28,7 @@ It turns the two O(full) paths — "recompute the outbound view from scratch eve
 - `STORAGE_SCHEMA_VERSION = 12` (schema.ts:105; this PR bumps it from 11).
 - v12 is **probe-first** (checks for table existence instead of gating on the version number): sibling branch #5855 had already landed the pf-plane tables into shared databases as "v12/v13" (field case 2026-11-08: user_version 13, pf tables present, l1_world absent), and a version gate would skip those databases.
 - All new tables are **additive**: an old build opening a new file ignores the extra tables; a new build opening an old file probes and adds what is missing. The tables survive, the row does not come back unchanged — see §7.1 for what an older build does to a session it opens.
-- Per-database pragma at open (auto_vacuum=INCREMENTAL must be first): `journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000, foreign_keys=ON, journal_size_limit=8MiB`.
+- Per-database pragma at open (the auto_vacuum pragma must be first — originally `= INCREMENTAL`, `= 0` since #8215): `journal_mode=WAL, synchronous=NORMAL, busy_timeout=5000, foreign_keys=ON, journal_size_limit=8MiB`.
 
 ### 1.2 The 8 tables added by this PR (all DDL in schema.ts)
 

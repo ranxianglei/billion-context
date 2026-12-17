@@ -44,8 +44,8 @@ ok(ompMeta.id === "s0-omp" && ompMeta.host === "omp" && ompMeta.scenario === "S0
 
 const m = loadMatrix();
 const c = counts(expandCells(m));
-ok(c.main.total === 728 && c.main.na === 546, "matrix unchanged: main 728 raw / 546 N-A (4x4 line-holding)", JSON.stringify(c.main));
-ok(expandCells(m).filter((x) => !x.na).length === 232, "total valid cells = 232 (4x4 line-holding)", String(expandCells(m).filter((x) => !x.na).length));
+ok(c.main.total === 672 && c.main.na === 504, "matrix v3: main 672 raw / 504 N-A (dsh GA ingress door removed)", JSON.stringify(c.main));
+ok(expandCells(m).filter((x) => !x.na).length === 218, "total valid cells = 218 (4x4 line-holding; v3 drops the dsh GA ingress door)", String(expandCells(m).filter((x) => !x.na).length));
 
 const cells = expandCells(m).filter((x) => !x.na);
 const claudeHits = cells.filter(claudeMatch).map((x) => x.id).sort();

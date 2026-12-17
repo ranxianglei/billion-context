@@ -128,17 +128,31 @@ export const WAL_JOURNAL_SIZE_LIMIT = 0;
  *  fast path) and tests apply. */
 export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
     const pragmas = [
-        // #3901/#3463: with auto_vacuum=INCREMENTAL, freed pages can be handed
-        // back to the filesystem by `PRAGMA incremental_vacuum`
-        // (gc({vacuum:"incremental"})) without the offline full rewrite.
-        // MUST stay FIRST: SQLite only honours auto_vacuum while the database
-        // file is still empty, and switching to WAL already writes page 1 —
-        // set after journal_mode, a brand-new index.db silently stays at
-        // auto_vacuum=0 and incremental_vacuum reclaims nothing. On an
-        // existing file the pragma only arms the mode for this connection's
-        // next full VACUUM: a database created with auto_vacuum=0 keeps that
-        // layout until a one-time gc({vacuum:"full"}) / ?vacuum=full.
-        "PRAGMA auto_vacuum = INCREMENTAL",
+        // #8215 (owner decision 2026-12-04): index.db files are created with
+        // auto_vacuum=0 — the opencode-aligned layout (same field record the
+        // WAL_JOURNAL_SIZE_LIMIT note above cites: 13 concurrent writers,
+        // 9.55 GB db, zero corruption). The INCREMENTAL layout (#3901/#3463,
+        // bought for online `incremental_vacuum` reclamation) makes SQLite
+        // move pages and rewrite the page map on every reclaim; #8210's
+        // corruption signature (bad page-map entries under hours of
+        // dual-writer load) is the field evidence for retiring it. Trade-off
+        // (accepted): on a 0-layout file `incremental_vacuum` reclaims
+        // nothing — freed pages are reused in place and the file only shrinks
+        // with the offline full VACUUM (#4612 discipline unchanged).
+        // The pragma is issued EXPLICITLY rather than dropped even though 0
+        // is the fresh-file default: on an EXISTING INCREMENTAL-layout file
+        // the pragma only arms the mode for THIS connection — arming does not
+        // cross connections. The conversion works because every current-build
+        // open re-arms 0 and the full VACUUM (gc --vacuum full / ?vacuum=full /
+        // `bili sessions rm`) runs on that same connection; that rewrite
+        // converts the header to 0 in one atomic pass — the one-time migration
+        // for existing databases (SOP: README "Storage maintenance CLI"). A
+        // full VACUUM run by a PRE-#8215 build (arms INCREMENTAL) converts a
+        // 0-layout file back to 2, so the SOP upgrades every copy first.
+        // Kept FIRST per #6323 (SQLite only honours
+        // auto_vacuum while the file is empty; WAL switch writes page 1) —
+        // harmless at 0, and it keeps the migration arming in one place.
+        "PRAGMA auto_vacuum = 0",
         "PRAGMA journal_mode = WAL",
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
@@ -169,6 +183,14 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     parent_session_id   TEXT,
     fork_point_seq      INTEGER,
     fork_egress_watermark INTEGER,
+    -- #8753 ①: the session's egress base — the rid of the last acked
+    -- non-system view element, written on every successful ack
+    -- (envelope.ts buildAck). Stored EXPLICITLY, not derived from
+    -- egress_state, so a future retract can re-point it at an earlier message
+    -- (the base is NOT "the last row" by definition). NULL = never acked
+    -- (pre-upgrade session, or no envelope ack yet) → the base-echo check
+    -- skips (nothing to check against).
+    egress_base_rid     INTEGER,
     protocol            TEXT,
     label               TEXT,
     title               TEXT,
@@ -500,6 +522,12 @@ CREATE TABLE IF NOT EXISTS egress_state (
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
+    -- #8774: the row's SOURCE DIRECTION, decided at record time and never
+    -- inferred afterwards: 'req' = the client sent the row (its request
+    -- conversation), 'res' = the SERVER capture path generated the row (the
+    -- record-at-generation seam). The msgid "" sentinel no longer carries
+    -- this meaning implicitly — direction says it without any diff.
+    direction TEXT NOT NULL,
     role TEXT,
     ts INTEGER,
     sys_in TEXT,
@@ -514,6 +542,20 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     rid INTEGER,
     msgid TEXT,
     part_num INTEGER,
+    -- #8351 (owner ruling 2026-12-06): content-type tag mirroring
+    -- egress_state.type, so a flow scan can filter by content kind without
+    -- parsing bytes. I rows carry their birth type; U and D rows inherit the
+    -- materialized row type before the delete is applied. A delete range that
+    -- genuinely mixes types remains NULL rather than choosing one. This table
+    -- never shipped, so old development databases drop+recreate without a
+    -- migration.
+    type TEXT,
+    -- #8774: source direction ('req'/'res'), mirroring egress_state.direction
+    -- on the ops that carry a single row's direction: I rows their birth
+    -- direction, U rows the target's (a U never changes direction). D rows
+    -- stay NULL — a delete RANGE may mix directions, and the direction
+    -- history lives on the rows' own I ops anyway.
+    direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -522,13 +564,14 @@ CREATE TABLE IF NOT EXISTS egress_flow (
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
 `;
 
 // egress_debug (wire evidence table, 2026-11-29 owner ruling, renamed
 // eg_debug→egress_debug 2026-11-30 owner ruling): ONE row per
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
-// `ids` records the id channels observed (body x-bili-msg-ids count, header
+// `ids` records the id channels observed (body biliMsgIds count, header
 // x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
 // Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
 // the header JSON (a body field is not a header); never folded into headers.
@@ -731,6 +774,9 @@ export function migrateSchema(db: {
     // whole migration.
     const egressCols = (db.prepare("PRAGMA table_info(egress_state)").all() as unknown as { name?: unknown }[])
         .map((c) => c.name);
+    const egressFlowCols = hasEgressFlow
+        ? (db.prepare("PRAGMA table_info(egress_flow)").all() as unknown as { name?: unknown }[]).map((c) => c.name)
+        : [];
     const egressFlowSql = String((db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get() as { sql?: unknown } | undefined)?.sql ?? "");
@@ -769,7 +815,15 @@ export function migrateSchema(db: {
     // ordinal), not part_id (the full wire string). A table still carrying
     // part_id (or lacking part_num) is old shape — egress is not GA, the
     // same one-step drop + recreate applies.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-12-06 (#8351): egress_flow.type records the content-type of every
+    // I/U/D operation. This table also never shipped, so a development table
+    // without the column is dropped and recreated rather than migrated.
+    // 2026-12-16 (#8774): both egress tables gained the explicit req/res
+    // `direction` column (source direction decided at record time — no more
+    // inferring it from the msgid "" sentinel or from a diff). Same
+    // never-shipped rule: a table without the column is old shape.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
@@ -912,6 +966,12 @@ export function migrateSchema(db: {
     // tables were copied at) — probe-first, same discipline as r3_latched_at.
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
+    }
+    // #8753 ①: the session's egress base (last acked non-system view rid),
+    // stored explicitly so a future retract can re-point it at an earlier
+    // message — probe-first, same discipline as fork_egress_watermark.
+    if (sessionCols.length > 0 && !sessionCols.includes("egress_base_rid")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN egress_base_rid INTEGER");
     }
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;

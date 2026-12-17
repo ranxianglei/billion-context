@@ -14,7 +14,7 @@
 //                 + 39 S6 off-diagonal CB cells)
 //   ext hosts:  ext1 4×4 + ext2 6×2 + ext3 11×2 = 50 valid
 //               (single IC door ⇒ only ew=IC survives NA3)
-//   total: 928 raw / 696 N-A / 232 valid.
+//   total: 872 raw / 654 N-A / 218 valid (axes v3 — dsh GA ingress door removed: cordis has no GA adapter).
 //
 // Usage:
 //   node matrix.mjs expand [--json]      # list cells (ID lines, or JSON)
@@ -131,6 +131,7 @@ export function renderCoverage(m = loadMatrix(), cov = {}) {
   lines.push("");
   lines.push("> 由 `node scripts/gate/ledger/matrix.mjs coverage` 生成，勿手改。");
   lines.push("> 格 = 运行格 5 元组 (宿主, 入站wire, 出站wire, 场景, 配置)。图例: ✅ 通过 🔵 只记录 ⬜ 未跑 ❌ 红 ⛔ ENV-BLOCKED N/A 不适用。");
+  lines.push("> Ⓢ = 最近一次是 Tier-1 stub 判定（canned 上游，只点机制位；模型行为位 D3/D6/G1/G2 不参与）。");
   lines.push("");
   let mainRun = 0, mainTotal = 0;
   lines.push("## 主流宿主（每宿主一节）");
@@ -144,10 +145,11 @@ export function renderCoverage(m = loadMatrix(), cov = {}) {
     lines.push("|---|---|---|");
     for (const c of hc) {
       const layerIds = layersForCell(c, m);
+      const modeMark = cov[c.id]?.lastMode === "stub" ? " Ⓢ" : "";
       mainRun++;
       for (const a of layerIds) {
         const v = bit(c.id, a);
-        lines.push(`| ${c.id} | ${a} (${L[a]?.desc?.slice(0, 24) ?? ""}) | ${mark(v)} |`);
+        lines.push(`| ${c.id}${modeMark} | ${a} (${L[a]?.desc?.slice(0, 24) ?? ""}) | ${mark(v)} |`);
       }
     }
   }

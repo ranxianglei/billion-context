@@ -1,0 +1,14 @@
+# 构建镜像时排除宿主本地文件(保证容器可复现,不把宿主路径烤进镜像)
+.env
+.env.*
+!.env.example
+results/
+results-verify*/
+node_modules/
+.git/
+git/
+**/workspaces/
+**/ocHome/
+*.log
+# 题源数据(磁盘 ~470MB,download-data.sh 运行时拉取;run-all.sh 以宿主 tasks/ 挂载进容器,不入镜像)
+tasks/*/data/

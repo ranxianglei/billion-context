@@ -156,9 +156,10 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         if (db === null) db = openSqliteDatabase(path.join(dir, "sessions", "index.db")).db;
         return db;
     };
-    /** Owner acceptance: U never occurs unless a fold or an explicit
-     *  content edit — this test does neither per-turn, so the flow must
-     *  stay U-free at every checkpoint. */
+    /** Owner acceptance (2026-12-16 no-U ruling): a U row in egress_flow is
+     *  an ERROR — the only designed exception is the armed system cache-anchor
+     *  refresh. This test does no armed system updates per-turn, so the flow
+     *  must stay U-free at every checkpoint. */
     const assertNoU = (label: string) => {
         const u = (vd().prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(SID) as Array<{ op_seq: number }>).map((r) => r.op_seq);
         assert.equal(u.length, 0, `${label}: NO U ops (nothing was edited; folds emit D+I, never U) — got U at op_seq ${u.join(",")}`);
@@ -333,7 +334,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // FINAL: across the whole session — 5 turns, 2 server restarts,
         // 1 client restart, 1 fold — the flow contains NO U op at all.
         const allU = (vd().prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(SID) as { c: number }).c;
-        assert.equal(allU, 0, "whole session: zero U ops (owner acceptance: U only via compression/explicit edit — and folds emit D+I)");
+        assert.equal(allU, 0, "whole session: zero U ops (2026-12-16 no-U ruling: accepted rows are frozen in every mode — folds emit D+I, edits are dropped, never updated in place)");
     } finally {
         for (const s of openStores) s.closeQuietly();
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* keep on failure */ }

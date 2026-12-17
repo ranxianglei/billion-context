@@ -53,17 +53,21 @@ function mcpPair(
   return [call, result];
 }
 
-test("#2970 L1: mcp__bili__compress gets the same inactive cleanup as bare compress", () => {
+test("#2970 L1: mcp__bili__compress inactive block's carrier is RETAINED, same as bare compress (#8312)", () => {
   const state = createInitialState();
   state.blocks.push(block({ blockId: "b1", compressCallId: "tool1", active: false }));
   const msgs: CoreMessage[] = [];
   for (const id of ["tool1", "tool2", "tool3"]) msgs.push(...mcpPair(id, "m1", "m2"));
 
   const r = hideConsumedCompressCalls(state, msgs, isMcp);
-  assert.equal(r.hidden, 2, "inactive first pair removed");
-  assert.equal(r.messages.length, 4, "second/third pairs remain");
+  // #8312: the inactive block's compress call is its summary carrier, so it is
+  // RETAINED — removing it would orphan the summary (#8319). MCP compress gets
+  // the SAME treatment as bare compress (both retained). The orphan pairs
+  // (tool2/tool3, no block) also stay visible until a real fold (#3769).
+  assert.equal(r.hidden, 0, "inactive block's carrier + orphans all retained");
+  assert.equal(r.messages.length, 6, "all three pairs remain");
   const kept = r.messages.map((m) => m.toolCallId);
-  assert.ok(!kept.includes("tool1"), "inactive pair gone");
+  assert.ok(kept.includes("tool1"), "inactive block's carrier retained");
   assert.ok(kept.includes("tool2") && kept.includes("tool3"), "orphan pairs kept");
 });
 
@@ -96,7 +100,7 @@ test("#2970 L2: active synthetic-id carrier survives beyond the orphan window", 
   );
 });
 
-test("#2970 L2: inactive synthetic-id carrier is hidden (stale receipt cleanup)", () => {
+test("#2970 L2: inactive synthetic-id carrier is RETAINED as the summary carrier (#8312)", () => {
   const state = createInitialState();
   state.blocks.push(
     block({
@@ -111,8 +115,12 @@ test("#2970 L2: inactive synthetic-id carrier is hidden (stale receipt cleanup)"
 
   const r = hideConsumedCompressCalls(state, msgs, isMcp);
   const kept = r.messages.map((m) => m.toolCallId);
-  assert.ok(!kept.includes("tool_dead"), "inactive carrier hidden");
-  assert.equal(r.hidden, 2, "call + result removed");
+  // #8312: the quoted range matches an inactive (presence-lost) block, so this
+  // carrier is retained — removing it would orphan the summary (#8319). The
+  // block id is synthetic (plugin_<ts>), never the host call id, so identity
+  // comes from the quoted range; the carrier still carries the summary.
+  assert.ok(kept.includes("tool_dead"), "inactive carrier retained");
+  assert.equal(r.hidden, 0, "call + result retained");
 });
 
 test("#2970/#2362: mcp__bili__compress orphans stay visible between folds (#3769)", () => {

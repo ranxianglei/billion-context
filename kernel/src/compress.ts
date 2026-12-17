@@ -36,7 +36,11 @@ import {
   isMessageProtectedWithPairing,
 } from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
-import { projectUnit, collectCoverage } from "./unit-projection.js";
+import {
+  projectUnit,
+  collectCoverage,
+  buildProjectionShared,
+} from "./unit-projection.js";
 import {
   appendMediaRefsSection,
   collectFoldMediaRefs,
@@ -145,8 +149,10 @@ export interface ProcessTurnInput {
    *   - "all" (default): tag every mapped message — in-process hosts
    *     like pai-acp want tags for the LLM to reference compress ranges.
    *   - "text-only": tag only user/assistant text; leave tool-call args
-   *     and tool-result content pristine — proxy hosts where structured
-   *     content must not be polluted.
+   *     and tool-result content pristine — legacy proxy default where
+   *     structured content must not be polluted.
+   *   - "text-plus-tool-result": tag user/assistant text AND tool-result
+   *     content (current proxy default); tool-call args stay pristine.
    *   - "none": leave all text untouched — hosts that read the ref map
    *     directly from result.state.messageRefs.
    */
@@ -1168,8 +1174,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
   }
 
   /** Build the pipeline node list for a given render strategy. "none" omits
-   *  the render-refs node entirely; "all"/"text-only" append a render-refs
-   *  node bound to that strategy. */
+   *  the render-refs node entirely; "all"/"text-only"/"text-plus-tool-result"
+   *  append a render-refs node bound to that strategy. */
   function buildNodes(strategy: RenderStrategy): PipelineNode[] {
     const base: PipelineNode[] = [
       reconcileLiveIdsNode,
@@ -1511,6 +1517,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ctx.config,
       computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
       warn,
+      ctx.countTokens,
     );
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
@@ -1823,6 +1830,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // #3236: the pre-block sequence runs as ONE shared projection
   // (unit-projection.ts) that the recommendation side screens with — same
   // definition for advertise and execute; fatal errors are thrown verbatim.
+  // #8434: apply builds the SAME shared the screen uses (real covered set +
+  // the production countTokens), so turn-aligned steer classification no
+  // longer drifts between advertise and execute. For non-turnAligned
+  // configs every shared field is value-identical to the old inline path.
   const projection = projectUnit({
     messages: input.messages,
     state: input.state,
@@ -1831,6 +1842,12 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     endRef: input.spec.endRef,
     preExistingCoverage: input.preExistingCoverage,
     protectedMessageIds: input.protectedMessageIds,
+    shared: buildProjectionShared(
+      input.messages,
+      input.state,
+      input.config,
+      input.countTokens,
+    ),
     warnings,
   });
   if (projection.fatal) {
@@ -2753,6 +2770,9 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       maxPending,
     },
     contextBreakdown: ctxBreakdown,
+    // #8432: renderer stamp — the turn-boundary rule note rides the nudge
+    // text only when the mode is on (absent = byte-identical text).
+    turnAligned: config.turnAligned === true,
   };
 }
 

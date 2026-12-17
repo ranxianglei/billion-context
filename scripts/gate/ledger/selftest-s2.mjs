@@ -55,11 +55,10 @@ const cells = expandCells(m);
 const hit = cells.filter((x) => s2Match(x)).map((x) => x.id).sort();
 const want = [
   "dsh-AM-AM-S2-CB", "dsh-AM-AM-S2-CA",
-  "dsh-GA-GA-S2-CB", "dsh-GA-GA-S2-CA",
   "dsh-IC-IC-S2-CB", "dsh-IC-IC-S2-CA",
   "dsh-IR-IR-S2-CB", "dsh-IR-IR-S2-CA",
 ].sort();
-ok(JSON.stringify(hit) === JSON.stringify(want), "match hits exactly the 8 dsh diagonal S2 cells (4 doors × 2C)", hit.join(","));
+ok(JSON.stringify(hit) === JSON.stringify(want), "match hits exactly the 6 dsh diagonal S2 cells (3 doors × 2C; v3 dropped the dsh GA door)", hit.join(","));
 for (const id of ["dsh-PRX-IC-S2-CA", "dsh-IC-IR-S2-CA", "dsh-IC-IC-S0-CA", "pi-IC-IC-S2-CA"]) {
   const cell = cells.find((x) => x.id === id);
   ok(!!cell, `cell ${id} exists in the matrix (negative row not vacuous)`);
