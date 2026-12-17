@@ -52,7 +52,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, EgressIdentityFaultError, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
@@ -130,20 +130,10 @@ test("#8098-1: freeze — msgid stable, client bytes drift: the ledger wins, NO 
     assert.ok(st.egressStateView(sid).some((r) => r.msgid === "c1"), "the fresh message still recorded");
 });
 
-test("#8098-2: identity collision — a wire id reused for a different message → 400-class fault, nothing recorded", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-collision";
-    turn(st, sid, [M("a1", "the tool result", "tool")]);
-    const before = flowCount(dbOf(st), sid);
-    assert.throws(
-        () => turn(st, sid, [M("a1", "a brand-new assistant message", "assistant")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /reused for a different message/.test(err.message),
-    );
-    assert.equal(flowCount(dbOf(st), sid), before, "the fault is atomic: NOTHING was recorded (no overwrite, no partial batch)");
-    // the ledger row is intact — the tool result survives
-    const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.equal(a.role, "tool", "the live row kept its identity (no in-place overwrite)");
-});
+// #8098-2 (wire id reused for a different message → 400) REMOVED (owner
+// ruling 2026-12-17, freeze retirement): the 400 was the freeze's identity
+// tripwire (egress-record.ts, retired with applyEgressFreeze). Row identity
+// is the rid now — a re-minted client id is not a fault surface.
 
 test("#8098-5: a ledger row vanishing without a fold or reanchor → 500-class invariant fault", { timeout: 60_000 }, () => {
     const st = openStore();
