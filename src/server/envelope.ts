@@ -894,7 +894,7 @@ export function stripEnvelopeField(parsed: Record<string, unknown>, sessionId: s
  *  byte-exact → 400 envelope_reanchor — with create now fenced on a
  *  non-empty ledger this is terminal (the session is spent; a new sid is
  *  needed), not the old "one create re-sends the branch" recovery. */
-export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined): { prefix: BiliMessage[]; prefixEls: number } {
+export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undefined): { prefix: BiliMessage[] } {
     const st = getStore()?.egressOpLogStore();
     const view = st?.egressStateView(sessionId);
     let anchorLast = -1;
@@ -924,8 +924,7 @@ export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undef
         }
         prefix = restampedPrefix;
     }
-    const pg = wirePinGroups(prefix);
-    return { prefix, prefixEls: pg !== null ? pg.size : prefix.length };
+    return { prefix };
 }
 
 /** Re-stamp a tail's wireIndex CONTIGUOUSLY starting at `base`, per ELEMENT

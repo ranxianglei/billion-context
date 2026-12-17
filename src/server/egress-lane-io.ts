@@ -451,8 +451,6 @@ export function recordAuthorityTurn(
     // exists for. (Since the 2026-12-15 create fence a mid-session create
     // never reaches the recorder at all — this passthrough is defense in
     // depth for the first-message create and for concurrent-create races.)
-    // The identity-twin check still runs (it precedes the
-    // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
@@ -873,11 +871,11 @@ export function recordEgressReply(
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
             // and an append never trips the armed U/D/I invariants. Since
-            // #8751 this runs for EVERY mode (host included) — the request
-            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
-            // against the orphan rows the record-at-generation pass already
-            // landed (bytes.id carry the canonical base), so a captured reply
-            // never faults a host ledger; the idempotency guard above usually
+            // #8751 this runs for EVERY mode (host included) — the record-at-generation
+            // orphan reconcile in recordEgressTurn matches the reply against the
+            // orphan rows already landed (bytes.id carry the canonical base), and
+            // #8804's demote keeps any self-hashed h_ off the log, so a captured
+            // reply never faults a host ledger; the idempotency guard above usually
             // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;
