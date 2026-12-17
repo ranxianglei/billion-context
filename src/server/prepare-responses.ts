@@ -56,7 +56,7 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -159,6 +159,11 @@ export async function prepareResponses(
     // boundary and re-appends the tail next turn → self-heal (create is fenced
     // on a non-empty ledger, so re-append — not re-create — is the recovery).
     let egressRecordOk = false;
+    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
+    // create/append split. Undefined for plugin turns / side requests. Set on
+    // the first record attempt so the reanchor flag and the ack agree. Function
+    // scope (like egressRecordOk) so BOTH the record block and the ack see it.
+    let proxyEgressCmd: "create" | "append" | undefined;
     let toolsOut = parsed.tools;
     let transformOk = false;
     let responsesDevContent: string | undefined;
@@ -739,6 +744,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
+                // #8821: the proxy full-resend turn is split server-side into
+                // the plugin mode's create+append record shape (empty ledger →
+                // create, otherwise append anchored at the current base rid).
+                if (!pluginMode && proxyEgressCmd === undefined) {
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId }).cmd;
+                }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
@@ -747,7 +758,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
+                    reanchor: envDebug?.cmd === "create" || proxyEgressCmd === "create",
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
@@ -1088,7 +1099,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // the prior boundary and re-appends (#8738 keeps the ack; a create on a
         // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {
-            const ack = envRaw !== undefined && egressRecordOk ? buildAck(sessionId) : undefined;
+            // #8821: the proxy turn gets the ack too — the client never reads
+            // it, but the server-side egress_base_rid pointer (buildAck's
+            // setEgressBaseRid) stays current, completing the unification.
+            const ack = (envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,

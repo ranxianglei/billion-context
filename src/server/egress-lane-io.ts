@@ -52,7 +52,7 @@
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
-import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, currentBaseRid, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -236,6 +236,54 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents }
         : undefined;
+}
+
+/** #8821 — server-side create+append split for a proxy full-resend turn.
+ *
+ *  The proxy mode's CLIENT protocol is unchanged: the client transparently
+ *  resends the full context every turn (no envelope, no x-bili-plugin). What
+ *  #8821 retires is the "send everything, every turn" framing on the SERVER:
+ *  bili now splits that full resend into the plugin mode's create+append
+ *  record shape, so every mode records through ONE interface and the op-log
+ *  carries the same sparse create/append semantics regardless of the wire:
+ *
+ *    - empty ledger (no client rows yet) → CREATE: the whole resend is the
+ *      session's first branch. Recorded with reanchor=true, exactly like a
+ *      plugin `create` (the first-message bootstrap, #8786).
+ *    - non-empty ledger → APPEND: the resend's echoed prefix binds to the
+ *      existing rows and only the fresh tail enters as new rows. The anchor
+ *      is the current base rid (the rid the x-bili-ack carries); the diff's
+ *      rid-first + structural passes derive the tail from the full resend.
+ *
+ *  The client never sees this split — it is purely the server's record-side
+ *  unification onto the plugin interface ("在服务端自己调用插件模式的接口").
+ *
+ *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
+ *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
+ *  the pinned plugin lane's contract; generic proxy clients may edit their
+ *  own history and the install-global rollout gate must not brick them
+ *  (egress-record.ts recordEgressTurn: "Record-only turns keep the permissive
+ *  diff"). The kernel INPUT also stays the client's raw resend — the proxy
+ *  gets ruling 5 on the EGRESS side (outbound served from the log), not the
+ *  pre-kernel swap the plugin lane does (see prepare-openai.ts kernel-input
+ *  note: a post-fold replay view would double-fold, trips #1001/#2432/#4521).
+ *  Flipping the proxy to armed=true is a deliberate follow-up decision. */
+export function planProxyCreateAppend(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+}): { cmd: "create" | "append"; anchorRid: number } {
+    const view = args.store.egressStateView(args.sessionId);
+    const hasClientRows = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    if (!hasClientRows) {
+        // CREATE — cold start. anchorRid is meaningless for the first branch
+        // (no live row to anchor to yet); 0 mirrors the plugin create shape.
+        return { cmd: "create", anchorRid: 0 };
+    }
+    // APPEND — anchor at the last non-system row IN VIEW ORDER (the rid the
+    // ack carries; NOT max-rid — a fold carrier holds the max rid but sits
+    // at the front of the view, #8718). currentBaseRid is the live walk; the
+    // ack (buildAck) persists this same value to sessions.egress_base_rid.
+    return { cmd: "append", anchorRid: currentBaseRid(args.sessionId) };
 }
 
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
