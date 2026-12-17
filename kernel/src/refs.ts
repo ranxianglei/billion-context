@@ -77,6 +77,9 @@ export interface AssignRefsResult {
 export interface AssignRefsOptions {
   existing: MessageRefMap;
   nextIndex: number;
+  /** #8797: egress plane ON this pass (Config.egressPlaneOn). Arms the
+   *  content-hash tripwire below; unset/false keeps it dormant. */
+  egressPlaneOn?: boolean;
   isProtected?: (message: CoreMessage) => boolean;
   shouldSkip?: (message: CoreMessage) => boolean;
 }
@@ -110,20 +113,18 @@ export function assignRefs(
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
 
-    // #8797 tripwire: the egress plane identifies a row by its server-issued
-    // ledger number (ledgerSeq), never by a content hash. An h_ id riding a
-    // valid ledgerSeq means a content-derived id reached the rid channel —
-    // keying the ref map by it would drift citations on any content churn.
-    // Fail loud instead (the egress lane must stamp rid identity upstream).
-    if (
-      typeof message.ledgerSeq === "number" &&
-      Number.isInteger(message.ledgerSeq) &&
-      message.ledgerSeq >= MIN_INDEX &&
-      message.ledgerSeq <= MAX_INDEX &&
-      CONTENT_HASH_ID_RE.test(message.id)
-    ) {
+    // #8797 tripwire: while the egress plane is ON, a row's identity is the
+    // rid/ledger number stamped by the egress lane, never a content hash. An
+    // h_ id reaching the kernel on this plane means a content-derived id rode
+    // the rid channel — keying the ref map by it would drift citations on any
+    // content churn. Fail loud instead (the egress lane must stamp rid
+    // identity upstream). Gated on egressPlaneOn: ledgerSeq is ALSO stamped
+    // off-plane (incremental lane, msgid pin), where h_ + ledgerSeq is the
+    // normal state, not a violation — only the plane being ON makes an h_ id
+    // here a rid-channel identity violation.
+    if (options.egressPlaneOn === true && CONTENT_HASH_ID_RE.test(message.id)) {
       throw new Error(
-        `rid-channel identity violation: message id ${message.id} is a content hash but carries a valid ledgerSeq ${message.ledgerSeq}; the egress plane must stamp rid identity (not h_) on rid-channel rows (#8797)`,
+        `rid-channel identity violation: message id ${message.id} is a content hash on the egress plane; the egress plane must stamp rid identity (not h_) (#8797)`,
       );
     }
 
