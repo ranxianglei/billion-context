@@ -93,7 +93,7 @@ export const DSH_TUI_PRESET_PATCH_DISABLED_EXPR = `(() => {
   try {
     let tui = false
     for (const entry of ctx.loader.entries()) {
-      if (!entry.disabled && entry.options.name === '@deepseek-harness-tui/dsh-tui') {
+      if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
         tui = true
         break
       }
