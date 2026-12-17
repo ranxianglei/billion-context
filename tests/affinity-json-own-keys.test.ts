@@ -10,6 +10,12 @@ const wires: Wire[] = ["openai", "anthropic", "responses", "google"];
 const question = "Inspect the JSON setting and report its exact retained value.";
 const result = "Inspection completed.";
 
+// Owner ruling 2026-12-14: the egress plane (ON by default) refuses
+// anonymous requests instead of serving the #309 prefix-affinity lane. The
+// anonymous e2e probe below exercises the legacy lane, so pin it OFF (the
+// plane-ON refusal is pinned by tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 before(() => setSimhashAdoptionEnabled(false));
 after(() => setSimhashAdoptionEnabled(true));
 

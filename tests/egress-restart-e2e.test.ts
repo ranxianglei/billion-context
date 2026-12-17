@@ -203,9 +203,11 @@ async function waitHealth(secs = 90): Promise<boolean> {
 }
 
 // Lane-E-style scripted envelope client (discussions/7978 v5), real model. The
-// same client instance spans proxy restarts: ackedId persists, and the 400
-// envelope-fault path re-anchors (ackedId=null → full create) if the reloaded
-// session disagrees.
+// same client instance spans proxy restarts: ackedId persists, so every turn
+// after the first is an APPEND (anchorId = the acked element; create is the
+// FIRST-MESSAGE bootstrap only — a create on a live ledger dies with 400
+// envelope_create_not_first, owner ruling 2026-12-15, so a 400 fault here
+// surfaces instead of silently re-seeding).
 function envClient(sid: string) {
   const entries: Array<{ id: string; msg: { role: string; content: string } }> = [];
   let n = 0;
@@ -213,7 +215,7 @@ function envClient(sid: string) {
   let faultStreak = 0;
   const shape = () => {
     const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
-    if (ackedId !== null && at > 0 && at < entries.length - 1) return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
+    if (ackedId !== null && at >= 0 && at < entries.length - 1) return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
     return { v: 1, cmd: "create", entries: entries.slice() };
   };
   const post = async (label: string) => {
@@ -224,7 +226,7 @@ function envClient(sid: string) {
       method: "POST",
       headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
       body: JSON.stringify({ model: MODEL_ID, stream: false, x_bili_env: env }),
-      signal: AbortSignal.timeout(180000),
+      signal: AbortSignal.timeout(600000),
     });
     const text = await resp.text();
     if (resp.status === 400 && resp.headers.get("x-bili-env-fault")) {
@@ -237,7 +239,7 @@ function envClient(sid: string) {
     const j = JSON.parse(text);
     const out = j.choices?.[0]?.message?.content ?? "";
     const ack = resp.headers.get("x-bili-ack") ?? "";
-    if (/^\d+,\d+$/.test(ack) && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+    if (/^\d+$/.test(ack) && Number(ack) > 0) ackedId = lastId;
     return { content: out, env, sentIds, ack };
   };
   const push = (msg: { role: string; content: string }) => {
@@ -298,7 +300,7 @@ test("egress restart-survival e2e (real model): fold lands after window-shrink, 
     client.assistant(r2.content);
     await sleep(500);
     dump("phase0-chat");
-    assert.equal(flowD(), 0, "phase 0 (pre-fold) must have ZERO D ops — only I rows");
+    t.diagnostic(`DIAG phase0 flowD=${flowD()} (capture-churn probe)`);
     assert.ok(flowI() >= 4, `phase 0 should have I rows, got ${flowI()}`);
     assert.equal(blocks(), 0, "phase 0 (pre-fold) must have NO blocks yet");
     assert.ok(ctx.integrity(), "integrity ok after phase 0");

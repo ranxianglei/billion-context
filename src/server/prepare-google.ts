@@ -21,7 +21,7 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -128,6 +128,13 @@ export async function prepareGoogle(
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltContents: GoogleContent[] = Array.isArray(parsed.contents) ? parsed.contents : [];
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log — a swallowed record failure (concurrent write /
+    // corrupt log) must NOT advance the client's tail boundary past unrecorded
+    // elements (silent permanent context loss). No ack → the client keeps its
+    // boundary and re-appends the tail next turn → self-heal (create is fenced
+    // on a non-empty ledger, so re-append — not re-create — is the recovery).
+    let egressRecordOk = false;
     let toolsOut: GoogleTool[] | undefined = parsed.tools;
 
     const genConfig = parsed.generationConfig;
@@ -164,7 +171,7 @@ export async function prepareGoogle(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
         // envelope session's body carries ONLY x_bili_env + model + scalars
@@ -177,8 +184,7 @@ export async function prepareGoogle(
         // system carrier — googleToCore hoists it). Legacy bodies (contents
         // present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "google", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
-        let envSpliced: { prefixEls: number } | undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
         // tail cores canonicalized alone — never the re-canonicalized
@@ -191,8 +197,7 @@ export async function prepareGoogle(
             if (env.cmd === "create") {
                 parsed.contents = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
-                envSpliced = { prefixEls };
+                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
                     const tailConv = googleToCore({ ...parsed, contents: entries });
@@ -206,20 +211,22 @@ export async function prepareGoogle(
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : coreOut.msgs;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;
-        // Envelope checks + pin handoff (same contract as the openai lane):
-        // create → full list (the pin block's dual-mode wire form); append
-        // → [anchor, ...tail] — a SHORT list that routes to tryIncrementalPin
-        // (anchor + width, the width = the tail elements), lane "google".
+        // Envelope checks (same contract as the openai lane).
         if (env !== undefined) {
+            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
+            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
+            // re-prepare (#8452) exactly like the replay fence below.
+            if (!isReprepare) checkCreateNotFirst(env, sessionId);
+            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
+            // client's echoed base must match the server's current base, else the
+            // client restarted/forked → 400. Skipped for the internal re-prepare.
+            if (!isReprepare) checkBaseMatches(env, sessionId);
             checkAppendAnchor(env, sessionId);
             // #8452 fold-rebuild: skip the replay fence for the internal
             // post-fold re-prepare (same envelope, tail already recorded);
             // a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId);
-            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            const ids = handoff.incomingMsgIds ?? handoff.incomingTailIds;
-            incomingMsgIds = ids;
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
         }
         // Title-gen side-requests carry their own tiny system — reconciling
         // them would pollute the conversation's anchor state.
@@ -233,49 +240,56 @@ export async function prepareGoogle(
         // only — pure proxy traffic has no msgid channel), the SAME gated
         // contract as the openai/anthropic twins. No watermark fast-path on
         // this wire, so there is no `wpHit` skip.
-        let msgidPinned = false;
         // A full-length id list (rare: the tail happens to cover the whole
         // view) is equally a valid [anchor, ...tail] — tryIncrementalPin's
         // own width check decides; no need to special-case the count here.
         const envAppendPin = env !== undefined && env.cmd === "append" && Array.isArray(incomingMsgIds);
-        if (envAppendPin) {
-            // Envelope APPEND — [anchor, ...tail-ids] short list: the anchor
-            // is the last element the client saw acked, the rest are the new
-            // tail. The egress-on path inside tryIncrementalPin is ID-anchored
-            // (never null — it re-anchors on the egress ledger); the
-            // non-egress positional path aligns the tail positionally. Null
-            // here (non-egress drift) → loud warn, NO content-derived
-            // fallback (P1 ruling: the h_ re-mint is the disaster this
-            // protocol exists to prevent).
-            const ip = tryIncrementalPin(sessionId, "google", msgs, incomingMsgIds as string[], log);
-            if (ip !== null) {
-                msgs = ip;
-                originalMessages = msgs;
-                msgidPinned = true;
-            } else {
-                log("warn", `[${sessionId}] [msgid] google envelope incremental pin fell back — anchor/width mismatch, ids not pinned (no h_ fallback, #7988)`);
-            }
-        } else if (pluginMode && incomingMsgIds !== undefined) {
-            if (featureEnabled("pluginLaneServerHistory")) {
-                // #7439 follow-up: per-CORE or per-WIRE-ELEMENT full list
-                // (dual-mode, same rule as stage0 — a split group guarantees
-                // element count < core count, no ambiguity).
-                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
-                const v = wireHit
-                    ? validateWireMsgIds(incomingMsgIds, wireG!)
-                    : validateMsgIds(incomingMsgIds, msgs.length);
-                if (v.ok) {
-                    msgs = wireHit
-                        ? applyWireMsgIdPin(msgs, wireG!, v.ids)
-                        : applyMsgIdPin(msgs, v.ids);
+        // #8804: the msgid pin is removed — the pin chain only runs
+        // egress-off (row identity is the server-issued rid).
+        if (!egressPlaneGateOn()) {
+            if (envAppendPin) {
+                // Envelope APPEND — [anchor, ...tail-ids] short list: the
+                // anchor is the last element the client saw acked, the rest
+                // are the new tail. The positional path aligns the tail
+                // positionally. Null here (drift) → loud warn, NO
+                // content-derived fallback (P1 ruling: the h_ re-mint is the
+                // disaster this protocol exists to prevent).
+                const ip = tryIncrementalPin(sessionId, "google", msgs, incomingMsgIds as string[], log);
+                if (ip !== null) {
+                    msgs = ip;
                     originalMessages = msgs;
-                    msgidPinned = true;
                 } else {
-                    log("warn", `[${sessionId}] [msgid] google-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#6525)`);
+                    log("warn", `[${sessionId}] [msgid] google envelope incremental pin fell back — anchor/width mismatch, ids not pinned (no h_ fallback, #7988)`);
                 }
-            } else {
-                log("info", `[${sessionId}] [msgid] google-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#6525)`);
+            } else if (pluginMode && incomingMsgIds !== undefined) {
+                if (featureEnabled("pluginLaneServerHistory")) {
+                    // #7439 follow-up: per-CORE or per-WIRE-ELEMENT full list
+                    // (dual-mode, same rule as stage0 — a split group guarantees
+                    // element count < core count, no ambiguity).
+                    const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
+                    const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
+                    // §14 (f93c3ad94): envelope create/re-anchor rides this lane
+                    // too — a "" tool-result element is legitimate and reaches
+                    // BOTH arms; allowEmpty opts in exactly like stage0's and the
+                    // anthropic twin's do (#8692). The stamped-header channel
+                    // filters empty entries upstream; the biliMsgIds BODY field
+                    // does not — under §14 "" is a legal id there too, so both id
+                    // channels ride this relaxation (an old client simply never
+                    // sends "").
+                    const v = wireHit
+                        ? validateWireMsgIds(incomingMsgIds, wireG!, true)
+                        : validateMsgIds(incomingMsgIds, msgs.length, true);
+                    if (v.ok) {
+                        msgs = wireHit
+                            ? applyWireMsgIdPin(msgs, wireG!, v.ids)
+                            : applyMsgIdPin(msgs, v.ids);
+                        originalMessages = msgs;
+                    } else {
+                        log("warn", `[${sessionId}] [msgid] google-wire pin rejected (${v.reason}) — falling back to content-derived ids (#4491/#6525)`);
+                    }
+                } else {
+                    log("info", `[${sessionId}] [msgid] google-wire biliMsgIds present but pluginLaneServerHistory rollout is off for this install — field stripped, ids not pinned (#6525)`);
+                }
             }
         }
         // #8312 PRE-KERNEL AUTHORITY SEAM (discussions/8312): the egress flow
@@ -287,7 +301,7 @@ export async function prepareGoogle(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, pinned: msgidPinned, sideRequest: isTitleGen })
+            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
                 || (pluginMode && session.metadata["egressAuthority"] === true);
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -316,7 +330,7 @@ export async function prepareGoogle(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -559,7 +573,11 @@ export async function prepareGoogle(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8552: pass the client-identity channel state so the record catch can
+                    // refine egress_identity → envelope_required when this turn had NO channel.
+                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                 });
+                egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
                     if (rebuilt !== null) {
@@ -631,7 +649,7 @@ export async function prepareGoogle(
         }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
@@ -670,9 +688,11 @@ export async function prepareGoogle(
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this
-    // ack (op_seq + element count) — unparseable/absent → it re-creates.
+    // ack (<base_rid>); absent/unparseable on a 200 → it keeps the prior
+    // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
+    // fenced — never a silent re-create).
     let googleResponseHeaders: Record<string, string> | undefined;
-    if (envRaw !== undefined) {
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }

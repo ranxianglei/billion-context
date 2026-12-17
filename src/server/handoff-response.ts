@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphan, EGRESS_SYSTEM_MSGID } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
 import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
@@ -130,42 +130,45 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // the identity guard and never duplicates a row. No-op when the egress
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
+            // 2026-12-16 (#8751): this capture-time pass now runs for EVERY mode —
+            // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
+            // minted into the flow with the server-issued "" msgid and an issued
+            // rid the moment the server returns it, so the flow table holds the
+            // reply's rid before any client echo (the recorded bytes stay raw —
+            // #8759 retires the serve-time tag; echoes are matched by req/res
+            // structure, not a client-reported {rid, msgid}). The old host-skip is
+            // gone: a host session no longer relies on its own re-send as the
+            // first durable record. When the host re-sends the conversation the
+            // captured "" row retires via the suffix-run D exemption and the echo
+            // re-enters under the host's msgid (the same D+I shape any moved row
+            // takes); the echoed h_ id reconciles against this orphan's bytes.id.
+            let captureRid: number | null = null;
+            let firstTextRid: number | null = null;
             try {
                 if (egressPlaneGateOn()) {
                     const egressStore = getStore()?.egressOpLogStore?.();
                     if (egressStore != null) {
-                        // Host-skip — the SAME policy recordEgressReply enforces
-                        // (src/server/egress-lane-io.ts): orphan rows exist for
-                        // IDLESS sessions (proxy/MCP/no-msgid), whose reply has
-                        // no other durable record. Host (pluginMode) sessions
-                        // re-send their whole conversation on restart (replies
-                        // included), and a "" row would collide with the idless
-                        // sentinel — fork copies the op log verbatim and
-                        // tail-drops by msgid, and fold coordinates index rows
-                        // positionally, so extra "" rows break both (every turn
-                        // would churn +1I+1D retiring the orphan the host echo
-                        // never matches). A ledger holding any host-id row IS a
-                        // host session; skip it. #8514 sticky rule: a session
-                        // that EVER held a real msgid stays skipped even if a
-                        // fold retired those rows from the view. No recorded
-                        // request yet → nothing to append to (same precondition
-                        // as recordEgressReply).
                         const view = egressStore.egressStateView(session.id);
-                        const ledgerIsHost =
-                            view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_"))
-                            || (egressStore.egressHasHostMsgid?.(session.id) ?? false);
-                        if (view.length > 0 && !ledgerIsHost) {
+                        if (view.length > 0) {
                             const nowMs = Date.now();
                             for (const entry of messages.values()) {
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
-                                recordEgressGenerationOrphan({
+                                const rid = recordEgressGenerationOrphan({
                                     store: egressStore,
                                     sessionId: session.id,
                                     message: { ...m, id: base, orphan: true },
                                     nowMs,
                                 });
+                                // Remember the rid the reply body is recorded
+                                // with. The first text part wins over later text
+                                // parts (it backs save()'s return + fallback gate).
+                                if (rid !== null) {
+                                    if (m.contentType === "text") {
+                                        if (firstTextRid === null) firstTextRid = rid;
+                                    } else if (captureRid === null) captureRid = rid;
+                                }
                             }
                         }
                     }
@@ -174,6 +177,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
             }
+            // The first text part's rid backs save()'s return and the fallback
+            // gate below (first text wins over any later text part).
+            if (firstTextRid !== null) captureRid = firstTextRid;
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them
@@ -249,7 +255,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // When the ledger is unavailable the snapshot fallback degrades to
             // the pre-m7 best effort — recordEgressReply self-guards on the same
             // ledger, so a wrong-seed recording is rejected before it lands.
-            if (Array.isArray(snapshot)) {
+            //
+            // #8751 (review MAJOR-1): the capture pass above already records the
+            // reply for EVERY mode, so this return-time path is now only a
+            // FALLBACK for when the capture pass did not record (egress plane off
+            // / no store / empty view → captureRid === null). Running it anyway
+            // double-records: on a folded re-render the ledger seed below already
+            // contains the capture orphan, so the reply is counted twice and
+            // mints a `_1` duplicate id that slips past recordEgressReply's
+            // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
+            // appending a second identical reply row. Gate on captureRid === null.
+            if (Array.isArray(snapshot) && captureRid === null) {
                 try {
                     let ledgerCore: BiliMessage[] | null = null;
                     if (session.lastMessagesFolded === true) {
@@ -277,9 +293,21 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);
+            // The rid the reply was just minted with (null when the egress plane
+            // is off or nothing was captured). Returned for callers/tests; the
+            // wire no longer carries a tag (#8759 — the issued rid is the row's
+            // flow-table identity; the acp tag derived from it lives in the
+            // recorded bytes via the record path, not stamped onto the wire).
+            return captureRid;
         },
     };
 }
+
+// #8759: the server-issued rid is minted into the flow-table bytes at record
+// time (stampEgressRids + the record-side stampers) and served from there via
+// rebuildOutboundFromLog — there is no serve-time wire stamp any more. The tag
+// format lives in the kernel (render-refs.ts `acpTag`); this file no longer
+// renders it.
 
 export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
     if (!reply) return;
@@ -297,10 +325,12 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
             const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
-        reply.replace(messages.filter((m) => m.role === "assistant"));
+        const assistant = messages.filter((m) => m.role === "assistant");
+        reply.replace(assistant);
     } catch (err) {
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);
         reply.discard();
     }
 }
+
 

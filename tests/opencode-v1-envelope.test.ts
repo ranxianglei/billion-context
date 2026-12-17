@@ -203,7 +203,7 @@ describe("opencodeV1EnvelopeBeforeSend (x_bili_env lane, #8187 follow-up)", () =
             assert.ok(!("system" in body), "vendor system carrier stripped");
             const env = body.x_bili_env as { v: number; cmd: string; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env.v, 1);
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.deepEqual(env.entries, [
                 { id: "msg_e1a00000000001", msg: { role: "user", content: "hello" } },
                 { id: "msg_e1a00000000002", msg: { role: "assistant", content: "hi there" } },

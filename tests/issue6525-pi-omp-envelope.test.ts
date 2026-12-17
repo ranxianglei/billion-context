@@ -303,10 +303,20 @@ test("laneMsgIdsForResponsesWire: opaque item (additional_tools) → bail", () =
     assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
 });
 
-test("laneMsgIdsForResponsesWire: reasoning item → bail (conservative)", () => {
+// #8552 follow-up: the needSig signature gate is GONE — a reasoning item
+// pairs positionally with the assistant entry that owns its thinking, signed
+// or not. The old bail pin false-positived on models emitting UNSIGNED
+// thinking (qwen4-35b-a3b): the legitimate turn degraded to h_ ids and the
+// #8452 egress gate rejected it. An unsigned thinking-only entry still
+// yields no candidate at all (the keepSigned projection — structural bail,
+// covered by tests/pi-msgids-8098.test.ts).
+test("laneMsgIdsForResponsesWire: reasoning item rides the positional assistant candidate (no signature gate)", () => {
     const wire = [{ type: "reasoning", summary: [{ type: "summary_text", text: "hmm" }] }];
     const branch = [{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "hmm" }] } }];
-    assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["a1"]);
+    // Negative direction: no assistant candidate at all → structural bail.
+    const unsignedThinkingOnly = [{ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "thinking", thinking: "t" }] } }];
+    assert.equal(laneMsgIdsForResponsesWire(wire, unsignedThinkingOnly), undefined);
 });
 
 test("coreAlignEnvelopeIds: responses 1:1 with lead system → element ids (lead dropped)", () => {

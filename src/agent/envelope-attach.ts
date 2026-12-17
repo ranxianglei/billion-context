@@ -286,6 +286,14 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
+/** NO client-side persistence (#8753 ⑤). The base lives on the SERVER
+ *  (sessions.egress_base_rid) and a client with no in-memory ack sends its whole
+ *  branch as cmd "base" — the server resolves the continuation in that same
+ *  request (create on an empty ledger, append of the remainder past the recorded
+ *  prefix otherwise). Every host uses this one handshake; a per-turn-restarting
+ *  process needs no on-disk boundary (the 2026-12-15 create fence that once made
+ *  persistence mandatory is lifted by the handshake). `createEnvelopeAttach()`
+ *  takes nothing and the SDK keeps no boundary state of its own. */
 export function createEnvelopeAttach(): EnvelopeAttach {
     const client = new EnvelopeClientState();
     let lastBail = "";

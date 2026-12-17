@@ -183,6 +183,14 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     parent_session_id   TEXT,
     fork_point_seq      INTEGER,
     fork_egress_watermark INTEGER,
+    -- #8753 ①: the session's egress base — the rid of the last acked
+    -- non-system view element, written on every successful ack
+    -- (envelope.ts buildAck). Stored EXPLICITLY, not derived from
+    -- egress_state, so a future retract can re-point it at an earlier message
+    -- (the base is NOT "the last row" by definition). NULL = never acked
+    -- (pre-upgrade session, or no envelope ack yet) → the base-echo check
+    -- skips (nothing to check against).
+    egress_base_rid     INTEGER,
     protocol            TEXT,
     label               TEXT,
     title               TEXT,
@@ -514,6 +522,12 @@ CREATE TABLE IF NOT EXISTS egress_state (
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
+    -- #8774: the row's SOURCE DIRECTION, decided at record time and never
+    -- inferred afterwards: 'req' = the client sent the row (its request
+    -- conversation), 'res' = the SERVER capture path generated the row (the
+    -- record-at-generation seam). The msgid "" sentinel no longer carries
+    -- this meaning implicitly — direction says it without any diff.
+    direction TEXT NOT NULL,
     role TEXT,
     ts INTEGER,
     sys_in TEXT,
@@ -536,6 +550,12 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     -- never shipped, so old development databases drop+recreate without a
     -- migration.
     type TEXT,
+    -- #8774: source direction ('req'/'res'), mirroring egress_state.direction
+    -- on the ops that carry a single row's direction: I rows their birth
+    -- direction, U rows the target's (a U never changes direction). D rows
+    -- stay NULL — a delete RANGE may mix directions, and the direction
+    -- history lives on the rows' own I ops anyway.
+    direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
@@ -798,8 +818,12 @@ export function migrateSchema(db: {
     // 2026-12-06 (#8351): egress_flow.type records the content-type of every
     // I/U/D operation. This table also never shipped, so a development table
     // without the column is dropped and recreated rather than migrated.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
-        || (egressFlowCols.length > 0 && !egressFlowCols.includes("type"))
+    // 2026-12-16 (#8774): both egress tables gained the explicit req/res
+    // `direction` column (source direction decided at record time — no more
+    // inferring it from the msgid "" sentinel or from a diff). Same
+    // never-shipped rule: a table without the column is old shape.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
@@ -942,6 +966,12 @@ export function migrateSchema(db: {
     // tables were copied at) — probe-first, same discipline as r3_latched_at.
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
+    }
+    // #8753 ①: the session's egress base (last acked non-system view rid),
+    // stored explicitly so a future retract can re-point it at an earlier
+    // message — probe-first, same discipline as fork_egress_watermark.
+    if (sessionCols.length > 0 && !sessionCols.includes("egress_base_rid")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN egress_base_rid INTEGER");
     }
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;
