@@ -1359,6 +1359,7 @@ const assignRefsNode: PipelineNode = {
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
+      egressPlaneOn: ctx.config.egressPlaneOn,
       isProtected: protectedFn,
       // Ephemeral retrieval injections never consume a ref slot.
       shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
