@@ -575,35 +575,10 @@ function assertEgressOpsInvariants(
             );
         }
     }
-    const hostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && !EGRESS_H_ROOT_RE.test(r.msgid));
-    if (hostIds) {
-        // #8098 (T1 review finding 7): a content key shared by TWO prev rows
-        // (two "ok" user messages → h_x, h_x_1) is AMBIGUOUS — last-wins
-        // would 400 a third identical message's remint against the wrong
-        // twin (self-heals via reanchor, but burns a round). Track the
-        // count and skip the twin check for ambiguous keys.
-        const prevByKey = new Map<string, string>(); // content key → prev row msgid
-        const keyCount = new Map<string, number>();
-        for (const r of prev) {
-            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const key = egressContentKey(r.bytes);
-            if (!key) continue;
-            const n = (keyCount.get(key) ?? 0) + 1;
-            keyCount.set(key, n);
-            if (n === 1) prevByKey.set(key, r.msgid);
-            else prevByKey.delete(key); // ambiguous — never trust a twin here
-        }
-        for (const op of ops) {
-            if (op.type !== "I" || !EGRESS_H_ROOT_RE.test(op.msgid)) continue;
-            const key = egressContentKey(op.bytes);
-            const twin = key ? prevByKey.get(key) : undefined;
-            if (twin !== undefined && twin !== op.msgid) {
-                throw new EgressIdentityFaultError(
-                    `content-derived id ${op.msgid} re-minted over ledger row ${twin} (identical content, new hash id) — the request lost its envelope ids and the session is about to re-base under hash ids (400 → reanchor; bytes were not recorded)`,
-                );
-            }
-        }
-    }
+    // #8804: the #8098 twin check (a content-derived id re-minted over a ledger
+    // row → 400) is retired with the pin. It guarded the re-base-under-hash-ids
+    // scenario of the dual-identity system; row identity is now the server-issued
+    // rid, so the scenario is gone.
     if (reanchor) return;
     // Fold coverage: every wire id any in-memory block covers (full wire-id
     // space — element msgid or #pN part id; the ledger rows store the same
@@ -917,9 +892,9 @@ export function buildEgressViewRows(
         // the client has one, never load-bearing for a server-issued row —
         // matching falls back to the structural key + occurrence order, and
         // the rid is the number that survives every restart. Host/client ids
-        // pass through unchanged; a host-id ledger stays protected from
-        // re-basing under hash ids by the recordEgressTurn pre-check (a
-        // degraded turn there is a 400, not a re-base).
+        // pass through unchanged. #8804 retired the recordEgressTurn pre-check
+        // that used to 400 a degraded turn on a host-id ledger: row identity
+        // is the rid alone, so there is no second identity left to re-base.
         const msgid = EGRESS_H_ROOT_RE.test(elementId) ? "" : elementId;
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
@@ -1120,12 +1095,6 @@ export function recordEgressTurn(args: {
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
     reanchor?: boolean;
-    /** #8514 defense (capability tier): the client DECLARES msgid capability
-     *  (pluginMode / x-bili-plugin) → it is held to real ids from its FIRST
-     *  turn; a self-generated content-hash on such a turn is a lost-id bug,
-     *  not a legitimate idless client, so the host-id guard fires even before
-     *  any msgid row exists (the sticky `everProven` tier alone would wait). */
-    capabilityDeclared?: boolean;
     /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
      *  caller declares this turn a CHAIN turn — the responses lane passes it
      *  when the body carries a non-empty previous_response_id, i.e. the client
@@ -1148,130 +1117,15 @@ export function recordEgressTurn(args: {
         baseSeq = store.egressStateMaxSeq(sessionId);
         prev = store.egressStateView(sessionId);
     }
-    // 2026-12-10 (owner task — server-issued identity): the re-base guard.
-    // buildEgressViewRows now maps kernel content-hash ids to the
-    // server-issued "" identity — correct for an IDLESS ledger (the proxy /
-    // MCP lanes this task exists for), but a ledger that already carries
-    // host/client ids must NEVER be re-based under hash ids: that turn is a
-    // degraded request (the client lost its envelope) and the permanent
-    // identity loss it would cause is exactly what the 2026-12-09 flow-write
-    // gate existed to prevent. Fail it here — before the diff, atomically,
-    // nothing recorded — with the same 400-class fault the gate threw
-    // (recovery: the client re-anchors with a fresh create).
-    // Server-issued REPLIES are reconcilable here, not exempt: since #8751 the
-    // record-at-generation pass lands the captured reply as an empty-msgid
-    // orphan (bytes.id = canonical base hash) BEFORE any re-base can see it, so
-    // the reply's h_ id matches orphanBases below and demotes to "" — the echo
-    // shape #8452 always allowed. An h_ id with NO recorded orphan counterpart
-    // (a degraded turn's self-hash) still faults atomically — the #8098 bottom
-    // line is unchanged.
-    // Server-issued ids are NOT client proof (see egressHasHostMsgid): the
-    // fold's acp_summary_<blockId> carrier AND the Responses ordering repair's
-    // acp_turn_sep_<n> separator (turn-separator.ts, #2627) are both minted by
-    // the SERVER, so neither may arm this gate on a session that never carried a
-    // client id, or a pure idless / record-only session bricks after its first
-    // fold (or the first ordering repair). Same exclusion as the sticky op-log
-    // query.
-    const ledgerHasHostIds = prev.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"));
-    const hasHashId = conversation.some((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
-    if (hasHashId) {
-        // #8514 defense: two tiers fire the host-id guard, not just the
-        // view-based check (a fold retires host-id rows → the view looks
-        // idless and the old guard demoted the session) and not waiting for a
-        // msgid to exist (a capable client's first-turn h_ would slip through):
-        //   everProven — sticky: the session EVER held a real msgid (op-log
-        //                query survives a fold; only an operator reset clears).
-        //   capabilityDeclared — the client declares msgid capability from
-        //                turn 1 (pluginMode / x-bili-plugin).
-        // An idless client that declares nothing and never proved a msgid is
-        // the #8514 target and still records under "" (server-issued rid).
-        const everProven = store.egressHasHostMsgid?.(sessionId) ?? ledgerHasHostIds;
-        if (everProven || args.capabilityDeclared === true) {
-            // Orphan-aware (#8469/#8514 merge): a server-generated reply is
-            // recorded the instant it is minted as an empty-msgid orphan
-            // (bytes.id carries the canonical base hash). When the NEXT turn
-            // echoes that row back, the kernel re-mints the same h_ id — an
-            // EXPECTED echo that reconcileEchoedOrphans blanks below, NOT a
-            // degraded re-base. Fault only when an h_ id has NO recorded
-            // orphan counterpart (the #8098-7/-8 shape: a degraded turn's
-            // self-hash with nothing to reconcile against). The h_ bottom line
-            // holds — an unreconciled h_ still faults atomically (nothing
-            // recorded); a reconciled echo demotes to "" so the self-hash never
-            // reaches the op log.
-            const orphanBases = new Set<string>();
-            for (const row of prev) {
-                if (row.msgid === "") {
-                    const bid = egressRowBytesId(row.bytes);
-                    if (bid !== undefined) orphanBases.add(egressHBase(bid));
-                }
-            }
-            const isUnreconciledHash = (m: EgressSourceMsg): boolean => {
-                const el = elementOfCore(m.id).element;
-                return EGRESS_H_ROOT_RE.test(el) && !orphanBases.has(egressHBase(el));
-            };
-            const unreconciledHashMsgs = conversation.filter(isUnreconciledHash);
-            const hasUnreconciledHash = unreconciledHashMsgs.length > 0;
-            // Tool-continuation exemption (2026-12-10, owner ruling "use the
-            // server-issued rid instead of h_"): on a fold / continuation turn
-            // the NEW tool-call / tool-result messages legitimately arrive with
-            // no client msgid (the host's per-turn id harvest is stale —
-            // opencode V1 messages.transform does not re-fire on a tool
-            // continuation; the pi walker is all-or-nothing), so the kernel
-            // mints content-hash h_ for them. These are NEW messages (structurally
-            // unmatched in the op-log — resolveEgressAuthority already restored
-            // every matched prefix row to its recorded id), NOT a degraded re-send
-            // of existing rows. Demote them to the server-issued identity
-            // (buildEgressViewRows maps h_ → "" msgid; diffEgressView allocates a
-            // fresh rid) — the same treatment #8514 gives an idless session —
-            // instead of faulting. Gated tightly so the #8452 bottom line holds:
-            //   (a) EVERY unreconciled h_ is tool-form (tool-call / tool-result /
-            //       role=tool / carries tool_calls) — a degraded re-send is a
-            //       user/assistant TEXT row, and those still fault;
-            //   (b) they form the contiguous TAIL of the conversation (no recorded
-            //       msgid row sits after the first one) — continuations append at
-            //       the tail, a lost mid-history id does not.
-            // Everything else (#8098-7/-8 shape: a proven session's h_ with no
-            // reconcilable counterpart that is not a tail tool continuation) still
-            // faults atomically — nothing recorded.
-            const isToolForm = (m: EgressSourceMsg): boolean => {
-                const ct = m.contentType;
-                if (ct === "tool-call" || ct === "tool-result") return true;
-                if (m.role === "tool") return true;
-                const tc = m.tool_calls;
-                return Array.isArray(tc) && tc.length > 0;
-            };
-            let toolContinuation = false;
-            if (hasUnreconciledHash && unreconciledHashMsgs.every(isToolForm)) {
-                const firstIdx = conversation.findIndex(isUnreconciledHash);
-                const contiguousTail = conversation
-                    .slice(firstIdx)
-                    .every((m) => EGRESS_H_ROOT_RE.test(elementOfCore(m.id).element));
-                // (c) interleaved tool RESULTS: a full re-send (create / re-anchor)
-                // of a tool-use session echoes the WHOLE conversation, and the tool
-                // RESULTS legitimately carry no client msgid — the host never
-                // assigns one, so they ride as kernel h_ — INTERLEAVED with the
-                // id-bearing assistants/users. They are therefore NOT a contiguous
-                // tail, yet every h_ is a legitimate id-less tool result (the same
-                // #8514 idless treatment). Exempt them and demote to the server-
-                // issued rid. Condition (a) still holds (EVERY unreconciled h_ is
-                // tool-form), and a tool CALL (assistant) or TEXT h_ that is not a
-                // tail is still a lost id and faults — the contiguous-tail branch
-                // above is what catches a genuine tail continuation.
-                const allToolResults = unreconciledHashMsgs.every((m) => m.role === "tool");
-                toolContinuation = contiguousTail || allToolResults;
-            }
-            if (hasUnreconciledHash && !toolContinuation) {
-                throw new EgressIdentityFaultError(
-                    `self-generated content-hash id reached a host-id ledger (session ${sessionId}): the request lost its client ids — the ledger is NOT re-based under hash ids (that is the permanent identity loss the gate prevents); nothing was recorded, the client recovers by re-anchoring`,
-                );
-            }
-        }
-    }
+    // #8804: the #8098/#8514 re-base guard (h_ 400 on a host-id ledger) is
+    // retired with the pin mechanism — it protected the dual-identity system
+    // (client msgid pinned onto rows vs server rid). Row identity is the rid
+    // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
     const next = buildEgressViewRows(conversation, systemText);
     // Record-at-generation reconcile: blank an echoed `h_…` msgid that matches
     // a previously recorded empty-msgid orphan (bytes.id) so it stays the same
     // row and the self-hash never reaches the op log (#8452). Narrow — only
-    // rows with a recorded orphan counterpart; #8098-7/-8 still fault.
+    // rows with a recorded orphan counterpart.
     reconcileEchoedOrphans(prev, next);
     // #8098: the freeze runs on EVERY turn (2026-12-16 owner ruling: a U row
     // in the table is an error — accepted rows are frozen and drift is

@@ -230,7 +230,6 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         }, S);
         assert.equal(env.cmd, "append", "the handshake resolved to an append, not a 400");
         assert.equal(env.anchorRid, base2, "the anchor is the stored (post-fold) base");
-        assert.equal(env.anchorId, "u3", "the anchor element's msgid rides along");
         assert.deepEqual(env.ids, ["u4"], "only the unrecorded remainder rides");
         assert.deepEqual(env.entries.map((e) => e.id), ["u4"]);
 

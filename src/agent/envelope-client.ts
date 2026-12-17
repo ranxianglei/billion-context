@@ -15,9 +15,7 @@
 // The client anchors its next append on that rid (universal: a client with no
 // msgid of its own can still anchor) and cuts its tail at its OWN branch length
 // at the ack (#8718; the client ships the full branch, the server records the
-// tail). The legacy `anchorId` (a client msgid) still rides along for the
-// stage-0 incremental-pin handoff, which is msgid-anchored; it degrades to
-// "" for a client that has no msgid (the pin then append-all-falls, safe).
+// tail).
 //
 // Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
 // — NO fallback to the legacy full-resend msgid stamp, NO permanent
@@ -55,16 +53,12 @@ export interface EnvPayload {
      *  re-prepare replays); the client itself only ever emits "base" and
      *  "append" now. */
     cmd: "create" | "append" | "base";
-    /** append only (#8716, PREFERRED anchor) — the SERVER-ISSUED message
+    /** append only (#8716, anchor) — the SERVER-ISSUED message
      *  number (rid) of the last-acked element, echoed from the ack. The
      *  server reconciles the ledger against THIS (a rid a client with no
      *  msgid of its own can still anchor; it survives every fold because it
      *  is dispatched once and never re-issued). */
     anchorRid?: number;
-    /** append only (LEGACY anchor, kept for the stage-0 incremental-pin
-     *  handoff, which is msgid-anchored) — the client msgid of the
-     *  last-acked element, or "" when the client has no msgid for it. */
-    anchorId?: string;
     /** The base the client SAVED from the last response (owner ruling
      *  2026-12-16 m02371): the last-acked rid, echoed back so the server can
      *  prove the client's ledger view has not diverged (restart/fork). A
@@ -120,8 +114,7 @@ export class EnvelopeClientState {
      * detects the divergence and 400s `envelope_base_mismatch` — surfaced
      * visibly through `lastError`, never silently re-converged.
      * The anchor is the server-issued rid (#8716), so this works for a
-     * client that has no msgid of its own; the legacy msgid `anchorId` rides
-     * along only for the stage-0 pin handoff and is "" when unavailable. */
+     * client that has no msgid of its own. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
         // Remember this request's branch length; on 200 it becomes the next
@@ -130,14 +123,12 @@ export class EnvelopeClientState {
         this.sent.set(sid, entries.length);
         const ack = this.acks.get(sid);
         if (ack !== undefined && ack.base > 0 && ack.count > 0) {
-            // The last acked element is entries[ack.count-1]; its msgid (when it
-            // has one) rides along for the stage-0 pin handoff. The anchor the
-            // server reconciles by is `base` (the server-issued rid).
-            const anchorId = entries[ack.count - 1]?.id ?? "";
+            // The anchor the server reconciles by is `base` (the server-issued
+            // rid).
             if (ack.count < entries.length) {
                 // The branch GREW: ship the entries after the acked boundary.
                 const tail = entries.slice(ack.count);
-                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, base: ack.base, entries: tail };
+                return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: tail };
             }
             if (ack.count === entries.length) {
                 // The branch did NOT grow — a retry after an empty/partial model
@@ -150,7 +141,7 @@ export class EnvelopeClientState {
                 // on the live ledger and spend the session (owner ruling: create
                 // is the first-message bootstrap only). The boundary is unchanged
                 // (noteResponse promotes count = sentLen = the same length).
-                return { v: 1, cmd: "append", anchorRid: ack.base, anchorId, base: ack.base, entries: [] };
+                return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: [] };
             }
             // ack.count > entries.length — the branch SHRANK (client-side
             // compaction / fork): it is no longer a prefix-extension of the

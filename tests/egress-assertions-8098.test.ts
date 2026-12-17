@@ -145,41 +145,6 @@ test("#8098-2: identity collision — a wire id reused for a different message �
     assert.equal(a.role, "tool", "the live row kept its identity (no in-place overwrite)");
 });
 
-test("#8098-3: h_ remint incident — identical content under hash ids in a host-id session → 400-class fault", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-remint";
-    turn(st, sid, [M("a1", "alpha"), M("b1", "bravo")]);
-    const before = flowCount(dbOf(st), sid);
-    // the disconnect remint: the client lost its ids, the kernel content-hashed
-    // the SAME messages — same bytes (modulo the id), new h_ ids
-    assert.throws(
-        () => turn(st, sid, [M(H(1), "alpha"), M(H(2), "bravo")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /host-id ledger/.test(err.message),
-    );
-    assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded — the session is NOT re-based under hash ids");
-    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
-});
-
-test("#8098-4 (2026-12-09 hardening): fold re-derivation h_ rows are ALSO a fault — ANY self-generated h_ id at the flow write fails the whole request", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-fold";
-    turn(st, sid, [M("a1", "alpha"), M("b1", "bravo"), M("c1", "charlie"), M("d1", "delta")]);
-    const before = flowCount(dbOf(st), sid);
-    // the fold compresses a1..c1 into a summary; the c1 content is RE-DERIVED
-    // (the kernel re-renders it) → an h_ row. The old ruling (#8098-4) allowed
-    // h_ rows WITHOUT a content twin; the 2026-12-09 owner ruling closed the
-    // loophole: with the egress plane ON the ledger records host/client ids
-    // ONLY — an h_ id reaching the flow write is the request failing, no
-    // matter what shape it has.
-    const hC = H(99);
-    assert.throws(
-        () => turn(st, sid, [M("acp_summary_x1", "fold summary of a1 b1 c1"), M(hC, "c1 re-rendered by the fold"), M("d1", "delta")], { blockLedger: fold("blk1", ["a1", "b1", "c1"]) }),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
-    );
-    assert.equal(flowCount(dbOf(st), sid), before, "the fault is atomic: the fold turn recorded NOTHING");
-    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
-});
-
 test("#8098-5: a ledger row vanishing without a fold or reanchor → 500-class invariant fault", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-drop";
@@ -288,23 +253,6 @@ test("#8098-7 (2026-12-10 amendment — server-issued identity): an IDLESS ledge
     assert.equal(row!.msgid, "", "the msgid column carries the server-issued \"\" identity");
     assert.equal(row!.rid, 1, "the rid (message number) is the server-issued identity");
     assert.ok(!view.some((r) => r.msgid.startsWith("h_")), "no content-hash id ever entered the ledger");
-});
-
-test("#8098-8 (2026-12-10 amendment — server-issued identity): a HOST-id ledger still refuses h_ turns (the pre-check is not armed-gated)", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-permissive";
-    // the record-only (generic legacy client) permissiveness stays CLOSED
-    // for a ledger that carries host/client ids: an h_ turn against it is
-    // the disconnect remint / degraded request — the recordEgressTurn
-    // pre-check fails it BEFORE the diff (400-class, atomic), armed or not.
-    turn(st, sid, [M("a1", "alpha")]);
-    const before = flowCount(dbOf(st), sid);
-    assert.throws(
-        () => turn(st, sid, [M("a1", "alpha"), M(H(1), "alpha re-minted")], { armed: false }),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test(err.message),
-    );
-    assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded");
-    assert.ok(st.egressStateView(sid).every((r) => r.msgid === EGRESS_SYSTEM_MSGID || !r.msgid.startsWith("h_")), "the view still has only host ids");
 });
 
 test("#8098-amendment (server-issued identity): distinct \"\" tool results must NOT trip the collision gate — \"\" is the server placeholder, the dispatched rid is the identity", { timeout: 60_000 }, () => {
