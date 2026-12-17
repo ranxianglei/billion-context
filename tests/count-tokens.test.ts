@@ -28,6 +28,9 @@ process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 setRegistryForTest({});
 _setStoreForTest(new SessionStore({ dir: path.join(storeDir, "sessions"), enabled: true, debounceMs: 15 }));
+// Clean the temp session dir on exit (ephemeral CI containers would reap it anyway,
+// but dev machines would accumulate one dir per run — NIT-3).
+process.on("exit", () => fs.rmSync(storeDir, { recursive: true, force: true }));
 
 function makeSession(): Session {
     return {

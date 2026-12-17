@@ -1197,7 +1197,7 @@ export function prepareResponsesCompact(
         // messages by core id), so the h_ projection vs r<rid> processed messages mismatch
         // is real — items rebuild via coreToResponses and no-coreId slots (compaction_trigger)
         // reorder. That mismatch is deliberate and main-lane-consistent (the main lane has
-        // patched the h_ projection against r<rid> laneCore the same way since #8832), and
+        // patched the h_ projection against r<rid> laneCore the same way since #8774), and
         // the snapshot stays on the projection (h_) for the same reason; both are left as-is.
         // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
