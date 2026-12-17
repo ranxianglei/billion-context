@@ -246,9 +246,9 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e2);
             const body2 = await readSwapped(e2);
-            const env2 = body2.x_bili_env as { cmd: string; anchorId?: string; entries: Array<{ id: string; msg: unknown }> };
+            const env2 = body2.x_bili_env as { cmd: string; anchorRid?: number; entries: Array<{ id: string; msg: unknown }> };
             assert.equal(env2.cmd, "append");
-            assert.equal(env2.anchorId, "msg_v2c00000000002");
+            assert.equal(env2.anchorRid, 1);
             assert.deepEqual(env2.entries, [{ id: "msg_v2c00000000003", msg: { role: "user", content: "next" } }]);
         });
     });
@@ -323,9 +323,9 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e2);
             const body2 = await readSwapped(e2);
-            const env2 = body2.x_bili_env as { cmd: string; anchorId?: string };
+            const env2 = body2.x_bili_env as { cmd: string; anchorRid?: number };
             assert.equal(env2.cmd, "append");
-            assert.equal(env2.anchorId, "msg_v2s00000000002");
+            assert.equal(env2.anchorRid, 1);
         });
     });
 
@@ -402,9 +402,9 @@ describe("createOpencodeV2Setup (x_bili_env lane, #8187 follow-up)", () => {
             };
             await h.fire(e3);
             const body3 = await readSwapped(e3);
-            const env3 = body3.x_bili_env as { cmd: string; anchorId?: string };
+            const env3 = body3.x_bili_env as { cmd: string; anchorRid?: number };
             assert.equal(env3.cmd, "append", "the hard 400 kept the anchor — the next turn appends, no silent create-resend");
-            assert.equal(env3.anchorId, "msg_v2r00000000002");
+            assert.equal(env3.anchorRid, 1);
         });
     });
 

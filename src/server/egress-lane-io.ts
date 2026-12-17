@@ -152,16 +152,18 @@ export interface EgressAuthorityOutcome {
 
 /** #7574: the ONE arming rule of the authority seam. The server log may
  * replace the conversation only when (a) the plane is on for this install,
- * (b) the request is a plugin-lane turn, (c) that lane's msgid pin
- * succeeded (ids are stable, so "same id = same row" holds) and (d) the
- * request is not a side request (title generation and the other small
- * utility calls share the session's history but are not the conversation).
+ * (b) the request is a plugin-lane turn and (c) the request is not a side
+ * request (title generation and the other small utility calls share the
+ * session's history but are not the conversation). #8804 removed the pin
+ * rule this function used to enforce (that lane's msgid pin succeeded):
+ * row identity is the server-issued rid, so "same id = same row" is no
+ * longer an arming precondition.
  * The OpenAI lane always used this rule; the anthropic / responses /
  * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
  * session could have its conversation replaced by the log. A turn that is
- * not armed is still recorded (the log doubles as the pin ledger). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+ * not armed is still recorded (the log stays the record of the turn). */
+export function egressAuthorityArmed(input: { pluginMode: boolean; sideRequest: boolean }): boolean {
+    return egressPlaneGateOn() && input.pluginMode && !input.sideRequest;
 }
 
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional
@@ -234,6 +236,57 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents }
         : undefined;
+}
+
+/** #8821 — server-side create+append split for a proxy full-resend turn.
+ *
+ *  The proxy mode's CLIENT protocol is unchanged: the client transparently
+ *  resends the full context every turn (no envelope, no x-bili-plugin). What
+ *  #8821 retires is the "send everything, every turn" framing on the SERVER:
+ *  bili now splits that full resend into the plugin mode's create+append
+ *  record shape, so every mode records through ONE interface and the op-log
+ *  carries the same sparse create/append semantics regardless of the wire:
+ *
+ *    - empty ledger (no client rows yet) → CREATE: the whole resend is the
+ *      session's first branch. The record path (recordEgressTurn) diffs the
+ *      resend against the empty view and emits an all-I batch — the natural
+ *      create. No reanchor flag is involved: a proxy turn never declares a
+ *      client `create` (there is no envelope), and the unarmed record reads a
+ *      fresh view, so the flag would be a no-op at best and a force-retire
+ *      hazard at worst (a concurrent reply-record committing between the plan
+ *      read and the record read would have its rows retired and re-inserted).
+ *    - non-empty ledger → APPEND: the resend's echoed prefix binds to the
+ *      existing rows and only the fresh tail enters as new rows. The diff's
+ *      rid-first + structural passes derive the tail from the full resend;
+ *      the ack the lane then emits (buildAck) carries the anchor rid.
+ *
+ *  The client never sees this split — it is purely the server's record-side
+ *  unification onto the plugin interface ("在服务端自己调用插件模式的接口").
+ *  The returned command is the lane's record-side marker: a proxy turn sets
+ *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
+ *  the inbound envelope itself).
+ *
+ *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
+ *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
+ *  the pinned plugin lane's contract; generic proxy clients may edit their
+ *  own history and the install-global rollout gate must not brick them
+ *  (egress-record.ts recordEgressTurn: "Record-only turns keep the permissive
+ *  diff"). The kernel INPUT also stays the client's raw resend — the proxy
+ *  gets ruling 5 on the EGRESS side (outbound served from the log), not the
+ *  pre-kernel swap the plugin lane does (see prepare-openai.ts kernel-input
+ *  note: a post-fold replay view would double-fold, trips #1001/#2432/#4521).
+ *  Flipping the proxy to armed=true is a deliberate follow-up decision. */
+export function planProxyCreateAppend(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+}): "create" | "append" {
+    const view = args.store.egressStateView(args.sessionId);
+    // CREATE when the ledger has no client rows yet (empty, or system-rows-only:
+    // the latched system row is not a conversation branch to append to). The
+    // anchor rid is NOT computed here — the record path derives it from the
+    // diff and the lane's ack (buildAck → currentBaseRid) carries it; returning
+    // one here would be a value no caller reads and a second store read.
+    return view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID) ? "append" : "create";
 }
 
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
@@ -449,13 +502,7 @@ export function recordAuthorityTurn(
     // exists for. (Since the 2026-12-15 create fence a mid-session create
     // never reaches the recorder at all — this passthrough is defense in
     // depth for the first-message create and for concurrent-create races.)
-    // The identity-twin check still runs (it precedes the
-    // reanchor return), so 400-class identity faults are unaffected.
     reanchor = false,
-    // #8514 defense (capability tier): the caller's pluginMode — a client
-    // that declares msgid capability is held to real ids from its first turn
-    // (the host-id guard fires on an h_ turn even before any msgid row exists).
-    capabilityDeclared = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -470,7 +517,6 @@ export function recordAuthorityTurn(
             blockLedger,
             armed,
             reanchor,
-            capabilityDeclared,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -527,9 +573,6 @@ export function recordEgressTurnSafely(
           *  truth — forward it so the D gate's reanchor exemption applies (the
           *  openai lane passes the same; recordAuthorityTurn forwards it too). */
         reanchor?: boolean;
-        /** #8514 defense (capability tier): the caller's pluginMode — held to
-          *  real ids from the first turn (see recordEgressTurn capabilityDeclared). */
-        capabilityDeclared?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body
           *  carries a non-empty previous_response_id) — see recordEgressTurn
@@ -558,7 +601,6 @@ export function recordEgressTurnSafely(
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
-            capabilityDeclared: args.capabilityDeclared,
             chainDeclared: args.chainDeclared,
         });
     } catch (err) {
@@ -880,11 +922,11 @@ export function recordEgressReply(
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
             // and an append never trips the armed U/D/I invariants. Since
-            // #8751 this runs for EVERY mode (host included) — the request
-            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
-            // against the orphan rows the record-at-generation pass already
-            // landed (bytes.id carry the canonical base), so a captured reply
-            // never faults a host ledger; the idempotency guard above usually
+            // #8751 this runs for EVERY mode (host included) — the record-at-generation
+            // orphan reconcile in recordEgressTurn matches the reply against the
+            // orphan rows already landed (bytes.id carry the canonical base), and
+            // #8804's demote keeps any self-hashed h_ off the log, so a captured
+            // reply never faults a host ledger; the idempotency guard above usually
             // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;

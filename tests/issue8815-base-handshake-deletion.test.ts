@@ -128,7 +128,6 @@ test("#8815 a host-dropped middle element (superseded snapshot) resyncs: retired
         const branch = [USER("u1", "one"), THINK("mA"), MSG("mA"), CALL("mA"), MSG("mB"), MSG("mC"), USER("u2", "two")];
         const env = parseEnvelopeForLane({ v: 1, cmd: "base", entries: branch }, "responses", S);
         assert.equal(env.cmd, "append");
-        assert.equal(env.anchorId, "mC", "anchor is the last consumed element");
         assert.equal(env.anchorRid, ridOf(store, S, "mC"), "anchorRid is that element's last row rid (the base rid — mC is last)");
         assert.deepEqual(env.ids, ["u2"], "only the genuinely new tail is appended");
 

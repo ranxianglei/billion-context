@@ -720,7 +720,7 @@ export function envelopeWireEntriesOf(
 
 /** Attach x_bili_env to the outbound body (all four host wires — 2026-12-04
  *  owner ruling: the envelope is the ONLY id protocol). append when the acked
- *  boundary is still the head of the branch (anchorId + ONLY the newer
+ *  boundary is still the head of the branch (anchorRid + ONLY the newer
  *  elements — the anchor rows' bytes stay in the server's ledger, never
  *  re-sent); the WHOLE branch as `base` otherwise (#8753) — a fresh process
  *  (e.g. `pi --continue` after a restart, #8782) starts with no ack state,
