@@ -5,10 +5,11 @@
  *  record view carried the same wire id at ordinal 0 twice (split→single
  *  reshape); the freeze then matched the reshaped single key onto the live
  *  (msgid, partNum=0) row and 400'd on `egress_identity` — every later append
- *  for the session bricked. The fix keys both the swap (resolveEgressAuthority)
- *  and the freeze (applyEgressFreeze) by a per-key QUEUE consumed in arrival
- *  order, so head↔head and sibling↔sibling each stay aligned to their own
- *  ledger row. This test reproduces the collision: two ct:text parts of one
+ *  for the session bricked. The fix keys the swap (resolveEgressAuthority) by
+ *  a per-key QUEUE consumed in arrival order, so head↔head and sibling↔sibling
+ *  each stay aligned to their own ledger row. (The freeze side of that fix was
+ *  retired wholesale with applyEgressFreeze — #8767, owner ruling 2026-12-17.)
+ *  This test reproduces the collision: two ct:text parts of one
  *  element share the structural key `asst-1\u0000split\u0000ct:text`. */
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
