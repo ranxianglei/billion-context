@@ -238,6 +238,57 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
         : undefined;
 }
 
+/** #8821 — server-side create+append split for a proxy full-resend turn.
+ *
+ *  The proxy mode's CLIENT protocol is unchanged: the client transparently
+ *  resends the full context every turn (no envelope, no x-bili-plugin). What
+ *  #8821 retires is the "send everything, every turn" framing on the SERVER:
+ *  bili now splits that full resend into the plugin mode's create+append
+ *  record shape, so every mode records through ONE interface and the op-log
+ *  carries the same sparse create/append semantics regardless of the wire:
+ *
+ *    - empty ledger (no client rows yet) → CREATE: the whole resend is the
+ *      session's first branch. The record path (recordEgressTurn) diffs the
+ *      resend against the empty view and emits an all-I batch — the natural
+ *      create. No reanchor flag is involved: a proxy turn never declares a
+ *      client `create` (there is no envelope), and the unarmed record reads a
+ *      fresh view, so the flag would be a no-op at best and a force-retire
+ *      hazard at worst (a concurrent reply-record committing between the plan
+ *      read and the record read would have its rows retired and re-inserted).
+ *    - non-empty ledger → APPEND: the resend's echoed prefix binds to the
+ *      existing rows and only the fresh tail enters as new rows. The diff's
+ *      rid-first + structural passes derive the tail from the full resend;
+ *      the ack the lane then emits (buildAck) carries the anchor rid.
+ *
+ *  The client never sees this split — it is purely the server's record-side
+ *  unification onto the plugin interface ("在服务端自己调用插件模式的接口").
+ *  The returned command is the lane's record-side marker: a proxy turn sets
+ *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
+ *  the inbound envelope itself).
+ *
+ *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
+ *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
+ *  the pinned plugin lane's contract; generic proxy clients may edit their
+ *  own history and the install-global rollout gate must not brick them
+ *  (egress-record.ts recordEgressTurn: "Record-only turns keep the permissive
+ *  diff"). The kernel INPUT also stays the client's raw resend — the proxy
+ *  gets ruling 5 on the EGRESS side (outbound served from the log), not the
+ *  pre-kernel swap the plugin lane does (see prepare-openai.ts kernel-input
+ *  note: a post-fold replay view would double-fold, trips #1001/#2432/#4521).
+ *  Flipping the proxy to armed=true is a deliberate follow-up decision. */
+export function planProxyCreateAppend(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+}): "create" | "append" {
+    const view = args.store.egressStateView(args.sessionId);
+    // CREATE when the ledger has no client rows yet (empty, or system-rows-only:
+    // the latched system row is not a conversation branch to append to). The
+    // anchor rid is NOT computed here — the record path derives it from the
+    // diff and the lane's ack (buildAck → currentBaseRid) carries it; returning
+    // one here would be a value no caller reads and a second store read.
+    return view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID) ? "append" : "create";
+}
+
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
  *  (KDD #25). Extracted so the title-refresh re-upsert after deriveTitle
  *  (prepare-openai.ts) rebuilds the row with the freshly derived title instead
