@@ -130,3 +130,15 @@ test("EGRESS_R_ROOT_RE pins the server-issued namespace: r<rid> only, rid >= 1, 
     assert.ok(!EGRESS_H_ROOT_RE.test("r5"));
     assert.ok(!EGRESS_R_ROOT_RE.test("h_0123456789abcdef"));
 });
+
+test("writeFlowOps guards do NOT fire on the \"\" idless sentinel (negative control)", () => {
+    const H = open();
+    try {
+        const S = "sess-idless-sentinel";
+        const view = egressAppendTurn(H.db, S, [insOp("")], 1_000, { baseSeq: 0 });
+        assert.equal(flowCount(H.db, S), 1, "the \"\" idless sentinel writes normally — for idless rows the rid IS the identity");
+        assert.equal(view[0].msgid, "");
+    } finally {
+        close(H);
+    }
+});
