@@ -36,6 +36,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #4316 seq-ledger numbering / snapshot-render D-lane, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const SUMMARY = "SEQ-LEDGER-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK";
 

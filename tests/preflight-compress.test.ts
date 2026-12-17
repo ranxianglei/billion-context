@@ -24,10 +24,21 @@ import { listSessions } from "../src/session.ts";
 // (dedicated summarization calls sized to fit the smaller window), then
 // rebuild and forward a payload that fits.
 //
+// Window note (2026-12-14, #8531): claude-small's window is 13_000, raised from
+// 12_000. #8531's turn-level continuity copy added ~+140 tok of wire overhead
+// to every outbound body, moving the post-fold estimate from ~11.9k to ~12.05k
+// — past the old 12k rim — so the walk relaxed into the recent zone and folded
+// MARKER_9_ out of the forward (the "recent messages remain" assertions went
+// red across the ci:full matrix). 13k keeps the two-round fold geometry
+// (round-1 ~17.9k / round-2 ~15.2k still overflow; the post-fold ~12.05k fits
+// with ~950 tok of margin) and the fresh-session raw payload (~18.4k) still
+// overflows it. Same lever as the 8000→8500 raise documented in
+// tests/issue2672-preflight-blocked-split.test.ts.
+//
 // Scenario:
 //   1. Request 1 on claude-big (400k window), upstream reports
 //      input_tokens=300000 → session.lastInputTokens = 300000.
-//   2. Request 2 on claude-small (12k window) with a ~13k-token
+//   2. Request 2 on claude-small (13k window) with a ~13k-token
 //      conversation: the payload itself overflows → preflight fires: the
 //      oldest compressible ranges are summarized (non-streaming JSON calls
 //      to the upstream) and folded into blocks; the rebuilt payload (recent
@@ -102,7 +113,7 @@ test("e2e: model switch to a smaller window → preflight compresses before forw
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-big": { context: 400_000 }, "claude-small": { context: 12_000 } } } },
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-big": { context: 400_000 }, "claude-small": { context: 13_000 } } } },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
         // CCR is opt-in on every lane (#1207 owner decision): off unless a
@@ -315,7 +326,7 @@ test("e2e: fresh session (lastInputTokens=0) whose raw history overflows the win
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-small": { context: 12_000 } } } },
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-small": { context: 13_000 } } } },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
         // CCR is opt-in on every lane (#1207 owner decision): off unless a
@@ -346,7 +357,7 @@ test("e2e: fresh session (lastInputTokens=0) whose raw history overflows the win
         // No prior request: the session is brand new (lastInputTokens = 0),
         // e.g. after a model switch rotated the session id and the client
         // resends its full raw history. The ~13k-token history overflows the
-        // 12k window on the very first request — preflight must still fire
+        // 13k window on the very first request — preflight must still fire
         // (payload-size trigger, not lastInputTokens).
         const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`, {
             method: "POST",

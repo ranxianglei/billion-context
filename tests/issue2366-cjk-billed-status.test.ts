@@ -181,7 +181,7 @@ test("#2366 B: PRESSURE NOTE fires at high billed pressure with exhausted compre
     const out = handleAcpStatus({}, ctx).text;
     assert.ok(out.includes("Nudge: idle"), `nudge idle in this state (got: ${out.slice(0, 400)})`);
     assert.ok(out.includes("PRESSURE NOTE"), "pressure note present");
-    assert.ok(out.includes("% of the 200000-token limit"), "note names the limit");
+    assert.ok(out.includes("% of the 200000-token window"), "note names the window");
     assert.ok(out.includes("continue the task instead of folding again"), "note advises against repeated small folds");
 });
 

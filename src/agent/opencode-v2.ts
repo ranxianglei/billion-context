@@ -6,9 +6,12 @@
 // Keeping the protocol logic here means the two modes cannot drift apart.
 //
 // No acp-kernel, no compression logic — the proxy is the single compression
-// authority. Structural types only (no @opencode/plugin import) so this file
-// stays loadable under both host generations via the object exports above it
-// (V2 validates `{ id, setup }`; V1 >= 1.18.29 calls `.server()`).
+// authority. (The envelope SDK — envelope-attach.ts — is the one wire-format
+// touchpoint: it detects the wire to stamp `x_bili_env` id lists; it carries
+// no compression logic and this file adds none.) Structural types only (no
+// @opencode/plugin import) so this file stays loadable under both host
+// generations via the object exports above it (V2 validates `{ id, setup }`;
+// V1 >= 1.18.29 calls `.server()`).
 //
 // Runtime API facts — VERSION-SPECIFIC (the 2.x plugin surface changes between
 // builds; do not generalize beyond the build named):
@@ -51,19 +54,35 @@
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { featureEnabled } from "../rollout.js";
+import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
+import { replaceRequestPayload } from "./native-intercept.js";
 
-// OpenCode V2 TUI renders a synthetic message as a visible Notice row only when its display text fits the
-// timeline cap (~1KB): longer text renders nothing (#880). Under the cap, panels go to description verbatim;
+// Server-side SIDE-request agents whose dispatches must NOT carry the turn envelope.
+// The server's side lane (resolveSideLane, x-bili-plugin-agent) strips x_bili_env from
+// these requests and re-serializes the stripped minimal body; a body left without any
+// vendor conversation is rejected upstream and the turn ack is then dropped (the anchor
+// silently vanishes from every later forward). opencode's session-title dispatch runs as
+// agent "title" — skipping it here mirrors dsh-native's side-dispatch skip.
+const TITLE_SIDE_AGENTS = new Set(["title"]);
+
+// OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
+// length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
+// The ~1KB timeline cap was observed ONLY on 2026-09 2.x dev builds, which disagreed with each other
+// (#877/#880); it does not exist in stable releases. Under the cap, panels go to description verbatim;
 // over it, fitNoticeDescription hoists the Web UI deep link and keeps whole leading lines (#1602).
 // Body-rendering clients also receive the full report, excluded from outgoing context by its message ID.
-const V2_SYNTHETIC_VISIBLE_MAX = 1024;
+const V2_SYNTHETIC_VISIBLE_MAX = 16384;
 // /acp-cache renders a report the user explicitly asked to read — unlike the
 // status panel whose leading lines carry the essence, its tail (LINE ITEMS)
-// is the payload, so it gets a wider visible cap than V2_SYNTHETIC_VISIBLE_MAX.
+// is the payload, so it carries its own dedicated visible cap.
 const V2_CACHE_REPORT_VISIBLE_MAX = 8192;
 // #5315: dedicated id namespace of the auto-generated /acp + /acp-cache report messages — the
 // outgoing hooks filter by this exact id shape, so manually pasted reports can never be caught.
@@ -388,6 +407,174 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             reportDerived(sid);
         };
 
+        // #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) — the
+        // wire-level id protocol for egress-plane sessions, wired into BOTH
+        // host modes through this shared factory (launcher + native). Per
+        // instance state: the SDK's ack machine (create/append shaping), plus
+        // once-per-(session,reason) log dedup sets (cap 64, same discipline
+        // as the pi/dsh lanes).
+        // #8753 ⑤: no client-side persistence. opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the in-memory ack
+        // boundary dies with it — but the server now stores the base
+        // (sessions.egress_base_rid), and a client with no ack sends its whole
+        // branch as cmd "base", which the server resolves in that same request
+        // (append of the remainder past the recorded prefix). The 2026-12-15
+        // create fence that once made on-disk persistence mandatory is lifted by
+        // the handshake: a post-restart turn resumes with an append, never a
+        // fenced create.
+        const envelopeAttach = createEnvelopeAttach();
+        const envelopeBailLogged = new Set<string>();
+        const envelopeFaultLogged = new Set<string>();
+        const envelopeStampedSids = new Set<string>();
+
+        /** Once per (session, reason) — a silent bail cost a live pi a whole
+         *  workday on the legacy lane (#8098 T1 finding 5). Steady-state
+         *  bails (gate off / no sid) are SILENT by SDK design (lastBail ""). */
+        const logEnvelopeBail = (sid: string, why: string): void => {
+            const key = `${sid}\u0000${why}`;
+            if (envelopeBailLogged.has(key)) return;
+            if (envelopeBailLogged.size > 64) envelopeBailLogged.clear();
+            envelopeBailLogged.add(key);
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
+        };
+
+        /** Diagnostic for the envelope "entries unavailable" bail: was the
+         *  harvest missing, or did the harvested id count diverge from the wire
+         *  conversation? attach()'s bail message conflates the two; this pins
+         *  down which so the h_ re-anchor root cause can be fixed. Logged per
+         *  occurrence (not deduped) — a bail that fires every turn is itself the
+         *  signal (systemic vs sporadic). */
+        const logEnvelopeBailDiag = (sid: string, body: Record<string, unknown>, ids: string[] | undefined): void => {
+            const hs = harvestState(sid);
+            const conv = Array.isArray(body.messages) ? body.messages
+                : Array.isArray(body.contents) ? body.contents
+                : Array.isArray(body.input) ? body.input
+                : null;
+            let firstRole = "?";
+            if (conv !== null && conv.length > 0) {
+                const first = conv[0] as Record<string, unknown> | undefined;
+                if (first !== undefined && typeof first.role === "string") firstRole = first.role;
+            }
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope-bail-diag — sid=${sid} — harvest=${hs.exists ? "yes" : "NO"} harvestCount=${hs.count} harvestAgeMs=${hs.ageMs} idsLen=${ids === undefined ? "undef" : ids.length} wireConvLen=${conv === null ? "none" : conv.length} firstRole=${firstRole}`);
+        };
+
+        /** The envelope stamp for one http.request turn. Runs LAST in the
+         *  hook (see the call site): routing/stamping/fork/incremental all
+         *  had their say first. The gate mirror is checked BEFORE any body
+         *  parse — a gate-off install pays nothing per turn (and the SDK's
+         *  own mirror stays the authoritative one). A turn the incremental
+         *  lane owns (marker header) is never re-stamped; the ws handshake's
+         *  bodyless synthetic request degrades at the empty-text check. */
+        const maybeAttachEnvelope = async (e: V2HttpRequestEvent): Promise<void> => {
+            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
+            const sid = typeof e.sessionID === "string" ? e.sessionID : "";
+            if (sid.length === 0) return;
+            // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
+            // "title" → resolveSideLane "agent=title" → the side lane strips x_bili_env from the
+            // forwarded body). Attaching the envelope here is useless AND destructive: the server's
+            // side-body rewrite re-serializes the stripped minimal body, the upstream rejects the
+            // now-conversation-less dispatch, and noteEnvelopeResponse then forgets the turn ack —
+            // the anchor silently vanishes from every later forward of this session. Skip, the same
+            // way dsh-native skips side dispatches.
+            const agentId = typeof e.agent === "string" ? e.agent.trim() : "";
+            if (agentId.length > 0 && TITLE_SIDE_AGENTS.has(agentId)) return;
+            // The structural type cannot know the runtime shape; opencode
+            // hands the hook a real fetch Request (probed on 2.0.x, same
+            // finding as the fork adoption above).
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.clone !== "function" || typeof req.headers?.get !== "function") return;
+            if (req.headers.get(INCREMENTAL_TURN_MARKER_HEADER) !== null) return;
+            let text: string;
+            try {
+                text = await req.clone().text();
+            } catch {
+                return;
+            }
+            if (text.length === 0) return;
+            let payload: unknown;
+            try {
+                payload = JSON.parse(text);
+            } catch {
+                return;
+            }
+            if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
+            const body = payload as Record<string, unknown>;
+            // The entries: the SDK zip (wire detection + conversation key +
+            // length hard check) over the harvested host id list. The context
+            // hook stored the ids (the http.request event carries none on real
+            // 2.x builds). §14 / JUST SEND: with the gate on the envelope is the
+            // ONLY id channel — no legacy #5825 event.messages fallback; the
+            // server pins from the envelope and adjudicates (empty ids ride as
+            // "" under their dispatched rid).
+            const env = envelopeAttach.attach(body, sid, () => {
+                const ids = alignedMsgIdsForWireAuto(sid, body);
+                const entries = envelopeWireEntries(body, ids);
+                if (entries === undefined) logEnvelopeBailDiag(sid, body, ids);
+                return entries;
+            });
+            if (env === undefined) {
+                if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
+                return;
+            }
+            // The stamped x-bili-msg-ids header rides along (replaceRequestPayload
+            // preserves it) but is INERT: the server pins from the envelope
+            // (envPinHandoff overwrites the legacy ids). One line per session,
+            // never per turn.
+            replaceRequestPayload(e, JSON.stringify(env));
+            if (!envelopeStampedSids.has(sid)) {
+                envelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+            }
+        };
+
+        /** Envelope ack bookkeeping from the http.response event: the
+         *  conversation header is stamped by the client on every envelope
+         *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
+         *  set is a second guard). ANY non-200 must reach the SDK too: its
+         *  noteResponse records the fault through `lastError`, which this
+         *  handler logs, so a stuck session stays visible instead of failing
+         *  silently. The old self-heal (drop the ack on any failure → the
+         *  next turn re-creates) was REMOVED (#8738) — the ack is kept now, so
+         *  a hard fault no longer triggers a silent create-resend, and cannot:
+         *  with create FENCED on a non-empty ledger (2026-12-15) a forgotten
+         *  ack would make the next create reject and spend the session. A host
+         *  without the seam never records acks — every turn degrades to
+         *  create, which is allowed for the FIRST message only and fenced
+         *  after. */
+        const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
+            const response = e.response;
+            if (response === undefined) return;
+            const req = e.request as Request | undefined;
+            if (req === undefined || typeof req.headers?.get !== "function") return;
+            const sid = req.headers.get("x-bili-plugin-conversation");
+            if (sid === null || sid.length === 0) return;
+            // A SIDE request (agent "title") shares the conversation id but never
+            // sent an envelope — maybeAttachEnvelope skips it on the way out. Its
+            // response must not touch the ack state either. The title model is
+            // often absent, so the side dispatch 404s; that 404 hit
+            // noteResponse's non-200 branch and deleted the MAIN request's
+            // in-flight `sent`, so the main's real ack (same sid) landed on an
+            // empty `sent` and was dropped — the boundary never formed and the
+            // next request shaped a `create` the fence rejects
+            // (`envelope_create_not_first`), bricking every later turn. Mirrors
+            // the request-side skip above. The agent rides the stamped request
+            // header stampHeaders sets (x-bili-plugin-agent) — the same channel
+            // maybeAttachEnvelope reads e.agent from; e.agent on the response
+            // event is a belt-and-braces fallback.
+            const agentHdr = req.headers.get("x-bili-plugin-agent");
+            const evtAgent = typeof e.agent === "string" ? e.agent.trim() : "";
+            if ((agentHdr !== null && TITLE_SIDE_AGENTS.has(agentHdr.trim())) ||
+                (evtAgent.length > 0 && TITLE_SIDE_AGENTS.has(evtAgent))) return;
+            envelopeAttach.noteResponse(sid, response.status, response.headers);
+            const err = envelopeAttach.client.lastError;
+            if (err.length === 0) return;
+            const key = `${sid}\u0000${err}`;
+            if (envelopeFaultLogged.has(key)) return;
+            if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
+            envelopeFaultLogged.add(key);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
+        };
+
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
             if (pluginDisabled()) return;
             const url = e.request?.url;
@@ -449,30 +636,56 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     // never break the host's request on adapter failure
                 }
             }
+            // Envelope LAST: it must see the final body (incremental may have
+            // swapped it) and must not re-stamp a turn the incremental lane
+            // owns (the marker-header guard inside).
+            try {
+                await maybeAttachEnvelope(e);
+            } catch {
+                // never break the host's request on envelope failure
+            }
         };
 
         const hookReg = await ctx.session?.hook?.("http.request", httpRequestHook);
         if (hookReg) registrations.push(hookReg);
 
-        // #5825: the `http.request` payload itself carries the structured turn
-        // (event.messages with host ids) — extraction lives in stampHeaders
-        // above, same event, so there is deliberately NO separate `context`
-        // hook here (that seam fired pre-request in older builds and could
-        // race the wire; reading this event can't).
-        if (options.onResponse !== undefined) {
-            const onResponse = options.onResponse;
-            try {
-                const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+        // #5825→#8464: host msg ids are harvested by the `context` hook
+        // (registered below), NOT off this event — the `http.request` payload
+        // carries NO ids on real builds (its event.messages is undefined). The
+        // context hook fires right before request assembly with the full
+        // {id,role,content}[] list; this http.request hook then proves the
+        // harvested ids onto the wire (alignedMsgIdsForWireAuto) and stamps the
+        // envelope (maybeAttachEnvelope). The original #5825 design read ids
+        // off this event directly and broke once real builds stopped carrying
+        // them — which is exactly the h_-degrade this branch fixes.
+        // http.response: the incremental adapter's ack seam (native mode only)
+        // AND the envelope's ack bookkeeping (EVERY mode — launcher included:
+        // the envelope client state needs the ack to shape append vs create
+        // on the next turn). Registered unconditionally; the incremental
+        // callback stays optional. Two independent try/catches — one adapter
+        // failing must never starve the other.
+        try {
+            const respReg = await ctx.session?.hook?.("http.response", async (e) => {
+                if (options.onResponse !== undefined) {
                     try {
-                        await onResponse(e, state);
+                        await options.onResponse(e, state);
                     } catch {
                         // observability only — never break the host's response
                     }
-                });
-                if (respReg) registrations.push(respReg);
-            } catch {
-                // hosts without an http.response seam keep the 30s pending TTL fallback
-            }
+                }
+                try {
+                    noteEnvelopeResponse(e);
+                } catch {
+                    // observability only — never break the host's response
+                }
+            });
+            if (respReg) registrations.push(respReg);
+        } catch {
+            // hosts without an http.response seam keep the 30s pending TTL
+            // fallback (incremental); the envelope degrades to a `create` every
+            // turn, which the fence allows for the FIRST message only (a later
+            // create is rejected — the session is spent), so the seam is
+            // mandatory for any envelope session that outlives its first turn.
         }
 
         try {
@@ -605,6 +818,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                             if (message.role !== "user" || !BILI_REPORT_ID_RE.test(message.id ?? "")) messages[kept++] = message;
                         });
                         messages.length = kept;
+                        if (name === "context") {
+                            // (owner ruling 2026-12-09): the http.request seam
+                            // carries NO ids on real builds (event.messages is
+                            // undefined), so the host ids are harvested HERE —
+                            // the context hook fires right before request
+                            // assembly with the full {id,role,content}[] list.
+                            // The envelope seam then proves them onto the wire
+                            // (alignedMsgIdsForWireAuto); without this harvest
+                            // every eg turn degrades to a content-hash id and
+                            // the universal egress gate fails the whole request.
+                            harvestOpencodeMsgIds(typeof event.sessionID === "string" ? event.sessionID : undefined, messages);
+                        }
                     });
                     if (reg) registrations.push(reg);
                 }

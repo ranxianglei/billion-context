@@ -1,0 +1,12 @@
+{
+  "id": "mincraft-pro",
+  "title": "基本复刻原版 Minecraft 核心机制(纯 Java 从零实现)",
+  "promptFile": "PROMPT.md",
+  "timeoutMs": 1800000,
+  "grader": {
+    "type": "command",
+    "cmd": ["node", "__TASK_DIR__/grade.mjs"],
+    "timeoutMs": 300000
+  },
+  "notes": "9 系统 ~78 断言(物品注册表/世界区块/地形生成/挖掘重力/流体/玩家生存/物品栏合成熔炼/生物AI战斗/昼夜光照存档)。判分器 tests/MiniMCProGrader.java 隐藏;参考实现 reference/ 仅验证判分器公平(78/78)。视觉附加分(pro 渲染器)暂缓。"
+}

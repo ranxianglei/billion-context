@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 const { join } = path;
 import { StateStore, flatFileNameFor, type PersistedEnvelope, type StateStoreCodec } from "acp-kernel/persist";
 import type { BiliMessage } from "acp-kernel/wire";
-import { sessionsDir } from "./paths.js";
+import { sessionsDir, sessionsDirRelocated } from "./paths.js";
 import {
     persistEnabled as knobPersistEnabled,
     persistZstdEnabled as knobPersistZstdEnabled,
@@ -2483,6 +2484,96 @@ export class SessionStore {
         }
     }
 
+    async listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.listSubLanesAfterAsync(rawId, afterUpdatedAt);
+        } catch {
+            return [];
+        }
+    }
+
+    async tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.tailMessageIdentitiesAsync(sessionId, limit);
+        } catch {
+            return [];
+        }
+    }
+
+    async sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.sessionUpdatedAtAsync(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). */
+    async isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.isIncrementalLaneOwnedAsync(sessionId);
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8206: read-only full Session load for orphaned legacy-lane adoption.
+     *  Never schedules a save, never mutates the legacy lane's files/rows,
+     *  and never triggers cold-load heartbeat bookkeeping on the source id. */
+    async loadReadOnlyAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
+        if (!this.enabled) return null;
+        if (this.shadow?.readsUnified) {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            const view = this.shadow.isAsyncBackend
+                ? await this.shadow.viewForAsync(id)
+                : this.loadUnified(id);
+            if (view) {
+                const session = buildSession(viewToRecord(view));
+                if (!session.contentStore) {
+                    const ccr = this.contentStoreById(id, session.meta);
+                    if (ccr) session.contentStore = ccr;
+                }
+                return session;
+            }
+        }
+        const prevSource = this.sourceFiles.get(id);
+        const envelope = this.loadEnvelope(id, meta);
+        if (prevSource === undefined) this.sourceFiles.delete(id);
+        else this.sourceFiles.set(id, prevSource);
+        if (!envelope) return null;
+        const session = buildSession(envelope.payload);
+        if (!session.contentStore) {
+            const ccr = this.contentStoreById(id, session.meta);
+            if (ccr) session.contentStore = ccr;
+        }
+        return session;
+    }
+
+    /** #8206: reset per-id persistence caches before saving an adopted legacy
+     *  lane under its raw key so the next save performs a clean full ingest. */
+    prepareForLegacyLaneAdoption(rawId: string): void {
+        this.ownCommit.delete(rawId);
+        this.durabilityArms.delete(rawId);
+        this.durableRevision.delete(rawId);
+        if (this.shadow && !this.shadow.stats.disabled) {
+            try {
+                this.shadow.clearIngestWatermark(rawId);
+            } catch {
+                // best-effort: full ingest fallback still handles watermark misses
+            }
+        }
+    }
+
     /** #5312: reversible single-block archive / restore (see UnifiedStore). */
     unifiedArchiveBlock(sessionId: string, blockId: string, archiveDir?: string): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -4615,6 +4706,7 @@ function buildSession(parsed: PersistedSession): Session {
         // freshness, and eviction ordering). Consumers that need "has this
         // session been used since boot" read the restored flag.
         lastSeen: parsed.savedAt ?? Date.now(),
+        persistedSavedAt: parsed.savedAt,
         restored: true,
         // #1343: arm the reload reconcile for the first request of THIS
         // process — getSession() clears `restored` before prepare runs, so
@@ -4718,8 +4810,56 @@ export function storageStatusLabel(): string {
         : "storage: full (unified-first reads, dual-write)";
 }
 
+/** #8167: the 2026-12-02 incident was a targeted `node --test` run (no
+ *  tests/preload-test-env.mjs hermetic layer) whose in-process proxies opened
+ *  the host's LIVE production index.db next to the running proxy — the
+ *  inherited XDG environment made sessionsDir() point at production. This
+ *  replaces only the bare ambient-XDG fallback, and only inside a node --test
+ *  child process whose entry IS a test file (the runner sets NODE_TEST_CONTEXT
+ *  and argv[1] is the test file itself; spawned bili children have argv[1] =
+ *  dist/index.js and are untouched). An explicit channel (BILI_SESSIONS_DIR /
+ *  config sessions.dir / opts.dir) still wins — same layering as
+ *  tests/preload-test-env.mjs (#5107). One throwaway root per test process:
+ *  node --test gives every file its own process, so files never collide; OS
+ *  tmp cleanup discards the root. XDG_DATA_HOME pointing INSIDE the OS temp
+ *  dir also stands the guard down: tests that point XDG at their own mkdtemp
+ *  home (the standard self-isolation pattern, e.g. the #4804/#2180
+ *  web-sessions families) place the store DELIBERATELY, and those placements
+ *  must resolve as-is — the guard exists only for the AMBIENT inherited
+ *  root (a profile data dir under $HOME / %LOCALAPPDATA%), which is the
+ *  incident's vector. */
+let testRunnerStoreDir: string | undefined;
+function inTestRunnerTestFile(): boolean {
+    if (process.env.NODE_TEST_CONTEXT === undefined) return false;
+    const entry = process.argv[1];
+    if (entry === undefined) return false;
+    const base = path.basename(entry);
+    return base.endsWith(".test.ts") || base.endsWith(".test.mjs") || base.endsWith(".test.js") || base.endsWith(".test.cjs");
+}
+/** #8167: true when the ambient XDG data root is itself a throwaway temp
+ *  placement (see the guard note above) — the default sessions dir then
+ *  resolves as-is instead of being diverted. */
+function ambientXdgUnderTemp(): boolean {
+    const xdg = process.env.XDG_DATA_HOME;
+    if (xdg === undefined || xdg === "") return false;
+    const base = os.tmpdir();
+    return xdg === base || xdg.startsWith(base + path.sep);
+}
+function ensureTestRunnerStoreDir(): string {
+    if (testRunnerStoreDir === undefined) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "bili-test-store-"));
+        testRunnerStoreDir = path.join(root, "sessions");
+        mkdirSync(testRunnerStoreDir, { recursive: true });
+    }
+    return testRunnerStoreDir;
+}
 function defaultDir(): string {
+    if (inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp()) return ensureTestRunnerStoreDir();
     return sessionsDir();
+}
+/** #8167 test seam: the guard's decision, for the unit truth table. */
+export function _defaultDirForTest(): { guard: boolean; dir: string } {
+    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp(), dir: defaultDir() };
 }
 
 function defaultDebounce(): number {

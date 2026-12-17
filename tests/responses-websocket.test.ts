@@ -35,6 +35,15 @@ process.env.XDG_CACHE_HOME = testHome;
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 
+// #8523: the responses lane tags tool-result text views (render strategy
+// "text-plus-tool-result"), so wire outputs carry the injected acp tag line.
+// These survival tests assert the RESULT survives folds/continuations — strip
+// exactly one leading injected tag before the exact comparison (hex escapes
+// per KDD #2, same idiom as the ref probe in the fold test below). Double or
+// corrupted tags still fail the comparison.
+const stripLeadingAcpTag = (value: unknown): unknown =>
+    typeof value === "string" ? value.replace(/^\x3cacp\s[^\x3e]*\x3em\d+\x3c\/acp\x3e\n?/, "") : value;
+
 test("WS history: expand deltas, exact-prefix continuation, and reset after a fold", () => {
     const history = new ResponsesWsHistory();
     const first = { model: "m", input: [user("old")] };
@@ -821,7 +830,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
             }
             for (const [index, priorCall] of calls.entries()) {
                 assert.ok(next.full.some(item => item.type === "function_call" && item.call_id === priorCall.call_id), `Missing call ${index} in ${terminalOutput} continuation`);
-                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
+                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
             }
             assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
             assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));
@@ -841,7 +850,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
                 assert.equal(next.request.previous_response_id, undefined, fault);
                 for (const [i, priorCall] of calls.entries()) {
                     assert.equal(next.full.filter(item => item.type === "function_call" && item.call_id === priorCall.call_id).length, 1, fault);
-                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${i}`).length, 1, fault);
+                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${i}`).length, 1, fault);
                 }
                 assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
                 assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));

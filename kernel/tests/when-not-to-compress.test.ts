@@ -71,12 +71,15 @@ test("lean pack ships the condensed 3-line gate, not the full block", () => {
   assert.ok(lean.includes(leanSections.whenNotToCompress as string));
   assert.ok(!lean.includes(WHEN_NOT_TO_COMPRESS),
     "lean assembly must not contain the full default gate");
-  // lean keeps the same three pillars: mid-task, discussion, ritual/tiny.
+  // lean keeps the same three pillars: mid-task, discussion, ritual/tiny —
+  // #8218: the ritual/tiny line now carries the cache re-pay pricing (same
+  // economics as the full gate) plus the whole-not-a-sliver rule.
   for (const needle of [
     "Mid-task:",
     "do not fold the discussion",
     "not a closing ritual",
-    "a few hundred tokens",
+    "prefix cache",
+    "fold it whole, not a sliver",
   ]) {
     assert.ok((leanSections.whenNotToCompress as string).includes(needle),
       `lean gate missing pillar: ${needle}`);

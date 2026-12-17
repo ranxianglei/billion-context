@@ -24,6 +24,7 @@
  *   pr/42 | 42 | <PR url>          pull request head
  *   <40-hex sha>                   exact commit
  *   feature/foo | #feature/foo     branch or tag (git ref, like `bili install`)
+ *   <canonical repo url>           the repo's default branch (like `bili install`)
  *
  * Git specs are materialized into a durable, per-lane, per-ref copy under
  * <cache>/lane-copies/<agent>/<label>/ (shallow clone + npm install + build,
@@ -36,7 +37,7 @@ import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, readFile, rm, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { childEnv, INSTALL_REPO_URL, resolveInstallRef } from "./install-ref.js";
+import { childEnv, INSTALL_REPO_URL, lsRemoteHead, resolveInstallRef, urlInstallRef } from "./install-ref.js";
 import { cacheDir } from "./paths.js";
 
 const PACKAGE = "billion-context";
@@ -59,8 +60,16 @@ export function parseLaneSpec(raw: string | undefined): LaneSpec {
     // Git-ish forms first — same vocabulary as `bili install <ref>`.
     let m = /^(?:pr|pull)\/(\d+)$/i.exec(t);
     if (m) return { kind: "git", ref: `pull/${m[1]}/head`, gitKind: "pr", label: `pr-${m[1]}` };
-    m = /github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/.exec(t);
-    if (m) return { kind: "git", ref: `pull/${m[1]}/head`, gitKind: "pr", label: `pr-${m[1]}` };
+    // github.com URLs: canonical-repo PR URL → PR head; canonical repo URL →
+    // the default branch ("HEAD", resolved at materialization); any OTHER
+    // repo's URL → a clear refusal (the clone remote is the canonical repo).
+    const url = urlInstallRef(t);
+    if (url !== undefined) {
+        if ("error" in url) throw new Error(url.error);
+        return url.kind === "pr"
+            ? { kind: "git", ref: url.ref, gitKind: "pr", label: `pr-${url.ref.split("/")[1]}` }
+            : { kind: "git", ref: url.ref, gitKind: "ref", label: `branch-${sanitizeLabel(url.ref)}` };
+    }
     if (/^[0-9a-f]{40}$/i.test(t))
         return { kind: "git", ref: t, gitKind: "ref", label: `sha-${t.slice(0, 8)}` };
     // Bare number = PR number (bili install does the same).
@@ -96,24 +105,29 @@ interface MaterializeOpts {
     env?: NodeJS.ProcessEnv;
     force?: boolean;
     log?: (line: string) => void;
-    /** Test seam: (cmd, args, {cwd}) -> stdout. Default: child_process execFile. */
-    run?: (cmd: string, args: string[], opts: { cwd: string }) => Promise<string>;
+    /** Test seam: (cmd, args, {cwd, env?}) -> stdout. Default: child_process
+     *  execFile with the env-disciplined childEnv() base. */
+    run?: (cmd: string, args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>;
+    /** Test seam for the default-branch lookup of "HEAD" specs. */
+    lsHead?: () => Promise<string | undefined>;
 }
 
 interface MaterializeResult {
     root: string;
     version: string;
     sha?: string;
+    /** The ref actually fetched (a "HEAD" spec resolved to its branch). */
+    ref?: string;
 }
 
 type Run = NonNullable<MaterializeOpts["run"]>;
 
-async function defaultRun(cmd: string, args: string[], opts: { cwd: string }): Promise<string> {
+async function defaultRun(cmd: string, args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }): Promise<string> {
     return await new Promise<string>((res, rej) => {
         execFile(
             cmd,
             args,
-            { cwd: opts.cwd, env: childEnv(), timeout: INSTALL_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+            { cwd: opts.cwd, env: { ...childEnv(), ...opts.env }, timeout: INSTALL_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
             (err, stdout, stderr) => {
                 if (err) {
                     rej(new Error(`${cmd} ${args.join(" ")} failed: ${stderr.trim() || err.message}`));
@@ -157,7 +171,19 @@ export async function materializeGitCopy(
     const run: Run = opts.run ?? defaultRun;
     const dest = laneCopyRoot(agent, spec.label);
     const resolved = spec.gitKind === "pr" ? resolveInstallRef(spec.ref) : { ref: spec.ref, kind: "ref" as const };
-    const ref = resolved.ref;
+    let ref = resolved.ref;
+    // "HEAD" (canonical repo URL spec) = the repo's default branch: resolve
+    // it here so the fetch and the build stamp record what was built.
+    // Resolution failure keeps the raw "HEAD" — git fetch resolves it the
+    // same way at fetch time.
+    if (ref === "HEAD") {
+        const lsHead = opts.lsHead ?? (() => lsRemoteHead(opts.env ?? childEnv()));
+        const branch = await lsHead();
+        if (branch) {
+            log(`${agent}: default branch of the canonical repo: ${branch}`);
+            ref = branch;
+        }
+    }
 
     const src = path.join(cacheDir(), SRC_DIR_NAME);
     if (!(await isDir(path.join(src, ".git")))) {
@@ -169,7 +195,7 @@ export async function materializeGitCopy(
     await run("git", ["fetch", "-q", "--depth", "1", "origin", ref, "--no-tags", "--prune"], { cwd: src });
     const sha = (await run("git", ["rev-parse", "FETCH_HEAD"], { cwd: src })).trim();
     if (!/^[0-9a-f]{40}$/.test(sha)) {
-        throw new Error(`git fetch did not resolve a commit for ${spec.ref}`);
+        throw new Error(`git fetch did not resolve a commit for ${ref}`);
     }
 
     if (!opts.force && (await isDir(dest))) {
@@ -179,7 +205,7 @@ export async function materializeGitCopy(
                 await readFile(path.join(dest, "package.json"), "utf8");
                 const version = await readJsonVersion(path.join(dest, "package.json"));
                 log(`${agent}: git spec up to date (${spec.label} @ ${sha.slice(0, 8)}, v${version}) — no rebuild`);
-                return { root: dest, sha, version };
+                return { root: dest, sha, version, ref };
             }
         } catch {
             /* incomplete copy → rebuild below */
@@ -189,7 +215,9 @@ export async function materializeGitCopy(
     log(`${agent}: building git spec ${spec.label} @ ${sha.slice(0, 8)}`);
     await run("git", ["checkout", "-q", "--detach", sha], { cwd: src });
     await run("npm", ["install", "--no-audit", "--no-fund"], { cwd: src });
-    await run("npm", ["run", "build"], { cwd: src });
+    // Stamp the build with the ref it was built from (the dist's
+    // build-info.json cannot know its own ref any other way).
+    await run("npm", ["run", "build"], { cwd: src, env: { BILI_BUILD_SOURCE: `git:${ref}` } });
     await rm(dest, { recursive: true, force: true });
     await mkdir(path.dirname(dest), { recursive: true });
     await cp(src, dest, {
@@ -199,7 +227,7 @@ export async function materializeGitCopy(
     });
     await writeFile(path.join(dest, ".bili-sha"), `${sha}\n`, "utf8");
     const version = await readJsonVersion(path.join(dest, "package.json"));
-    return { root: dest, sha, version };
+    return { root: dest, sha, version, ref };
 }
 
 /**

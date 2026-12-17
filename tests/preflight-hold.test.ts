@@ -54,9 +54,13 @@ function bigConversation(): Array<{ role: string; content: string }> {
     // tokens of margin; the when-not-to-compress gate section (~+450 est-tokens
     // on every prompt) ate most of it again, so repeat(215) re-establishes
     // ~900 tokens of margin so the guard pins behavior, not a knife-edge.
+    // #8326: the user-characterization bullet in HOW TO COMPRESS grew the
+    // injected nudge ~191 est-tokens, flipping the #330 gate again and eating
+    // the protected tail; repeat(200) re-establishes margin (history still
+    // ~11.5k > the 10k window, so preflight still fires).
     for (let i = 0; i < 12; i++) {
         const role = i % 2 === 0 ? "user" : "assistant";
-        const filler = `MARKER_${i}_content_`.repeat(215);
+        const filler = `MARKER_${i}_content_`.repeat(200);
         msgs.push({ role, content: `Message ${i} of the long conversation. ${filler}` });
     }
     return msgs;
