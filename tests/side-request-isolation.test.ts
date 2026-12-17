@@ -796,7 +796,7 @@ async function closeRig(rig: Rig): Promise<void> {
     await once(rig.upstream, "close");
 }
 
-test("e2e: Codex Guardian headers select guarded passthrough even with review tools", async () => {
+test("e2e: Codex Guardian reviews use the reviewer's own context window even with tools", async () => {
     const rig = await startRig({ modelContextLimit: 4_096, compressModelContextLimit: 4_096 });
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/backend-api/codex/responses`;
@@ -817,16 +817,20 @@ test("e2e: Codex Guardian headers select guarded passthrough even with review to
             { "x-openai-subagent": "guardian" },
             { "x-codex-guardian": "reviewer" },
         ];
+        const oversized = { ...body, input: [{ role: "user", content: "word ".repeat(30_000) }] };
         for (const headers of reviewHeaders) {
             assert.equal(await post(headers), 200);
             assert.deepEqual(rig.lastBody, body);
+            assert.equal(await post(headers, oversized), 200);
+            assert.deepEqual(rig.lastBody, oversized);
         }
-        const oversized = { ...body, input: [{ role: "user", content: "word ".repeat(30_000) }] };
-        assert.equal(await post({ "x-openai-subagent": "guardian" }, oversized), 413);
-        assert.equal(rig.upstreamHits, 2);
+        const plugin = { "x-bili-plugin": "codex" };
+        assert.equal(await post({ ...plugin, "x-bili-plugin-purpose": "codex-guardian" }, oversized), 413);
+        assert.equal(await post({ ...plugin, ...reviewHeaders[0], "x-bili-plugin-purpose": "title" }, oversized), 413);
+        assert.equal(rig.upstreamHits, 4);
 
         assert.equal(await post({ "x-openai-subagent": "guardian_classifier", "x-codex-guardian": "other" }), 200);
-        assert.equal(rig.upstreamHits, 3);
+        assert.equal(rig.upstreamHits, 5);
         assert.ok((rig.lastBody?.tools as { name: string }[]).some(tool => tool.name === "compress"));
     } finally {
         await closeRig(rig);
