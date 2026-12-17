@@ -271,9 +271,12 @@ export interface EnvelopeAttach {
         entriesOf: () => EnvelopeEntry[] | undefined,
     ): Record<string, unknown> | undefined;
     /** Record (or reset) the ack from the response of `sid` — only call it
-     *  for a response that actually carried an envelope turn (the server
-     *  stamps x-bili-ack only on those). A Headers instance or a plain
-     *  header record both work. */
+     *  for a response that actually carried an envelope turn. Since #8821 the
+     *  server ALSO stamps x-bili-ack on proxy (non-plugin) turns (their full
+     *  resend is split server-side into the same create+append record shape),
+     *  but those carry no envelope this client attached, so noteResponse stays
+     *  envelope-turn-only and a stray proxy ack is inert here. A Headers
+     *  instance or a plain header record both work. */
     noteResponse(
         sid: string,
         status: number,
