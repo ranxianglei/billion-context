@@ -584,7 +584,7 @@ export function checkBaseMatches(env: Envelope, sessionId: string): void {
  *  normalization resolves prefix = the WHOLE branch → an empty-tail append →
  *  the replay fence's empty-tail exemption → the full prefix is rebuilt and
  *  re-stamped; the record diff converges to empty and the ack repeats. */
-export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedEnvelope {
+export function resolveBaseEnvelope(env: Envelope, sessionId: string, lane: EnvelopeLane = "openai"): ResolvedEnvelope {
     if (env.cmd === "create" || env.cmd === "append") return { ...env, cmd: env.cmd };
     const st = getStore()?.egressOpLogStore();
     if (!st) reject(sessionId, "envelope_base_mismatch", "no egress store — cannot resolve the base handshake");
@@ -611,6 +611,34 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
         reject(sessionId, "envelope_base_mismatch", `the recorded prefix up to base rid ${baseRid} could not be read`);
     }
     if (prefixRows === null) reject(sessionId, "envelope_base_mismatch", `base rid ${baseRid} was never recorded in the flow`);
+    // #8804 rid-only migration: with the egress plane on, the pin no longer
+    // stamps client element ids onto the recorded rows, so the prefix is
+    // idless (msgid "") and carries no #pN part rows. The run/element id
+    // alignment below then has nothing to align against — a fan-out run reads
+    // as "more entries than recorded rows" and 400s, which kills the session
+    // on the SECOND turn (opencode 2.x runs a fresh CLI process per turn, so
+    // every turn re-handshakes cmd="base"; #8753 ⑤). The responses lane is
+    // the one lane whose wire is item-native: one entry per recorded row, no
+    // kernel splitting — so an idless prefix reconciles POSITIONALLY. The
+    // recorded prefix consumes exactly its own row count and the remainder of
+    // the branch is the tail. Scoped to responses because a splitting chat lane
+    // would over-consume (silently drop entries); those keep the id alignment
+    // and are a separate #8804 follow-up. An id-bearing prefix (a pre-#8804
+    // session) still takes the alignment below.
+    if (lane === "responses" && prefixRows.every((row) => row.msgid === "")) {
+        if (prefixRows.length > env.entries.length) {
+            reject(sessionId, "envelope_base_mismatch", `the recorded prefix has ${prefixRows.length} rows but the branch carries only ${env.entries.length} entries — the client restarted or forked this session`);
+        }
+        const cut = prefixRows.length;
+        loggerLog("info", `[envelope][${sessionId}] base handshake resolved (idless rid-only prefix, responses lane): base rid ${baseRid}, recorded rows ${prefixRows.length}, cut ${cut}, tail ${env.entries.length - cut}`);
+        return {
+            cmd: "append",
+            anchorRid: baseRid,
+            base: undefined,
+            ids: env.ids.slice(cut),
+            entries: env.entries.slice(cut),
+        };
+    }
     // Group the recorded rows into elements: a head row (partNum null) opens
     // one; part rows append to the element they belong to. An orphan part row
     // (no head before it in the prefix) defensively opens its own.
@@ -859,6 +887,7 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
             entries: kept,
         },
         sessionId,
+        lane,
     );
 }
 
