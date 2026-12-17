@@ -514,7 +514,7 @@ export function createGoogleAdapter(
             return rebuilt;
         },
 
-        async *parseStream(upstream, _round) {
+        async *parseStream(upstream, _round, opts) {
             const pending = new Map<number, FunctionCallBuffer>();
             const rawCallChunks: { json: string; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
             // #206/#717: strip model-imitated render tags and forged ACP
@@ -877,6 +877,8 @@ export function createGoogleAdapter(
                         editedParts[i] = { ...part, text: clean };
                     }
                     if (clean.length === 0) continue;
+                    // Signed parts (#1960) are never touched: their text is
+                    // bound to thoughtSignature.
                     partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
                 }
                 // Decide wire output only after every prose sibling has been

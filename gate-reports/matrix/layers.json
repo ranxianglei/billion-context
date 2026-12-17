@@ -1,0 +1,325 @@
+{
+  "version": 2,
+  "layerDefs": {
+    "D": {
+      "name": "宿主基线",
+      "perHost": [
+        "D1"
+      ],
+      "perCell": [
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D6",
+        "D7",
+        "D8",
+        "D10"
+      ]
+    },
+    "A": {
+      "name": "压缩",
+      "perScenario": {
+        "S0": [
+          "A1",
+          "A2",
+          "A3",
+          "A7",
+          "A9"
+        ],
+        "S5": [
+          "A4",
+          "A5",
+          "A6",
+          "A8"
+        ]
+      },
+      "perCell": [
+        "A11"
+      ]
+    },
+    "B": {
+      "name": "缓存",
+      "perCell": [
+        "B1",
+        "B2",
+        "B3",
+        "B8"
+      ],
+      "perScenario": {
+        "S2": [
+          "B5"
+        ],
+        "S3": [
+          "B7"
+        ],
+        "S4": [
+          "B4"
+        ],
+        "S6": [
+          "B6"
+        ]
+      }
+    },
+    "G": {
+      "name": "性能",
+      "perCell": [
+        "G1",
+        "G2"
+      ]
+    },
+    "H": {
+      "name": "存储",
+      "perCell": [
+        "H3",
+        "H4",
+        "H6",
+        "H7",
+        "H8",
+        "H9"
+      ],
+      "perScenario": {
+        "S0": [
+          "H1",
+          "H2"
+        ],
+        "S4": [
+          "H5"
+        ]
+      }
+    },
+    "P": {
+      "perCell": [
+        "P1",
+        "P2"
+      ],
+      "perScenario": {},
+      "desc": "协议转换门禁 (protocol-conversion gate): egress must render the wire the session declared (P1 = egress-wire fidelity across every cell), and the egress-mode database must stay wire-agnostic / 无协议 (P2 = egress_flow/egress_state store CORE shape, never a wire body)."
+    }
+  },
+  "assertions": {
+    "D1": {
+      "desc": "安装真拷贝（--install-links 产物为真文件非链接）",
+      "source": "runner",
+      "status": "enforced"
+    },
+    "D2": {
+      "desc": "流量走 bili（recorder 有请求 = 经过了 bili 转发）",
+      "source": "ledger",
+      "status": "enforced"
+    },
+    "D3": {
+      "desc": "工具调用在 wire 上（出站请求 body.tools 非空且被宿主真实使用）",
+      "source": "ledger",
+      "status": "enforced"
+    },
+    "D4": {
+      "desc": "pluginAgent 自报（宿主报 bili 插件身份）",
+      "source": "bililog",
+      "status": "enforced"
+    },
+    "D5": {
+      "desc": "硬 nudge 注入（nudge INJECT 出现在逼压场景）",
+      "source": "bililog",
+      "status": "enforced"
+    },
+    "D6": {
+      "desc": "标记词回忆（fold 后的折叠上下文能召回早期 codeword）",
+      "source": "runner",
+      "status": "enforced"
+    },
+    "D7": {
+      "desc": "无 unknown-tool 循环（日志无 unknown tool / 工具名幻觉循环）",
+      "source": "bililog",
+      "status": "enforced"
+    },
+    "D10": {
+      "desc": "输出预算字段按 wire 写出保真：主对话/旁路调用凡带输出预算字段者，该 wire 的规范字段（IC=max_tokens|max_completion_tokens, IR=max_output_tokens|max_completion_tokens, AM=max_tokens, GA=generationConfig.maxOutputTokens）必须携带正整数且 ≤ 原生窗口；预算只落在非规范字段=上游静默忽略=静默失 cap（gate B-9）",
+      "source": "recorder",
+      "status": "enforced"
+    },
+    "A1": {
+      "desc": "不该压时不压（新读内容在 protected zone，不触发 fold）",
+      "source": "ledger",
+      "status": "enforced"
+    },
+    "A2": {
+      "desc": "该压时压（超阈值场景 fold fires）",
+      "source": "ledger",
+      "status": "enforced"
+    },
+    "A3": {
+      "desc": "多次压缩正常（二次注入后再次 fold，状态回收正常）",
+      "source": "ledger",
+      "status": "enforced"
+    },
+    "A4": {
+      "desc": "不频繁压缩（相邻 fold 间隔/turn 数 ≥ 下限，无压缩抖动）",
+      "source": "ledger",
+      "status": "enforced",
+      "scenario": "S5"
+    },
+    "A5": {
+      "desc": "不出现该压不压（超阈值后 N 轮内必 fold）",
+      "source": "ledger",
+      "status": "enforced",
+      "scenario": "S5"
+    },
+    "A6": {
+      "desc": "压缩报错可恢复（注入失败路径后后续轮次正常，不崩不卡）",
+      "source": "ledger",
+      "status": "enforced",
+      "scenario": "S5"
+    },
+    "A7": {
+      "desc": "每次回收大小符合推荐（每 fold 的 shrink% 在推荐区间）",
+      "source": "ledger",
+      "status": "collect",
+      "baseline": "A7"
+    },
+    "A8": {
+      "desc": "不自作主张压缩（低上下文、无 nudge/preflight 场景零 fold，issue5683）",
+      "source": "ledger",
+      "status": "enforced",
+      "scenario": "S5"
+    },
+    "A9": {
+      "desc": "无碎压缩（单 turn 内 fold 次数 ≤2；单 fold 产出的块数合理）",
+      "source": "ledger",
+      "status": "collect",
+      "baseline": "A9"
+    },
+    "B1": {
+      "desc": "总体缓存命中率正常（稳态段 Σcached/Σprompt ≥ 下限，排除冷启动与 fold 暖首轮）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B1"
+    },
+    "B2": {
+      "desc": "每次缓存命中正常（稳态段逐调用 hit% ≥ 下限）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B2"
+    },
+    "B3": {
+      "desc": "不出现压缩一次 miss 多次（每次 fold 后连续 N 次低命中判红）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B3"
+    },
+    "B4": {
+      "desc": "重启后缓存恢复（resume 后稳态 hit% ≥ 下限）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B4",
+      "scenario": "S4"
+    },
+    "B5": {
+      "desc": "切模型后新上游缓存预热（新上游稳态 hit% ≥ 下限）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B5",
+      "scenario": "S2"
+    },
+    "B6": {
+      "desc": "切出站 wire 后缓存恢复（切换后稳态 hit% ≥ 下限）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B6",
+      "scenario": "S6"
+    },
+    "B7": {
+      "desc": "回退后缓存不永久塌方（回退后 N 轮内 hit% 恢复到下限；功能缺失 → 红）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B7",
+      "scenario": "S3"
+    },
+    "B8": {
+      "desc": "冷启动首调（新会话第一次调用 cached≈0；若出现命中 → 跨会话污染嫌疑）",
+      "source": "ledger",
+      "status": "enforced",
+      "baseline": "B8"
+    },
+    "G1": {
+      "desc": "每调用耗时（p50/p95/max，对照 baseline margin）",
+      "source": "ledger",
+      "status": "collect",
+      "baseline": "G1"
+    },
+    "G2": {
+      "desc": "会话增长下耗时曲线（按 prompt token 分桶的 p50 对照 baseline）",
+      "source": "ledger",
+      "status": "collect",
+      "baseline": "G2"
+    },
+    "H1": {
+      "desc": "fold 块内容断言（特定情况检查存储内容：fold 后块存在且可解压还原）",
+      "source": "storage",
+      "status": "enforced"
+    },
+    "H2": {
+      "desc": "解压还原字节稳定（decompress 还原与折叠前内容一致）",
+      "source": "storage",
+      "status": "enforced"
+    },
+    "H3": {
+      "desc": "超大字段扫描（存储无爆炸字段：单 JSON 字段 ≤ warn/fail 阈值）",
+      "source": "storage",
+      "status": "enforced",
+      "baseline": "H3"
+    },
+    "H4": {
+      "desc": "存储性能（存储文件读延迟 / 总字节随 fold 增长曲线）",
+      "source": "storage",
+      "status": "collect",
+      "baseline": "H4"
+    },
+    "H5": {
+      "desc": "重启后存储状态一致（resume from disk，零 U op 字节一致）",
+      "source": "storage",
+      "status": "enforced",
+      "scenario": "S4"
+    },
+    "H6": {
+      "desc": "msgid 平面（车道客户端 msgid 必须落库：eg 通道查 egress_flow/egress_state.msgid，非 eg 通道查 messages.msg_id；出现自生成的 h_ 内容哈希 = fail；GA wire 按设计内容派生 N/A #6525 v1；eg_debug 仅作诊断不作断言依据）",
+      "source": "storage",
+      "status": "enforced"
+    },
+    "H7": {
+      "desc": "新 Envelope 覆盖（#8117 新协议, PR #7983 / discussions #7978 v5）：客户端在 body 顶层发 x_bili_env {v:1, cmd: create|append, anchorId?, entries:[{id, msg}]}——只采集不做判断, bili 对齐并授权。v5 无 h_ 降级：malformed→400(x-bili-env-fault: malformed), 客户端据此永久退 legacy lane；reanchor（锚点不在活账本/整段重放）→400, 客户端重发 create 恢复。字段转发模型前无条件剥离 → recorder 永不可见, 证据=服务端。bili.log 可观测面（源码核实 origin/master）：接受=info 三选一（「envelope: create entries=N」/「envelope: append anchor=…」/「envelope: minimal body spliced」, prepare-openai.ts）；reanchor/replay=warn 两行（envelope.ts「anchor … not in the live ledger — 400, client re-creates」/「replay: all N append id(s) already in the ledger — 400, client re-syncs」）。⚠ 400 拒收面（malformed/gate-off 漂移/wrong-lane）server.ts 836-845 只写响应头不落 log → 服务端不可观测（已修复: PR #8140 → issue #8139, 合入后重建 tarball 即全可观测）。阶梯：接受>0→pass（伴随 reanchor=fold/compaction 后设计内恢复, 记 value）；仅 reanchor 无接受→fail「卡死重锚循环」；无任何 envelope 流量：范围外（非 IC wire 或 egress-off, v1 仅 OpenAI lane + egress plane on）→skip；范围内→collect「该宿主不发新 Envelope（#8117 缺件答案; 当前 master 仅 pi 宿主 attach——src/agent/pi.ts:755）」",
+      "source": "bililog",
+      "status": "enforced"
+    },
+    "H8": {
+      "desc": "旧 Envelope 覆盖（#8117 旧协议, 信封前的 msgid 外挂通道）：body biliMsgIds / header x-bili-msg-ids / loopback harvest。证据同 H7=服务端：① 存储中客户端自铸 id 落库（egress_flow/egress_state.msgid ∪ messages.msg_id）=被接受→pass；② bili.log [msgid]/[2x2] 信号：R3 identity fault（声明双通道但身份错）→fail；rollout is off（发了但安装开关关）→fail；pin rejected/stage-0 failed 且零落库=发了没接住→fail；stage-0 anchor=接受正证据；tail form on empty ledger 单独不判错（#7574 首轮无锚）。无任何观察=collect「该宿主不发旧 msgid 通道」（插件宿主=缺件检测, 非插件宿主=预期状态）。GA wire 按设计内容派生 skip（#6525 v1）。与 H6 不同：不设宿主预期, collect 本身是覆盖结论。",
+      "source": "storage+bililog",
+      "status": "enforced"
+    },
+    "H9": {
+      "desc": "块坐标出生即定格(#8242 坐标结转, owner ruling「coords computed ONCE at birth」)：egress_block_flow 里每个块的四个坐标字段(startMsgid/startSeq/endMsgid/endSeq)是出生事实——I 行对 flow 视图解析一次, 之后逐轮从物化状态结转。covered rid 是一次性的: fold 后首轮即 D-retire、离开活视图, 若逐轮重推坐标会塌缩 0/0(或钉存头部幸存时回归), 每轮发假 U 并把塌缩值写回存储、永久丢失出生坐标。判决: 任一 U/D 行坐标 ≠ 该块 I 行坐标 = 重推发生了 → fail; C-A(legacy)格 skip; 无 egress_block_flow 表(egress 平面未武装)skip; 表在但无块行(lazy)collect; 读不动 collect(不误红)。",
+      "source": "storage",
+      "status": "enforced"
+    },
+    "A11": {
+      "desc": "degenerate-terminal 重试(#7666)恢复保真：凡 egress 请求携带续写 nudge（=[billion-context] Your previous response ended without a tool call, 按定义即 #7666 重试, nudge 不落会话态故无回放假阳）者, 其上游响应必须 2xx；重试被拒=空 turn 透传宿主=该机制要防的故障本身。本批未触发=collect（gate B-8）",
+      "source": "recorder",
+      "status": "enforced"
+    },
+    "D8": {
+      "desc": "pck（prompt_cache_key）平面，egress 侧判定（gate 恒用默认配置 promptCache.routing=disabled，bili 不得自铸 key）：R1 AM/GA egress 绝不可带 pck（AM 侧代理已消费、GA wire 无此字段，出现即泄漏）；R2 IC/IR 上 pck 必须是客户端自己的稳定 per-conversation id——主调用值序列出现 A,B,A 式 churn 即 fail（跨 proxy 重启的单调换值合法：S5 重启相换新会话新 id）；R3 发送 key 的客户端从第一轮就发——同一 wire 段首调用无 pck 而段中出现 = bili 注入（#5079 默认禁自铸）；R4 正断言：dsh/pi/codex 在 responses lane 自带 key，该 lane 被跑到时 key 必须到达 egress（verbatim-forward 契约，keep-client）。",
+      "source": "recorder",
+      "status": "enforced"
+    },
+    "P1": {
+      "desc": "P1 出站线形保真：recorder 逐调观测的出站 wire 必须跟随会话声明序列（起始 door 线 + 每次 wire-switch 的 to）。对角格退化为『每个出站调用都跑在声明线上』；S6 格是真正的跨线测试（door→ew→door）。发散=出站停止渲染会话声明的目标协议（协议转换门禁，owner 决策 2026-12-02）。",
+      "source": "recorder",
+      "status": "enforced"
+    },
+    "P2": {
+      "desc": "P2 egress 存储无协议：egress 平面表 (egress_flow.payload/bytes, egress_state.bytes) 只存 CORE 形状（core msg JSON，带 role 无 wire 键），绝不落出站 wire 协议体。扫存储顶层键，命中 wire 专属键 (choices/contents/candidates/usageMetadata/stop_reason/modelVersion/…) = wire 形状泄漏进存储 → 红。C-A 格 skip（legacy 平面）；表懒创建/空 = collect。owner 决策 2026-12-02『eg 模式数据库必须无协议』。",
+      "source": "storage",
+      "status": "enforced"
+    }
+  }
+}

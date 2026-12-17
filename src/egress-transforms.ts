@@ -1,6 +1,6 @@
 // #6003 phase 2 — user-registerable egress request-body rewrite pipeline.
 //
-// Runs AFTER all session processing (shed / compress-loop rewrites) and BEFORE
+// Runs AFTER all session processing (compress-loop rewrites) and BEFORE
 // transport (v1Wrap / re-sign / dispatcher / fetch), so the re-sign invariant
 // holds: the signature always covers the final shipped bytes. Purely additive —
 // with no `egressTransforms` configured the callers short-circuit and nothing

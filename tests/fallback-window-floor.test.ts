@@ -10,17 +10,20 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { listSessions } from "../src/session.ts";
 
 // #282: when the model window comes from a low-confidence fallback (static
 // table / env default) rather than an authoritative source, the
 // output-headroom reservation must not push the effective window below
-// FALLBACK_EFFECTIVE_WINDOW_FLOOR (100k). Scenario: "deepseek-v4-flash"
-// (table: 128k) behind an unlisted relay host, empty registry, client
-// max_tokens=64000. Without the floor the effective window is 128k−64k=64k
-// and a 50k-token context (78%) trips the OVER-LIMIT nudge (kernel default
-// maxContextLimitPct=0.75); with the floor it is 100k (50% → idle, no
-// nudge). The nudge is observable as a trailing user message appended to the
-// forwarded payload.
+// FALLBACK_EFFECTIVE_WINDOW_FLOOR (100k). Scenario: "deepseek-r1"
+// (table: 128k — the legacy line that stays 128k; #852 moved the flagship
+// deepseek names to 1M, which silently killed this pin when it still said
+// "deepseek-v4-flash") behind an unlisted relay host, empty registry, client
+// max_tokens=64000. Without the floor the effective window is 128k−64k=64k;
+// with the floor it is 100k. The live pin is the #4205 metadata caliber:
+// reservedContextLimit must be the floored 100k, not the unfloored 64k.
+// (#8153 note: the nudge COUNT can no longer discriminate the floor — the
+// %-bands judge the declared 128k window, where 50k reads 39% either way.)
 
 function okJson(promptTokens: number): string {
     return JSON.stringify({
@@ -79,7 +82,7 @@ test("e2e: fallback-derived window is floored at 100k after output-headroom rese
         const r1 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: "deepseek-v4-flash", max_tokens: 64_000, messages: [{ role: "user", content: "hello" }] }),
+            body: JSON.stringify({ model: "deepseek-r1", max_tokens: 64_000, messages: [{ role: "user", content: "hello" }] }),
         });
         assert.equal(r1.status, 200);
         await r1.text();
@@ -104,7 +107,7 @@ test("e2e: fallback-derived window is floored at 100k after output-headroom rese
             method: "POST",
             headers,
             body: JSON.stringify({
-                model: "deepseek-v4-flash",
+                model: "deepseek-r1",
                 max_tokens: 64_000,
                 messages: [
                     { role: "user", content: "hello" },
@@ -121,7 +124,19 @@ test("e2e: fallback-derived window is floored at 100k after output-headroom rese
 
         assert.equal(received.length, 2, "both turns reached the upstream");
         assert.equal(received[0].length, 2, "turn 1 forwards system + the single user message");
-        assert.equal(received[1].length, 30, "turn 2 appends no nudge at 50% of the floored 100k window (would be 31 at 78% of the unfloored 64k)");
+        // #8153 observation shift: the nudge %-bands now judge the declared
+        // 128k window, where 50k reads 39% with OR without the floor — the
+        // count below can no longer discriminate the floor. The floor's live
+        // pin is the #4205 metadata caliber: the RESERVED window (absolute
+        // budgets — preflight wall, truncation, the nudge's absolute growth
+        // lines) must be the floored 100k, not the unfloored 64k.
+        const meta = (listSessions().find((s) => s.id === "floor-sess")?.metadata ?? {}) as {
+            effectiveContextLimit?: number;
+            reservedContextLimit?: number;
+        };
+        assert.equal(meta.effectiveContextLimit, 128_000, "#4205 caliber: native (table) window for deepseek-r1");
+        assert.equal(meta.reservedContextLimit, 100_000, "#282 floor: reserved window is the floored 100k, not the unfloored 64k (would silently pass as 936k/1M-shaped if the table entry regressed)");
+        assert.equal(received[1].length, 30, "turn 2 appends no nudge at 39% of the declared 128k band (floor-pinned via the metadata assertions above)");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();

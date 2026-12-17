@@ -3,7 +3,7 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "../src/loop/adapter-responses.ts";
+import { dropWhitespaceResponsesMessages, dropWhitespaceResponsesMessageIndices, shrinkParallelMsgIds, normalizeResponsesMessageItems } from "../src/loop/adapter-responses.ts";
 
 function msg(role: string, text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
     return { type: "message", role, content: [{ type: "output_text", text }], ...extra };
@@ -105,4 +105,48 @@ test("normalizeResponsesMessageItems stamps type:message on type-less role items
     assert.equal(typeof input[5], "string");
     // non-array tolerated
     assert.equal(normalizeResponsesMessageItems(null), 0);
+});
+
+// Gate 2026-12-07 (wire lane t4): a whitespace-only item dropped mid-input
+// left the parallel msgid envelope one element LONGER than the wire items, so
+// runStage0's FULL-form check (declaredIds.length === msgs.length) misread the
+// request as a TAIL delta — every id after the hole mis-pinned and the fold
+// anchor row lost its identity (the summary carrier then retired: 0 of 12
+// markers in the outbound body). The indices variant + shrinkParallelMsgIds
+// keep the two arrays in lockstep.
+test("dropWhitespaceResponsesMessageIndices reports ascending dropped positions WITHOUT mutating", () => {
+    const input: unknown[] = [
+        msg("assistant", "echo markers"),
+        msg("assistant", "12 markers, DONE."),
+        msg("assistant", ""),
+        msg("user", "  \n\t"),
+        msg("user", "q3"),
+    ];
+    const snapshot = JSON.stringify(input);
+    const dropped = dropWhitespaceResponsesMessageIndices(input);
+    assert.deepEqual(dropped, [2, 3], "the two whitespace items, ascending");
+    assert.equal(JSON.stringify(input), snapshot, "the caller's array is untouched — the shrink decision belongs to the caller");
+    assert.deepEqual(dropWhitespaceResponsesMessageIndices(undefined), []);
+    assert.deepEqual(dropWhitespaceResponsesMessageIndices("full text"), []);
+});
+
+test("shrinkParallelMsgIds removes exactly the dropped positions and keeps the rest positional", () => {
+    assert.deepEqual(shrinkParallelMsgIds(["a", "b", "c", "d"], [1, 3]), ["a", "c"]);
+    assert.deepEqual(shrinkParallelMsgIds(["a", "b", "c"], []), ["a", "b", "c"]);
+    const ids = ["id-echo", "id-done", "id-empty", "id-blank", "id-q3"];
+    const input: unknown[] = [
+        msg("assistant", "echo markers"),
+        msg("assistant", "12 markers, DONE."),
+        msg("assistant", ""),
+        msg("user", "\n"),
+        msg("user", "q3"),
+    ];
+    const dropped = dropWhitespaceResponsesMessageIndices(input);
+    for (let i = dropped.length - 1; i >= 0; i--) input.splice(dropped[i], 1);
+    const filtered = shrinkParallelMsgIds(ids, dropped);
+    // The FULL-form invariant: ids and items stay the same length, so
+    // runStage0 keeps classifying the request FULL and applyMsgIdPin keeps
+    // binding id↔item positionally — no drift past the hole.
+    assert.equal(filtered.length, input.length, "the id envelope shrinks in lockstep with the items");
+    assert.deepEqual(filtered, ["id-echo", "id-done", "id-q3"]);
 });

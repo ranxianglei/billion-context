@@ -195,19 +195,50 @@ export const COMPRESS_TOOL_OPENAI = {
 /** #4313 (toggle, PR #5236): timestamps-off default — the exact pre-feature ACP TAGS section; the default assembly ships these so `messageTimestamps` off renders byte-identical to pre-#4313 masters. The time-aware variants below reach hosts that enable the feature (bili selects them at the prompt-exit when compress.messageTimestamps / BILI_MESSAGE_TIMESTAMPS is on). */
 const FUNCTION_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 export const FUNCTION_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 const TEXT_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
 
 export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
+
+/** "WHEN NOT TO COMPRESS" gate block — the default for the
+ *  `whenNotToCompress` section slot, sitting between philosophy and
+ *  howToCompress in every protocol assembly. Distinct from philosophy's
+ *  one-line "be frugal" principle: the actionable gate for WHEN to refuse
+ *  or scale back a fold (mid-task work, nudged ranges, live user discussion,
+ *  closing-ritual folds, tiny ranges). #8218 adds the cache-cost pricing:
+ *  every fold invalidates the prefix cache from the fold point on, so the
+ *  standing prompt prices that re-bill the way ONE_CALL_HINT (nudge-text.ts,
+ *  #2302) already prices it inside nudge text — previously the economics
+ *  were only visible to the model on nudge days. The nudge mechanics it
+ *  references match nudge-text.ts (efficiency vs emergency voices) and
+ *  viable.ts (VIABLE_RANGE_MIN_TOKENS = 200). */
+export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
+
+All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
+
+- Mid-task, do not compress on your own initiative. While you are actively in the current step — the file you just edited, the error you just hit, the decision you are making — the range you are working from stays visible. A summary you decompress back minutes later saved nothing.
+- A nudge mid-task is judged by its voice, not obeyed blindly. An emergency nudge (context limit reached) means compress now — but still in task order: consumed tool outputs first, never what the current step is reading. A routine nudge is advisory: if the task is still running, either do nothing or partially compress — fold only the consumed part of a range and leave the live part; unconsumed ranges reappear in later nudges.
+- When you do fold a nudged range, fold its consumed whole, not a sliver. A nudge only fires for ranges that already earned a fold by volume; compressing just a sliver pays the same re-bill while leaving smaller crumbs that are harder to earn a fold on next time.
+- While discussing with the user, do not fold the discussion. A proposal, design debate, or requirement exchange is live content, not content already consumed. If a message in the range must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
+- Compress is not a closing ritual. Finishing a sub-task, answering the user, or ending a turn is not a reason to compress "to tidy up". Compress because the content was consumed by what comes next — otherwise the next step re-reads through the summary instead of the original. Context size is a number, not dirt: while consumed history sits in the cache it costs almost nothing per turn — the bill appears the moment you fold it. Keeping the context small is not a goal; keeping the bill small is.
+- Never compress tiny content, and never compress on a whim. Every compress call invalidates the upstream prefix cache from the fold point on, so every later turn re-pays the history after that point: the tokens you already held in the cache were nearly free, and folding them is the expensive step. A proactive fold has to save clearly more than it re-bills — if it would save less than a routine nudge would have asked for, it is usually not worth it (the machinery already ignores ranges under 200 tokens; don't volunteer to fold what the nudges won't recommend).`;
 
 const FUNCTION_PROMPT_SECTIONS: ReadonlyArray<
   readonly [keyof CompressPromptSections, string]
@@ -248,6 +279,7 @@ export function buildCompressSystemPrompt(
   return applySectionOverrides(
     [
       ["philosophy", prompts.compressPhilosophy],
+      ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
       ["howToCompress", prompts.howToCompressRules],
       ...FUNCTION_PROMPT_SECTIONS,
     ],
@@ -313,6 +345,7 @@ export function buildCompressTextSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...TEXT_PROMPT_SECTIONS,
       ],
@@ -333,7 +366,9 @@ const HYBRID_PROMPT_SECTIONS: ReadonlyArray<
     "acpTags",
     `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`,
+Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`,
   ],
   [
     "textProtocol",
@@ -372,6 +407,7 @@ export function buildCompressHybridSystemPrompt(
     ...applySectionOverrides(
       [
         ["philosophy", prompts.compressPhilosophy],
+        ["whenNotToCompress", WHEN_NOT_TO_COMPRESS],
         ["howToCompress", prompts.howToCompressRules],
         ...HYBRID_PROMPT_SECTIONS,
       ],

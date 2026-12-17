@@ -9,7 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
-import { markWsLaneTransport, withFetchTransport } from "./fetch-transport.js";
+import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
@@ -61,7 +61,7 @@ function releaseUpstreamWatchdog(response: Response, release: () => void): Respo
  *  exchange got, so callers can route by MECHANISM instead of parsing a generic
  *  message. close_code=1009 with receivedEvents=0 is the size-rejection signature
  *  (the gateway answered our frame); anything else keeps the legacy treatment. */
-export class ResponsesWsUpstreamError extends Error {
+class ResponsesWsUpstreamError extends Error {
     constructor(
         message: string,
         readonly closeCode: number | "none",
@@ -71,6 +71,23 @@ export class ResponsesWsUpstreamError extends Error {
         super(message);
         this.name = "ResponsesWsUpstreamError";
     }
+}
+
+/** Walk the cause chain for a typed WS oversize rejection: close 1009 with ZERO events
+ *  received is a size verdict on our frame — NOT endpoint death and NOT a stream drop.
+ *  Any other close code / any received events / close_code none are deliberately not
+ *  matched (they must keep their existing circuit/alert treatment). Lives with the
+ *  error type (moved from egress-shed.ts when the auto image-shed was removed, #7693).
+ */
+export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError | undefined {
+    let cur: unknown = error;
+    for (let hop = 0; cur !== null && typeof cur === "object" && hop < 4; hop++) {
+        if (cur instanceof ResponsesWsUpstreamError && cur.closeCode === 1009 && cur.receivedEvents === 0) {
+            return cur;
+        }
+        cur = (cur as { cause?: unknown }).cause;
+    }
+    return undefined;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -480,7 +497,8 @@ export class ResponsesWsUpstream {
             let send = 0;
             const encoder = new TextEncoder();
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
-            // bytes, not tokens, so this number is what the ws-byte-shed ladder targets.
+            // bytes, not tokens; the number is the diagnosis anchor for oversized-frame
+            // rejections (close 1009).
             const sendCreate = (payload: JsonObject): void => {
                 const frameText = JSON.stringify({ ...payload, ...egressTransportFields, type: "response.create" });
                 this.log("info", `upstream send mode=${payload.previous_response_id === undefined ? "full" : "delta"} bytes=${Buffer.byteLength(frameText)}`);
@@ -935,9 +953,9 @@ export class ResponsesWsSession implements WsBridgeSession {
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
         this.active = res;
-        // markWsLaneTransport (#3701 Finding 1): the egress-shed byte budget keys on
-        // this tag — managed HTTP transports (dsh-inline) stay out of the shed.
-        void withFetchTransport(markWsLaneTransport((url, options) => this.transport.fetch(url, options)), async () => {
+        // Install the WS-backed fetch as the request transport so the relay's
+        // fetchWithTimeout lands here (lane routing, #3701).
+        void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {

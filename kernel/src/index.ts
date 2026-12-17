@@ -53,6 +53,7 @@ export {
   estimateTokensFast,
   createBpeTokenizer,
   countMessageTokens,
+  thinkingTokenValue,
 } from "./tokenize.js";
 export type { TokenCountFn } from "./tokenize.js";
 export { renderNudgeText, formatRanges, ONE_CALL_HINT } from "./nudge-text.js";
@@ -262,32 +263,6 @@ export type {
   RemoveRuleResult,
   ClearRulesResult,
 } from "./rules.js";
-export {
-  DEFAULT_CRUSH_CONFIG,
-  classifyCrushText,
-  crushText,
-  evaluateToolResult,
-  applyCrushToMessages,
-  resolveCrushConfig,
-  registerCrushPlugin,
-  unregisterCrushPlugin,
-  listCrushPlugins,
-  resetCrushPlugins,
-  jsonFoldPlugin,
-  codeTrimPlugin,
-  logSelectPlugin,
-} from "./crush.js";
-export type {
-  CrushKind,
-  CrushMeta,
-  CrushOutput,
-  CrushOptions,
-  CrushPluginDef,
-  CrushDecisionKind,
-  CrushEvaluation,
-  EvaluateCrushInput,
-  ApplyCrushResult,
-} from "./crush.js";
 export { rebuildCompressionState } from "./rebuild.js";
 export type { RebuildResult, RebuildPorts } from "./rebuild.js";
 export { parseCompressArgs } from "./parse-compress-input.js";
@@ -301,6 +276,8 @@ export {
   renderRefsNode,
   createRenderRefsNode,
   formatTagTime,
+  acpTag,
+  classifyType,
 } from "./render-refs.js";
 export type { RenderStrategy } from "./render-refs.js";
 export { resolveTransformChannel } from "./transform-channel.js";

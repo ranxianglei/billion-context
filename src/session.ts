@@ -490,6 +490,20 @@ export type Session = {
          *  (nudge path). Persisted; cleared on compression reset.
          *  Absent on legacy session files → treated as fresh. */
         preflightRuns?: number;
+        /** dsh restart continuation (kill→respawn): bounded re-arm count for the preflight
+         *  one-shot gate. The gate normally folds at most once per session
+         *  life (preflightRuns/compressionCount) and leaves steady growth to
+         *  the model's compress tool — but a kill→respawn (restart-lanes) can
+         *  strand a session whose payload provably overflows the effective
+         *  window with the fold shot already spent, so every continuation turn
+         *  is forwarded as-is and the host kills it with CONTEXT_WINDOW_EXCEEDED
+         *  (dsh-specific: pi folds on its own). Each time the gate lets such an
+         *  over-window session fold AGAIN it increments this counter; the reset
+         *  fires when the payload fits again (trigger stops firing). Bounded by
+         *  OVER_WINDOW_REARM_BUDGET so a fold that cannot shrink the payload
+         *  (the #726 abort-loop class) still stops after a few attempts.
+         *  Persisted; absent on legacy session files → treated as fresh. */
+        overflowRearms?: number;
         /** #3450: completion-channel reservation PROVEN by an upstream-stated
          *  overflow ("N in the completion" billed against the same wall) —
          *  preflight folds against window − reserve because the foldable
@@ -511,15 +525,6 @@ export type Session = {
         provenCompletionWallOrigin?: string;
         /** Model on the rejected request that stated the proof. */
         provenCompletionWallModel?: string;
-        /** #4124: per-origin learned per-prompt image-count caps, from upstream
-         *  rejections ("Too many images in request: N > M"). Key =
-         *  normalizeUpstreamOrigin(url) — the same origin stamping as the token
-         *  overflow arm (#2313), because the cap belongs to the ROUTE, not the
-         *  session. Separate from overflowArmTokens by construction: that channel
-         *  rejects sub-1000 numbers and drives TOKEN-space shrink; an image cap
-         *  is a count. Persisted with the session; no TTL — a stale (too low) cap
-         *  can only over-shed, never under-shed. */
-        imageCountCaps?: Record<string, number>;
         /** Tokens compressed THIS turn whose fold has not yet materialized in
          *  an upstream usage report (the post-compress re-request re-sends the
          *  UNFOLDED history for prefix-cache reasons, so its usage report
@@ -837,6 +842,12 @@ export type Session = {
      *  sessions are deliberately NOT stamped — their staleness is real and they
      *  must stay first in line to go. */
     coldLoadedAt?: number;
+    /** In-memory only (NOT persisted): on-disk savedAt / updated_at captured at
+     *  cold-load before stampExisting/adoptOrCreate bumps lastSeen (#8206). */
+    persistedSavedAt?: number;
+    /** In-memory only (NOT persisted): true once the one-shot orphaned pre-#7525
+     *  legacy fork-lane check has run for this cold-loaded session (#8206). */
+    legacyForkChecked?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): the most recent
      *  successful compress, set by applyRanges and read by the replay/preflight
      *  retry callbacks to correlate a transient upstream rejection with the

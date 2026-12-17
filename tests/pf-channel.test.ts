@@ -416,22 +416,28 @@ test("laneMsgIdsForOpenAiWire: pi's reasoning-block storage form ({type:reasonin
     assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["6666ffff"]);
 });
 
-test("laneMsgIdsForOpenAiWire: reasoning_content byte drift bails (never a similarity pin)", () => {
+// #8098: byte drift no longer bails. The walk is positional — the host id
+// is the entry's identity regardless of what bytes the wire carries for it
+// (client rewrites, cross-model transforms, truncated-stream tails). A
+// wrong positional stamp is now caught LOUD on the server (the #8098
+// ledger gates: identity collision 400 / frozen-row 500) instead of being
+// prevented by a fingerprint that the incident turns could not pass.
+test("laneMsgIdsForOpenAiWire: reasoning_content byte drift still stamps by position (#8098)", () => {
     const branch = [
         { type: "message", id: "7777aaaa", message: { role: "assistant", content: [{ type: "thinking", thinking: "let me see", thinkingSignature: "reasoning_content" }, { type: "text", text: "a" }] } },
     ];
     const wire = [{ role: "assistant", content: "a", reasoning_content: "let me see…" }];
-    assert.equal(laneMsgIdsForOpenAiWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["7777aaaa"]);
 });
 
-test("laneMsgIdsForOpenAiWire: thinking flattened into content (requiresThinkingAsText compat) still bails", () => {
+test("laneMsgIdsForOpenAiWire: thinking flattened into content (requiresThinkingAsText compat) still stamps (#8098)", () => {
     // pi flattens thinking into a leading TEXT part under that compat flag —
-    // a think entry part vs a text wire part is NOT the proven lowering.
+    // positionally the element is still the assistant entry's.
     const branch = [
         { type: "message", id: "8888bbbb", message: { role: "assistant", content: [{ type: "thinking", thinking: "t", thinkingSignature: "x" }, { type: "text", text: "a" }] } },
     ];
     const wire = [{ role: "assistant", content: "t a" }];
-    assert.equal(laneMsgIdsForOpenAiWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForOpenAiWire(wire, branch), ["8888bbbb"]);
 });
 
 // ---------------------------------------------------------------------------

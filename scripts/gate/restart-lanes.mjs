@@ -72,6 +72,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { buildCorpus, CODEWORDS, gateRolloutCfg } from "./plugin-lanes.mjs";
+import { logFirstMatch, logMatches, logUnknownTools, readJsonl } from "./bounded-read.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WORK = process.env.RESTART_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "restart-lanes");
@@ -145,11 +146,6 @@ function hashStr(s) {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
   return Math.abs(h);
-}
-function readJsonl(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // MARK_RE: full deterministic codeword on a TITLE line — a refusal that quotes
@@ -398,7 +394,7 @@ async function runLane(agent) {
       // (source=registry-peek 200k, no fold) — 2026-11-15 clauder run: all
       // 3 fold assertions red. Same mechanism as plugin-lanes' harvestWireModels.
       try {
-        for (const m of fs.readFileSync(biliLog, "utf8").matchAll(/\[window\] model=([^\s]+) source=/g)) {
+        for (const m of logMatches(biliLog, /\[window\] model=([^\s]+) source=/g)) {
           if (!MODEL_IDS.includes(m[1]) && !claudeExtraModels.includes(m[1])) claudeExtraModels.push(m[1]);
         }
       } catch {}
@@ -556,7 +552,7 @@ async function runLane(agent) {
     }
     fs.writeFileSync(path.join(laneDir, "turn-t3.txt"), t3.out || "");
     record(agent, "t3 completes", t3.ok, t3.why.slice(0, 160));
-    const foldLog = /acp-compress-obs\] shrink (\d+)%/.exec(fs.existsSync(biliLog) ? fs.readFileSync(biliLog, "utf8") : "");
+    const foldLog = logFirstMatch(biliLog, /acp-compress-obs\] shrink (\d+)%/);
     record(agent, "small window fired the fold before the kills", afterFold > 0 && afterFold <= foldCap,
       `${afterFold} bytes forwarded under small window vs raw ${rawFiber}${foldLog ? ` (log: shrink ${foldLog[1]}%)` : ""}`);
 
@@ -750,8 +746,7 @@ async function runLane(agent) {
     record(agent, "lane driver", false, String(e).slice(0, 400));
   }
 
-  const logTxt = fs.existsSync(biliLog) ? fs.readFileSync(biliLog, "utf8") : "";
-  const unknownTool = (logTxt.match(/unknown tool "[^"]+"/gi) || []).slice(0, 3);
+  const unknownTool = logUnknownTools(biliLog, 3);
   record(agent, "no unknown-tool loops", unknownTool.length === 0, unknownTool.join(" | "));
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);

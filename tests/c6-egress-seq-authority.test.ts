@@ -1,6 +1,6 @@
 /** C6 (PR #7684): the egress flow is the SEQ authority for egress-on
  *  sessions — every message's ledgerSeq and every block's coordinate pair is
- *  the egress_flow.log_seq number, not a look-up into the frozen legacy
+ *  the egress_flow.rid number, not a look-up into the frozen legacy
  *  `messages` table.
  *
  *  Pre-fix, an egress-on session's block coordinates resolved through
@@ -13,8 +13,8 @@
  *
  *  Pinned here (harness pattern: tests/identity-consolidate-e2e.test.ts):
  *   A. live egress-on (plane ON): the kernel-input cores carry
- *      ledgerSeq = flow num (the renumbered citation space — the system
- *      row holds 0, the first real message 1), so a REAL
+ *      ledgerSeq = flow rid (the 2026-11-28 ruling citation space — the
+ *      system row is sentinel 0, the first real message rid 1), so a REAL
  *      kernel fold ATTESTS its interval [10,40] in flow number space; the
  *      stamped cores are per-turn views only — the bytes recorded into the
  *      flow carry no ledgerSeq (the identity hash already stripped it).
@@ -65,8 +65,8 @@ const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
     text: "lorem ipsum dolor sit amet conseq ".repeat(8) + i,
 })) as unknown as CoreMessage[];
 
-// fold m00010..m00040 (refs) = raw9..raw39 → flow nums 10..40 (the
-// renumbered citation space: system row = 0, raw0 = 1).
+// fold m00010..m00040 (refs) = raw9..raw39 → rids 11..41 (the rid
+// citation space: system row = 1, raw0 = 2).
 const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
 
 function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
@@ -158,10 +158,10 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
-        // --- (1) the stamp: ledgerSeq = flow num (system row = 0)
+        // --- (1) the stamp: ledgerSeq = flow rid (the system row is sentinel 0)
         const stamped = stampEgressSeqs(ustore()!, sid, ctx.messages) as BiliMessage[];
-        assert.equal(stamped[0]!.ledgerSeq, 1, "raw0 is flow num 1 (the system row is num 0)");
-        assert.equal(stamped[9]!.ledgerSeq, 10, "raw9 (ref m00010) is flow num 10");
+        assert.equal(stamped[0]!.ledgerSeq, 1, "raw0 is flow rid 1 (the system row is sentinel 0)");
+        assert.equal(stamped[9]!.ledgerSeq, 10, "raw9 (ref m00009) is flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
         const twice = stampEgressSeqs(ustore()!, sid, stamped) as BiliMessage[];
@@ -181,8 +181,8 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
         const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 10, "block startSeq = flow num of raw9 (m00010)");
-        assert.equal(blk.endSeq, 40, "block endSeq = flow num of raw39 (m00040)");
+        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of raw9 (m00009)");
+        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
 
         // --- (3) the flow bytes never carry a stamp
         const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
@@ -219,7 +219,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "pre-arm: the frozen-table space (b1=seq 0, b2=seq 1)");
 
         // the plane arms (marker saved) + one more live turn (flow grows:
-        // system=0, b1..b5 = 1..5) → rollback re-ingest binds from the FLOW
+        // system=1, b1..b5 = 2..6) → rollback re-ingest binds from the FLOW
         ctx.session.metadata["egressAuthority"] = true;
         const c5 = bm("c6-b5");
         ctx.messages = [...ctx.messages, c5];
@@ -236,7 +236,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         await store.writeNow(persistable(ctx2, ctx2.messages));
         const fRow = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-folded") as { start_seq: number; end_seq: number } | undefined;
         if (!fRow) throw new Error("b-folded not ingested");
-        assert.deepEqual([fRow.start_seq, fRow.end_seq], [11, 41], "the kernel attested interval wins over a vanished-id look-up (pre-fix: [-1,-1] no-claim)");
+        assert.deepEqual([fRow.start_seq, fRow.end_seq], [11, 41], "the kernel attested interval (arbitrary synthetic numbers) wins over a vanished-id look-up (pre-fix: [-1,-1] no-claim)");
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = prevFlag ?? "1";
         closeStore(store, dir, db);

@@ -36,7 +36,8 @@ export type ResponseFunctionCall = {
 
 export type ResponseFunctionCallOutput = {
   type: "function_call_output";
-  call_id: string;
+  /** Codex named notifications are standalone external context. */
+  call_id?: string;
   output: string;
   [key: string]: unknown;
 };
@@ -526,16 +527,19 @@ export function responsesToCore(
       }
       case "function_call_output": {
         const output = item as ResponseFunctionCallOutput;
+        const name =
+          output.call_id === undefined
+            ? undefined
+            : toolNames.get(output.call_id);
         const text =
           typeof output.output === "string"
             ? output.output
             : JSON.stringify(output.output);
         coreId = clusters.next(
           deriveCanonicalMessageId("tool", "tool-result", text, {
-            toolName: toolNames.get(output.call_id),
+            toolName: name,
           }),
         );
-        const name = toolNames.get(output.call_id);
         msgs.push({
           id: coreId,
           role: "tool",
@@ -717,7 +721,7 @@ function patchOriginalItem(
   if (original.type === "function_call_output") {
     return {
       ...original,
-      call_id: next.toolCallId ?? String(original.call_id ?? ""),
+      ...(next.toolCallId !== undefined ? { call_id: next.toolCallId } : {}),
       output: next.text ?? "",
     };
   }
@@ -1043,7 +1047,23 @@ export function coreToResponses(
         });
       } else if (message.contentType === "tool-call") {
         const callId = message.toolCallId ?? `call_${message.id}`;
-        if (customToolCallIds.has(callId)) {
+        // Raw-sidecar discipline (same as the reasoning branch below and the
+        // user-run flush above): when the source wire item is present and
+        // matches this core, re-emit it VERBATIM. Hosts that rewrite
+        // `text` after parse (citation-tag stamping, #8732 review lane) must
+        // not leak the rewrite into upstream tool-call arguments — arguments
+        // are structured JSON and the wire shape is golden-pinned.
+        const rawCall = raw as
+          | { type?: string; call_id?: unknown; name?: unknown }
+          | undefined;
+        const rawMatches =
+          rawCall != null &&
+          (rawCall.type === "function_call" ||
+            rawCall.type === "custom_tool_call") &&
+          rawCall.call_id === callId;
+        if (rawMatches) {
+          out.push(raw as ResponseInputItem);
+        } else if (customToolCallIds.has(callId)) {
           out.push({
             type: "custom_tool_call",
             call_id: callId,
@@ -1073,8 +1093,8 @@ export function coreToResponses(
         }
       }
     } else if (message.role === "tool") {
-      const callId = message.toolCallId ?? "";
-      if (customToolCallIds.has(callId)) {
+      const callId = message.toolCallId;
+      if (callId !== undefined && customToolCallIds.has(callId)) {
         out.push({
           type: "custom_tool_call_output",
           call_id: callId,
@@ -1082,8 +1102,9 @@ export function coreToResponses(
         } as ResponseInputItem);
       } else {
         out.push({
+          ...(raw?.type === "function_call_output" ? raw : {}),
           type: "function_call_output",
-          call_id: callId,
+          ...(callId !== undefined ? { call_id: callId } : {}),
           output: message.text ?? "",
         });
       }

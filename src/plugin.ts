@@ -77,7 +77,7 @@ import { currentContextObservation, recordContextObservation, settleUsageReport 
 import { billOutputUsage } from "./billing.js";
 import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, type WireProtocol } from "./util.js";
 import { stateDir } from "./paths.js";
-import { lookupToolUseIdSession, lookupToolWitness, recordToolUseId, recordToolWitness } from "./tool-ring.js";
+import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
 import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
@@ -87,13 +87,17 @@ import { isExternalSummaryBlock } from "./external-summary-marker.js";
 // via tsx and bundled via tsup). Shown in the /acp panel header, aligned with
 // billion-context-pi's `billion-context-pi@<version>` format.
 const PROXY_VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe — from dist/chunks/*.js the package root
+    // is two (not one) levels up; try each depth in turn.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 // Cooperative plugin protocol ("内外呼应", issue #1): an agent-side plugin
@@ -178,6 +182,21 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+// #7497: line-format compress args header — "m00150–m0220 optional topic" per
+// the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
+// acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
+// normalizeLineRef): anchored at line start, m/b refs, the separator set the
+// kernel accepts, m-refs padded to 5 digits. Mirrored, not imported: the host
+// already mirrors kernel rules at its seams (#17 discipline). The `m` flag
+// makes `^` match the start of EACH line (the kernel applies it to one entry's
+// head at a time; here we scan the whole content string for all range blocks).
+const LINE_REF_PAIR = /^([mb]\d{1,7})\s*(?:[-\u2013\u2014\u2026~\u2212\uFF0D]|\.{2,3}|to)\s*([mb]\d{1,7})\b/gim;
+function normalizeLineRef(raw: string): string {
+    const lower = raw.toLowerCase();
+    const digits = lower.slice(1);
+    return lower[0] === "b" ? `b${digits}` : `m${digits.padStart(5, "0")}`;
+}
+
 /** Reconnect legacy plugin blocks before the kernel mistakes their live carriers for orphans. */
 export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessage[]): number {
     const blocks = new Map<string, typeof session.state.blocks>();
@@ -191,11 +210,30 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const calls = new Map<string, Set<string>>();
     const results = new Map(messages.filter((m) => m.contentType === "tool-result" && m.toolCallId).map((m) => [m.toolCallId!, m.text ?? ""]));
     for (const message of messages) {
-        if (message.contentType !== "tool-call" || message.toolName !== "compress" || !message.toolCallId) continue;
+        if (message.contentType !== "tool-call" || !message.toolCallId || normalizeToolName(message.toolName ?? "") !== COMPRESS_TOOL_NAME) continue;
         try {
             const args = JSON.parse(message.text ?? "") as { content?: unknown; startId?: unknown; endId?: unknown };
-            for (const range of Array.isArray(args?.content) ? args.content : [args]) {
-                if (!range || typeof range.startId !== "string" || typeof range.endId !== "string") continue;
+            const ranges: Array<{ startId: string; endId: string }> = [];
+            if (Array.isArray(args?.content)) {
+                for (const range of args.content) {
+                    if (range && typeof range.startId === "string" && typeof range.endId === "string") {
+                        ranges.push({ startId: range.startId, endId: range.endId });
+                    }
+                }
+            } else if (typeof args?.content === "string") {
+                // #7497: line format — content is a plain string of line blocks
+                // ("m00150–m0220 topic\n<summary>…"). Extract the range from each
+                // header line (aligned with the kernel's parseLineEntry surface).
+                // Previously this fell through to the flat {startId,endId} branch
+                // and matched nothing, so line-format plugin_ blocks were never
+                // reconciled and the kernel judged their re-sent carriers orphans.
+                for (const m of args.content.matchAll(LINE_REF_PAIR)) {
+                    ranges.push({ startId: normalizeLineRef(m[1]!), endId: normalizeLineRef(m[2]!) });
+                }
+            } else if (typeof args?.startId === "string" && typeof args?.endId === "string") {
+                ranges.push({ startId: args.startId, endId: args.endId });
+            }
+            for (const range of ranges) {
                 const key = JSON.stringify([range.startId, range.endId]);
                 if (!blocks.has(key)) continue;
                 const ids = calls.get(key) ?? new Set<string>();
@@ -220,13 +258,16 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
 }
 
 const VERSION = (() => {
-    try {
-        const here = fileURLToPath(import.meta.url);
-        const pkg = path.join(path.dirname(here), "..", "package.json");
-        return (JSON.parse(fs.readFileSync(pkg, "utf8")).version as string) ?? "dev";
-    } catch {
-        return "dev";
+    // #8131 / KDD #26: chunk-safe, same depth ladder as PROXY_VERSION above.
+    const here = fileURLToPath(import.meta.url);
+    for (const rel of ["..", "../..", "../../.."]) {
+        try {
+            return (JSON.parse(fs.readFileSync(path.join(path.dirname(here), rel, "package.json"), "utf8")).version as string) ?? "dev";
+        } catch {
+            // next depth, then "dev"
+        }
     }
+    return "dev";
 })();
 
 function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
@@ -1545,7 +1586,37 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    return view.length > 0 ? rebuildCoreFromLog(view) : null;
+    // #8751: capture-time reply rows (msgid="") are server replies recorded at
+    // generation time. They are NOT part of the client's conversation and carry
+    // no kernel ref (never presented to the kernel — refs are minted only for
+    // request messages during prepare), so forkSnapshot's ref check would 409
+    // the whole snapshot route on them. NOT every "" row is a capture row,
+    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
+    // stale-harvest exemption) ARE presented request messages and carry kernel
+    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
+    // pluginSnapshot (which includes them) and a degenerate fork silently drops
+    // tool history. So only the un-echoed capture reply rows stay out, told
+    // apart by content shape (the same isToolForm the record path and the
+    // citation overlay use). This keeps the op-log source consistent with the
+    // in-memory pluginSnapshot, which deliberately never appends the reply
+    // (handoff-response save()). The client's conversation is the host-msgid
+    // rows plus tool continuations; only the trailing un-echoed capture row
+    // stays out of the fork identity source.
+    const conversation = view.filter((r) => {
+        if (r.msgid !== "") return true;
+        try {
+            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
+            return (
+                m.contentType === "tool-call" ||
+                m.contentType === "tool-result" ||
+                m.role === "tool" ||
+                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+            );
+        } catch {
+            return false; // not core JSON — not a tool continuation either
+        }
+    });
+    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -2976,15 +3047,19 @@ export async function pipePluginChatWithStrip(
     let replyPart = 0;
     let lastReplyEntry = "";
     let replyTool = 0;
-    const appendReply = (field: string, index: number, text: string) => {
+    const appendReply = (field: string, index: number, text: string): void => {
         if (!reply || !text || (protocol !== "anthropic" && index !== 0)) return;
         const base = `${index}:${field}`;
-        if (lastReplyEntry !== base) replyPart++;
+        if (lastReplyEntry !== base) {
+            replyPart++;
+        }
         lastReplyEntry = base;
         reply.append(`text_${replyPart}`, field === "content" || field === "text" ? "text" : "reasoning", text);
     };
     const setReplyTool = (key: string, name: string, id: string, args: string, start = false) => {
-        if (start) lastReplyEntry = "";
+        if (start) {
+            lastReplyEntry = "";
+        }
         reply?.tool(key, name, id, args);
     };
     let sawReplyError = false;
@@ -3496,9 +3571,9 @@ export async function pipePluginChatWithStrip(
         for (const s of streams.values()) {
             const tail = s.filter.flush();
             if (tail.length > 0) {
-                out += syntheticTail(s, tail);
                 const replyIndex = protocol === "anthropic" ? s.index + (inRetry ? retryIndexOffset : 0) : s.index;
                 appendReply(s.field, replyIndex, tail);
+                out += syntheticTail(s, tail);
                 proseAcc += tail;
                 if (s.field === "content" || s.field === "text") {
                     visibleTextChars += tail.length;
@@ -3814,7 +3889,9 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
-            if (field && typeof cb?.[field] === "string") appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            if (field && typeof cb?.[field] === "string") {
+                appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
+            }
             // #2248: raw exit — content_block_start payloads never enter the filter.
             auditRawForward(rawEvent);
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
@@ -3935,6 +4012,28 @@ export async function pipePluginChatWithStrip(
             return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
         }
         let rebuilt: Record<string, unknown> | null = null;
+        // #8751: replace a part's wire text at (ci, pi) — clones the frame's
+        // candidates lazily so a fast-path part rides the same rebuild as the
+        // slow path's.
+        const setPartText = (ci: number, pi: number, text: string): void => {
+            if (!rebuilt) {
+                rebuilt = {
+                    ...ev,
+                    candidates: candidates.map((c) => {
+                        if (!c || typeof c !== "object") return c;
+                        const cand = { ...(c as Record<string, unknown>) };
+                        const cont = cand["content"];
+                        if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
+                            const cc = cont as Record<string, unknown>;
+                            cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
+                        }
+                        return cand;
+                    }),
+                };
+            }
+            const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
+            rparts[pi] = { ...rparts[pi], text };
+        };
         let droppedText = false;
         let keptText = false;
         let hadText = false;
@@ -4049,26 +4148,7 @@ export async function pipePluginChatWithStrip(
                     }
                 }
                 if (changed) {
-                    // Deep enough clone of the frame's candidates that the
-                    // rebuilt part's text can be replaced without mutating the
-                    // parsed event (callers keep `ev` for logs/usage).
-                    if (!rebuilt) {
-                        rebuilt = {
-                            ...ev,
-                            candidates: candidates.map((c) => {
-                                if (!c || typeof c !== "object") return c;
-                                const cand = { ...(c as Record<string, unknown>) };
-                                const cont = cand["content"];
-                                if (cont && typeof cont === "object" && Array.isArray((cont as Record<string, unknown>)["parts"])) {
-                                    const cc = cont as Record<string, unknown>;
-                                    cand["content"] = { ...cc, parts: (cc["parts"] as unknown[]).map((q) => (q && typeof q === "object" ? { ...(q as Record<string, unknown>) } : q)) };
-                                }
-                                return cand;
-                            }),
-                        };
-                    }
-                    const rparts = (((rebuilt["candidates"] as Record<string, unknown>[])[ci]["content"] as Record<string, unknown>)["parts"] as Record<string, unknown>[]);
-                    rparts[pi] = { ...rparts[pi], text: clean };
+                    setPartText(ci, pi, clean);
                 }
             }
         }
@@ -4623,7 +4703,7 @@ export async function pipePluginResponsesWithStrip(
     const replyItems = new Map<number, Record<string, unknown>>();
     let replyBytes = 0;
     let replyDropped = false;
-    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false) => {
+    const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
         const index = Number(meta["output_index"] ?? 0);
         const existing = replyItems.get(index);
@@ -5573,6 +5653,11 @@ export async function pipePluginJson(
     }
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
+        // #8759: save() still mints the reply's rid and records the captured row
+        // in the flow table. The serve-time wire stamp is retired — the reply body
+        // goes out clean, and the rid lives in the flow table (a row's acp tag is
+        // derived from that rid, not stamped onto the wire), so the client reads the
+        // rid from the flow table, not the reply.
         reply?.save();
     }
     if (mutated && json) {

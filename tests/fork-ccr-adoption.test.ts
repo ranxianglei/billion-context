@@ -42,6 +42,16 @@ process.env.BILI_PERSIST = "0";
 // off) — this suite reads the companion session ENVELOPE off disk, so pin
 // the dual-write writer explicitly.
 process.env.BILI_STORAGE_JSON_WRITER = "on";
+// #8452 flipped egressPlane default ON; the egress tier creates only the
+// 7-table core+egress schema, NOT the 12 legacy tables. This suite is a
+// LEGACY-storage test — #1341 fork adoption reads the companion envelope and
+// test #5 ("child persists its own companion and survives a proxy restart")
+// drives a real SessionStore over the legacy `blocks` table, which egress-on
+// never creates ("no such table: blocks" → resident metadata refuses the
+// thinned view). Tests 1-4 never touch the store, so the pin is inert for
+// them; pin egress OFF so the legacy tier materializes. Same class as the
+// other #8452 collateral pins (see side-request-isolation #8206).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const LIMIT = 200_000;
 const META = { protocol: "openai" as const, upstreamOrigin: "http://upstream.example/v1" };

@@ -58,17 +58,17 @@ entries:
     default: "unset (off)"
     env: BILI_DUMP_MAX_TOTAL_BYTES
     group: diagnostics
-    desc_en: "Total-size cap for debug dump dirs (dumps/, raw/, SSE dump dir); oldest files deleted first when exceeded (floor 1 MiB). Dumps have no rotation by default and can grow tens of GB/day under active capture (#2412)."
-    desc_zh: "调试转储目录（dumps/、raw/、SSE dump 目录）的总大小上限；超限时按最旧优先删除（下限 1 MiB）。转储默认无任何轮转，持续捕获下每天可增长数十 GB（#2412）。"
-    desc_ja: "デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。デフォルトではダンプにローテーションがなく、アクティブなキャプチャ下では 1 日に数十 GB まで増加する可能性があります（#2412）。"
+    desc_en: "Total-size cap for debug dump dirs (dumps/, raw/, SSE dump dir); oldest files deleted first when exceeded (floor 1 MiB). The byte cap stays opt-in — the 3-day age cap below covers routine growth (measured ~63 GB/day under active capture, #2412)."
+    desc_zh: "调试转储目录（dumps/、raw/、SSE dump 目录）的总大小上限；超限时按最旧优先删除（下限 1 MiB）。字节上限仍为可选——下方的 3 天年龄上限覆盖日常增长（实测活跃捕获下约 63 GB/天，#2412）。"
+    desc_ja: "デバッグダンプディレクトリ（dumps/、raw/、SSE ダンプディレクトリ）の総サイズ上限。超過時は最も古いファイルから削除されます（下限 1 MiB）。バイト上限は任意のまま — 日常増加は下記の 3 日年齢上限がカバーします（アクティブなキャプチャで 1 日約 63 GB を測定、#2412）。"
   - key: diagnostics.maxAgeDays
     type: number
-    default: "unset (off)"
+    default: "3"
     env: BILI_DUMP_MAX_AGE_DAYS
     group: diagnostics
-    desc_en: "Age cap in days for debug dump dirs; files older than this are deleted (floor 1 h). Off by default."
-    desc_zh: "调试转储目录的保留天数上限；超过该天数的文件被删除（下限 1 小时）。默认关闭。"
-    desc_ja: "デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。デフォルトではオフです。"
+    desc_en: "Age cap in days for debug dump dirs; files older than this are deleted (floor 1 h). **On by default at 3 days** (#2412 — the write-only dirs have no other rotation and can fill a disk in days); a one-shot startup sweep reaps stale dumps even while capture is toggled off. Set `0` (or a negative value) in the config file or env to opt out entirely."
+    desc_zh: "调试转储目录的保留天数上限；超过该天数的文件被删除（下限 1 小时）。**默认开启，保留 3 天**（#2412 —— 这些目录只写不清，几天就能占满磁盘）；启动时还有一次清扫，捕获关闭时也能清掉陈旧转储。配置文件或环境变量设为 `0`（或负数）可完全关闭。"
+    desc_ja: "デバッグダンプディレクトリの日数ベースの年齢上限。これより古いファイルは削除されます（下限 1 h）。**デフォルトでは 3 日で ON**（#2412 — 書込み専用のディレクトリには他のローテーションがなく、数日でディスクを満たし得る）；キャプチャを OFF にしても、起動時の一括スイープが古いダンプを回収する。設定ファイルまたは環境変数で `0`（または負値）にすれば完全に無効化できる。"
   - key: diagnostics.logRetentionHours
     type: number
     default: "48 (floor 1)"

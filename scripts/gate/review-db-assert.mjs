@@ -1,0 +1,563 @@
+#!/usr/bin/env node
+// ---------------------------------------------------------------------------
+// review-db-assert.mjs — review-marathon ledger reconciliation verdict.
+//
+// The review marathon (plugin-lanes.mjs runReviewLane) drives a real
+// multi-turn code-review session on opencode2 (target: PR #8728) and
+// reconciles the HOST's own message store against bili's egress op-log plane:
+//
+//   R1  opencode.db messages <-> egress_flow msgids: post-#8751 shape
+//       (#8778) — the flow side (deduped, first occurrence, real host
+//       msgids only) must be an exact PREFIX of the host ledger: every
+//       converged message echoed in order, nothing extra. The pending tail
+//       (the current turn's replies — recorded idless at generation time,
+//       echoed only by the NEXT request) must be assistant messages, and
+//       the idless capture rows after every real row must cover EVERY
+//       pending message by assistant-role count (a tool-result row cannot
+//       masquerade as a reply capture — review round 1, A#2/B F2). The
+//       system sentinel (msgid='egress-system') is excluded from the flow
+//       side; '' (transient pre-echo, #8751) and acp_summary_* /
+//       acp_turn_sep_* (ordering-repair carriers, review round 1, A#5/B
+//       F1) rows are non-host kernel artifacts — excluded and reported by
+//       count.
+//   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
+//       (I splices after payload.after, D removes the pos span
+//       payload.{start,end}, U rewrites the write clock) compared row-for-
+//       row against egress_state (rid, msgid, part_num, pos, op_seq).
+//       UNCONDITIONAL since audit F1 (2026-12-16): the old no-fold branch
+//       compared only rid sets and passed state-materialization bugs green;
+//       the replay handles dRows === 0 correctly (pure I/U replay).
+//   R3  egress_block_flow <-> egress_block_state replay (live-set + dual
+//       clock; passes vacuously with a note when the session never folded).
+//   R3b block I coords join real flow rids/msgids (#8098 shape; audit F8 —
+//       added 2026-12-16; vacuous-with-note when the session never folded).
+//   R4  no holes in the autoincrement ids: flow rids dense from 0, flow
+//       op_seq dense from 1, and the plane actually recorded rows.
+//   R5  every real flow message carries its acp tag: bytes text contains
+//       <acp ...>m<rid padded to 5></acp> (kernel ref derivation,
+//       src/storage/egress-block.ts:375). Measured as-is — the owner
+//       expects gaps today; the check reports which rids lack a tag.
+//   R6  reply-write timing (final turn): the LAST opencode assistant message
+//       is in egress_flow with a rid assigned after the server responded —
+//       converged as an echo row (msgid lookup) or, the normal post-#8751
+//       final-turn shape (#8778), pending as idless generation-time capture
+//       row(s) after every real row (owner spec: flow must write the reply
+//       before the client's next request; per-turn intermediates are
+//       checked live by the lane).
+//   R7  the no-U contract (2026-12-16 owner ruling: a U row in the egress
+//       table is an error). Accepted rows are frozen — the ledger's bytes
+//       win and drift is dropped, never recorded as an update (the product
+//       enforces this in applyEgressFreeze + the record-only U drop in
+//       recordEgressTurn; this check is the table-side assertion).
+//
+// --proxy (record-only, non-plugin lane): the host carries NO message
+// identity, so the plane records every row idless (msgid '') and never
+// stamps acp ref tags. R2/R3/R4 are plane-internal and reused as-is; the
+// host-facing checks measure the proxy invariants instead:
+//   R1  identity discipline: no non-sentinel row may carry a host msgid
+//       (a real msgid = host identity leaked into the plane, H6 invariant);
+//       coverage (flowRows vs hostMessages) is reported, not asserted equal.
+//   R5  citation-space key: every idless row carries its core `id` inside
+//       its bytes (src/storage/egress-block.ts:358-373 keys cold-restart
+//       citations by it — a row without one drops out of the citation space).
+//   R6  the last recorded ASSISTANT row (role from its core bytes) carries a
+//       server-issued rid; replies are recorded idless by recordEgressReply
+//       (src/server/egress-lane-io.ts:733).
+//   R7  ZERO U rows of any kind — proxy is the strictest form: the review
+//       workload never refreshes the standing prompt, so even the system
+//       cache-anchor U (the one designed exception, armed lanes) is an error
+//       here. The historical failure this catches: generation-time rows and
+//       their echoes differ (the host re-serializes tool arguments, the
+//       kernel restamps sidecars between generation and echo), and the
+//       pre-fix record-only diff recorded every such drift as a U (71 rows
+//       in the first proxy run).
+//   R8  egress_debug evidence + no plugin headers on the wire (audit F9 —
+//       added 2026-12-16): the door recorded the session's requests, and no
+//       recorded inbound request carried an x-bili-plugin / x-bili-env /
+//       x-bili-msg-ids header — the record-only non-plugin premise measured
+//       at the wire level (R1 covers the flow side).
+//
+//   node review-db-assert.mjs --oc-db <opencode.db> --bili-db <index.db>
+//                             --session <ses_...> [--proxy] [--json <out>]
+//
+// exit 0 = all PASS · 1 = at least one FAIL · 2 = a database/session is
+// absent (nothing to assert; the lane records the failure with the exit
+// code in the note).
+// ---------------------------------------------------------------------------
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+
+const argv = process.argv.slice(2);
+const argOf = (name, dflt) => {
+  const i = argv.indexOf(name);
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
+};
+const ocPath = argOf("--oc-db", null);
+const biliPath = argOf("--bili-db", null);
+const sess = argOf("--session", null);
+const jsonOut = argOf("--json", null);
+// --proxy: the record-only non-plugin lane (host carries no message identity;
+// every flow row is idless msgid ''). See the header block for what changes.
+const proxy = argv.includes("--proxy");
+
+if (!ocPath || !fs.existsSync(ocPath)) { console.error(`SKIP oc-db absent — ${ocPath || "<no path>"}`); process.exit(2); }
+if (!biliPath || !fs.existsSync(biliPath)) { console.error(`SKIP bili-db absent — ${biliPath || "<no path>"}`); process.exit(2); }
+if (!sess) { console.error("FAIL session — --session <ses_...> is required"); process.exit(1); }
+
+const openRo = (p) => new DatabaseSync(`file:${p}?mode=ro`, { readOnly: true });
+const oc = openRo(ocPath);
+const bili = openRo(biliPath);
+
+const results = [];
+const record = (name, ok, note) => {
+  results.push({ name, ok, note: String(note).slice(0, 300) });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${String(note).slice(0, 300)}` : ""}`);
+};
+
+const pad5 = (n) => "m" + String(n).padStart(5, "0");
+const dedup = (arr) => { const seen = new Set(); const out = []; for (const x of arr) if (!seen.has(x)) { seen.add(x); out.push(x); } return out; };
+// core-bytes helpers (proxy mode): every flow row's bytes is the CORE message
+// JSON ({id, role, ...}) — the same shape rebuildCoreFromLog parses
+// (src/server/egress-serve.ts:46-63), so id/role are always present.
+const bytesJson = (b) => {
+  const s = b instanceof Uint8Array ? Buffer.from(b).toString("utf8") : String(b ?? "");
+  if (!s.startsWith("{")) return undefined;
+  try { return JSON.parse(s); } catch { return undefined; }
+};
+const coreRole = (r) => { const j = bytesJson(r.bytes); return j && typeof j.role === "string" ? j.role : undefined; };
+
+// ---- host message store -----------------------------------------------------
+const ocMsgs = oc.prepare(
+  "SELECT id, type, seq FROM session_message WHERE session_id = ? AND type IN ('user','assistant') ORDER BY seq ASC",
+).all(sess);
+const ocIds = dedup(ocMsgs.map((r) => r.id));
+
+// ---- egress plane -----------------------------------------------------------
+const flowRows = bili.prepare(
+  "SELECT op_seq, row_type, rid, msgid, part_num, type, payload, bytes FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
+).all(sess);
+const stateRows = bili.prepare(
+  "SELECT rid, msgid, part_num, pos, op_seq, role, type FROM egress_state WHERE session_id = ? ORDER BY rid ASC",
+).all(sess);
+const blockFlow = bili.prepare(
+  "SELECT op_seq, flow_op_seq, row_type, block_id, payload FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq ASC",
+).all(sess);
+const blockState = bili.prepare("SELECT block_id, pos, op_seq, flow_op_seq FROM egress_block_state WHERE session_id = ?").all(sess);
+
+const flowI = flowRows.filter((r) => r.row_type === "I");
+const dRows = flowRows.filter((r) => r.row_type === "D");
+const sysSentinel = (r) => r.msgid === "egress-system";
+
+// Kernel-minted carrier msgids — never host identity, never in the host ledger:
+// the fold's acp_summary_<blockId> summary carrier AND the Responses ordering
+// repair's acp_turn_sep_<n> separator (turn-separator.ts, #2627). Both review
+// lanes speak the Responses wire (plugin-lanes.mjs:1877/:1914
+// wireApi:"openai-responses"), so separator rows are REAL traffic on the
+// native lane too (run4 proxy rv4: rid=147 msgid=acp_turn_sep_1) — every
+// consumer of "host msgid" identity must exclude both prefixes symmetrically
+// (review round 1, B F1: native R1 alone excluding only acp_summary_ would
+// false-red the moment the ordering repair fires).
+const isCarrierId = (m) => typeof m === "string" && (m.startsWith("acp_summary_") || m.startsWith("acp_turn_sep_"));
+
+// ---- native host/egress ledger reconciliation (computed once, shared by R1 & R6) ----
+// #8751 (2026-12-16, "capture server replies at generation time"): every mode now
+// records the server reply into egress_flow at generation time with msgid="" (the
+// client has not minted an id yet); the reply's HOST msgid only appears in the NEXT
+// request's echo rows. A strict count+order equality of the host ledger (the
+// pre-#8751 shape) is therefore structurally unattainable for the PENDING tail — the
+// current turn's replies, and in the final turn ALL trailing replies (no next request
+// ever comes). Measured shape (out-20261216-master-oc2-fix3-merged, session
+// ses_d818d2ff9ffezEMFavghJ8UsDD): echo rows precede the next user row, the flow
+// msgid set is an exact prefix of the host ledger, and the uncovered tail is covered
+// by idless capture rows after every real row. Post-#8751 reconciliation (#8778,
+// review round 1 A#2/#3/#5 + B F1/F2):
+//   • the flow msgid set (carriers excluded) must be an exact PREFIX of the host
+//     ledger — converged messages echoed in order, nothing extra tolerated;
+//   • the pending tail must be assistant messages, and the idless capture tail
+//     (msgid="", rid non-null, after every real row) must cover EVERY pending
+//     message by COUNT OF ASSISTANT-ROLE rows: a client tool-result row is
+//     idless too (h_ demotion, egress-record.ts:882, role "tool") and must not
+//     stand in for a missing reply capture (B F2 — native capture failure is
+//     silent: handoff-response.ts:158 try/catch swallows, the fallback
+//     recordEgressReply returns false for host sessions, so the only teeth are
+//     here); multi-part replies only add rows, so the count direction is sound.
+const nativeRecon = proxy ? null : (() => {
+  const flowAll = dedup(flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !isCarrierId(r.msgid)).map((r) => r.msgid));
+  let firstDiv = -1;
+  for (let i = 0; i < Math.max(ocIds.length, flowAll.length); i++) {
+    if (ocIds[i] !== flowAll[i]) { firstDiv = i; break; }
+  }
+  const prefixOk = firstDiv < 0 || firstDiv === flowAll.length;
+  const pending = prefixOk ? ocIds.slice(flowAll.length) : [];
+  const typeOf = new Map(ocMsgs.map((r) => [r.id, r.type]));
+  const pendingNonAsst = pending.filter((id) => typeOf.get(id) !== "assistant");
+  const lastRealOpSeq = flowI.reduce((m, r) => (r.msgid !== "" && r.msgid != null && !sysSentinel(r) ? Math.max(m, r.op_seq) : m), 0);
+  const captureTail = flowI.filter((r) => r.msgid === "" && !sysSentinel(r) && r.op_seq > lastRealOpSeq);
+  const tailAsst = captureTail.filter((r) => coreRole(r) === "assistant");
+  const captureTailOk = pending.length === 0 || (tailAsst.length >= pending.length && captureTail.every((r) => r.rid !== null && r.rid !== undefined));
+  return { flowAll, firstDiv, prefixOk, pending, pendingNonAsst, lastRealOpSeq, captureTail, tailAsst, captureTailOk };
+})();
+
+// ---- R1: opencode.db <-> egress_flow msgid reconciliation -------------------
+if (proxy) {
+  // PROXY identity discipline: the host carries no message identity, so the
+  // plane must record every non-sentinel row idless (msgid '') — a real msgid
+  // on any row means host identity leaked into the plane (self-minted h_
+  // hashes are the classic form; the H6 invariant). Coverage is REPORTED,
+  // not asserted equal: wire parts and tool rows do not map 1:1 onto host
+  // messages, so only the leak direction is a hard failure.
+  const nonSentinel = flowI.filter((r) => !sysSentinel(r));
+  // Server-issued carriers are NOT host identity (isCarrierId, defined above):
+  // counting either prefix as a leak would false-FAIL the moment an ordering
+  // repair fires (run4 proxy rv4: rid=147 msgid=acp_turn_sep_1). Only a real
+  // host msgid (e.g. a self-minted h_ hash) is a leak.
+  const isCarrier = (r) => isCarrierId(r.msgid);
+  const carriers = nonSentinel.filter(isCarrier);
+  const leaked = nonSentinel.filter((r) => r.msgid !== "" && !isCarrier(r));
+  record(
+    "R1 proxy identity discipline: plane rows carry no host msgid ('' / carriers only)",
+    leaked.length === 0 && nonSentinel.length > 0,
+    `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + leaked.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}`,
+  );
+} else {
+  // Post-#8751 reconciliation (#8778) — shared computation in nativeRecon above
+  // (review round 1: carrier exclusion A#5/B F1, count+role coverage A#2/B F2).
+  // Teeth kept in both directions: a missing middle message still fails (the
+  // prefix diverges); a pending tail whose capture coverage is short (by count
+  // of assistant-role rows) still fails.
+  const { flowAll, firstDiv, prefixOk, pending, pendingNonAsst, captureTail, tailAsst, captureTailOk } = nativeRecon;
+  const emptyRows = flowI.filter((r) => r.msgid === "").length;
+  const carrierRows = flowI.filter((r) => isCarrierId(r.msgid)).length;
+  const ok = prefixOk && pendingNonAsst.length === 0 && captureTailOk;
+  record(
+    "R1 opencode.db messages ⊆ egress_flow msgids (exact prefix + pending tail covered by capture rows)",
+    ok,
+    `opencode=${ocIds.length} flow=${flowAll.length} (''-rows=${emptyRows} carriers=${carrierRows})${firstDiv < 0 ? "" : ` first divergence at position ${firstDiv}: opencode=${ocIds[firstDiv] ?? "(end)"} flow=${flowAll[firstDiv] ?? "(end)"}`} | pending=${pending.length} (non-assistant=${pendingNonAsst.length}) capture-tail=${captureTail.length}(${tailAsst.length}-asst)${prefixOk ? "" : " PREFIX DIVERGED"}${pendingNonAsst.length ? " [pending tail must be assistant replies]" : ""}${pending.length > 0 && tailAsst.length < pending.length ? ` [capture tail covers ${tailAsst.length} of ${pending.length} pending — assistant-role rows]` : ""}`,
+  );
+}
+
+// ---- R2: egress_flow <-> egress_state ---------------------------------------
+{
+  // Audit F1 (2026-12-16): the old no-fold special case compared ONLY rid
+  // sets — a state-materialization bug (wrong pos, stale op_seq, msgid or
+  // part_num diverging between flow and state) passed green. The replay
+  // below handles dRows === 0 correctly (no D ops → pure I/U replay), so it
+  // runs UNCONDITIONALLY: every state row is compared per-attribute against
+  // a faithful applyOpsToState replay, folded or not.
+  {
+    // Faithful replay of applyOpsToState (src/storage/egress-state.ts): the
+    // live view is a POS-ORDERED list. I splices after an anchor rid
+    // (payload.after), D removes the POS span between two rid endpoints
+    // (payload {start,end} — NOT a numeric rid range), U rewrites in place.
+    // State rows must match (rid, msgid, part_num), the write clock (op_seq)
+    // and the pos alignment.
+    const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
+    const live = [];
+    let corrupt = null;
+    for (const r of flowRows) {
+      const p = safeJson(r.payload);
+      if (r.row_type === "I") {
+        const entry = { rid: r.rid, msgid: r.msgid, part_num: r.part_num, op_seq: r.op_seq };
+        if (p.after === null || p.after === undefined) { live.unshift(entry); continue; }
+        const at = live.findIndex((x) => x.rid === p.after);
+        if (at < 0) { corrupt = `I op ${r.op_seq}: anchor rid ${p.after} not live`; break; }
+        live.splice(at + 1, 0, entry);
+      } else if (r.row_type === "D") {
+        const si = live.findIndex((x) => x.rid === p.start);
+        const ei = live.findIndex((x) => x.rid === p.end);
+        if (si < 0 || ei < 0) { corrupt = `D op ${r.op_seq}: endpoint rid ${si < 0 ? p.start : p.end} not live`; break; }
+        if (si > ei) { corrupt = `D op ${r.op_seq}: range inverted (${p.start}..${p.end})`; break; }
+        live.splice(si, ei - si + 1);
+      } else if (r.row_type === "U") {
+        const i = live.findIndex((x) => x.rid === r.rid);
+        if (i < 0) { corrupt = `U op ${r.op_seq}: rid ${r.rid} not live`; break; }
+        live[i] = { ...live[i], op_seq: r.op_seq };
+      }
+    }
+    const stateByRid = new Map(stateRows.map((s) => [s.rid, s]));
+    const mism = [];
+    live.forEach((v, pos) => {
+      const s = stateByRid.get(v.rid);
+      if (!s) { if (mism.length < 4) mism.push(`live rid ${v.rid} missing from state`); return; }
+      if (s.msgid !== v.msgid) { if (mism.length < 4) mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
+      if ((s.part_num ?? null) !== (v.part_num ?? null)) { if (mism.length < 4) mism.push(`rid ${v.rid} part_num mismatch`); return; }
+      if (s.pos !== pos) { if (mism.length < 4) mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
+      if (s.op_seq !== v.op_seq) { if (mism.length < 4) mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
+    });
+    const extra = stateRows.filter((s) => !live.some((x) => x.rid === s.rid));
+    record(
+      "R2 egress_state == egress_flow replay (per-row rid+msgid+part_num+pos+op_seq, folded or not)",
+      !corrupt && mism.length === 0 && extra.length === 0,
+      corrupt || `D-rows=${dRows.length} live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + mism.join("; ") : ""}`,
+    );
+  }
+}
+
+// ---- R3: egress_block_flow <-> egress_block_state replay ---------------------
+{
+  const live = new Map(); // block_id -> { op_seq, flow_op_seq }
+  const neverD = new Set();
+  for (const r of blockFlow) {
+    if (!r.block_id) continue;
+    if (r.row_type === "I" || r.row_type === "U") live.set(r.block_id, { op_seq: r.op_seq, flow_op_seq: r.flow_op_seq });
+    else if (r.row_type === "D") { live.delete(r.block_id); neverD.delete(r.block_id); }
+    if (r.row_type !== "D") neverD.add(r.block_id);
+  }
+  const stateByBlock = new Map(blockState.map((r) => [r.block_id, r]));
+  const orphans = [...stateByBlock.keys()].filter((b) => !blockFlow.some((r) => r.row_type === "I" && r.block_id === b));
+  const missingLive = [...neverD].filter((b) => !stateByBlock.has(b));
+  const clockSkew = [...stateByBlock.entries()].filter(([b, s]) => {
+    const f = blockFlow.find((r) => r.block_id === b && r.op_seq === s.op_seq);
+    return !f || f.flow_op_seq !== s.flow_op_seq;
+  }).map(([b]) => b);
+  const nBlocks = new Set(blockFlow.filter((r) => r.row_type === "I").map((r) => r.block_id)).size;
+  record(
+    "R3 egress_block_state == egress_block_flow replay (live set + dual clock)",
+    orphans.length === 0 && missingLive.length === 0 && clockSkew.length === 0,
+    `blocks=${nBlocks} state=${stateByBlock.size} live=${neverD.size} orphans=${orphans.length} missingLive=${missingLive.length} clockSkew=${clockSkew.length}${nBlocks === 0 ? " (no folds this session — vacuous)" : ""}`,
+  );
+}
+
+// ---- R3b: block I coords join real flow rows (#8098 shape) -------------------
+// Audit F8 (2026-12-16): R3 replays block state against block flow but never
+// checked the block COORDS against the message flow — a fold booking a block
+// whose startSeq/endSeq reference nonexistent rids passed green. Mirrors the
+// native lane's check (scripts/gate/egress-db-assert.mjs, "block I rows:
+// startSeq/endSeq > 0 and join real flow rids/msgids").
+{
+  const ridSet = new Set(flowRows.map((x) => x.rid).filter((x) => x !== null && x !== undefined));
+  const flowMsgs = new Set(flowRows.map((x) => x.msgid));
+  // Review round 2 (agent A, 2026-12-16): the msgid-bounds join must be
+  // idless-aware. In a record-only session every flow row's msgid column is
+  // "" (or a carrier sentinel), while the block bounds ARE bytes.id-space
+  // core ids (the citation-space keys of ruling 7439-2) — they could never
+  // be found in the msgid column, so ANY folded proxy session would fail
+  // R3b even with correct coords (and the lane consumes the gate exit
+  // status). Add the citation-space key of every empty/NULL-msgid row (the
+  // same extraction R5 uses; D rows included — the product's coord index
+  // keys retired rows too). Armed rows carry real msgids and never match.
+  for (const r of flowRows) {
+    if (r.msgid) continue;
+    const b = bytesJson(r.bytes);
+    if (b && typeof b.id === "string" && b.id.length > 0) {
+      flowMsgs.add(b.id);
+      flowMsgs.add(String(b.id).split("#")[0]);
+    }
+  }
+  let checked = 0;
+  const bad = [];
+  for (const r of blockFlow) {
+    if (r.row_type !== "I" || r.block_id === "b0") continue;
+    let p;
+    try { p = JSON.parse(r.payload); } catch { bad.push(`${r.block_id}:payload-not-json`); continue; }
+    if (typeof p.startSeq !== "number" || typeof p.endSeq !== "number" || p.startSeq <= 0 || p.endSeq < p.startSeq) {
+      bad.push(`${r.block_id}:startSeq=${p.startSeq}/endSeq=${p.endSeq}`);
+      continue;
+    }
+    checked++;
+    for (let rid = p.startSeq; rid <= p.endSeq; rid++) {
+      if (!ridSet.has(rid)) { bad.push(`${r.block_id}:rid ${rid} not in flow`); break; }
+    }
+    if (p.startMsgid && !flowMsgs.has(String(p.startMsgid).split("#")[0])) bad.push(`${r.block_id}:startMsgid ${p.startMsgid} unknown`);
+    if (p.endMsgid && !flowMsgs.has(String(p.endMsgid).split("#")[0])) bad.push(`${r.block_id}:endMsgid ${p.endMsgid} unknown`);
+  }
+  record(
+    "R3b block I coords join real flow rids/msgids (#8098 shape)",
+    bad.length === 0,
+    bad.length === 0 ? `checked ${checked} block I row(s)${checked === 0 ? " (no folds this session — vacuous)" : ""}` : bad.slice(0, 4).join(" ; "),
+  );
+}
+
+// ---- R4: autoincrement ids dense, no holes -----------------------------------
+{
+  const rids = [...new Set(flowRows.map((r) => r.rid).filter((x) => x !== null && x !== undefined))].sort((a, b) => a - b);
+  // Audit F11 (2026-12-16): the set-based density check below dedupes, so two
+  // I rows SHARING a rid (a materialization bug — rids are one-shot message
+  // numbers) collapsed to one and passed. Count I-row rid duplicates
+  // explicitly; U rows legitimately reuse their target's rid (native system
+  // U), D rows carry null — only I rows are checked here.
+  const iRids = flowI.map((r) => r.rid).filter((x) => x !== null && x !== undefined);
+  const dupRids = [...new Set(iRids.filter((x, i) => iRids.indexOf(x) !== i))];
+  const holes = [];
+  for (let i = 0; i < rids.length; i++) {
+    if (rids[i] !== i) { holes.push(`expected ${i} got ${rids[i]}`); if (holes.length > 3) break; }
+  }
+  const ridOk = rids.length > 0 && rids[0] === 0 && holes.length === 0 && dupRids.length === 0;
+  let opGap = -1;
+  flowRows.forEach((r, i) => { if (i > 0 && r.op_seq !== flowRows[i - 1].op_seq + 1 && opGap < 0) opGap = r.op_seq; });
+  const opOk = flowRows.length > 0 && flowRows[0].op_seq === 1 && opGap < 0;
+  record(
+    "R4 autoincrement ids dense (flow rids from 0, op_seq from 1, no holes, no duplicate I rids)",
+    ridOk && opOk,
+    `rows=${flowRows.length} rids=${rids.length} range=[${rids[0] ?? "-"}..${rids[rids.length - 1] ?? "-"}]${holes.length ? " holes: " + holes.join(", ") : ""}${dupRids.length ? ` DUPLICATE I rids: ${dupRids.slice(0, 6).join(",")}` : ""}${opGap >= 0 ? ` op_seq gap before ${opGap}` : ""}${flowRows.length === 0 ? " — NOTHING RECORDED" : ""}`,
+  );
+}
+
+// ---- R5: every real flow message carries its acp tag == m+rid ----------------
+if (proxy) {
+  // PROXY mode: the lane is never armed — no acp ref tags are stamped into
+  // the recorded bytes (that is the armed plugin render). The proxy
+  // invariant is the CITATION-SPACE KEY instead: an idless row is keyed for
+  // cold-restart citations by the core `id` inside its bytes
+  // (src/storage/egress-block.ts:358-373); a row without one silently drops
+  // out of the citation space on restart.
+  const idlessRows = flowI.filter((r) => !sysSentinel(r) && r.msgid === "");
+  const unkeyed = [];
+  for (const r of idlessRows) {
+    const j = bytesJson(r.bytes);
+    const id = j ? j.id : undefined;
+    if (typeof id !== "string" || id.length === 0) { if (unkeyed.length < 6) unkeyed.push(`rid=${r.rid}`); }
+  }
+  record(
+    "R5 every idless flow row carries its core id in bytes (citation-space key, proxy)",
+    idlessRows.length > 0 && unkeyed.length === 0,
+    `checked=${idlessRows.length} unkeyed=${unkeyed.length}${unkeyed.length ? " [" + unkeyed.join(", ") + "]" : ""}`,
+  );
+} else {
+  const bytesText = (b) => {
+    const s = b instanceof Uint8Array ? Buffer.from(b).toString("utf8") : String(b ?? "");
+    if (s.startsWith("{")) {
+      try { const j = JSON.parse(s); if (typeof j.text === "string") return j.text; } catch {}
+    }
+    return s;
+  };
+  const tagRe = /<acp\b[^>]*>\s*([^<]*?)\s*<\/acp>/;
+  // Carriers (kernel-minted ordering markers, isCarrierId) are not conversation
+  // messages — excluded symmetrically with R1's flowAll (review round 1, B F1:
+  // stampEgressCitation may not tag them, and they carry no host-ledger seq).
+  const realRows = flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !isCarrierId(r.msgid));
+  const missing = [];
+  const mismatched = [];
+  for (const r of realRows) {
+    const m = tagRe.exec(bytesText(r.bytes));
+    if (!m) { if (missing.length < 6) missing.push(`rid=${r.rid}`); continue; }
+    if (m[1] !== pad5(r.rid)) { if (mismatched.length < 6) mismatched.push(`rid=${r.rid} tag=${m[1]}`); }
+  }
+  record(
+    "R5 every real flow message carries acp tag == m+rid (pad5)",
+    missing.length === 0 && mismatched.length === 0,
+    `checked=${realRows.length} missingTag=${missing.length}${missing.length ? " [" + missing.join(",") + "]" : ""} wrongTag=${mismatched.length}${mismatched.length ? " [" + mismatched.join(",") + "]" : ""}`,
+  );
+}
+
+// ---- R6: final-turn reply write timing ---------------------------------------
+if (proxy) {
+  // PROXY mode: replies are recorded idless (msgid '') by recordEgressReply
+  // (src/server/egress-lane-io.ts:733) — the host's own msgid never reaches
+  // the plane. The last recorded ASSISTANT row (role from its core bytes)
+  // must carry a server-issued rid; per-turn intermediates are checked live
+  // by the lane's proxy branch.
+  const asstRows = flowI.filter((r) => !sysSentinel(r) && coreRole(r) === "assistant");
+  const last = asstRows.length ? asstRows[asstRows.length - 1] : null;
+  const hostAsst = ocMsgs.filter((r) => r.type === "assistant").length;
+  const ridOk = Boolean(last) && last.rid !== null && last.rid !== undefined;
+  record(
+    "R6 last assistant reply in egress_flow with rid (idless, proxy)",
+    ridOk,
+    last
+      ? (ridOk
+        ? `reply at rid=${last.rid} (op_seq ${last.op_seq}); flow assistant rows=${asstRows.length} host assistant messages=${hostAsst}`
+        : `last assistant row (op_seq ${last.op_seq}) in flow but rid is NULL`)
+      : `NO assistant row in egress_flow (host assistant messages=${hostAsst}) — replies are not being recorded`,
+  );
+} else {
+  const asst = ocMsgs.filter((r) => r.type === "assistant");
+  const last = asst.length ? asst[asst.length - 1] : null;
+  if (!last) {
+    record("R6 last opencode assistant reply in egress_flow with rid (final turn)", false, "no assistant messages in opencode.db for this session");
+  } else {
+    const row = flowI.find((r) => r.msgid === last.id);
+    const ridOk = Boolean(row) && row.rid !== null && row.rid !== undefined;
+    // Post-#8751 final-turn shape (#8778): the last reply is NORMALLY still
+    // PENDING — recorded idless at generation time (msgid=""), echoed only by
+    // the next request, which never comes after the final response. Accept the
+    // capture tail as "written at response time" ONLY when it is tethered to
+    // the ledger (review round 1, A#3/B F2): prefix intact, the last message
+    // IN the pending set, and the tail covers EVERY pending message by
+    // assistant-role count — otherwise a capture for an EARLIER pending
+    // message, or an idless tool-result row sitting after the last real row,
+    // could wave through a last reply that was never recorded. A reply with
+    // neither an echo row nor tethered coverage (e.g. a terminal error reply)
+    // is the honest failure — kept.
+    const tailTethered = nativeRecon.prefixOk && nativeRecon.pending.includes(last.id) && nativeRecon.captureTailOk;
+    record(
+      "R6 last opencode assistant reply in egress_flow with rid (final turn)",
+      ridOk || tailTethered,
+      ridOk
+        ? `reply ${last.id} at rid=${row.rid}`
+        : tailTethered
+          ? `reply ${last.id} (seq ${last.seq}) pending echo (no next request after the final response) — recorded at generation time: ${nativeRecon.captureTail.length} idless capture row(s) after op_seq ${nativeRecon.lastRealOpSeq}, pending=${nativeRecon.pending.length}`
+          : row
+            ? `reply ${last.id} in flow but rid is NULL${nativeRecon.prefixOk ? "" : " (prefix diverged — see R1)"}`
+            : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow after the final server response — no idless capture tail coverage${nativeRecon.prefixOk ? (nativeRecon.pending.includes(last.id) ? ` (tail ${nativeRecon.tailAsst.length}-asst vs pending=${nativeRecon.pending.length})` : " (last message not in the pending set)") : " (prefix diverged — see R1)"}`,
+    );
+  }
+}
+
+// ---- R7: the no-U contract (2026-12-16 owner ruling) --------------------------
+{
+  // A U row in egress_flow means accepted bytes changed after the fact. The
+  // product forbids it on every turn (applyEgressFreeze runs on armed AND
+  // record-only turns; the record-only U drop strips stray U ops before any
+  // write), so a U here is either a kernel regression or — historically — the
+  // generation/echo shape drift the pre-fix record-only diff recorded.
+  // PROXY: zero U of any kind (the review workload never refreshes the
+  // standing prompt; even the system cache-anchor U is an error). NATIVE:
+  // non-system U hard-fails (the armed invariant's contract, table-side);
+  // system U is the designed cache-anchor exception — reported, not failed.
+  const uRowsAll = flowRows.filter((r) => r.row_type === "U");
+  const uSystem = uRowsAll.filter(sysSentinel);
+  const uNonSystem = uRowsAll.filter((r) => !sysSentinel(r));
+  const uDetail = (rows) => rows.slice(0, 6).map((r) => `op_seq=${r.op_seq} rid=${r.rid} msgid=${String(r.msgid).slice(0, 16)}`).join(", ");
+  if (proxy) {
+    const parts = [];
+    if (uNonSystem.length) parts.push(`non-system [${uDetail(uNonSystem)}] — generation/echo drift leaked into the op log`);
+    if (uSystem.length) parts.push(`system [${uDetail(uSystem)}] — standing prompt refreshed mid-run: workload precondition violated (a system-U is the product's designed cache-anchor exception, but the proxy review workload must never refresh it — gate-strict red by the 2026-12-16 ruling, not a drift bug)`);
+    record(
+      "R7 zero U rows in egress_flow (record-only: accepted rows frozen, drift never recorded; the workload must also never refresh the standing prompt)",
+      uRowsAll.length === 0,
+      `U rows=${uRowsAll.length} (system=${uSystem.length} non-system=${uNonSystem.length})${parts.length ? ` — ${parts.join("; ")}` : ""}`,
+    );
+  } else {
+    record(
+      "R7 no non-system U rows in egress_flow (armed invariant: accepted rows frozen)",
+      uNonSystem.length === 0,
+      `U rows=${uRowsAll.length} non-system=${uNonSystem.length} system=${uSystem.length}${uNonSystem.length ? ` [${uDetail(uNonSystem)}]` : ""}${uSystem.length ? ` (system U reported: cache-anchor refresh is the designed exception — ${uSystem.length} row(s))` : ""}`,
+    );
+  }
+}
+
+// ---- R8 (PROXY only): record-only non-plugin premise at the WIRE level ------
+// Audit F9 (2026-12-16): the native lane asserts plugin identity headers in
+// egress_debug (plugin-lanes.mjs "egress_debug evidence block"); the proxy
+// lane's premise is its NEGATIVE — the door forwarded and recorded the
+// requests (egress_debug rows exist; the table is plane-gated, src/storage/
+// schema.ts), and NO recorded inbound request carried a plugin envelope or
+// identity header. R1 covers the flow side (no msgid leaks); this covers the
+// wire side — a host that secretly loaded the plugin (or leaked a carrier
+// header) fails here even when the flow rows look clean.
+if (proxy) {
+  let debugRows = null;
+  try { debugRows = bili.prepare("SELECT url, status, inc_headers FROM egress_debug WHERE session_id = ?").all(sess); } catch { debugRows = null; }
+  const pluginHeaderRe = /x-bili-plugin|x-bili-env|x-bili-msg-ids/i;
+  const leakedHeaders = debugRows ? debugRows.filter((r) => pluginHeaderRe.test(r.inc_headers ?? "")) : [];
+  record(
+    "R8 egress_debug evidence + no plugin headers on the wire (record-only premise)",
+    Boolean(debugRows) && debugRows.length > 0 && leakedHeaders.length === 0,
+    debugRows === null
+      ? "egress_debug table missing — plane OFF? (the table is created only when egressPlane is on)"
+      : `debug rows=${debugRows.length}${leakedHeaders.length ? ` — PLUGIN HEADERS LEAKED on ${leakedHeaders.length} row(s): ${leakedHeaders.slice(0, 2).map((r) => String(r.url).slice(0, 60)).join(" | ")}` : " — no x-bili-plugin/x-bili-env/x-bili-msg-ids header on any recorded request"}`,
+  );
+}
+
+oc.close();
+bili.close();
+const fails = results.filter((r) => !r.ok).length;
+console.log(`# ${fails === 0 ? "ALL PASS" : `${fails}/${results.length} FAILED`} (${results.length} assertions)`);
+if (jsonOut) {
+  try {
+    fs.writeFileSync(jsonOut, JSON.stringify({ session: sess, ocDb: ocPath, biliDb: biliPath, results }, null, 2));
+    console.log(`# json written: ${jsonOut}`);
+  } catch (e) { console.log(`# json write failed: ${e}`); }
+}
+process.exit(fails === 0 ? 0 : 1);

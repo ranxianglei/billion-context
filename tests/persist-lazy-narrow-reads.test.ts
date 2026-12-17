@@ -9,6 +9,10 @@ import { isDroppedMetadata, LazyBlockContents, type BlockContent, type Session }
 import type { UnifiedShadow } from "../src/storage/shadow.ts";
 import type { UnifiedStore } from "../src/storage/store.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// persist lazy narrow reads + source arbitration, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const ROOT = mkdtempSync(path.join(tmpdir(), "bili-lazy-narrow-"));
 process.env.BILI_CONFIG_FILE = path.join(ROOT, "no-config.json");

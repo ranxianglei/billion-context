@@ -40,6 +40,11 @@ export type CompressPromptSections = {
    * (risk-gated via resolvePrompts), keeping no-override output
    * byte-identical. */
   philosophy?: SectionOverride;
+  /** The "WHEN NOT TO COMPRESS" gate block (mid-task / user discussion /
+   *  no closing-ritual folds / no tiny-range folds). Sits between
+   *  philosophy and howToCompress in every protocol assembly; packs may
+   *  replace or trim it like any other section. */
+  whenNotToCompress?: SectionOverride;
   howToCompress?: SectionOverride;
 };
 

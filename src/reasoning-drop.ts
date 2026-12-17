@@ -67,9 +67,11 @@ export function resolveReasoningDrop(cfg?: CompressReasoningConfig): Required<Co
  *     compress tool — bare `compress` OR the MCP-prefixed form
  *     (`isMcpBiliCompress`, #2970/#3222: hosts that surface the tool through
  *     MCP re-sent `mcp__bili__compress`, which this pass used to miss);
- *  3. size: the run of reasoning messages immediately preceding the call
- *     (contiguous, as emitted by anthropicToCore/openaiToCore/responsesToCore)
- *     totals strictly more than `threshold` chars.
+ *  3. size: the run of reasoning messages preceding the call (contiguous,
+ *     as emitted by anthropicToCore/openaiToCore/responsesToCore) — with the
+ *     assistant text cores the same turn emits between its reasoning and
+ *     its tool calls stepped over — totals strictly more than `threshold`
+ *     chars.
  *  Pure: never mutates the input; idempotent; fail-safe (any error returns
  *  an empty set / the input unchanged). */
 export function dropCompressReasoningIds(messages: BiliMessage[], cfg?: CompressReasoningConfig): Set<string> {
@@ -85,12 +87,17 @@ export function dropCompressReasoningIds(messages: BiliMessage[], cfg?: Compress
                 resultAt.set(m.toolCallId, i);
             }
         }
-        // Contiguous reasoning run ending at i-1 (message i is the first
-        // non-reasoning after it); null when there is no such run.
+        // Contiguous reasoning run ending at k-1: the assistant text cores a
+        // turn emits between its reasoning and its closing core (openai wire
+        // order reasoning → text → tool_calls) are stepped over first; any
+        // other core (tool result, user text, another tool call) ends the turn.
+        // null when there is no such run.
         const runBefore = (i: number): number[] | null => {
-            if (i === 0 || messages[i - 1]!.contentType !== "reasoning") return null;
+            let k = i;
+            while (k > 0 && messages[k - 1]!.contentType === "text" && messages[k - 1]!.role === "assistant") k--;
+            if (k === 0 || messages[k - 1]!.contentType !== "reasoning") return null;
             const idx: number[] = [];
-            let j = i - 1;
+            let j = k - 1;
             while (j >= 0 && messages[j]!.contentType === "reasoning") { idx.push(j); j--; }
             return idx;
         };
