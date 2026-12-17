@@ -136,7 +136,11 @@ function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[]
         // and a never-recorded rid — existing tests keep their semantics.
         getEgressBaseRid: (sid: string) => (sid === SID ? base ?? null : null),
         setEgressBaseRid: (_sid: string, _rid: number) => undefined,
-        egressFlowRowsUpToRid: (sid: string, _rid: number) => (sid === SID ? (prefix == null ? null : prefix.map((msgid) => ({ msgid, partNum: null }))) : null),
+        egressFlowRowsUpToRid: (sid: string, _rid: number) => (sid === SID ? (prefix == null ? null : prefix.map((msgid, i) => ({ msgid, partNum: null, rid: i + 1 }))) : null),
+        // #8815: dropped prefix elements retire through the op machinery; the
+        // fake accepts the write (retire effects are pinned on a real store in
+        // tests/issue8815-base-handshake-deletion.test.ts).
+        egressAppendTurn: () => [],
         closeQuietly: () => undefined, // _resetStoreForTest closes whatever is installed
     };
     const prev = (globalThis as Record<string, unknown>).__envPrevUnset;
@@ -275,7 +279,8 @@ test("resolveBaseEnvelope: a recorded idless slot ('') matches ANY client id (or
 
 test("resolveBaseEnvelope: a diverged branch is fenced 400 envelope_base_mismatch (restart with stale state / fork)", () => {
     // the recorded prefix is [u1, a1] but the client's branch is [u1, z9, u2]
-    // — element 1 differs → the session's ledger view diverged → hard 400.
+    // — a1 is gone with no later resync (substituted suffix / truncation):
+    // still the hard fence (#8815 boundary: deletion needs a resync).
     let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
     try {
         assert.throws(
@@ -290,6 +295,44 @@ test("resolveBaseEnvelope: a diverged branch is fenced 400 envelope_base_mismatc
             () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi")] }, SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
         );
+    } finally { restore(); }
+});
+
+test("resolveBaseEnvelope #8815: a dropped element WITH a later resync resolves; insertion and nothing-survives still fence", () => {
+    // mid deletion: prefix [u1, a1, u2], branch drops a1 and resyncs on u2.
+    let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }, { msgid: "u2", rid: 3 }], 3, ["u1", "a1", "u2"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("u2", "user", "again"), entry("u3", "user", "more")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.equal(env.anchorRid, 3, "anchor is the last consumed element (u2)");
+        assert.equal(env.anchorId, "u2");
+        assert.deepEqual(env.ids, ["u3"], "the dropped a1 consumed no run");
+    } finally { restore(); }
+    // insertion before a survivor: a1 still exists later in the branch → 400.
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("z9", "assistant", "no"), entry("a1", "assistant", "yo")] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
+        );
+    } finally { restore(); }
+    // nothing survives: a foreign branch on this sid → 400.
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2, ["u1", "a1"]);
+    try {
+        assert.throws(
+            () => parseEnvelope({ v: 1, cmd: "base", entries: [entry("z9", "user", "hi")] }, SID),
+            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_base_mismatch",
+        );
+    } finally { restore(); }
+    // a dropped idless "" slot: the next run belongs to a later element, so
+    // the "" is the dropped one and a1 resyncs (wildcard rule).
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "", rid: 2 }, { msgid: "a1", rid: 3 }], 3, ["u1", "", "a1"]);
+    try {
+        const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo"), entry("u2", "user", "again")] }, SID);
+        assert.equal(env.cmd, "append");
+        assert.equal(env.anchorRid, 3);
+        assert.equal(env.anchorId, "a1");
+        assert.deepEqual(env.ids, ["u2"]);
     } finally { restore(); }
 });
 
