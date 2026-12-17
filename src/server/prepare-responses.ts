@@ -748,7 +748,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // the plugin mode's create+append record shape (empty ledger →
                 // create, otherwise append anchored at the current base rid).
                 if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId }).cmd;
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
                 }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
@@ -758,7 +758,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create" || proxyEgressCmd === "create",
+                    reanchor: envDebug?.cmd === "create",
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },

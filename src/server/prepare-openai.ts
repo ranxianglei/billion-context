@@ -927,10 +927,16 @@ export async function prepareOpenai(
                 // create, otherwise append anchored at the current base rid).
                 // The split is purely the server's record-side unification —
                 // the proxy client still transparently resends the full context.
-                if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId }).cmd;
-                }
                 try {
+                    // #8821: the plan runs INSIDE the try so a corrupt op-log
+                    // degrades exactly like a pre-split turn — the catch below
+                    // keeps legacy (kernel output + system injection still run),
+                    // instead of the plan's egressStateView throwing out to the
+                    // outer catch that would forward the client's raw resend with
+                    // no injection (a silent 200 degradation, review #8824).
+                    if (!pluginMode && proxyEgressCmd === undefined) {
+                        proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                    }
                     const view = recordEgressTurn({
                         store: st,
                         sessionId,
@@ -941,7 +947,7 @@ export async function prepareOpenai(
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
                         armed: egressArmed,
-                        reanchor: envDebug?.cmd === "create" || proxyEgressCmd === "create",
+                        reanchor: envDebug?.cmd === "create",
                     });
                     egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
@@ -1221,10 +1227,12 @@ export async function prepareOpenai(
             const st = getStore().egressOpLogStore();
             if (st) {
                 // #8821: fallback record path — compute the proxy split if the
-                // primary path (above) never ran (it sets proxyEgressCmd before
-                // its own try, so a record failure there still leaves it set).
+                // primary path (above) didn't. The primary runs its plan inside
+                // its own try, so a primary plan that threw (corrupt log) leaves
+                // proxyEgressCmd undefined and we re-plan here — degrading to
+                // "no ack" rather than leaking a raw forward.
                 if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId }).cmd;
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
                 }
                 recordEgressTurn({
                     store: st,
@@ -1236,7 +1244,7 @@ export async function prepareOpenai(
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create" || proxyEgressCmd === "create",
+                    reanchor: envDebug?.cmd === "create",
                 });
                 egressRecordOk = true;
             }

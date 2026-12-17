@@ -52,7 +52,7 @@
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
-import { assertEnvelopeRequiredForRecord, currentBaseRid, EnvelopeRejectError } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -248,15 +248,23 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
  *  carries the same sparse create/append semantics regardless of the wire:
  *
  *    - empty ledger (no client rows yet) → CREATE: the whole resend is the
- *      session's first branch. Recorded with reanchor=true, exactly like a
- *      plugin `create` (the first-message bootstrap, #8786).
+ *      session's first branch. The record path (recordEgressTurn) diffs the
+ *      resend against the empty view and emits an all-I batch — the natural
+ *      create. No reanchor flag is involved: a proxy turn never declares a
+ *      client `create` (there is no envelope), and the unarmed record reads a
+ *      fresh view, so the flag would be a no-op at best and a force-retire
+ *      hazard at worst (a concurrent reply-record committing between the plan
+ *      read and the record read would have its rows retired and re-inserted).
  *    - non-empty ledger → APPEND: the resend's echoed prefix binds to the
- *      existing rows and only the fresh tail enters as new rows. The anchor
- *      is the current base rid (the rid the x-bili-ack carries); the diff's
- *      rid-first + structural passes derive the tail from the full resend.
+ *      existing rows and only the fresh tail enters as new rows. The diff's
+ *      rid-first + structural passes derive the tail from the full resend;
+ *      the ack the lane then emits (buildAck) carries the anchor rid.
  *
  *  The client never sees this split — it is purely the server's record-side
  *  unification onto the plugin interface ("在服务端自己调用插件模式的接口").
+ *  The returned command is the lane's record-side marker: a proxy turn sets
+ *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
+ *  the inbound envelope itself).
  *
  *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
  *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
@@ -271,19 +279,14 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
 export function planProxyCreateAppend(args: {
     store: EgressOpLogStore;
     sessionId: string;
-}): { cmd: "create" | "append"; anchorRid: number } {
+}): "create" | "append" {
     const view = args.store.egressStateView(args.sessionId);
-    const hasClientRows = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
-    if (!hasClientRows) {
-        // CREATE — cold start. anchorRid is meaningless for the first branch
-        // (no live row to anchor to yet); 0 mirrors the plugin create shape.
-        return { cmd: "create", anchorRid: 0 };
-    }
-    // APPEND — anchor at the last non-system row IN VIEW ORDER (the rid the
-    // ack carries; NOT max-rid — a fold carrier holds the max rid but sits
-    // at the front of the view, #8718). currentBaseRid is the live walk; the
-    // ack (buildAck) persists this same value to sessions.egress_base_rid.
-    return { cmd: "append", anchorRid: currentBaseRid(args.sessionId) };
+    // CREATE when the ledger has no client rows yet (empty, or system-rows-only:
+    // the latched system row is not a conversation branch to append to). The
+    // anchor rid is NOT computed here — the record path derives it from the
+    // diff and the lane's ack (buildAck → currentBaseRid) carries it; returning
+    // one here would be a value no caller reads and a second store read.
+    return view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID) ? "append" : "create";
 }
 
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
