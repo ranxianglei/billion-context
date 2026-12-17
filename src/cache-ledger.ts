@@ -44,6 +44,11 @@ const LEDGER_LINES_CAP = cacheLedgerLinesMax();
 // upstream KV was dropped during downtime even though bili's message refs were preserved.
 const BOOT_ID = randomUUID();
 
+// >0 while rebuildCacheLedgerFromUsageEvents re-applies the usage stream
+// (synchronous, so a plain counter is exact). Lazy fold detection is
+// suppressed then: the stream's F rows deliver every fold (#8814).
+let usageReplayDepth = 0;
+
 // #1847: a dimension that changed keeps claiming this sample's stable-prefix residual for up to
 // SWITCH_COLD_ROUNDS later samples (by sample index — unmeasured ones also advance it, tightening the
 // window), until a line >= WARM_HIT_PCT proves re-cache (retires all open windows). Beyond the bound
@@ -1472,7 +1477,14 @@ function recordFoldRecovery(led: CacheLedger, at: number, S: number, seq: number
 
 /** Record compression folds materialized as new kernel blocks. Proxy mode
  *  calls this eagerly at the applyCompression site; plugin mode folds are
- *  caught lazily by detectNewFolds() via the blockId high-water mark. */
+ *  caught lazily by detectNewFolds(). A blockId above the high-water mark is
+ *  new. At or below it, the block is normally an old observation — but host
+ *  native compaction can rebase the compression state so allocation restarts
+ *  at b1 while this ledger retains the old incarnation's folds (#8814). Such
+ *  a reused ID is a new fold only when its (blockId, createdAt) incarnation
+ *  was never registered and it was created no earlier than the latest
+ *  registered fold; the recency gate keeps pre-ledger blocks (bootstrap)
+ *  and out-of-order old blocks from being backfilled as folds. */
 export function recordCacheFoldsFromBlocks(session: Session, blocks: CompressionBlock[], geo?: { V?: number; Vp?: number }): EgressUsageEvent[] {
     if (blocks.length === 0) return [];
     const led = getCacheLedger(session);
@@ -1480,7 +1492,18 @@ export function recordCacheFoldsFromBlocks(session: Session, blocks: Compression
     const emitted: EgressUsageEvent[] = [];
     for (const b of blocks) {
         const id = refNum(b.blockId);
-        if (id <= led.lastBlockId) continue;
+        if (id <= led.lastBlockId) {
+            const lastFold = led.folds[led.folds.length - 1];
+            if (!lastFold || !b.createdAt || b.createdAt < lastFold.at) continue;
+            // Identity check from the tail: the common re-observation is the
+            // latest fold itself, so this stays O(1) on the sample path.
+            let seen = false;
+            for (let i = led.folds.length - 1; i >= 0; i--) {
+                const f = led.folds[i];
+                if (f.bid === b.blockId && f.at === b.createdAt) { seen = true; break; }
+            }
+            if (seen) continue;
+        }
         // Emit the F row BEFORE pushFold: pushFold mutates fold state
         // (k-freeze via recordFoldRecovery), so the pristine pre-push row is
         // the only payload replay can re-apply byte-exactly.
@@ -1504,13 +1527,13 @@ export function recordCacheFoldsFromBlocks(session: Session, blocks: Compression
     return emitted;
 }
 
-function detectNewFolds(session: Session, led: CacheLedger): void {
+function detectNewFolds(session: Session): void {
+    // During usage replay the F rows are authoritative and state.blocks is
+    // already fully materialized: lazy detection would register a reused-ID
+    // fold at an early S row and the later F row would duplicate it (#8814).
+    if (usageReplayDepth > 0) return;
     const blocks = session.state?.blocks ?? [];
-    let maxId = led.lastBlockId;
-    for (const b of blocks) maxId = Math.max(maxId, refNum(b.blockId));
-    if (maxId > led.lastBlockId) {
-        recordCacheFoldsFromBlocks(session, blocks.filter((b) => refNum(b.blockId) > led.lastBlockId));
-    }
+    if (blocks.length > 0) recordCacheFoldsFromBlocks(session, blocks);
 }
 
 // #3769: sweptOrphanCallIds is monotonic, so its length high-water makes growth
@@ -1539,7 +1562,7 @@ export function recordCacheSample(
     s: { at: number; input: number; cached: number | null; output?: number; protocol?: string; upstream?: string; keyFp?: string; sysFp?: string; canonFp?: string; mode?: "plugin" | "proxy"; effFp?: string },
 ): void {
     const led = getCacheLedger(session);
-    detectNewFolds(session, led);
+    detectNewFolds(session);
     detectOrphanSweeps(session, led);
     const prevLine = led.lines[led.lines.length - 1];
     // #1536: unknown-cache samples still need a prev/cur pair so the fold chain
@@ -3057,7 +3080,8 @@ export function rebuildCacheLedgerFromUsageEvents(
     // egress projection hands the whole history to load), so a replayed S
     // would let detectNewFolds re-derive every block the stream is about to
     // deliver — and deliver it twice (re-derived row with no geo, then the
-    // stored F row). Pre-seed the high-water from the stream's F rows: the
+    // stored F row). Pre-seed the high-water from the stream's F rows and
+    // suppress lazy detection for the whole replay (usageReplayDepth): the
     // ledger learns blocks from the STREAM, state.blocks is just their
     // source of truth for prefixTokensBeforeRef.
     for (const ev of events) {
@@ -3067,6 +3091,8 @@ export function rebuildCacheLedgerFromUsageEvents(
         }
     }
     let appliedS = 0;
+    usageReplayDepth += 1;
+    try {
     for (const ev of events) {
         if (ev.type === "M") {
             led.lastBoot = REPLAY_PRE_BOOT;
@@ -3091,6 +3117,9 @@ export function rebuildCacheLedgerFromUsageEvents(
             if (typeof prevModel === "string" && prevModel !== "") meta.lastModel = prevModel;
             else delete meta.lastModel;
         }
+    }
+    } finally {
+        usageReplayDepth -= 1;
     }
     if (appliedS > 0) led.lastBoot = BOOT_ID;
     return { lines: led.lines.length, folds: led.folds.length };
