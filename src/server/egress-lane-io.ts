@@ -51,7 +51,7 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -166,6 +166,21 @@ export function egressAuthorityArmed(input: { pluginMode: boolean; sideRequest: 
     return egressPlaneGateOn() && input.pluginMode && !input.sideRequest;
 }
 
+/** #8781 (owner task — server-issued row identity): the structural element a
+ *  core id contributes to the swap-pairing key. The kernel content hash (h_)
+ *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
+ *  same demotion buildEgressViewRows applies to their msgid. The swap pairs
+ *  the flow's rebuilt base (bytes.id = r<rid>, or legacy h_) against the
+ *  client's fresh cores (codec-minted h_); keying BOTH sides on "" (instead of
+ *  on a volatile h_ that drifts with the derivation) makes the pairing survive
+ *  the rewrite and aligns it with the diff side (egressStructKeys keys on
+ *  row.msgid, which is "" for every idless row). A client/host id keys on
+ *  itself, untouched. */
+function structElementOf(id: string): string {
+    const element = elementOfCore(id).element;
+    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) ? "" : element;
+}
+
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional
  *  wire ids (`m2#p1`) are a display detail: dropping a volatile reasoning part
  *  re-numbers its siblings and made the old id map bind a text row to a tool
@@ -179,7 +194,7 @@ export function egressAuthorityArmed(input: { pluginMode: boolean; sideRequest: 
 function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
     const elements = new Map<string, BiliMessage[]>();
     for (const message of msgs) {
-        const element = elementOfCore(message.id).element;
+        const element = structElementOf(message.id);
         const existing = elements.get(element);
         if (existing) existing.push(message);
         else elements.set(element, [message]);
@@ -189,7 +204,7 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         shapeByElement.set(element, messages.some((message) => elementOfCore(message.id).ordinal > 0) ? "split" : "single");
     }
     return msgs.map((message) => {
-        const element = elementOfCore(message.id).element;
+        const element = structElementOf(message.id);
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
@@ -759,11 +774,43 @@ export function stampEgressRids(
     const out = msgs.map((m, i) => {
         const row = next[i + sysOffset];
         const n = row?.rid;
-        if (typeof n !== "number" || n < 1 || m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
+        if (typeof n !== "number" || n < 1) return m;
+        let stamped: BiliMessage = m;
+        if (m.ledgerSeq !== n) {
+            stamped = { ...stamped, ledgerSeq: n };
+            touched = true;
+        }
+        // #8781 (owner task — server-issued row identity): with the plane on,
+        // the kernel must NEVER dispatch a content-hash id. Rewrite a kernel
+        // h_ id to the flow row id r<rid> the diff just allocated for this
+        // message's row (the same number its I op will claim), preserving any
+        // `#pN` part suffix. Client/host ids are the client's own identity
+        // (echoed back on resend) and pass through untouched. Idempotent: an
+        // id that is already r<rid> (or a client id) is left as-is.
+        const rekeyed = withServerRowId(stamped, n);
+        if (rekeyed !== stamped) {
+            stamped = rekeyed;
+            touched = true;
+        }
+        return stamped;
     });
     return touched ? out : (msgs as BiliMessage[]);
+}
+
+/** #8781 (owner task — server-issued row identity): rewrite a kernel
+ *  content-hash id (an `h_` root, optionally `#pN`) to the server-issued row
+ *  id `r<rid>`. ONLY `h_` roots are rewritten — a client/host id is the
+ *  client's own identity and passes through byte-identical. Returns the SAME
+ *  reference when there is nothing to rewrite (the reference-inequality
+ *  discriminators in the lanes keep their meaning). The rid is the row's
+ *  flow message number, minted by the prospective diff in stampEgressRids —
+ *  "the number minted here IS the number recorded". */
+function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
+    const { element, ordinal } = elementOfCore(m.id);
+    if (!EGRESS_H_ROOT_RE.test(element)) return m;
+    const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
+    if (m.id === id) return m;
+    return { ...m, id };
 }
 
 // #8732 native review lane (R5): the citation-tag stamper.
@@ -781,9 +828,10 @@ export function stampEgressRids(
 // is the ref the kernel's own assignRefs ledgerSeq path would have minted
 // (refs.ts), so request rows and stamped rows stay consistent.
 //
-// Idless rows are exempt and stay byte-identical: "" and h_-root elements
-// never reach a pinned host lane, and the proxy/idless lanes golden-pin
-// their bytes (R5-proxy checks bytes.id, not tags).
+// Idless rows are exempt and stay byte-identical: the "" sentinel, h_-root
+// elements (legacy rows) and r<rid> server-issued ids (#8781) never reach a
+// pinned host lane, and the proxy/idless lanes golden-pin their bytes
+// (R5-proxy checks bytes.id, not tags).
 // #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
 // owns the declared-rid reading (the diff's rid-first pass and this stamp
 // share ONE definition; a storage→server import would be a cycle).
@@ -802,7 +850,13 @@ function stampEgressCitation(m: BiliMessage): BiliMessage {
     const seq = m.ledgerSeq;
     if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
     const element = elementOfCore(m.id).element;
-    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
+    // #8781: idless rows stay byte-identical — the "" sentinel, the kernel
+    // content hash (h_, legacy rows not yet rewritten) AND the server-issued
+    // row id (r<rid>, the rewrite stampEgressRids applies) are all exempt.
+    // The proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id,
+    // not tags); minting a citation tag for an idless row is a separate,
+    // model-facing change and is NOT part of #8781.
+    if (element === "" || EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element)) return m;
     const ref = indexToRef(seq);
     const text = m.text ?? "";
     // Already tagged with this row's ref (the kernel tagged it, or an earlier
