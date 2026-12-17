@@ -129,12 +129,14 @@ function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[]
     const fake = {
         egressStateMaxSeq: (sid: string) => (sid === SID ? maxSeq : 0),
         egressStateView: (sid: string) => (sid === SID ? view : []),
-        // #8753: the stored base (sessions.egress_base_rid) + the recorded
-        // element prefix up to a rid. Defaults: NULL base (never acked) and a
-        // never-recorded rid — existing tests keep their semantics.
+        // #8753/#8796: the stored base (sessions.egress_base_rid) + the
+        // recorded ROW prefix up to a rid. The `prefix` arg is element msgids;
+        // each becomes a single-row element (partNum null) — the handshake
+        // groups rows into elements itself. Defaults: NULL base (never acked)
+        // and a never-recorded rid — existing tests keep their semantics.
         getEgressBaseRid: (sid: string) => (sid === SID ? base ?? null : null),
         setEgressBaseRid: (_sid: string, _rid: number) => undefined,
-        egressFlowElementsUpToRid: (sid: string, _rid: number) => (sid === SID ? prefix ?? null : null),
+        egressFlowRowsUpToRid: (sid: string, _rid: number) => (sid === SID ? (prefix == null ? null : prefix.map((msgid) => ({ msgid, partNum: null }))) : null),
         closeQuietly: () => undefined, // _resetStoreForTest closes whatever is installed
     };
     const prev = (globalThis as Record<string, unknown>).__envPrevUnset;
@@ -231,11 +233,11 @@ test("parseEnvelope: base is parsed when a non-negative integer, else malformed"
     );
 });
 
-// ── #8753 ③: the "base" handshake resolution. A client with no ack sends its
-// whole branch as cmd "base"; the server resolves the continuation point in the
-// same request: empty ledger → it IS the create; otherwise the branch must
-// start with the recorded prefix up to the stored base (the divergence fence)
-// and the remainder is appended.
+// ── #8753 ③ / #8796: the "base" handshake resolution. A client with no ack
+// sends its whole branch as cmd "base"; the server resolves the continuation
+// point in the same request: empty ledger → it IS the create; otherwise the
+// branch's id-runs must align with the recorded elements up to the stored
+// base (the divergence fence) and the remainder is appended.
 test("resolveBaseEnvelope: an empty ledger resolves the handshake into the session's create", () => {
     let restore = fakeEgressStore(0, []);
     try {
