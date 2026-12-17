@@ -77,6 +77,54 @@ export function compactionDisablePatchRows(): string {
     return DSH_WEB_PRESET_IDS.map((id) => `- id: ${id}\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`).join("");
 }
 
+/** dsh-TUI's preset-patch seam (ccch1mneyyy/dsh-TUI #1552 / seam VII): a
+ *  bundle row named this module replaces the `config` of one row inside a
+ *  preset dsh-tui registers from its bundled declaration. TUI registers its
+ *  presets at runtime, so the web-profile gate rows above have no loader
+ *  entry to address there and the preset-realm `compaction-basic` row is out
+ *  of reach of an id-targeted cordis patch. The guarded rows below stand
+ *  auto-compaction down for every TUI preset; on non-TUI profiles the guard
+ *  stays true (disabled) and the module — absent on web/desktop/headless
+ *  profiles — is never imported. Keep in sync with dsh.bundle.patch.yml and
+ *  the launcher overlay (cf. #2605). */
+export const DSH_TUI_PRESET_PATCH_MODULE = "@deepseek-harness-tui/dsh-tui/preset-patch";
+const DSH_TUI_PRESET_IDS = ["standard", "ptc", "minimal", "cordis", "liangshen"] as const;
+export const DSH_TUI_PRESET_PATCH_DISABLED_EXPR = `(() => {
+  try {
+    let tui = false
+    for (const entry of ctx.loader.entries()) {
+      if (!entry.disabled && entry.options.name === '@deepseek-harness-tui/dsh-tui') {
+        tui = true
+        break
+      }
+    }
+    if (!tui) return true
+    const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+    const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+    const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+    if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+    return false
+  } catch {}
+  return true
+})()`;
+
+/** Bundle-patch rows that disable auto-compaction inside dsh-tui's presets.
+ *  The single source of truth for the launcher overlay string, pinned
+ *  against dsh.bundle.patch.yml by tests. */
+export function dshTuiPresetPatchRows(): string {
+    const disabled = DSH_TUI_PRESET_PATCH_DISABLED_EXPR.split("\n")
+        .map((line) => `        ${line}`)
+        .join("\n");
+    const rows = DSH_TUI_PRESET_IDS.map(
+        (id) =>
+            `    - id: bili-tui-preset-${id}\n` +
+            `      name: '${DSH_TUI_PRESET_PATCH_MODULE}'\n` +
+            `      disabled: !!js >-\n${disabled}\n` +
+            `      config:\n        preset: ${id}\n        config:\n          compaction-basic:\n            auto: false\n`,
+    ).join("");
+    return `- insert:\n${rows}`;
+}
+
 // #3662: process-level verdict between the two entries. They are SEPARATE
 // bundles in the dsh host (separate module instances — module state cannot
 // cross them), and globalThis is the only surface both share. bili-native's
