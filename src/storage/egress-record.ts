@@ -541,10 +541,13 @@ export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
  *  undefined when untagged or the tag carries no parseable ref. The declared
  *  rid is the row's identity claim: diffEgressView's rid-first pass binds it
  *  to the live prev row with that rid BEFORE any content comparison —
- *  identity first, change detection second. The tag is the CLIENT-VISIBLE
- *  half of the rid contract (kernel/src/refs.ts: "assigned once and never
- *  re-minted — byte churn cannot renumber citations"). */
-function egressDeclaredRid(text: string): number | undefined {
+ *  identity first, change detection second. resolveEgressAuthority's swap
+ *  reads it too (#8822): a client row declaring a flow row IS that row, so
+ *  the fork resend (canonical stamped bytes whose content hash differs from
+ *  the flow's id) pairs on the declared rid, not on the structural key.
+ *  The tag is the CLIENT-VISIBLE half of the rid contract (kernel/src/refs.ts:
+ *  "assigned once and never re-minted — byte churn cannot renumber citations"). */
+export function egressDeclaredRid(text: string): number | undefined {
     const m = LEADING_ACP_TAG_RE.exec(text);
     if (m === null) return undefined;
     const rid = refToIndex(m[1]);

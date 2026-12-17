@@ -483,6 +483,12 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
         const parentView = ustore.egressStateView("p6");
 
         const snap = await snapshotFull(h.origin, "p6");
+        if (process.env.BILI_T6_PROBE) {
+            for (const row of snap.messages) process.stderr.write(`[T6] snap msg rawId=${row.rawId} ref=${row.ref} text=${JSON.stringify((row.text ?? "").slice(0, 200))}\n`);
+            const p6s = peekSession("p6");
+            process.stderr.write(`[T6] p6 pluginSnapshot=${JSON.stringify((p6s?.pluginSnapshot ?? []).map((x) => ({ id: x.id, text: (x.text ?? "").slice(0, 140) })))}\n`);
+            process.stderr.write(`[T6] p6 byRaw=${JSON.stringify(p6s?.state.messageRefs.byRaw)}\n[T6] p6 byRef=${JSON.stringify(p6s?.state.messageRefs.byRef)}\n`);
+        }
         // The host's outgoing body, rebuilt from the canonical cells it holds.
         const hostBody = { model: MODEL, messages: snap.messages.map((row) => ({ role: row.role, content: row.text ?? "" })) };
         const result = await tryForkAdoption({
@@ -494,6 +500,10 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
         });
         assert.equal(result.outcome, "adopted", `adoption must not degrade`);
         assert.equal(result.branchPoint, snap.orderedMessages.length, "full-prefix adoption");
+        if (process.env.BILI_T6_PROBE) {
+            const c6s = peekSession("c6");
+            process.stderr.write(`[T6] c6@adopt byRaw=${JSON.stringify(c6s?.state.messageRefs.byRaw)}\n[T6] c6@adopt byRef=${JSON.stringify(c6s?.state.messageRefs.byRef)}\n`);
+        }
 
         // The full-chain effects equal a raw POST fork: verbatim whole-table
         // copy, latch inheritance, lineage pair + egress watermark.
@@ -517,6 +527,12 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
         await turn(h.base, "c6", childMsgs, [...snap.orderedMessages.map((o) => o.rawId), "c6-new-0"]);
         await settle(h.store, "c6");
         const v2 = ustore.egressStateView("c6");
+        if (process.env.BILI_T6_PROBE) {
+            const c6t = peekSession("c6");
+            process.stderr.write(`[T6] c6@turn pluginSnapshot=${JSON.stringify((c6t?.pluginSnapshot ?? []).map((x) => ({ id: x.id, text: (x.text ?? "").slice(0, 140) })))}\n`);
+            process.stderr.write(`[T6] c6@turn byRaw=${JSON.stringify(c6t?.state.messageRefs.byRaw)}\n[T6] c6@turn byRef=${JSON.stringify(c6t?.state.messageRefs.byRef)}\n`);
+            for (const r of v2) process.stderr.write(`[T6] v2 rid=${r.rid} dir=${r.direction} bytes=${JSON.stringify((r.bytes ?? "").slice(0, 160))}\n`);
+        }
         // Renumber (2026-11-25): the new cell's number is one above the
         // HIGHEST inherited canonical number — the kernel ledger and the
         // egress numbers are the same space now, so the kernel mints

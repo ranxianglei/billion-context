@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune, refToIndex } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -1967,6 +1967,33 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     child.state.messageRefs.byRef[ref] = rawId;
                     if (parent.state.tokenSnapshot[ref] !== undefined) child.state.tokenSnapshot[ref] = parent.state.tokenSnapshot[ref];
                 }
+            }
+            // #8822 T8 (#7658): mid-history fork — the parent's tail cells
+            // (beyond the branch point) are retired by the child's first diff
+            // (one suffix D-run). Their lookup entries must NOT stay reserved
+            // in the child's cloned map: a fresh child cell whose content hash
+            // collides with a tail cell (the fork test resends the parent's
+            // message-6 verbatim) would be re-adopted onto the tail's stale
+            // ref by the kernel's byRaw lookup and bind to the tail row's rid
+            // instead of minting a fresh one. The counter (nextIndex) never
+            // moves, so releasing the lookup entries cannot re-issue a number;
+            // dead refs OUTSIDE the tail stay reserved exactly as above. The
+            // tail rids ride in the child's metadata for the egress swap
+            // (resolveEgressAuthority in egress-lane-io.ts): tail rows are
+            // never pairable, so a colliding client row stays plain, mints a
+            // fresh ref, and the retired tail leaves the view as one D-run.
+            const tailCells = snapshot.orderedMessages.slice(request.branchPoint.messageCount);
+            if (tailCells.length > 0) {
+                const tailRids: number[] = [];
+                for (const { rawId, ref } of tailCells) {
+                    if (ref === null) continue;
+                    delete child.state.messageRefs.byRaw[rawId];
+                    delete child.state.messageRefs.byRef[ref];
+                    delete child.state.tokenSnapshot[ref];
+                    const rid = refToIndex(ref);
+                    if (rid !== null) tailRids.push(rid);
+                }
+                if (tailRids.length > 0) child.metadata["egressForkTailRids"] = tailRids;
             }
             child.state.nextBlockId = parent.state.nextBlockId;
             child.state.nextRunId = parent.state.nextRunId;

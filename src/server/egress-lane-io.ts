@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, egressDeclaredRid, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
@@ -453,24 +453,68 @@ export function resolveEgressAuthority(args: {
     // ordinal 0 twice (part structure lost) and the next append turn died on
     // the egress identity check — a bricked session (gate 2026-12-07,
     // dsh-anthropic: every append 400'd on a two-text-part element).
+    // #8822: rid IS the identity — BEFORE the structural pairing, a client row
+    // that DECLARES a flow row (its leading acp tag's rid) IS that row. The
+    // fork resend needs this: the snapshot hands the child canonical (stamped)
+    // bytes whose content hash differs from the flow row's id, so the
+    // structural key (element = id) misses on every resent prefix row; the
+    // declared rid is the one identity channel that survives the resend.
+    // Base-row rids: rebuildCoreFromLog emits exactly one message per
+    // non-system row (egress-serve.ts), so the non-system view rows zip 1:1
+    // with `base` in order. A declared rid that misses (or names a row another
+    // client row already claimed) falls through to the structural pairing —
+    // same trust model as diffEgressView's rid-first pass.
+    // #8822 T8 (#7658): a mid-history fork records the parent's tail rids
+    // (the cells beyond the branch point) in the child's metadata — those
+    // rows are retired by the child's first diff and must never be pairable:
+    // a fresh child cell whose content hash collides with a tail row (the
+    // fork test resends the parent's message-6 verbatim) would otherwise be
+    // adopted as that row and bind to its stale rid. Both pairing channels
+    // skip tail rows, so a colliding client row stays plain, the kernel mints
+    // it a fresh ref, and the retired tail leaves the view as one D-run.
+    // Empty set (no fork / full fork): zero behaviour change.
+    const tailRidsRaw = session.metadata["egressForkTailRids"];
+    const tailRids = new Set<number>(Array.isArray(tailRidsRaw) ? tailRidsRaw.filter((n): n is number => typeof n === "number" && Number.isInteger(n)) : []);
+    const baseByRid = new Map<number, number>();
+    const tailBase = new Set<number>();
+    let zipI = 0;
+    for (const row of base0.view) {
+        if (row.type === "system") continue;
+        if (row.rid !== undefined && tailRids.has(row.rid)) tailBase.add(zipI);
+        if (row.rid !== undefined && !tailRids.has(row.rid) && !baseByRid.has(row.rid)) baseByRid.set(row.rid, zipI);
+        zipI++;
+    }
     const baseKeys = biliStructKeys(base);
     const coreKeys = biliStructKeys(core);
-    const baseByKey = new Map<string, BiliMessage[]>();
+    const baseByKey = new Map<string, number[]>();
     for (let i = 0; i < base.length; i++) {
+        if (tailBase.has(i)) continue;
         const k = baseKeys[i];
         const group = baseByKey.get(k);
-        if (group) group.push(base[i]);
-        else baseByKey.set(k, [base[i]]);
+        if (group) group.push(i);
+        else baseByKey.set(k, [i]);
     }
+    const consumed = new Array<boolean>(base.length).fill(false);
     const baseCursor = new Map<string, number>();
     const swapped = core.map((c, i) => {
+        const declared = typeof c.text === "string" ? egressDeclaredRid(c.text) : undefined;
+        if (declared !== undefined) {
+            const hit = baseByRid.get(declared);
+            if (hit !== undefined && !consumed[hit]) {
+                consumed[hit] = true;
+                return base[hit]!;
+            }
+        }
         const k = coreKeys[i];
         const group = baseByKey.get(k);
         if (!group) return c;
-        const occ = baseCursor.get(k) ?? 0;
+        let occ = baseCursor.get(k) ?? 0;
+        while (occ < group.length && consumed[group[occ]!]) occ++;
+        baseCursor.set(k, occ);
         if (occ >= group.length) return c;
-        baseCursor.set(k, occ + 1);
-        return group[occ]!;
+        const j = group[occ]!;
+        consumed[j] = true;
+        return base[j]!;
     });
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
