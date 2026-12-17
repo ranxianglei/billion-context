@@ -6,10 +6,13 @@
  * EVERY overlap row drifts (uuid vs h_) and the pin degrades to the full
  * signal forever. Each null turn re-mints the prefix as h_; fold blocks
  * recorded under the churn re-anchor onto "churned bytes" every turn → the
- * double cache cold per fold the issue reports (the egress ledger answers
- * the identical situation with REANCHOR_NOW, never null — see
- * tryEgressPin; the legacy path now gets the same answer under a
- * conservative fingerprint).
+ * double cache cold per fold the issue reports. The legacy positional pin
+ * answers the identical situation under a conservative fingerprint.
+ *
+ * #8804: the egress-plane pin (tryEgressPin) is removed — with the plane on,
+ * row identity is the server-issued rid. The positional pin below is the
+ * NON-eg mechanism (#8804 item 3: kept as-is), so this suite pins the plane
+ * OFF (BILI_ROLLOUT_EGRESS_PLANE=0) to exercise it.
  *
  * Fix under test (src/snapshot/stage0.ts tryIncrementalPin): an overlap-row
  * drift is TOLERATED (jump) only when every drifted row is a content-hash
@@ -65,6 +68,10 @@ function harness(t: test.TestContext) {
         prevEnv[k] = process.env[k];
         process.env[k] = k.startsWith("XDG") ? dir : (k === "BILI_STORAGE_UNIFIED" ? "full" : "1");
     }
+    // #8804: the positional pin is the NON-eg mechanism — the suite must run
+    // with the egress plane off (plane-on no longer pins at all).
+    prevEnv["BILI_ROLLOUT_EGRESS_PLANE"] = process.env["BILI_ROLLOUT_EGRESS_PLANE"];
+    process.env["BILI_ROLLOUT_EGRESS_PLANE"] = "0";
     const store = UnifiedStore.open(path.join(dir, "index.db"));
     // runStage0 talks to the store through the SessionStore seam — give it
     // the snap delegates, delegating to the real UnifiedStore.

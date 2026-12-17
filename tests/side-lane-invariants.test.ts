@@ -789,3 +789,70 @@ test("(P) side lane never relays the envelope field upstream (#6880 x envelope, 
         await h.close();
     }
 });
+
+// #2170 duty (lane-guard): the egress identity gate (owner ruling
+// 2026-12-14, handle.ts `!clientProvided` branch) refuses anonymous traffic
+// while the plane is ON — but its exemption set is exactly the
+// zero-conversation-state requests the egress seam itself skips, and the
+// side lane is the largest member: an aux sidecar is dispatched from the
+// main session's context and carries no conversation identity of its own.
+// If the gate ever stops skipping side traffic, every dsh title-gen /
+// review / one-shot sidecar 400s the moment the plane is ON. Pin the
+// exemption from the side-lane side: anonymous (NO identity header at all)
+// + declared auxiliary purpose + plane ON → forwarded verbatim, never
+// refused. The control keeps it non-vacuous: the same anonymous request
+// WITHOUT the purpose declaration must still be refused, proving the plane
+// is ON and the gate is live.
+test("(Q) egress identity gate exempts the side lane: anonymous side traffic rides while the plane is ON (#2170)", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await harness();
+    try {
+        const hits0 = h.forwarded.length;
+        // Anonymous side dispatch: plugin marker + declared purpose, but NO
+        // conversation identity of any kind — no x-acp-session, and no
+        // x-bili-plugin-conversation either (that header IS an identity when
+        // the plugin marker is present — conversationHeaderSource honors it,
+        // which would take the request off the anonymous branch entirely).
+        const sideHeaders: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bili-plugin": "dsh",
+            "x-bili-plugin-purpose": "session-title", // declared auxiliary -> side lane (#6880)
+        };
+        const r1 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: sideHeaders,
+            body: JSON.stringify({
+                model: "claude-test", max_tokens: 1024, stream: false,
+                system: "You generate short titles.",
+                messages: [mainMsg(0), { role: "user", content: "Generate a title." }],
+            }),
+        });
+        assert.equal(r1.status, 200, `anonymous side traffic must not be refused while the plane is ON, got ${r1.status}: ${await r1.text()}`);
+        assert.equal(h.forwarded.length, hits0 + 1, "the exempt side request reaches upstream exactly once");
+        const rode = h.forwarded.at(-1)! as { messages?: unknown[] };
+        assert.ok(rode.messages?.some((m) => JSON.stringify(m).includes("Generate a title.")), "the side body rides verbatim");
+
+        // Control — same anonymous state (plugin marker, no identity), the
+        // purpose declaration removed: the MAIN-shaped anonymous request must
+        // be refused by the gate, or this test would pass vacuously with the
+        // plane off. max_tokens stays above the side budget so the budget
+        // heuristic cannot re-classify the control as side.
+        const r2 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh" },
+            body: JSON.stringify({
+                model: "claude-test", max_tokens: 1024, stream: false,
+                system: "MAIN OPERATING SYSTEM",
+                messages: [mainMsg(0), { role: "user", content: "hello" }],
+            }),
+        });
+        const refused = (await r2.json()) as { error?: { message?: string } };
+        assert.equal(r2.status, 400, "the anonymous MAIN shape must still be refused while the plane is ON");
+        assert.match(refused.error?.message ?? "", /Missing stable conversation identity/);
+        assert.match(refused.error?.message ?? "", /egress plane/i);
+        assert.equal(h.forwarded.length, hits0 + 1, "refused traffic never reaches upstream");
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        await h.close();
+    }
+});

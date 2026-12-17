@@ -68,7 +68,7 @@ import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, 
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
-import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
+import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
@@ -95,6 +95,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
+import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
@@ -387,6 +388,27 @@ async function handleRequest(
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
     if (res.writableEnded) return;
+
+    // Egress-plane protocol guard: when the egress plane is on, a plugin-lane
+    // request must speak the x-bili-env envelope protocol and nothing else. Any
+    // request header outside the allowlist is a legacy transport carrier the
+    // envelope supersedes or injected noise with no consumer in the request
+    // path; reject with a 400 naming the offending headers so they get retired
+    // instead of silently tolerated. (#8530 follow-up)
+    if (protocolGuardApplies(req.headers)) {
+        const rejected = inspectProtocolHeaders(req.headers);
+        if (rejected.length > 0) {
+            log("warn", `protocol-guard: rejecting plugin-lane request, non-protocol header(s): ${rejected.join(", ")}`);
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                error: {
+                    type: "invalid_request_error",
+                    message: `egress plane is on: plugin-lane requests must use the x-bili-env envelope protocol. Non-protocol header(s) rejected: ${rejected.join(", ")}.`,
+                },
+            }));
+            return;
+        }
+    }
 
     // NOTE: WebSocket upgrades are answered by the dedicated 'upgrade' listener
     // in startServer() (above), which is the only reliable path — Node routes
@@ -1894,7 +1916,9 @@ async function handleRequest(
         // #286 hard 400. Resolution is content-only (#286 lesson): protocol,
         // upstream and credentials are mutable mid-conversation and MUST NOT
         // fork the session. Requests with no usable conversation signal
-        // (empty / system-only) keep the explicit 400.
+        // (empty / system-only) keep the explicit 400. With the egress plane
+        // ON this whole lane is refused instead (owner ruling 2026-12-14,
+        // gate below) — pfa-* ids cannot survive a restart under the plane.
         // #1486: the conversation message list for hashing — extracted lazily
         // once per request and shared by the anonymous resolver below and the
         // identified-session tracking / resume detection further down. Lazy on
@@ -1916,6 +1940,28 @@ async function handleRequest(
         // so the pfa-* ledger's producer stays attributable after the fact.
         let anonProvenance: AnonymousProvenance | undefined;
         if (!clientProvided) {
+            // Owner ruling 2026-12-14: with the egress plane ON the #309
+            // anonymous lane is REFUSED instead of served. A content-derived
+            // pfa-* session records no lineage and cannot survive a proxy
+            // restart — every restart silently re-registers the conversation
+            // as a NEW anonymous session (depth reset, fold ledger orphaned;
+            // the gate-local lane B fork-bug evidence). Fail loudly BEFORE
+            // any affinity work, so refused traffic never touches the
+            // affinity index. The exemptions are exactly the
+            // zero-conversation-state requests the egress seam itself skips:
+            // side requests (title / one-shot sidecars), the count-tokens and
+            // responses-compact utilities, and the #6548 single-shot
+            // server-tool relay (which cannot carry an identity at all).
+            if (egressPlaneGateOn() && !sideRequestLike && !countTokens && !responsesCompact
+                && !(protocol === "responses" && isResponsesServerToolSingleShot(parsed))) {
+                log("warn", `400: egress plane ON + no client-provided conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing the anonymous prefix-affinity lane (#309) — owner ruling 2026-12-14`);
+                loggerLog("warn", `[identity] anonymous ${protocol} request refused while the egress plane is ON (${maskUrlsInText(upstreamOrigin)}) — send a conversation identity or set BILI_ROLLOUT_EGRESS_PLANE=0 to run the anonymous lane`);
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify(protocol === "anthropic"
+                    ? { type: "error", error: { type: "invalid_request_error", message: NO_IDENTITY_EGRESS_MESSAGE } }
+                    : { error: { type: "invalid_request_error", message: NO_IDENTITY_EGRESS_MESSAGE } }));
+                return;
+            }
             anonAffinity = prefixAffinity.resolve(affinityMessageList());
             if (!anonAffinity) {
                 // #6548: a single-shot server-tool-only Responses call (the
@@ -3430,7 +3476,8 @@ async function handleRequest(
             let runPreparedPipeline: ((
                 respondFailFast: boolean,
                 overflowWindow?: number,
-            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow) => {
+                isReprepare?: boolean,
+            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare) => {
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #8469: capture the declared msg ids on the first prepare and
                     // re-stamp them on every re-prepare — prepare-* deletes
@@ -3636,7 +3683,7 @@ async function handleRequest(
                     // one-wall-per-request window the preflight folds on.
                     reqConfig = { ...reqConfig, modelContextLimit: overflowWindow, bandBaseLimit: Math.min(reqConfig.bandBaseLimit ?? Number.MAX_SAFE_INTEGER, overflowWindow) };
                 }
-                prepared = await runPrepare();
+                prepared = await runPrepare(isReprepare);
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained
@@ -3985,7 +4032,18 @@ async function handleRequest(
                 // original 400 through verbatim.
                 const overflowRefold = pendingForward.prepared
                     ? async (realWindow: number | undefined): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow));
+                          // #8784: this re-prepare is a SERVER-side re-prepare (the
+                          // same kind the preflight fold rebuild issues via
+                          // runPrepare(true)) — mark it as one so the envelope
+                          // captured on the first prepare is re-injected and the
+                          // create fence / replay fence stay skipped. Without the
+                          // mark the re-run loses the envelope (the first prepare
+                          // stripped it off the shared body), the lane re-prepares
+                          // an envelope-less turn, recordEgressTurn faults on the
+                          // missing client id channel, and relay swallows the fault
+                          // — the client eats the original overflow 400 and the
+                          // first message that needs folding can never ship.
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

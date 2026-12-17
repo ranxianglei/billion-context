@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -142,12 +142,14 @@ export async function prepareOpenai(
     // openai v1 lane used to leak x_bili_system into the forward body; the
     // shared stripEnvelopeField fixes it); they are ACTED on only under the
     // egress-plane gate (envelopeGateOn) — a gate-off server runs the
-    // legacy path and the client simply never receives an ack (stays in
-    // create mode). Gate OFF + envelope PRESENT is client/server config
-    // drift — fail loudly instead of the old silent 502 (2026-11-30 field
-    // report): the 400 resets the client to full-branch create (plain
-    // legacy body) on the next turn, which converges. The envelope carries
-    // the canonical history, so a deferred-parse turn materializes the body
+    // legacy path and the client simply never receives an ack (it keeps
+    // shaping create — harmless: a gate-off server records nothing, so the
+    // create-not-first fence never fires). Gate OFF + envelope PRESENT is
+    // client/server config drift — fail loudly instead of the old silent
+    // 502 (2026-11-30 field report): the 400 makes the client forget its
+    // anchor and retry create every turn — loud by design, never silent.
+    // The envelope carries the canonical history, so a deferred-parse turn
+    // materializes the body
     // now (the wire messages are ignored downstream, but the converter
     // below must not run on the null marker).
     const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
@@ -202,6 +204,16 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    // #8718 (Review B major): stamp the envelope ack only when this turn's rows
+    // landed in the op-log. The record paths below swallow a concurrent-write /
+    // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
+    // anyway would advance the client's tail boundary past elements the server
+    // never recorded, silently losing that turn's context for the session. No
+    // ack → the client keeps its prior ack (#8738 removed the forget-ack
+    // self-heal) and re-ships the swallowed tail as an append next turn — a
+    // create on a live ledger is fenced (envelope_create_not_first), so the
+    // convergence path is a re-append, never a silent re-create.
+    let egressRecordOk = false;
     // The EXACT array fed to the outbound chain (post reasoning-drop / ccr /
     // image-rescale) — segment 3 records this, not processedMessages, so the
     // log view is position-for-position what outbound saw.
@@ -298,7 +310,7 @@ export async function prepareOpenai(
     let s0PinMode: "full" | "incremental" | null = null;
     // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -306,18 +318,16 @@ export async function prepareOpenai(
         // vendor `messages`. Entries are OpenAI WIRE messages (the exact
         // elements the client would have shipped in `messages`, each with
         // its client-stable element id — tool_calls / parts / reasoning
-        // all ride; the kernel splits an element into core rows and the
-        // stage-0 pin derives the sibling #pN ids). The conversation is
+        // all ride; the kernel splits an element into core rows, and row
+        // identity is the server-issued rid — #8804 removed the stage-0 pin
+        // that derived the sibling #pN ids). The conversation is
         // spliced at the WIRE level and then flows through the normal
         // openaiToCore below: create = the entries themselves; append =
         // the ledger's OWN rows up to and including the anchor (rebuilt
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
-        // Set when the minimal-body splice runs (element counts for the
-        // pin block below; a full-body append keeps the legacy loose check).
-        let envSpliced: { prefixEls: number } | undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
         // Append-only override for the RECORD form (built in the splice below):
         // ledger prefix cores (element structure + client ids intact) + the tail
         // cores canonicalized alone. Never the re-canonicalized spliced wire —
@@ -344,8 +354,7 @@ export async function prepareOpenai(
                 // range (P4 field failure 2026-12-01: summary carrier
                 // wi=None + gap at the dropped ids — without it a healthy
                 // append mis-faulted malformed = permanent client disable).
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
-                envSpliced = { prefixEls };
+                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 // The spliced wire is the MODEL-facing payload: coreToOpenai
                 // merges a consecutive assistant run (the model's text reply
                 // followed by a scripted tool-call assistant) into ONE wire
@@ -355,9 +364,7 @@ export async function prepareOpenai(
                 // their client ids (h_) on every such append. Record = ledger
                 // prefix cores (structure + ids intact) + the tail cores
                 // canonicalized alone, wireIndex re-stamped contiguously after
-                // the prefix. prefixEls therefore counts the ledger's element
-                // boundaries (the record form), which the pin block's tail
-                // check measures against.
+                // the prefix.
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
                     const tailConv = openaiToCore({
@@ -382,41 +389,35 @@ export async function prepareOpenai(
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         // Plugin envelope (discussions/7978, v5): the single id protocol.
-        //   create — entries = the FULL branch at ELEMENT granularity: the
-        //     ids align against the wire-element groups of the converted
-        //     view — stage 0 dual-modes them (per-core when 1:1, wire form
-        //     via applyWireMsgIdPin when an element split into N core rows;
-        //     the sibling #pN ids are derived, same scheme as the legacy
-        //     pinned lanes). The msgs stay the kernel-canonicalized cores —
-        //     the client's bytes are never stored.
-        //   append — anchorId (id of the last-acked element — an id, NOT a
-        //     re-sent row: the server owns those rows in its ledger) +
-        //     entries = ONLY the new tail: the ids ride stage 0's
-        //     tail-ids declaration as [anchor, ...tail] — the older rows
-        //     keep their ledger ids, the new tail takes the envelope ids
-        //     (one-round convergence). Anchor missing from the live
-        //     ledger → 400 envelope_reanchor → the client re-creates.
+        //   create — entries = the FULL branch at ELEMENT granularity. The
+        //     msgs stay the kernel-canonicalized cores — the client's bytes
+        //     are never stored. #8804 removed the stage-0 pin: row identity
+        //     is the server-issued rid, the entry ids ride as optional
+        //     metadata.
+        //   append — anchorRid (the server-issued message number of the
+        //     last-acked element — an id, NOT a re-sent row: the server
+        //     owns those rows in its ledger) + entries = ONLY the new tail.
+        //     Anchor missing from the live ledger → 400 envelope_reanchor →
+        //     the session is spent (create is fenced on a non-empty ledger;
+        //     a new sid is needed).
         // Either way: P1 (malformed is a 400 fault, never a degrade) and
         // the replay fence (a fully-replayed append re-anchors).
-        // Shared helper (4-lane): the count checks (create → full list
-        // exact; minimal append → tail exact, mismatch = 400 reanchor —
-        // faulting it malformed would permanently disable the sid for a
-        // recoverable state, P4 field failure 2026-12-01; full-body compat
-        // append → ceiling) + the stage-0 handoff (create → full list;
-        // append → [anchor, ...new tail], the 2×2 algebra pins the anchor
-        // id at its ledger position — the anchor's BYTES are not re-sent,
-        // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
+            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
+            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
+            // re-prepare (#8452) exactly like the replay fence below.
+            if (!isReprepare) checkCreateNotFirst(env, sessionId);
+            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
+            // client's echoed base must match the server's current base, else the
+            // client restarted/forked → 400. Skipped for the internal re-prepare.
+            if (!isReprepare) checkBaseMatches(env, sessionId);
             checkAppendAnchor(env, sessionId); // anchor id must be a LIVE ledger row -> else 400 reanchor
             // #8452 fold-rebuild: a server-side re-prepare (post-fold rebuild)
             // re-injects the SAME envelope whose tail the first prepare already
             // recorded, so the replay fence would wrongly 400. Skip it for the
             // internal re-prepare only; a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
-            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds;
-            incomingTailIds = handoff.incomingTailIds;
-            log("info", `[${sessionId}] envelope: ${env.cmd === "create" ? "create" : "append"} ${env.cmd === "create" ? `entries=${env.ids.length}` : `anchor=${env.anchorId} tail=${env.ids.length}`} element(s) — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+            log("info", `[${sessionId}] envelope: ${env.cmd === "create" ? "create" : "append"} ${env.cmd === "create" ? `entries=${env.ids.length}` : `anchorRid=${env.anchorRid} tail=${env.ids.length}`} element(s)`);
         }
         // #5874 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to messages; malformed/absent → null → M2 fast path
@@ -519,7 +520,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen })
+        egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
             || (pluginMode && egressPlaneGateOn() && session.metadata["egressAuthority"] === true);
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
@@ -554,7 +555,7 @@ export async function prepareOpenai(
         // m + rid are one space from the very first turn — no restart
         // re-tagging, no foreign-tag drift). Same reference when the plane
         // is off or nothing changes.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -929,6 +930,7 @@ export async function prepareOpenai(
                         armed: egressArmed,
                         reanchor: envDebug?.cmd === "create",
                     });
+                    egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
                     if (reb !== null) {
                         rebuiltMessages = reb.elements;
@@ -936,10 +938,15 @@ export async function prepareOpenai(
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
                     }
                 } catch (err) {
-                    // #8098: the hard-assertion faults propagate (400 → the envelope
-                    // client forgets its ack and reanchors next turn; 500 = a
+                    // #8098: the hard-assertion faults propagate (400 → the
+                    // envelope client keeps its ack and the fault recurs visibly
+                    // next turn, #8738 — no silent re-anchor; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
+                        // #8552: refine to envelope_required when this turn carried NO
+                        // client id channel (no envelope, no biliMsgIds) — the host id
+                        // seam bailed. A turn that DID offer a channel keeps egress_identity.
+                        assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
@@ -1067,7 +1074,7 @@ export async function prepareOpenai(
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
         // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
         // fallback: its authority IS the envelope).
         if (err instanceof EnvelopeRejectError) throw err;
@@ -1212,11 +1219,16 @@ export async function prepareOpenai(
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
                 });
+                egressRecordOk = true;
             }
         } catch (err) {
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
+                // #8552: refine to envelope_required when this turn carried NO client
+                // id channel (no envelope, no biliMsgIds); a turn that offered one keeps
+                // egress_identity (the id was lost, not absent).
+                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {
@@ -1257,11 +1269,13 @@ export async function prepareOpenai(
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
     }
-    // Envelope ack (discussions/7978): `<op_seq>,<branch count>` — the
-    // fence + slice offset for the client's next append. Stamped only when
-    // the gate acted on the field; the watermark headers (if any) ride
-    // alongside.
-    if (envRaw !== undefined) {
+    // Envelope ack (discussions/7978, #8718): `<base_rid>` (#8753 ④ dropped the count field)
+    // — base_rid (the last view row's server-issued message number) is the anchor
+    // for the client's next append. Stamped only when the gate acted on the field
+    // AND this turn's rows actually landed in the op-log (egressRecordOk): a
+    // swallowed record failure must not advance the client's tail boundary past
+    // unrecorded elements. The watermark headers (if any) ride alongside.
+    if (envRaw !== undefined && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

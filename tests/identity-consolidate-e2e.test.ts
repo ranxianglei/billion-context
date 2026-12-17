@@ -290,10 +290,13 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         const flowTypes = (vd().prepare("SELECT row_type FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { row_type: string }[]).map((r) => r.row_type);
         // the flow keeps everything (append-only, #7439): turn 1's 81 I rows
         // intact, then the fold's ops (the -D range for the covered originals,
-        // the -U re-renders of the 49 survivors, the -I summary). The STATE
-        // table in contrast holds the materialized live view (7773).
-        const expectedFlowTypes = [...Array(81).fill("I"), "D", ...Array(49).fill("U"), "I"] as string[];
-        assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 49 U re-renders of the survivors, 1 I summary) — the state plane is materialized, no base row");
+        // the -I summary). The 49 survivors' re-render drift is FROZEN by the
+        // 2026-12-16 no-U ruling (the record-only freeze drops it before the
+        // diff — a U row in the egress table is an error), so there are no
+        // U re-render rows. The STATE table in contrast holds the materialized
+        // live view (7773).
+        const expectedFlowTypes = [...Array(81).fill("I"), "D", "I"] as string[];
+        assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 1 I summary) — survivor re-renders are frozen, no U rows — the state plane is materialized, no base row");
         const stateRows = (vd().prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?").get(sid) as { n: number }).n;
         assert.equal(stateRows, 51, "the state table is the materialized live view (7773) — 51 live rows, no op copies, no base row");
         const highWater = (vd().prepare("SELECT COALESCE(MAX(rid), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number }).m;

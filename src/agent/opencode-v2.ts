@@ -54,7 +54,7 @@
 import { randomUUID } from "node:crypto";
 import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
-import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
 import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
@@ -64,6 +64,14 @@ import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
+
+// Server-side SIDE-request agents whose dispatches must NOT carry the turn envelope.
+// The server's side lane (resolveSideLane, x-bili-plugin-agent) strips x_bili_env from
+// these requests and re-serializes the stripped minimal body; a body left without any
+// vendor conversation is rejected upstream and the turn ack is then dropped (the anchor
+// silently vanishes from every later forward). opencode's session-title dispatch runs as
+// agent "title" — skipping it here mirrors dsh-native's side-dispatch skip.
+const TITLE_SIDE_AGENTS = new Set(["title"]);
 
 // OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
 // length gate — verified on stable 2.4.3 (TUI binary) and live on a 16 KiB /acp panel (2026-12-02).
@@ -405,6 +413,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // instance state: the SDK's ack machine (create/append shaping), plus
         // once-per-(session,reason) log dedup sets (cap 64, same discipline
         // as the pi/dsh lanes).
+        // #8753 ⑤: no client-side persistence. opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the in-memory ack
+        // boundary dies with it — but the server now stores the base
+        // (sessions.egress_base_rid), and a client with no ack sends its whole
+        // branch as cmd "base", which the server resolves in that same request
+        // (append of the remainder past the recorded prefix). The 2026-12-15
+        // create fence that once made on-disk persistence mandatory is lifted by
+        // the handshake: a post-restart turn resumes with an append, never a
+        // fenced create.
         const envelopeAttach = createEnvelopeAttach();
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
@@ -421,6 +438,26 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${why} — this turn rides the legacy x-bili-msg-ids lane`);
         };
 
+        /** Diagnostic for the envelope "entries unavailable" bail: was the
+         *  harvest missing, or did the harvested id count diverge from the wire
+         *  conversation? attach()'s bail message conflates the two; this pins
+         *  down which so the h_ re-anchor root cause can be fixed. Logged per
+         *  occurrence (not deduped) — a bail that fires every turn is itself the
+         *  signal (systemic vs sporadic). */
+        const logEnvelopeBailDiag = (sid: string, body: Record<string, unknown>, ids: string[] | undefined): void => {
+            const hs = harvestState(sid);
+            const conv = Array.isArray(body.messages) ? body.messages
+                : Array.isArray(body.contents) ? body.contents
+                : Array.isArray(body.input) ? body.input
+                : null;
+            let firstRole = "?";
+            if (conv !== null && conv.length > 0) {
+                const first = conv[0] as Record<string, unknown> | undefined;
+                if (first !== undefined && typeof first.role === "string") firstRole = first.role;
+            }
+            logHostEvent("warn", "[native-client]", `[bili-opencode] envelope-bail-diag — sid=${sid} — harvest=${hs.exists ? "yes" : "NO"} harvestCount=${hs.count} harvestAgeMs=${hs.ageMs} idsLen=${ids === undefined ? "undef" : ids.length} wireConvLen=${conv === null ? "none" : conv.length} firstRole=${firstRole}`);
+        };
+
         /** The envelope stamp for one http.request turn. Runs LAST in the
          *  hook (see the call site): routing/stamping/fork/incremental all
          *  had their say first. The gate mirror is checked BEFORE any body
@@ -432,6 +469,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
             const sid = typeof e.sessionID === "string" ? e.sessionID : "";
             if (sid.length === 0) return;
+            // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
+            // "title" → resolveSideLane "agent=title" → the side lane strips x_bili_env from the
+            // forwarded body). Attaching the envelope here is useless AND destructive: the server's
+            // side-body rewrite re-serializes the stripped minimal body, the upstream rejects the
+            // now-conversation-less dispatch, and noteEnvelopeResponse then forgets the turn ack —
+            // the anchor silently vanishes from every later forward of this session. Skip, the same
+            // way dsh-native skips side dispatches.
+            const agentId = typeof e.agent === "string" ? e.agent.trim() : "";
+            if (agentId.length > 0 && TITLE_SIDE_AGENTS.has(agentId)) return;
             // The structural type cannot know the runtime shape; opencode
             // hands the hook a real fetch Request (probed on 2.0.x, same
             // finding as the fork adoption above).
@@ -454,14 +500,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return;
             const body = payload as Record<string, unknown>;
             // The entries: the SDK zip (wire detection + conversation key +
-            // length/role hard checks) over the harvested host id list. The
-            // context hook stored the ids (the http.request event carries none
-            // on real 2.x builds), alignedMsgIdsForWireAuto proves them 1:1
-            // onto THIS wire (anthropic or openai lowering, token-proof).
-            // Builds that DO surface ids on the event fall back to the legacy
-            // #5825 list (count/role-checked by the zip). undefined ids =
-            // whole-turn degrade (the legacy header lane carries the pin).
-            const env = envelopeAttach.attach(body, sid, () => envelopeWireEntries(body, alignedMsgIdsForWireAuto(sid, body) ?? opencodeV2MsgIdList(e.messages)));
+            // length hard check) over the harvested host id list. The context
+            // hook stored the ids (the http.request event carries none on real
+            // 2.x builds). §14 / JUST SEND: with the gate on the envelope is the
+            // ONLY id channel — no legacy #5825 event.messages fallback; the
+            // server pins from the envelope and adjudicates (empty ids ride as
+            // "" under their dispatched rid).
+            const env = envelopeAttach.attach(body, sid, () => {
+                const ids = alignedMsgIdsForWireAuto(sid, body);
+                const entries = envelopeWireEntries(body, ids);
+                if (entries === undefined) logEnvelopeBailDiag(sid, body, ids);
+                return entries;
+            });
             if (env === undefined) {
                 if (envelopeAttach.lastBail.length > 0) logEnvelopeBail(sid, envelopeAttach.lastBail);
                 return;
@@ -481,12 +531,16 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  conversation header is stamped by the client on every envelope
          *  turn, so it alone filters non-envelope traffic (the SDK's `sent`
          *  set is a second guard). ANY non-200 must reach the SDK too: its
-         *  contract (envelope-client.ts noteResponse) is "any failure →
-         *  forget the ack — create is the ONLY recovery path", so gating on
-         *  the ack header (stamped only on 200) kept a dead anchor after a
-         *  hard 400 and looped envelope_reanchor forever. A host without the
-         *  seam never records acks — every turn re-creates (the universal
-         *  recovery, still correct, just no append anchors). */
+         *  noteResponse records the fault through `lastError`, which this
+         *  handler logs, so a stuck session stays visible instead of failing
+         *  silently. The old self-heal (drop the ack on any failure → the
+         *  next turn re-creates) was REMOVED (#8738) — the ack is kept now, so
+         *  a hard fault no longer triggers a silent create-resend, and cannot:
+         *  with create FENCED on a non-empty ledger (2026-12-15) a forgotten
+         *  ack would make the next create reject and spend the session. A host
+         *  without the seam never records acks — every turn degrades to
+         *  create, which is allowed for the FIRST message only and fenced
+         *  after. */
         const noteEnvelopeResponse = (e: V2HttpRequestEvent): void => {
             const response = e.response;
             if (response === undefined) return;
@@ -494,6 +548,23 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (req === undefined || typeof req.headers?.get !== "function") return;
             const sid = req.headers.get("x-bili-plugin-conversation");
             if (sid === null || sid.length === 0) return;
+            // A SIDE request (agent "title") shares the conversation id but never
+            // sent an envelope — maybeAttachEnvelope skips it on the way out. Its
+            // response must not touch the ack state either. The title model is
+            // often absent, so the side dispatch 404s; that 404 hit
+            // noteResponse's non-200 branch and deleted the MAIN request's
+            // in-flight `sent`, so the main's real ack (same sid) landed on an
+            // empty `sent` and was dropped — the boundary never formed and the
+            // next request shaped a `create` the fence rejects
+            // (`envelope_create_not_first`), bricking every later turn. Mirrors
+            // the request-side skip above. The agent rides the stamped request
+            // header stampHeaders sets (x-bili-plugin-agent) — the same channel
+            // maybeAttachEnvelope reads e.agent from; e.agent on the response
+            // event is a belt-and-braces fallback.
+            const agentHdr = req.headers.get("x-bili-plugin-agent");
+            const evtAgent = typeof e.agent === "string" ? e.agent.trim() : "";
+            if ((agentHdr !== null && TITLE_SIDE_AGENTS.has(agentHdr.trim())) ||
+                (evtAgent.length > 0 && TITLE_SIDE_AGENTS.has(evtAgent))) return;
             envelopeAttach.noteResponse(sid, response.status, response.headers);
             const err = envelopeAttach.client.lastError;
             if (err.length === 0) return;
@@ -501,7 +572,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (envelopeFaultLogged.has(key)) return;
             if (envelopeFaultLogged.size > 64) envelopeFaultLogged.clear();
             envelopeFaultLogged.add(key);
-            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — next turn re-creates the envelope (the only recovery path)`);
+            logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${sid} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
         };
 
         const httpRequestHook = async (e: V2HttpRequestEvent): Promise<void> => {
@@ -611,8 +682,10 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (respReg) registrations.push(respReg);
         } catch {
             // hosts without an http.response seam keep the 30s pending TTL
-            // fallback (incremental); the envelope re-creates every turn
-            // (the universal recovery — still correct, just no append anchors)
+            // fallback (incremental); the envelope degrades to a `create` every
+            // turn, which the fence allows for the FIRST message only (a later
+            // create is rejected — the session is spent), so the seam is
+            // mandatory for any envelope session that outlives its first turn.
         }
 
         try {
