@@ -54,10 +54,10 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -209,6 +209,11 @@ export async function prepareAnthropic(
     // (envelope_create_not_first), so the convergence path is a re-append, never a
     // silent re-create.
     let egressRecordOk = false;
+    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
+    // create/append split. Undefined for plugin turns / title-gen. Set on the
+    // first record attempt so the reanchor flag and the ack agree. Function
+    // scope (like egressRecordOk) so BOTH the record block and the ack see it.
+    let proxyEgressCmd: "create" | "append" | undefined;
     let anthropicCacheMarks: Map<string, { type: "ephemeral" }> | undefined;
     let clientCacheControls: Map<string, unknown> | undefined;
     let systemOut = parsed.system;
@@ -263,7 +268,7 @@ export async function prepareAnthropic(
     // #7064 §8 phase 2: pin-mode signal (set in the pin block below).
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
         // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
@@ -280,8 +285,7 @@ export async function prepareAnthropic(
         // returned anthropicSystem) sees it. Legacy bodies (messages
         // present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "anthropic", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
-        let envSpliced: { prefixEls: number } | undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
         // tail cores canonicalized alone — never the re-canonicalized
@@ -294,8 +298,7 @@ export async function prepareAnthropic(
             if (env.cmd === "create") {
                 parsed.messages = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
-                envSpliced = { prefixEls };
+                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
                     const tailConv = anthropicToCore({ ...parsed, messages: entries });
@@ -309,10 +312,7 @@ export async function prepareAnthropic(
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;
-        // Envelope checks + pin handoff (same contract as the openai lane):
-        // create → full list (the pin block's dual-mode full form); append
-        // → [anchor, ...tail] — a SHORT list that routes to this lane's
-        // tryIncrementalPin (anchor + width, the width = the tail elements).
+        // Envelope checks (same contract as the openai lane).
         if (env !== undefined) {
             // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
@@ -327,9 +327,7 @@ export async function prepareAnthropic(
             // post-fold re-prepare (same envelope, tail already recorded);
             // a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId);
-            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
         }
         // #4491: pin identity to client-supplied ids (plugin lanes only — pure
         // proxy traffic has no msgid channel and stays on snapshot render D).
@@ -337,46 +335,50 @@ export async function prepareAnthropic(
         // fold coverage, and the unified-table rows the rawTail ingest writes.
         if (pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined)) {
             if (featureEnabled("pluginLaneServerHistory")) {
-                // #7064 §8 phase 2: the same TWO-FORM rule as stage 0 (the
-                // openai / responses lanes) — this lane pins inline (no
-                // runStage0), so the split is local: len === view = FULL
-                // list (existing path), len !== view = TAIL form (the
-                // shared drift-class helper: anchor + width + entry
-                // screen; any mismatch degrades to the full signal, never
-                // rejects — opencode V1's anthropic-wire header is the
-                // steady-state consumer).
-                // #7439 follow-up: the full list is per-CORE or per-WIRE-
-                // ELEMENT (dual-mode, same rule as stage0 — a split group
-                // guarantees element count < core count, no ambiguity).
-                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-                const idsFullForm = Array.isArray(incomingMsgIds) && (incomingMsgIds.length === msgs.length || (wireG !== null && incomingMsgIds.length === wireG.size)) ? (incomingMsgIds as string[]) : undefined;
-                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size && incomingMsgIds.length !== msgs.length;
-                // §14 (f93c3ad94): this lane consumes the ENVELOPE too (the
-                // handoff above) — a "" tool-result element is legitimate and
-                // reaches BOTH arms; allowEmpty opts in exactly like stage0's
-                // does (#8692). The stamped-header channel filters empty
-                // entries upstream (incomingMsgIdsHeader); the biliMsgIds BODY
-                // field does not — under §14 "" is a legal id there too, so
-                // both id channels ride this relaxation (an old client simply
-                // never sends "").
-                const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true) : validateMsgIds(idsFullForm, msgs.length, true));
-                if (v !== undefined && v.ok) {
-                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
-                    originalMessages = msgs;
-                    noteMsgIdObservation(session, v.ids, msgs, log, sessionId);
-                    msgidPinMode = "incremental";
-                } else if (v !== undefined) {
-                    log("warn", `[${sessionId}] [msgid] pin rejected (${v.reason}) — falling back to content-derived ids (#4491)`);
-                    msgidPinMode = "full";
-                } else if (Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0 && incomingMsgIds.length !== msgs.length) {
-                    const ip = tryIncrementalPin(sessionId, "anthropic", msgs, incomingMsgIds as string[], log);
-                    if (ip !== null) {
-                        msgs = ip;
-                        originalMessages = ip;
-                        noteMsgIdObservation(session, ip.map((m) => m.id), msgs, log, sessionId);
+                // #8804: the msgid pin is removed — this block only runs
+                // egress-off (the pin is the messages-ledger identity path;
+                // under egress the row identity is the server-issued rid).
+                if (!egressPlaneGateOn()) {
+                    // #7064 §8 phase 2: the same TWO-FORM rule as stage 0 (the
+                    // openai / responses lanes) — this lane pins inline (no
+                    // runStage0), so the split is local: len === view = FULL
+                    // list (existing path), len !== view = TAIL form (the
+                    // shared drift-class helper: anchor + width + entry
+                    // screen; any mismatch degrades to the full signal, never
+                    // rejects — opencode V1's anthropic-wire header is the
+                    // steady-state consumer).
+                    // #7439 follow-up: the full list is per-CORE or per-WIRE-
+                    // ELEMENT (dual-mode, same rule as stage0 — a split group
+                    // guarantees element count < core count, no ambiguity).
+                    const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
+                    const idsFullForm = Array.isArray(incomingMsgIds) && (incomingMsgIds.length === msgs.length || (wireG !== null && incomingMsgIds.length === wireG.size)) ? (incomingMsgIds as string[]) : undefined;
+                    const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size && incomingMsgIds.length !== msgs.length;
+                    // §14 (f93c3ad94): a "" tool-result element is legitimate
+                    // and reaches BOTH arms; allowEmpty opts in exactly like
+                    // stage0's does (#8692). The stamped-header channel
+                    // filters empty entries upstream (incomingMsgIdsHeader);
+                    // the biliMsgIds BODY field does not — under §14 "" is a
+                    // legal id there too, so both id channels ride this
+                    // relaxation (an old client simply never sends "").
+                    const v = idsFullForm === undefined ? undefined : (wireHit ? validateWireMsgIds(idsFullForm, wireG!, true) : validateMsgIds(idsFullForm, msgs.length, true));
+                    if (v !== undefined && v.ok) {
+                        msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+                        originalMessages = msgs;
+                        noteMsgIdObservation(session, v.ids, msgs, log, sessionId);
                         msgidPinMode = "incremental";
-                    } else {
+                    } else if (v !== undefined) {
+                        log("warn", `[${sessionId}] [msgid] pin rejected (${v.reason}) — falling back to content-derived ids (#4491)`);
                         msgidPinMode = "full";
+                    } else if (Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0 && incomingMsgIds.length !== msgs.length) {
+                        const ip = tryIncrementalPin(sessionId, "anthropic", msgs, incomingMsgIds as string[], log);
+                        if (ip !== null) {
+                            msgs = ip;
+                            originalMessages = ip;
+                            noteMsgIdObservation(session, ip.map((m) => m.id), msgs, log, sessionId);
+                            msgidPinMode = "incremental";
+                        } else {
+                            msgidPinMode = "full";
+                        }
                     }
                 }
                 // #4316 PR2/3: re-attach the ledger seq stamps the lane sent —
@@ -414,7 +416,7 @@ export async function prepareAnthropic(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            egressArmed = egressAuthorityArmed({ pluginMode, pinned: msgidPinMode === "incremental", sideRequest: anthropicTitleGen })
+            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: anthropicTitleGen })
                 || (pluginMode && session.metadata["egressAuthority"] === true);
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -497,7 +499,7 @@ export async function prepareAnthropic(
         // BEFORE absorb (ID-reference wins over distill); armed policy is
         // stamped per-request — strip `ccr` from the loop config when disarmed
         // (plugin mode / no tool channel) so placeholders never hit the wire.
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432/#2658: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly and
         // manual /compact / idle-session paths have no ALS attribution, so the
@@ -756,6 +758,12 @@ export async function prepareAnthropic(
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
+                // #8821: the proxy full-resend turn is split server-side into
+                // the plugin mode's create+append record shape (empty ledger →
+                // create, otherwise append anchored at the current base rid).
+                if (!pluginMode && proxyEgressCmd === undefined) {
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
@@ -978,7 +986,10 @@ export async function prepareAnthropic(
     // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
     // fenced — never a silent re-create).
     let ackHeaders = msgidModeHeaders;
-    if (envRaw !== undefined && egressRecordOk) {
+    // #8821: the proxy turn gets the ack too — the client never reads it, but
+    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
+    // stays current, completing the create+append unification.
+    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

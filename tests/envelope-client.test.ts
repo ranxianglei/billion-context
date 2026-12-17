@@ -23,7 +23,6 @@ test("first request is a base handshake carrying the full branch", () => {
     assert.equal(env?.cmd, "base");
     assert.equal(env.entries.length, 3);
     assert.equal(env.anchorRid, undefined);
-    assert.equal(env.anchorId, undefined);
     // a fresh session has no saved base yet — the field is omitted so the
     // server's checkBaseMatches skips (m02371).
     assert.equal(env.base, undefined);
@@ -37,7 +36,6 @@ test("after a 200 + well-formed ack the next request appends from the acked rid"
     const env = c.shape("s1", [...branch, E("a2", "assistant"), E("u3")]);
     assert.equal(env?.cmd, "append");
     assert.equal(env.anchorRid, 7); // the server-issued rid of the last acked element
-    assert.equal(env.anchorId, "u2"); // the msgid rides along for the stage-0 pin handoff
     assert.deepEqual(env.entries.map((e) => e.id), ["a2", "u3"]); // ONLY the new tail
 });
 
@@ -53,22 +51,19 @@ test("a client with NO msgid (tool results ride as \"\") still appends on the ri
     const env = c.shape("s1", turn2);
     assert.equal(env?.cmd, "append"); // boundary=1 < 4 → append (was: forced create under #8696)
     assert.equal(env.anchorRid, 1);
-    assert.equal(env.anchorId, "u1"); // entries[count-1] = u1 (a real id)
     assert.deepEqual(env.entries.map((e) => e.id), ["a1", "", ""]);
 });
 
 test("an append whose anchor element is \"\" still carries a valid anchorRid (#8695)", () => {
-    // The last acked element is a "" tool result: anchorId is "" (no msgid),
-    // but anchorRid is the server-issued rid — the server reconciles on the
-    // rid, so the append is valid (the stage-0 pin degrades to append-all,
-    // safe). This is exactly the case #8696 had to force-create around.
+    // The last acked element is a "" tool result, but anchorRid is the
+    // server-issued rid — the server reconciles on the rid, so the append is
+    // valid. This is exactly the case #8696 had to force-create around.
     const c = new EnvelopeClientState();
     c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool")]);
     c.noteResponse("s1", 200, { "x-bili-ack": "3" }); // base rid=3 (the "" element)
     const env = c.shape("s1", [E("u1"), E("a1", "assistant"), E("", "tool"), E("a2", "assistant")]);
     assert.equal(env?.cmd, "append");
     assert.equal(env.anchorRid, 3);
-    assert.equal(env.anchorId, ""); // entries[count-1] is the "" tool result
     assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 });
 
@@ -85,7 +80,6 @@ test("ack without a newer entry -> EMPTY-TAIL append (no-growth retry; 2026-12-1
     assert.equal(env?.cmd, "append");
     assert.deepEqual(env.entries, []);
     assert.equal(env.anchorRid, 2);
-    assert.equal(env.anchorId, "u2");
 });
 
 test("hard 400 (reanchor) surfaces the fault and KEEPS the ack — no silent create-resend", () => {

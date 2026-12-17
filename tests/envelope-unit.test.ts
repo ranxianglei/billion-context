@@ -87,11 +87,11 @@ test("parseEnvelope: system/developer and core-shaped entries are faults (v5)", 
     );
 });
 
-test("parseEnvelope: append = anchorId + only the new entries (no row re-send)", () => {
-    const env = parseEnvelope({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "again")] }, SID);
+test("parseEnvelope: append = anchorRid + only the new entries (no row re-send)", () => {
+    const env = parseEnvelope({ v: 1, cmd: "append", anchorRid: 1, entries: [entry("a1", "assistant", "again")] }, SID);
     assert.equal(env.cmd, "append");
-    assert.equal(env.anchorId, "u1");
-    assert.deepEqual(env.ids, ["a1"], "the anchor id is not in the entry ids — it is a ledger lookup, not an entry");
+    assert.equal(env.anchorRid, 1);
+    assert.deepEqual(env.ids, ["a1"], "the anchor is not in the entry ids — it is a ledger lookup, not an entry");
     assert.equal("seq" in env, false, "the Envelope type has no seq field");
 });
 
@@ -113,8 +113,8 @@ test("parseEnvelope: malformed shapes are faults (P1 — never degrade)", () => 
         { name: "bad role", raw: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "toolresult", content: "hi" } }] } },
         { name: "reserved-prefix id", raw: { v: 1, cmd: "create", entries: [{ id: "acp_summary_p", msg: { role: "user", content: "hi" } }] } },
         { name: "duplicate id", raw: { v: 1, cmd: "create", entries: [entry("u1", "user", "a"), entry("u1", "assistant", "b")] } },
-        { name: "append without anchorId", raw: { v: 1, cmd: "append", entries: good } },
-        { name: "append with empty anchorId", raw: { v: 1, cmd: "append", anchorId: "", entries: good } },
+        { name: "append without anchorRid", raw: { v: 1, cmd: "append", entries: good } },
+        { name: "append with zero anchorRid", raw: { v: 1, cmd: "append", anchorRid: 0, entries: good } },
     ];
     for (const c of cases) {
         assert.throws(
@@ -148,27 +148,27 @@ function fakeEgressStore(maxSeq: number, view: { msgid: string; rid?: number }[]
     return () => { if (prev === undefined) _resetStoreForTest(); else _setStoreForTest(prev as never); };
 }
 
-test("checkAppendAnchor: the anchor must be a LIVE ledger row (id lookup, no bytes)", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
-        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
-    const ledger = () => fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
+test("checkAppendAnchor: the anchor must be a LIVE ledger row (rid lookup, no bytes)", () => {
+    const mk = (cmd: "create" | "append", anchorRid: number | undefined, ids: string[]): Envelope =>
+        ({ cmd, anchorRid, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const ledger = () => fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }]);
     let restore = ledger();
     try {
         // known anchor passes — the position proof the tail continues from
-        checkAppendAnchor(mk("append", "a1", ["u2"]), SID);
+        checkAppendAnchor(mk("append", 2, ["u2"]), SID);
     } finally { restore(); }
     restore = ledger();
     try {
         // never recorded → re-anchor (under the 2026-12-15 fence the create
         // recovery is gone: terminal mid-session, new sid)
-        assert.throws(() => checkAppendAnchor(mk("append", "u9", ["u2"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
+        assert.throws(() => checkAppendAnchor(mk("append", 9, ["u2"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
     } finally { restore(); }
     restore = fakeEgressStore(99, []);
     try {
         // empty ledger (fresh session must not append) → re-anchor
-        assert.throws(() => checkAppendAnchor(mk("append", "u1", ["u2"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
+        assert.throws(() => checkAppendAnchor(mk("append", 1, ["u2"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
     } finally { restore(); }
-    restore = fakeEgressStore(9, [{ msgid: "u1" }]);
+    restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }]);
     try {
         // create never anchor-checks
         checkAppendAnchor(mk("create", undefined, ["u1", "a1"]), SID);
@@ -199,7 +199,7 @@ test("currentBaseRid: the rid of the LAST non-system view row, not the max (#871
 
 test("checkBaseMatches: echoed base must equal the server's current base (m02371 restart/fork fence)", () => {
     const mk = (base: number | undefined): Envelope =>
-        ({ cmd: "append", anchorId: "a1", base, ids: ["u2"], entries: [{ id: "u2", msg: { role: "user", content: "x" } }] });
+        ({ cmd: "append", base, ids: ["u2"], entries: [{ id: "u2", msg: { role: "user", content: "x" } }] });
     // a live ledger whose current base is 2 (last conversation row rid)
     let restore = fakeEgressStore(9, [{ msgid: "u1", rid: 1 }, { msgid: "a1", rid: 2 }], 2);
     try {
@@ -257,7 +257,6 @@ test("resolveBaseEnvelope: an aligned branch resolves into the append of its rem
         const env = parseEnvelope({ v: 1, cmd: "base", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo"), entry("u2", "user", "again")] }, SID);
         assert.equal(env.cmd, "append");
         assert.equal(env.anchorRid, 2, "the anchor is the stored base rid");
-        assert.equal(env.anchorId, "a1", "the anchor element's msgid rides along for the pin handoff");
         assert.deepEqual(env.ids, ["u2"]);
         assert.deepEqual(env.entries.map((e) => e.id), ["u2"], "only the remainder past the recorded prefix is appended");
         assert.equal(env.base, undefined, "the resolved append carries no echo — the fence applies to client-shaped appends");
@@ -340,33 +339,33 @@ test("parseEnvelope: cmd \"base\" with empty entries is malformed (nothing to re
 });
 
 test("checkAppendReplay: full replay re-anchors, partial drift and create pass", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope => ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const mk = (cmd: "create" | "append", ids: string[]): Envelope => ({ cmd, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     const ledger = () => fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
     let restore = ledger();
     try {
         // full replay — every append id already live
-        assert.throws(() => checkAppendReplay(mk("append", "a1", ["u1", "a1"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
+        assert.throws(() => checkAppendReplay(mk("append", ["u1", "a1"]), SID), (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor");
     } finally { restore(); }
     restore = ledger();
     try {
         // partial drift — one new id converges in the content diff
-        checkAppendReplay(mk("append", "a1", ["a1", "u2"]), SID);
+        checkAppendReplay(mk("append", ["a1", "u2"]), SID);
     } finally { restore(); }
     restore = fakeEgressStore(0, []);
     try {
         // empty ledger passes
-        checkAppendReplay(mk("append", "a1", ["a1"]), SID);
+        checkAppendReplay(mk("append", ["a1"]), SID);
     } finally { restore(); }
     restore = fakeEgressStore(99, [{ msgid: "u1" }, { msgid: "a1" }]);
     try {
         // create never fences
-        checkAppendReplay(mk("create", undefined, ["u1", "a1"]), SID);
+        checkAppendReplay(mk("create", ["u1", "a1"]), SID);
     } finally { restore(); _resetStoreForTest(); }
 });
 
 test("checkAppendReplay: a tail that EXTENDS a live element passes (count-granular, #8732)", () => {
     const mk = (ids: string[]): Envelope =>
-        ({ cmd: "append", anchorId: "u1", ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+        ({ cmd: "append", ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     // Ledger: u1 ×1, a1 ×2 — a reply-time-recorded tool step (reasoning + fc).
     let restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }, { msgid: "a1" }]);
     try {
@@ -387,11 +386,10 @@ test("checkAppendReplay: a tail that EXTENDS a live element passes (count-granul
 test("parseEnvelope: an EMPTY tail is a valid append (no-growth re-ask, 2026-12-15 fence); create still requires entries", () => {
     // append with entries:[] — the client's no-growth retry ships an empty tail;
     // the server rebuilds the acked prefix, records nothing, re-acks. Must parse.
-    const env = parseEnvelope({ v: 1, cmd: "append", anchorRid: 2, anchorId: "u2", entries: [] }, SID);
+    const env = parseEnvelope({ v: 1, cmd: "append", anchorRid: 2, entries: [] }, SID);
     assert.equal(env.cmd, "append");
     assert.deepEqual(env.ids, []);
     assert.equal(env.anchorRid, 2);
-    assert.equal(env.anchorId, "u2");
     // create with entries:[] is still malformed — create must carry the branch.
     assert.throws(
         () => parseEnvelope({ v: 1, cmd: "create", entries: [] }, SID),
@@ -400,54 +398,54 @@ test("parseEnvelope: an EMPTY tail is a valid append (no-growth re-ask, 2026-12-
 });
 
 test("checkAppendReplay: an EMPTY tail is a no-op, not a replay (2026-12-15 fence)", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
-        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const mk = (cmd: "create" | "append", ids: string[]): Envelope =>
+        ({ cmd, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     const restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
     try {
         // ids=[] — there is nothing to replay/fence; the anchor check still applies upstream.
-        checkAppendReplay(mk("append", "u1", []), SID);
+        checkAppendReplay(mk("append", []), SID);
     } finally { restore(); _resetStoreForTest(); }
 });
 
 test("checkCreateNotFirst: create is the first-message bootstrap only (owner ruling 2026-12-15 封死)", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
-        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const mk = (cmd: "create" | "append", ids: string[]): Envelope =>
+        ({ cmd, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     let restore = fakeEgressStore(0, []);
     try {
         // empty ledger = the session's first message: the bootstrap create passes
-        checkCreateNotFirst(mk("create", undefined, ["u1", "a1"]), SID);
+        checkCreateNotFirst(mk("create", ["u1", "a1"]), SID);
     } finally { restore(); }
     restore = fakeEgressStore(9, [{ msgid: "u1" }, { msgid: "a1" }]);
     try {
         // non-empty ledger: a full-branch create is a re-seed of a live ledger — hard 400
         assert.throws(
-            () => checkCreateNotFirst(mk("create", undefined, ["u1", "a1", "u2"]), SID),
+            () => checkCreateNotFirst(mk("create", ["u1", "a1", "u2"]), SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
         );
     } finally { restore(); }
     restore = fakeEgressStore(9, [{ msgid: "u1" }]);
     try {
         // append is untouched by the fence
-        checkCreateNotFirst(mk("append", "u1", ["u2"]), SID);
+        checkCreateNotFirst(mk("append", ["u2"]), SID);
     } finally { restore(); _resetStoreForTest(); }
 });
 
 test("checkCreateNotFirst: a ledger holding ONLY the egress-system carrier row is still first-message (A1)", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
-        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const mk = (cmd: "create" | "append", ids: string[]): Envelope =>
+        ({ cmd, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     // rid 0 is the egress-system carrier (the system prompt) — NOT conversation.
     // A ledger holding only that row has never carried a message, and buildAck
     // returns undefined for it (leaving the client no boundary but `create`), so
     // the fence must treat it as first-message — the SAME criterion as buildAck.
     const restore = fakeEgressStore(0, [{ msgid: "egress-system", rid: 0 }]);
     try {
-        checkCreateNotFirst(mk("create", undefined, ["u1", "a1"]), SID);
+        checkCreateNotFirst(mk("create", ["u1", "a1"]), SID);
     } finally { restore(); _resetStoreForTest(); }
 });
 
 test("checkCreateNotFirst: no egress store, and an unreadable ledger, cannot prove first-message status — same fault", () => {
-    const mk = (cmd: "create" | "append", anchorId: string | undefined, ids: string[]): Envelope =>
-        ({ cmd, anchorId, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
+    const mk = (cmd: "create" | "append", ids: string[]): Envelope =>
+        ({ cmd, ids, entries: ids.map((id) => ({ id, msg: { role: "user", content: "x" } })) });
     // The egress plane off (no op-log store): the envelope channel cannot exist
     // at all — the fence refuses to GUESS first-message status either way.
     _setStoreForTest({
@@ -456,7 +454,7 @@ test("checkCreateNotFirst: no egress store, and an unreadable ledger, cannot pro
     } as never);
     try {
         assert.throws(
-            () => checkCreateNotFirst(mk("create", undefined, ["u1"]), SID),
+            () => checkCreateNotFirst(mk("create", ["u1"]), SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
             "no egress store must fault, never pass",
         );
@@ -472,7 +470,7 @@ test("checkCreateNotFirst: no egress store, and an unreadable ledger, cannot pro
     } as never);
     try {
         assert.throws(
-            () => checkCreateNotFirst(mk("create", undefined, ["u1"]), SID),
+            () => checkCreateNotFirst(mk("create", ["u1"]), SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_create_not_first",
             "an unreadable ledger must fault, never pass",
         );
@@ -626,24 +624,11 @@ function fakeEgressStoreWithBlocks(
     return () => _resetStoreForTest();
 }
 
-const appendEnv = (anchorId: string): Envelope => ({
+const appendEnvRid = (anchorRid: number): Envelope => ({
     cmd: "append",
-    anchorId,
+    anchorRid,
     ids: ["u-new"],
     entries: [{ id: "u-new", msg: { role: "user", content: "the next turn" } }],
-});
-
-test("checkAppendAnchor: a folded anchor resolves to its block's summary carrier (fold-aware, no 400)", () => {
-    // The anchor "folded-anchor" is NOT a live row — a fold retired it into
-    // block b1. Block b1's effectiveMessageIds carries it, and the live view
-    // holds b1's summary carrier "acp_summary_b1" at the fold point.
-    // resolveAnchorIndex maps the anchor → the carrier → the append passes.
-    const view = [{ msgid: "egress-system" }, { msgid: "u1" }, { msgid: "acp_summary_b1" }];
-    const blocks = new Map([["b1", { effectiveMessageIds: ["folded-anchor", "u1", "more"] }]]);
-    const restore = fakeEgressStoreWithBlocks(view, blocks);
-    try {
-        checkAppendAnchor(appendEnv("folded-anchor"), SID); // must NOT throw
-    } finally { restore(); }
 });
 
 test("checkAppendAnchor: a folded anchor resolves via its RID → flow-log msgid → block carrier (#8716)", () => {
@@ -698,29 +683,16 @@ test("checkAppendAnchor: an anchor RID that is neither live nor in the flow log 
     } finally { restore(); _resetStoreForTest(); }
 });
 
-test("checkAppendAnchor: a genuinely absent anchor (not live, not in any block) still faults envelope_reanchor", () => {
-    // Never recorded / branch divergence — no block carries it → -1 → 400.
-    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
-    const blocks = new Map([["b1", { effectiveMessageIds: ["some-other-anchor"] }]]);
-    const restore = fakeEgressStoreWithBlocks(view, blocks);
-    try {
-        assert.throws(
-            () => checkAppendAnchor(appendEnv("never-recorded"), SID),
-            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
-        );
-    } finally { restore(); _resetStoreForTest(); }
-});
-
 test("checkAppendAnchor: a block WITHOUT effectiveMessageIds degrades to envelope_reanchor (never a false resolution)", () => {
     // Pre-#7658 block snapshots carry no effectiveMessageIds → the includes()
-    // short-circuits → -1 → the OLD 400. The fix degrades safely (no false
-    // resolution), it does not silently invent a position.
-    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
+    // short-circuits → -1 → 400. The resolution degrades safely (no false
+    // resolution); it does not silently invent a position.
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1", rid: 9 }];
     const blocks = new Map([["b1", {}]]); // no effectiveMessageIds
-    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    const restore = fakeEgressStoreWithBlocks(view, blocks, { flowMsgidByRid: new Map([[5, "folded-anchor"]]) });
     try {
         assert.throws(
-            () => checkAppendAnchor(appendEnv("folded-anchor"), SID),
+            () => checkAppendAnchor(appendEnvRid(5), SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
         );
     } finally { restore(); _resetStoreForTest(); }
@@ -729,24 +701,24 @@ test("checkAppendAnchor: a block WITHOUT effectiveMessageIds degrades to envelop
 test("checkAppendAnchor: a corrupt block view (egressBlockView throws) degrades to envelope_reanchor", () => {
     // resolveAnchorIndex wraps egressBlockView in try/catch → a throwing block
     // store degrades to the direct -1 answer → 400, never a crash / false hit.
-    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1" }];
-    const restore = fakeEgressStoreWithBlocks(view, new Map(), { blockViewThrows: true });
+    const view = [{ msgid: "egress-system" }, { msgid: "acp_summary_b1", rid: 9 }];
+    const restore = fakeEgressStoreWithBlocks(view, new Map(), { blockViewThrows: true, flowMsgidByRid: new Map([[5, "folded-anchor"]]) });
     try {
         assert.throws(
-            () => checkAppendAnchor(appendEnv("folded-anchor"), SID),
+            () => checkAppendAnchor(appendEnvRid(5), SID),
             (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_reanchor",
         );
     } finally { restore(); _resetStoreForTest(); }
 });
 
-test("checkAppendAnchor: a LIVE anchor wins over the block view (live row preferred, fold resolution not consulted)", () => {
-    // The anchor IS a live row (not folded) → resolveAnchorIndex returns the
-    // live index immediately; the block view is never consulted (a stale block
-    // that also carries the id must not redirect a live anchor).
-    const view = [{ msgid: "egress-system" }, { msgid: "live-anchor" }, { msgid: "acp_summary_b1" }];
+test("checkAppendAnchor: a LIVE anchor RID wins over the block view (live row preferred, fold resolution not consulted)", () => {
+    // The anchor RID IS a live row (not folded) → resolveAnchorIndexByRid
+    // returns the live index immediately; the block view is never consulted
+    // (a stale block that also carries the id must not redirect a live anchor).
+    const view = [{ msgid: "egress-system" }, { msgid: "live-anchor", rid: 2 }, { msgid: "acp_summary_b1", rid: 9 }];
     const blocks = new Map([["b1", { effectiveMessageIds: ["live-anchor"] }]]);
-    const restore = fakeEgressStoreWithBlocks(view, blocks);
+    const restore = fakeEgressStoreWithBlocks(view, blocks, { flowMsgidByRid: new Map([[7, "live-anchor"]]) });
     try {
-        checkAppendAnchor(appendEnv("live-anchor"), SID); // passes on the live row
+        checkAppendAnchor(appendEnvRid(2), SID); // passes on the live row
     } finally { restore(); }
 });
