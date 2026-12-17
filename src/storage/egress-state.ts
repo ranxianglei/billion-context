@@ -690,19 +690,6 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             last = insRid;
         }
     }
-    if (process.env.BILI_DIFF_DEBUG !== undefined) {
-        const dump = (label: string, rows: EgressViewRow[]) => {
-            for (const r of rows) {
-                process.stderr.write(`[DIFF] ${label} msgid=${JSON.stringify(r.msgid)} rid=${r.rid} part=${r.partNum ?? "-"} dir=${r.direction ?? "-"} decl=${JSON.stringify(r.declaredRid)} type=${r.type} bytes=${JSON.stringify((r.bytes ?? "").slice(0, 600))}\n`);
-            }
-        };
-        process.stderr.write(`[DIFF] ===== session=${(globalThis as Record<string, unknown>).__diffDbgSession ?? "?"} forceRetire=${String(forceRetire)} =====\n`);
-        dump("PREV", prev);
-        dump("NEXT", next);
-        for (const op of ops) {
-            process.stderr.write(`[DIFF] OP ${JSON.stringify({ type: op.type, rid: "rid" in op ? op.rid : undefined, start: "start" in op ? op.start : undefined, end: "end" in op ? op.end : undefined, msgid: "msgid" in op ? op.msgid : undefined })}\n`);
-        }
-    }
     return ops;
 }
 

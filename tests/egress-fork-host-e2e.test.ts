@@ -483,14 +483,6 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
         const parentView = ustore.egressStateView("p6");
 
         const snap = await snapshotFull(h.origin, "p6");
-        if (process.env.BILI_SNAP_DEBUG !== undefined) {
-            for (const row of snap.messages) {
-                process.stderr.write(`[SNAP] messages rawId=${row.rawId} ref=${row.ref} role=${row.role} text=${JSON.stringify((row.text ?? "").slice(0, 200))}\n`);
-            }
-            for (const o of snap.orderedMessages) {
-                process.stderr.write(`[SNAP] ordered rawId=${o.rawId} ref=${o.ref} role=${o.role} text=${JSON.stringify((o.text ?? "").slice(0, 200))}\n`);
-            }
-        }
         // The host's outgoing body, rebuilt from the canonical cells it holds.
         const hostBody = { model: MODEL, messages: snap.messages.map((row) => ({ role: row.role, content: row.text ?? "" })) };
         const result = await tryForkAdoption({
