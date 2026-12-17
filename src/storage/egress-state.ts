@@ -150,6 +150,17 @@ export const EGRESS_SYSTEM_MSGID = "egress-system";
  * it without importing egress-record (which imports this module). */
 export const EGRESS_H_ROOT_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 
+/** #8781 (owner task — server-issued row identity): the SERVER-ISSUED row-id
+ * shape the egress plane mints for a row with no client identity — "r" + the
+ * flow message number (rid, >=1; the system row is 0 and never carries one).
+ * stampEgressRids rewrites a kernel content-hash id (h_) to exactly this shape
+ * (preserving any `#pN` part suffix) so the kernel never dispatches an h_ when
+ * the plane is on; buildEgressViewRows then demotes it to the "" msgid
+ * sentinel (it is a server identity, never a client one — the rid column is
+ * the identity). Defined HERE (the low layer) beside EGRESS_H_ROOT_RE so the
+ * write chokepoint can enforce the namespace without importing egress-record. */
+export const EGRESS_R_ROOT_RE = /^r[1-9]\d*$/;
+
 /** #8098 (owner ruling 2026-12-02): 400-class fault — the request's identity
  * contract is broken (a content-derived id minted into a host-id session, or
  * a wire id reused for a DIFFERENT message, or — 2026-12-09 ruling — ANY
@@ -975,6 +986,17 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
             throw new EgressIdentityFaultError(
                 `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
+            );
+        }
+        // #8781 (owner task — server-issued row identity): the server-issued
+        // r<rid> namespace is the SAME defense from the other side. buildEgress-
+        // ViewRows demotes an r<rid> element to the "" msgid sentinel (it is a
+        // server identity, never a client one), so an r<rid> reaching the msgid
+        // COLUMN means that demotion was skipped — a regression, not a legal
+        // write. Fail the whole request here, before anything is written.
+        if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_R_ROOT_RE.test(op.msgid)) {
+            throw new EgressIdentityFaultError(
+                `server-issued row id ${op.msgid} reached the egress_flow msgid column (${op.type} op, session=${sessionId}) — an r<rid> is a server identity and must demote to the "" sentinel, never ride the msgid column; the request failed, nothing was recorded`,
             );
         }
         const opSeq = firstOpSeq + i;
