@@ -125,9 +125,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
-            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
-            // h_… rows by content and blanks them, so the response never faults on
-            // the identity guard and never duplicates a row. No-op when the egress
+            // on the log) and a server-issued rid. A later client echo is a SEPARATE
+            // 'req' row (the direction guard keeps the two apart), never a rewrite of
+            // this orphan (#8822: identity is the rid, not a structural/byte match).
+            // No-op when the egress
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
             // 2026-12-16 (#8751): this capture-time pass now runs for EVERY mode —
@@ -135,13 +136,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
             // reply's rid before any client echo (the recorded bytes stay raw —
-            // #8759 retires the serve-time tag; echoes are matched by req/res
-            // structure, not a client-reported {rid, msgid}). The old host-skip is
+            // #8759 retires the serve-time tag; a client echo lands as its own 'req'
+            // row, not a client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
             // captured "" row retires via the suffix-run D exemption and the echo
-            // re-enters under the host's msgid (the same D+I shape any moved row
-            // takes); the echoed h_ id reconciles against this orphan's bytes.id.
+            // re-enters as its own 'req' row (the same D+I shape any moved row
+            // takes); the echoed content is never matched back to this orphan.
             let captureRid: number | null = null;
             let firstTextRid: number | null = null;
             try {

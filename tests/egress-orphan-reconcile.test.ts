@@ -1,23 +1,22 @@
 /**
- * Record-at-generation orphan reconcile — the "服务端响应直接入数据库" design.
+ * Record-at-generation orphan rows — the "服务端响应直接入数据库" design.
  *
  * A server-generated assistant response is recorded the moment it is minted
  * (before the client ever echoes it back) with an EMPTY msgid: the server has
  * no client identity for it yet, and the kernel's self-generated `h_…`
  * content-hash id is forbidden on the op log (#8452). The canonical id lives
- * in `bytes.id` ONLY.
+ * in `bytes.id` ONLY. The row carries the server-issued rid minted at record
+ * time (#8822: identity is the rid, not a structural/byte match).
  *
- * When the NEXT turn echoes the row back, the kernel re-mints the same
- * `h_…` id from the content and the client sends it as the row's msgid. The
- * reconcile pass (recordEgressTurn → reconcileEchoedOrphans) blanks that
- * echoed msgid WHEN — and ONLY when — it equals the bytes.id of a recorded
- * empty-msgid orphan, so the structural-key match keeps it the SAME row (no
- * spurious U/I) and the `h_…` id never reaches the log.
- *
- * Narrow by construction: an echoed `h_…` with NO recorded orphan counterpart
- * is left untouched by reconcile and demoted to `""` like any idless self-hash.
- * The #8514 re-base guard that used to hard-fault such a row in a proven
- * session is retired with the pin (#8804) — it no longer fires.
+ * #8822 retired the reconcile pass (recordEgressTurn → reconcileEchoedOrphans)
+ * and the structural-key matching: an echoed `h_…` row is demoted to `""` like
+ * any idless self-hash and is diffed on its own. It no longer folds onto the
+ * capture orphan (which is a 'res' row; the echo is a 'req' row, so the
+ * direction guard keeps them apart). The guarantees that remain: the `h_…` id
+ * never reaches the log (#8452), the turn never faults, and the reply survives
+ * in the materialized view. The #8514 re-base guard that used to hard-fault an
+ * echoed `h_…` with no orphan counterpart in a proven session is retired with
+ * the pin (#8804) — it no longer fires.
  */
 
 import { test } from "node:test";
@@ -99,33 +98,38 @@ test("record-at-generation: the orphan lands with an EMPTY msgid (no #8452 fault
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
 });
 
-test("reconcile: the echoed h_ row matches the recorded orphan — same row, no spurious U/I, no fault", () => {
+test("echo of a recorded reply neither leaks h_ onto the log nor faults (#8822: the echo enters as its own row)", () => {
     const st = openStore();
     const sid = "s-orphan-reconcile";
     // Generation.
     turn(st, sid, [M("u1", "q"), orphan(H(5), "the answer")]);
-    const before = flowRows(st, sid);
     // Echo: the client resends the conversation; the kernel re-mints H(5) from
-    // the content and it arrives as the row's msgid. Without the reconcile this
-    // h_ would reach the log and #8452 would 400 the whole request.
+    // the content and it arrives as the row's msgid. Under #8822 the reconcile
+    // pass and the structural-key matching are RETIRED — the echoed row is no
+    // longer folded onto the capture orphan. What must hold regardless: the h_
+    // id is demoted to "" and never reaches the log (#8452), the turn never
+    // faults, and the reply content survives in the materialized view.
     turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
     const after = flowRows(st, sid);
-    // The echo added NO new flow rows: the orphan reconciled to the echoed row
-    // (structural-key match, bytes identical → no op). No spurious U, no D.
-    assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
-    for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    for (const r of after) assert.ok(!(r.msgid ?? "").startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    const view = st.egressStateView(sid);
+    assert.ok(view.some((r) => r.bytes.includes("the answer")), "the reply must remain in the view after the echo");
 });
 
-test("reconcile: orphan bytes stay stable across a second echo (idempotent, still no fault)", () => {
+test("repeated echoes of a recorded reply never fault and never leak h_ (#8822: each echo enters as its own row)", () => {
     const st = openStore();
     const sid = "s-orphan-idempotent";
     turn(st, sid, [M("u1", "q"), orphan(H(5), "the answer")]);
-    const before = flowRows(st, sid);
-    // Two echoes (e.g. a retry) — both reconcile to the same orphan, neither
-    // adds a row, neither faults.
+    // Two echoes (e.g. a retry). #8822 retired the reconcile pass, so each echo
+    // is diffed on its own (the untagged echo does not bind the 'res' capture
+    // orphan across the req/res direction guard). The guarantees that remain:
+    // no fault, no h_ on the log, the reply survives.
     turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
     turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
-    assert.equal(flowRows(st, sid).length, before.length);
+    const after = flowRows(st, sid);
+    for (const r of after) assert.ok(!(r.msgid ?? "").startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    const view = st.egressStateView(sid);
+    assert.ok(view.some((r) => r.bytes.includes("the answer")), "the reply must remain in the view after the echoes");
 });
 
 // --- recordEgressGenerationOrphan: the generation-side seam (reply.save()) ---
@@ -149,7 +153,7 @@ test("generation hook: recordEgressGenerationOrphan lands the reply as an empty-
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
 });
 
-test("generation hook: the echoed reply reconciles to the generated orphan (end-to-end, no fault)", () => {
+test("generation hook: an echoed reply after a generated orphan never faults and never leaks h_ (end-to-end, #8822)", () => {
     const st = openStore();
     const sid = "s-gen-hook-reconcile";
     turn(st, sid, [M("u1", "q")]);
@@ -159,13 +163,15 @@ test("generation hook: the echoed reply reconciles to the generated orphan (end-
         message: orphan(H(9), "the answer"),
         nowMs: (now += 1_000),
     });
-    const before = flowRows(st, sid);
-    // Echo: the client resends the conversation; the kernel re-mints H(9) as the
-    // row's msgid. The reconcile blanks it onto the recorded orphan — same row.
+    // Echo: the client resends the conversation; the kernel re-mints H(9). Under
+    // #8822 the reconcile pass is retired, so the echo is diffed on its own (it
+    // does not bind the 'res' capture orphan across the direction guard). The
+    // guarantees that remain: no fault, no h_ on the log, the reply survives.
     turn(st, sid, [M("u1", "q"), M(H(9), "the answer", "assistant")]);
     const after = flowRows(st, sid);
-    assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
-    for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    for (const r of after) assert.ok(!(r.msgid ?? "").startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    const view = st.egressStateView(sid);
+    assert.ok(view.some((r) => r.bytes.includes("the answer")), "the reply must remain in the view after the echo");
 });
 
 test("generation hook: a save() retry does not duplicate the orphan (idempotent)", () => {

@@ -193,8 +193,11 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        // Same call/result family split as egressStructKeys (the diff side)
-        // — both sides must key identity exactly the same (see its comment).
+        // Call/result family split: a tool row is keyed by its toolCallId and
+        // its role family (tool-result vs tool-call), so a captured orphan and
+        // a client tool result never collapse onto one key. (#8351; the diff
+        // side used to share this split via egressStructKeys, retired by #8822 —
+        // this swap-side key is now the only structural key and stands alone.)
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
@@ -871,12 +874,12 @@ export function recordEgressReply(
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
             // and an append never trips the armed U/D/I invariants. Since
-            // #8751 this runs for EVERY mode (host included) — the record-at-generation
-            // orphan reconcile in recordEgressTurn matches the reply against the
-            // orphan rows already landed (bytes.id carry the canonical base), and
-            // #8804's demote keeps any self-hashed h_ off the log, so a captured
-            // reply never faults a host ledger; the idempotency guard above usually
-            // short-circuits this call anyway (the orphan pass recorded first).
+            // #8751 this runs for EVERY mode (host included) — the reply enters as
+            // 'res' rows with a server-issued rid (#8822: identity is the rid, not
+            // a structural/byte match), #8804's demote keeps any self-hashed h_ off
+            // the log, so a captured reply never faults a host ledger; the tail
+            // idempotency guard above usually short-circuits this call anyway (the
+            // record-at-generation capture path recorded the reply first).
         });
         return recorded.length > before;
     } catch (err) {

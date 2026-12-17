@@ -11,9 +11,13 @@
  *     a rid in its own leading acp tag (the tag stampEgressCitations mints
  *     from the row's rid, #8759) IS the live row with that rid — the diff
  *     compares bytes, it never re-mints ("assigned once and never re-minted —
- *     byte churn cannot renumber citations", kernel/src/refs.ts). Untagged
- *     rows keep the structural matching: idless/proxy lanes never get tags,
- *     and an incremental client sends only new messages.
+ *     byte churn cannot renumber citations", kernel/src/refs.ts). #8822: the
+ *     rid is the ONLY identity mechanism — the structural-key / byte-matching
+ *     fallbacks are retired (client rows carry no msgid after the pin removal,
+ *     so structural keys all collide and mismatch). An UNTAGGED row is NEW: it
+ *     enters as +I on a frontier rid; prev rows the view does not declare retire
+ *     via the -D run. Production resends are tagged (the swap re-serves the
+ *     recorded, tagged ledger bytes), so existing rows bind and stay put.
  *  3. CREATE semantics follow the rid: a reanchor turn that declares NO row
  *     identities retires every row and re-enters fresh (the system carrier
  *     survives); a create WITH rid tags keeps the cited rows' identities and
@@ -158,38 +162,26 @@ test("rid-first: a full resend of unchanged tagged rows produces ZERO ops (the c
     assert.deepEqual(diffEgressView(prev, next, 0), []);
 });
 
-test("rid-first guard: a tag whose structural key disagrees falls through to structural matching (#8098-13 shape change stays D+I)", () => {
-    const prev = [row("a1", 4, textBytes("a1", "x"), "req")];
-    // Declares rid 4, but a DIFFERENT element — the rid hit must not bind
-    // across elements; a structural change keeps its D+I semantics.
-    const next = [row("b1", undefined, textBytes("b1", "x"), "req", 4)];
-    const ops = diffEgressView(prev, next, 0);
-    assert.equal(ops.length, 2, `expected D+I, got ${JSON.stringify(ops)}`);
-    const d = ops.find((o) => o.type === "D");
-    const ins = ops.find((o) => o.type === "I");
-    assert.ok(d !== undefined && d.type === "D" && numOf(d, "start") === 4);
-    assert.ok(ins !== undefined && ins.type === "I");
-    assert.equal(numOf(ins!, "rid"), 5);
-    assert.equal(strOf(ins!, "msgid"), "b1");
-    assertReplay(prev, ops, next);
-});
-
-test("direction guard: a tag never binds across req/res — the mismatched tag falls through to content matching", () => {
-    // Two "" rows (no client identity), same structural key, distinct rids:
-    // a captured 'res' orphan and an idless 'req' row.
+test("direction guard: a tag never binds across req/res — the mismatched row re-enters fresh (#8822 retires content matching)", () => {
+    // Two "" rows (no client identity), distinct rids: a captured 'res' orphan
+    // and an idless 'req' row.
     const prev = [
         row("", 5, textBytes("resRow", "Y"), "res"),
         row("", 6, textBytes("reqRow", "X"), "req"),
     ];
     // A 'res' row declaring rid 6 (the 'req' row's rid) carrying the RES
-    // row's bytes. Without the direction guard the tag would hijack rid 6
-    // (U on 6, D on 5); with the guard the tag is ignored and content
-    // matching pairs the row with the res row it equals (no op, D on 6).
+    // row's bytes. The direction guard HOLDS: the tag does not hijack rid 6
+    // (a 'req' row is not an edited 'res' row). With content matching retired
+    // (#8822), the mismatched row stays unbound — it re-enters as a fresh I,
+    // and both unbound prev rows retire through the D-run.
     const next = [row("", undefined, textBytes("resRow", "Y"), "res", 6)];
     const ops = diffEgressView(prev, next, 0);
-    assert.equal(ops.length, 1, `expected only the D of the unclaimed req row, got ${JSON.stringify(ops)}`);
-    assert.equal(ops[0]!.type, "D");
-    assert.equal(numOf(ops[0]!, "start"), 6);
+    assert.equal(ops.length, 2, `expected the D-run + the fresh I, got ${JSON.stringify(ops)}`);
+    const d = ops.find((o) => o.type === "D");
+    const ins = ops.find((o) => o.type === "I");
+    assert.ok(d !== undefined && d.type === "D" && numOf(d, "start") === 5 && numOf(d, "end") === 6, `expected D(5,6), got ${JSON.stringify(ops)}`);
+    assert.ok(ins !== undefined && ins.type === "I");
+    assert.equal(strOf(ins!, "direction"), "res");
     assertReplay(prev, ops, next);
 });
 
@@ -350,19 +342,25 @@ test("direction: request rows land as 'req', capture orphans as 'res' — in BOT
     for (const r of orphanFlows) assert.equal(r.direction, "res");
 });
 
-test("direction: the echoed orphan keeps its birth direction 'res' (a diff never rewrites it)", () => {
+test("direction: an echoed orphan retires and the echo re-enters as 'req' — the diff never rewrites a direction (#8822)", () => {
     const st = openStore();
     const sid = "s-direction-echo";
     turn(st, sid, [M("u1", "q"), orphan("h_0000000000000005", "the answer")]);
     const before = stateRows(st, sid);
-    // Echo: the client resends; the kernel re-mints h_ and the row arrives as
-    // the SAME row (bytes identical) — direction unchanged.
+    // The capture orphan is 'res' — decided at RECORD time by its source.
+    const orphanBefore = before.find((r) => r.msgid === "");
+    assert.ok(orphanBefore, "the capture orphan must exist");
+    assert.equal(orphanBefore.direction, "res");
+    // Echo: the client resends the reply as a normal (non-orphan) message, so
+    // it is direction 'req'. Under #8822 the untagged echo does not bind the
+    // 'res' orphan (the direction guard keeps them apart); the orphan retires
+    // and the echo re-enters as a fresh 'req' row. A direction is recorded at
+    // record time and never rewritten by the diff.
     turn(st, sid, [M("u1", "q"), M("h_0000000000000005", "the answer", "assistant")]);
     const after = stateRows(st, sid);
-    assert.equal(after.length, before.length);
-    const resRow = after.find((r) => r.msgid === "");
-    assert.ok(resRow, "the orphan row must survive the echo");
-    assert.equal(resRow.direction, "res");
+    const echoRow = after.find((r) => r.msgid === "");
+    assert.ok(echoRow, "the echoed reply must be in the view");
+    assert.equal(echoRow.direction, "req");
 });
 
 // ---------------------------------------------------------------------------
@@ -399,12 +397,18 @@ test("end-to-end: drifted bytes on a rid-declared row — the ledger wins (freez
     assert.equal(after.find((r) => r.rid === 1)?.bytes, before.find((r) => r.rid === 1)?.bytes);
 });
 
-test("end-to-end: an incremental client (untagged, new rows only) enters as I; existing rows untouched", () => {
+test("end-to-end: a tagged incremental client keeps the existing rids; only the new row enters as I (#8822)", () => {
     const st = openStore();
     const sid = "s-incremental";
-    turn(st, sid, [M("u1", "q")]);
+    // Turn 1 records u1 (rid 1). Its bytes carry the rid tag exactly as the
+    // serve path delivers them (the swap re-serves the recorded tagged bytes).
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
     const before = flowRows(st, sid);
-    turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
+    // Turn 2 resends the tagged existing row — it binds rid 1 with identical
+    // bytes (no U) — plus one new row. Only the new row enters; the existing
+    // row is untouched. (#8822: the rid is the identity, so an existing row
+    // must carry its tag to be recognised; an untagged resend re-enters fresh.)
+    turn(st, sid, [M("u1", TAG(1) + "q"), M("a1", "a", "assistant")]);
     const after = flowRows(st, sid);
     assert.equal(after.length, before.length + 1);
     const added = after[after.length - 1]!;
@@ -413,29 +417,24 @@ test("end-to-end: an incremental client (untagged, new rows only) enters as I; e
     assert.equal(added.direction, "req");
 });
 
-test("end-to-end armed: a tagged collision-group resend that drops a part — the rank guard keeps rid-first out of freeze's arrival pairing; no 500, the retired part leaves via the suffix-run D, the next turn converges (review F1)", () => {
+test("end-to-end armed: a tagged collision-group resend that drops a part — rid-based identity retires exactly the dropped part; no 500 (part-trim exemption), the next turn converges (#8822)", () => {
     const st = openStore();
     const sid = "s-armed-rank";
     // turn 1: ONE split message, three parts (m1 / m1#p1 / m1#p2 → element
-    // "m1", partNum 0/1/2) — a single structural-key collision group, rids
-    // 1/2/3. The recorded bytes carry the wire tags (#8759 stamps them at
-    // record time), so the survivors' resend declares rids 1 and 3.
+    // "m1", partNum 0/1/2) — rids 1/2/3. The recorded bytes carry the rid tags,
+    // so the survivors' resend declares rids 1 and 3.
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
         M("m1#p1", TAG(2) + "BBB", "assistant"),
         M("m1#p2", TAG(3) + "CCC", "assistant"),
     ]);
     const seqAfterT1 = (dbOf(st).prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx;
-    // turn 2 (ARMED — the client's lane): resend the survivors WITH their
-    // tags but DROP the middle part. Freeze pairs a collision group by
-    // ARRIVAL order: the second arrival pairs with the ledger's SECOND row
-    // (rid 2) and is frozen to its bytes. The rid-3 declaration sits at
-    // occurrence rank 1 while the rid-3 row sits at prev rank 2 — the rank
-    // guard drops the binding, so rid-first never disagrees with freeze and
-    // no U op is born (a non-system U on an armed turn is a 500 — the exact
-    // divergence review F1 reproduced pre-guard). The structural passes pair
-    // exactly as freeze did; the retired part leaves via the suffix-run D
-    // (armed-legal).
+    // turn 2 (ARMED — the client's lane): resend the survivors WITH their tags
+    // but DROP the middle part (m1#p1, rid 2). Under #8822 the rid IS the
+    // identity: m1 binds rid 1, m1#p2 binds rid 3, and the dropped m1#p1
+    // retires through its own D(2,2). The D-gate's part-trim exemption allows
+    // it (the retired row's element "m1" still has survivors), so no 500 — and
+    // no U/I op is born (the survivors kept their rids and bytes).
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
         M("m1#p2", TAG(3) + "CCC", "assistant"),
@@ -443,17 +442,17 @@ test("end-to-end armed: a tagged collision-group resend that drops a part — th
     const flows = dbOf(st)
         .prepare("SELECT row_type, rid, payload FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq")
         .all(sid, seqAfterT1) as Array<{ row_type: string; rid: number | null; payload: string }>;
-    assert.ok(!flows.some((r) => r.row_type === "U"), `no U op — the rank guard kept rid-first out of freeze's pairing, got ${JSON.stringify(flows)}`);
+    assert.ok(!flows.some((r) => r.row_type === "U"), `no U op — the survivors kept their rids and bytes, got ${JSON.stringify(flows)}`);
     assert.ok(!flows.some((r) => r.row_type === "I"), "no I op — nothing re-enters; the survivors kept their rids");
     const dRows = dbOf(st)
         .prepare("SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' ORDER BY op_seq")
         .all(sid) as Array<{ payload: string }>;
     assert.equal(dRows.length, 1, `exactly one D, got ${JSON.stringify(dRows)}`);
-    assert.deepEqual(JSON.parse(dRows[0]!.payload), { start: 3, end: 3 }, "the retired part leaves via the suffix-run D");
+    assert.deepEqual(JSON.parse(dRows[0]!.payload), { start: 2, end: 2 }, "the dropped part (rid 2) retires through its own D");
     const states = stateRows(st, sid);
-    assert.deepEqual(states.map((r) => r.rid), [0, 1, 2], "the ledger keeps the system carrier + the two surviving rids");
-    // turn 3: the same conversation again — the freeze's arrival pairing and
-    // the structural passes now AGREE; zero ops (converged).
+    assert.deepEqual(states.map((r) => r.rid), [0, 1, 3], "the ledger keeps the system carrier + the two surviving rids");
+    // turn 3: the same conversation again — the survivors bind, rid 2 is
+    // already retired; zero ops (converged).
     const before = flowRows(st, sid).length;
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
@@ -462,30 +461,34 @@ test("end-to-end armed: a tagged collision-group resend that drops a part — th
     assert.equal(flowRows(st, sid).length, before, "the repeated turn is silent: converged");
 });
 
-test("stampEgressRids: the create/reanchor round mints the rids the record will use — force-retire re-entry, the stamp follows (review F2)", () => {
+test("stampEgressRids: the create/reanchor round mints the rids the record will use — a tagged resend keeps rids, force-retire re-entry mints fresh (#8822, review F2)", () => {
     const st = openStore();
     const sid = "s-stamp-f2";
     // The preflight round of a create: the conversation is already recorded
-    // (rids 1/2 under the system carrier's 0).
-    turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
+    // (rids 1/2 under the system carrier's 0). The recorded bytes carry the
+    // rid tags exactly as production serves them (the swap re-serves the
+    // recorded tagged bytes), so a resend declares rids 1/2.
+    turn(st, sid, [M("u1", TAG(1) + "q"), M("a1", TAG(2) + "a", "assistant")]);
     const view = st.egressStateView(sid);
     // stampEgressRids only ever touches egressStateView + egressStateMaxRid —
     // a two-method mock pins the stamp/diff agreement without the server.
     const mockStore = { egressStateView: () => view, egressStateMaxRid: () => 2 } as unknown as Parameters<typeof stampEgressRids>[0];
     type StampMsgs = Parameters<typeof stampEgressRids>[2];
-    // The re-prepare round re-sends the SAME conversation (byte-identical,
-    // untagged — a create client has no tags yet).
-    const resent = [M("u1", "q"), M("a1", "a", "assistant")] as unknown as StampMsgs;
-    // WITHOUT the flag: structural pin — the byte-equal resend IS the ledger
-    // rows, so the stamp keeps rids 1/2.
+    // WITHOUT the flag: the resend declares rids 1/2 (the swap re-served the
+    // recorded tagged bytes), so the diff's rid-first pass binds them and the
+    // stamp keeps rids 1/2 — the stamp and the record diff are the same
+    // function, so the record re-binds the same rows.
+    const resent = [M("u1", TAG(1) + "q"), M("a1", TAG(2) + "a", "assistant")] as unknown as StampMsgs;
     const pinned = stampEgressRids(mockStore, sid, resent, undefined);
-    assert.deepEqual(pinned.map((m) => m.ledgerSeq), [1, 2], "no reanchor: the byte-equal resend keeps the existing rids");
-    // WITH reanchor (the create round): the record's diff force-retires both
-    // rows and mints FRESH rids — the stamp MUST carry the fresh ones, or the
-    // response cites retired rows and every echo the client sends back
-    // anchors on a rid the ledger no longer serves (the F2 break: a client
-    // append then faults envelope_reanchor and the session is spent).
-    const retired = stampEgressRids(mockStore, sid, resent, undefined, { reanchor: true });
+    assert.deepEqual(pinned.map((m) => m.ledgerSeq), [1, 2], "a tagged resend binds the existing rids");
+    // WITH reanchor (the create round): a create client has no tags yet, so the
+    // resend is untagged — the record's diff force-retires both rows and mints
+    // FRESH rids. The stamp MUST carry the fresh ones, or the response cites
+    // retired rows and every echo the client sends back anchors on a rid the
+    // ledger no longer serves (the F2 break: a client append then faults
+    // envelope_reanchor and the session is spent).
+    const untagged = [M("u1", "q"), M("a1", "a", "assistant")] as unknown as StampMsgs;
+    const retired = stampEgressRids(mockStore, sid, untagged, undefined, { reanchor: true });
     assert.deepEqual(retired.map((m) => m.ledgerSeq), [3, 4], "reanchor: the stamp mints the fresh rids the record will use");
 });
 
