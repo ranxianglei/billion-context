@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -204,6 +204,11 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
+    // create/append split. Undefined for plugin turns (they carry their own
+    // envelope cmd) and for title-gen / non-record turns. Set on the first
+    // record attempt so the reanchor flag and the ack agree on the cmd.
+    let proxyEgressCmd: "create" | "append" | undefined;
     // #8718 (Review B major): stamp the envelope ack only when this turn's rows
     // landed in the op-log. The record paths below swallow a concurrent-write /
     // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
@@ -310,7 +315,7 @@ export async function prepareOpenai(
     let s0PinMode: "full" | "incremental" | null = null;
     // Envelope identity for the egress_debug ids plane (discussions/7978) — hoisted
     // the same way; `env` itself is scoped to the try.
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // Plugin envelope (discussions/7978, v5) — MINIMAL BODY (owner
         // ruling 2026-11-30): an envelope session's body carries ONLY
@@ -318,18 +323,16 @@ export async function prepareOpenai(
         // vendor `messages`. Entries are OpenAI WIRE messages (the exact
         // elements the client would have shipped in `messages`, each with
         // its client-stable element id — tool_calls / parts / reasoning
-        // all ride; the kernel splits an element into core rows and the
-        // stage-0 pin derives the sibling #pN ids). The conversation is
+        // all ride; the kernel splits an element into core rows, and row
+        // identity is the server-issued rid — #8804 removed the stage-0 pin
+        // that derived the sibling #pN ids). The conversation is
         // spliced at the WIRE level and then flows through the normal
         // openaiToCore below: create = the entries themselves; append =
         // the ledger's OWN rows up to and including the anchor (rebuilt
         // byte-exact — the client never re-ships old content) + the new
         // tail. Legacy bodies (messages present) flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "openai", sessionId) : undefined; // P1: malformed -> 400
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
-        // Set when the minimal-body splice runs (element counts for the
-        // pin block below; a full-body append keeps the legacy loose check).
-        let envSpliced: { prefixEls: number } | undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
         // Append-only override for the RECORD form (built in the splice below):
         // ledger prefix cores (element structure + client ids intact) + the tail
         // cores canonicalized alone. Never the re-canonicalized spliced wire —
@@ -356,8 +359,7 @@ export async function prepareOpenai(
                 // range (P4 field failure 2026-12-01: summary carrier
                 // wi=None + gap at the dropped ids — without it a healthy
                 // append mis-faulted malformed = permanent client disable).
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
-                envSpliced = { prefixEls };
+                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 // The spliced wire is the MODEL-facing payload: coreToOpenai
                 // merges a consecutive assistant run (the model's text reply
                 // followed by a scripted tool-call assistant) into ONE wire
@@ -367,9 +369,7 @@ export async function prepareOpenai(
                 // their client ids (h_) on every such append. Record = ledger
                 // prefix cores (structure + ids intact) + the tail cores
                 // canonicalized alone, wireIndex re-stamped contiguously after
-                // the prefix. prefixEls therefore counts the ledger's element
-                // boundaries (the record form), which the pin block's tail
-                // check measures against.
+                // the prefix.
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
                     const tailConv = openaiToCore({
@@ -394,31 +394,19 @@ export async function prepareOpenai(
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         // Plugin envelope (discussions/7978, v5): the single id protocol.
-        //   create — entries = the FULL branch at ELEMENT granularity: the
-        //     ids align against the wire-element groups of the converted
-        //     view — stage 0 dual-modes them (per-core when 1:1, wire form
-        //     via applyWireMsgIdPin when an element split into N core rows;
-        //     the sibling #pN ids are derived, same scheme as the legacy
-        //     pinned lanes). The msgs stay the kernel-canonicalized cores —
-        //     the client's bytes are never stored.
-        //   append — anchorId (id of the last-acked element — an id, NOT a
-        //     re-sent row: the server owns those rows in its ledger) +
-        //     entries = ONLY the new tail: the ids ride stage 0's
-        //     tail-ids declaration as [anchor, ...tail] — the older rows
-        //     keep their ledger ids, the new tail takes the envelope ids
-        //     (one-round convergence). Anchor missing from the live
-        //     ledger → 400 envelope_reanchor → the session is spent
-        //     (create is fenced on a non-empty ledger; a new sid is needed).
+        //   create — entries = the FULL branch at ELEMENT granularity. The
+        //     msgs stay the kernel-canonicalized cores — the client's bytes
+        //     are never stored. #8804 removed the stage-0 pin: row identity
+        //     is the server-issued rid, the entry ids ride as optional
+        //     metadata.
+        //   append — anchorRid (the server-issued message number of the
+        //     last-acked element — an id, NOT a re-sent row: the server
+        //     owns those rows in its ledger) + entries = ONLY the new tail.
+        //     Anchor missing from the live ledger → 400 envelope_reanchor →
+        //     the session is spent (create is fenced on a non-empty ledger;
+        //     a new sid is needed).
         // Either way: P1 (malformed is a 400 fault, never a degrade) and
         // the replay fence (a fully-replayed append re-anchors).
-        // Shared helper (4-lane): the count checks (create → full list
-        // exact; minimal append → tail exact, mismatch = 400 reanchor —
-        // faulting it malformed would permanently disable the sid for a
-        // recoverable state, P4 field failure 2026-12-01; full-body compat
-        // append → ceiling) + the stage-0 handoff (create → full list;
-        // append → [anchor, ...new tail], the 2×2 algebra pins the anchor
-        // id at its ledger position — the anchor's BYTES are not re-sent,
-        // only its id — and the new tail takes the envelope ids).
         if (env !== undefined) {
             // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
@@ -434,10 +422,7 @@ export async function prepareOpenai(
             // recorded, so the replay fence would wrongly 400. Skip it for the
             // internal re-prepare only; a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId); // replay fence -> 400 envelope_reanchor
-            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds;
-            incomingTailIds = handoff.incomingTailIds;
-            log("info", `[${sessionId}] envelope: ${env.cmd === "create" ? "create" : "append"} ${env.cmd === "create" ? `entries=${env.ids.length}` : `anchor=${env.anchorId} tail=${env.ids.length}`} element(s) — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+            log("info", `[${sessionId}] envelope: ${env.cmd === "create" ? "create" : "append"} ${env.cmd === "create" ? `entries=${env.ids.length}` : `anchorRid=${env.anchorRid} tail=${env.ids.length}`} element(s)`);
         }
         // #5874 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to messages; malformed/absent → null → M2 fast path
@@ -540,7 +525,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: isTitleGen })
+        egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
             || (pluginMode && egressPlaneGateOn() && session.metadata["egressAuthority"] === true);
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
@@ -600,7 +585,7 @@ export async function prepareOpenai(
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         const rulesActive = rulesEnabled(config) && shouldInject;
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly,
         // and manual /compact / idle-session paths have no ALS attribution so
@@ -937,7 +922,21 @@ export async function prepareOpenai(
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8821: the proxy full-resend turn is split server-side into
+                // the plugin mode's create+append record shape (empty ledger →
+                // create, otherwise append anchored at the current base rid).
+                // The split is purely the server's record-side unification —
+                // the proxy client still transparently resends the full context.
                 try {
+                    // #8821: the plan runs INSIDE the try so a corrupt op-log
+                    // degrades exactly like a pre-split turn — the catch below
+                    // keeps legacy (kernel output + system injection still run),
+                    // instead of the plan's egressStateView throwing out to the
+                    // outer catch that would forward the client's raw resend with
+                    // no injection (a silent 200 degradation, review #8824).
+                    if (!pluginMode && proxyEgressCmd === undefined) {
+                        proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                    }
                     const view = recordEgressTurn({
                         store: st,
                         sessionId,
@@ -1227,6 +1226,14 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8821: fallback record path — compute the proxy split if the
+                // primary path (above) didn't. The primary runs its plan inside
+                // its own try, so a primary plan that threw (corrupt log) leaves
+                // proxyEgressCmd undefined and we re-plan here — degrading to
+                // "no ack" rather than leaking a raw forward.
+                if (!pluginMode && proxyEgressCmd === undefined) {
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                }
                 recordEgressTurn({
                     store: st,
                     sessionId,
@@ -1295,7 +1302,10 @@ export async function prepareOpenai(
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a
     // swallowed record failure must not advance the client's tail boundary past
     // unrecorded elements. The watermark headers (if any) ride alongside.
-    if (envRaw !== undefined && egressRecordOk) {
+    // #8821: the proxy turn gets the ack too — the client never reads it, but
+    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
+    // stays current, completing the create+append unification.
+    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

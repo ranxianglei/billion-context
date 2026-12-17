@@ -136,7 +136,7 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
         assert.equal(store.getEgressBaseRid(S), base1, "the ack persisted the base");
         // rv1 turn 2: a SECOND fan-out reply mB (2 items) — head + one part.
         const rv1b = parseEnvelopeForLane({
-            v: 1, cmd: "append", anchorRid: base1, anchorId: "mA", base: base1,
+            v: 1, cmd: "append", anchorRid: base1, base: base1,
             entries: [MSG("mB", "part four"), MSG("mB", "part five")],
         }, "responses", S);
         assert.equal(rv1b.cmd, "append", "the client-shaped append passes through");
@@ -168,7 +168,6 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
         const rv2 = parseEnvelopeForLane({ v: 1, cmd: "base", entries: branch }, "responses", S);
         assert.equal(rv2.cmd, "append", "the handshake resolves — no 400");
         assert.equal(rv2.anchorRid, base2);
-        assert.equal(rv2.anchorId, "mB", "the anchor is the last RECORDED element");
         assert.deepEqual(rv2.ids, ["u2"], "the tail is exactly the new message — the cut lands at the recorded item boundary, not mid-run");
         assert.deepEqual(rv2.entries.map((e) => e.id), ["u2"]);
 
@@ -230,7 +229,6 @@ test("#8796 the tail carries the anchor element's UNRECORDED continuation (a too
         }, "responses", S);
         assert.equal(rv2.cmd, "append");
         assert.equal(rv2.anchorRid, base1);
-        assert.equal(rv2.anchorId, "mA");
         assert.deepEqual(rv2.ids, ["mA", "u2"], "the unrecorded output item rides the tail under the anchor's id");
         assert.deepEqual(rv2.entries.map((e) => e.id), ["mA", "u2"]);
     } finally {
@@ -308,7 +306,7 @@ test("#8796 the multi-block split: a client entry consolidating an element's row
             entries: [USER("u1", "one"), MSG("mA", "consolidated"), USER("u2", "two"), USER("u3", "three")],
         }, "responses", S);
         assert.equal(rv.cmd, "append");
-        assert.equal(rv.anchorId, "u2", "the anchor is the last RECORDED element");
+        assert.equal(rv.anchorRid, store.getEgressBaseRid(S), "the anchor is the last RECORDED element");
         assert.deepEqual(rv.ids, ["u3"], "the split element consumed its single entry; the tail starts at the next entry — a row-count cut would have swallowed u2, a reject would have bricked the session");
         assert.deepEqual(rv.entries.map((e) => e.id), ["u3"]);
     } finally {
@@ -333,7 +331,6 @@ test("#8796 regression: a single-item conversation's handshake is unchanged (eve
         }, "responses", S);
         assert.equal(env.cmd, "append");
         assert.equal(env.anchorRid, store.getEgressBaseRid(S));
-        assert.equal(env.anchorId, "a1");
         assert.deepEqual(env.ids, ["u2"]);
         assert.deepEqual(env.entries.map((e) => e.id), ["u2"]);
     } finally {

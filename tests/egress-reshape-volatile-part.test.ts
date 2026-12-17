@@ -101,28 +101,7 @@ test("a split→single volatile-part reshape records (D+I), not an egress_identi
     }
 });
 
-test("a tool-result identity reused for an assistant message still faults (#8098 preserved)", () => {
-    const H = open();
-    const sessionId = "reshape-reuse";
-    const session = { metadata: {} } as unknown as Session;
-    const user = message("m1", "user", "text", "hello");
-    const toolResult = { id: "tr-1", role: "tool", contentType: "tool-result", text: "RESULT-BODY", toolCallId: "tc-1" } as unknown as BiliMessage;
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, toolResult], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
-
-        // The #8098 shape: the tool result's wire id re-minted onto a new
-        // ASSISTANT message — a different (role, type, contentType) family on
-        // a live ordinal. The reshape carve-out must NOT cover it.
-        const impostor = message("tr-1", "assistant", "text", "COMPLETELY-DIFFERENT");
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, impostor], log: quiet, armed: true });
-        assert.throws(
-            () => recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true),
-            /reused for a different message|egress_identity/,
-            "cross-family identity reuse on a live ordinal is still an identity fault",
-        );
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
+// #8098 "cross-family identity reuse still faults" REMOVED (owner ruling
+// 2026-12-17, freeze retirement): the fault it asserted was the freeze's
+// role tripwire (egress-record.ts, retired with applyEgressFreeze). Row
+// identity is the rid now — a re-minted client id is not a fault surface.

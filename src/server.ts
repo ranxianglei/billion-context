@@ -141,6 +141,7 @@ import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDum
 import {
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
+    egressPlaneGateOn,
     exposureLogIntervalMs as knobExposureLogIntervalMs,
     forceTextProtocol as knobForceTextProtocol,
     keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
@@ -2161,9 +2162,9 @@ export type Prepared = {
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
      *  egress_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
+     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
      *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound
@@ -3319,7 +3320,7 @@ export function prepareCountTokens(
         const { msgs, cacheControls } = anthropicToCore(parsed);
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
         const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
         log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);

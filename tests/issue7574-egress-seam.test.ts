@@ -148,16 +148,17 @@ test("another request on the same session recorded first: this turn is served, n
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
-test("one arming rule for the four lanes: plane on, plugin lane, pinned, not a side request", () => {
-    const armed = (pluginMode: boolean, pinned: boolean, sideRequest: boolean) => egressAuthorityArmed({ pluginMode, pinned, sideRequest });
-    assert.equal(armed(true, true, false), true);
-    assert.equal(armed(false, true, false), false, "a plain proxy session is never on the log");
-    assert.equal(armed(true, false, false), false, "a plugin turn without a pin has no server-side identity");
-    assert.equal(armed(true, true, true), false, "a title request (or any side request) never touches the log");
+test("one arming rule for the four lanes: plane on, plugin lane, not a side request", () => {
+    // #8804: the pin precondition is gone — row identity is the server-issued
+    // rid, so arming no longer waits on "that lane's msgid pin succeeded".
+    const armed = (pluginMode: boolean, sideRequest: boolean) => egressAuthorityArmed({ pluginMode, sideRequest });
+    assert.equal(armed(true, false), true);
+    assert.equal(armed(false, false), false, "a plain proxy session is never on the log");
+    assert.equal(armed(true, true), false, "a title request (or any side request) never touches the log");
     // "plane off" must be forced, not "unset": unset resolves against the
     // code default (0) AND any local config file — env "0" wins over both.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(armed(true, true, false), false, "plane off: nothing arms");
+    assert.equal(armed(true, false), false, "plane off: nothing arms");
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 });
 
