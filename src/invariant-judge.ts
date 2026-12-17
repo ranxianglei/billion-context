@@ -50,7 +50,7 @@
 // Pure: no I/O, no mutation. `judgeInboundOutbound` never throws on well-formed
 // input; the runtime wrapper records events only and never blocks traffic.
 
-import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
+import { parseStoredPlaceholder, STALE_COMPRESS_STUB_RE, type CompressionState, type CoreMessage } from "acp-kernel";
 import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -381,8 +381,10 @@ function isSanctionedCompressTwin(a: CoreMessage, b: CoreMessage): boolean {
 // The stub template is kernel-emitted from no inbound-derived bytes, so
 // matching it exactly (plus: a is a genuine line-form fold call) is a
 // structural proof that the byte difference is the sanctioned retirement —
-// the line-form sibling of isSanctionedCompressTwin above (#4401).
-const LINE_FORM_STUB_RE = /^\[stale compress — summary archived(?: in block\(s\) b\d+(?:, b\d+)* ?)?(?:; restore with decompress\(\{ blockId: "b\d+" \}\))?\]$/;
+// the line-form sibling of isSanctionedCompressTwin above (#4401). The regex
+// is exported by the kernel so the parser's replay guard, this judge and the
+// stub generator all share one byte template (#8153).
+const LINE_FORM_STUB_RE = STALE_COMPRESS_STUB_RE;
 
 function parsedArgs(text: string | undefined): { prefix: string; obj: Record<string, unknown> } | null {
   const raw = text ?? "";

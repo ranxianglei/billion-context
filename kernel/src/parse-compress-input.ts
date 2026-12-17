@@ -25,6 +25,7 @@
 // adapters decide where to emit them (log line, debug event, tool text).
 
 import { clampPrefix } from "./truncate.js";
+import { parseStaleCompressStub, type StaleCompressStub } from "./stale-compress-stub.js";
 import type { CompressRangeSpec } from "./types.js";
 
 export type CompressParseKind =
@@ -35,7 +36,8 @@ export type CompressParseKind =
   | "content-not-array"
   | "malformed-json"
   | "truncated"
-  | "no-valid-ranges";
+  | "no-valid-ranges"
+  | "stale-recall-pointer";
 
 export interface CompressParseDiagnostics {
   /** true only when at least one range was recovered. */
@@ -61,6 +63,8 @@ export interface CompressParseDiagnostics {
   invalidItems: number;
   /** One human-readable reason per dropped entry (index-prefixed). */
   invalidReasons?: string[];
+  /** Parsed recall pointer when `kind === "stale-recall-pointer"`. */
+  staleCompressStub?: StaleCompressStub;
 }
 
 export interface ParsedCompressInput {
@@ -177,6 +181,19 @@ function parseObjectValue(
 ): ParsedCompressInput {
   diag.keys = Object.keys(value);
   const content = value["content"];
+  // #8153: the line-form retirement stub is emitted by THIS kernel as a
+  // historical pointer. A model that copies it into a fresh compress call has
+  // not authored a malformed fold — classify it separately so the host can
+  // answer with a no-op instead of a format lecture, and never charge the
+  // fold-spec failure ledgers for bytes the kernel itself wrote.
+  if (typeof content === "string") {
+    const stale = parseStaleCompressStub(content);
+    if (stale !== null) {
+      diag.kind = "stale-recall-pointer";
+      diag.staleCompressStub = stale;
+      return finish([], diag);
+    }
+  }
   if (content === undefined) {
     // Model drift: a single range at the top level (no content array).
     // The proxy defends against this shape; the kernel now owns it.

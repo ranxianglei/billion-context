@@ -1408,3 +1408,27 @@ test("stringified object without range bounds still rejects (content-not-array)"
   assert.equal(parsed.diagnostics.ok, false);
   assert.equal(parsed.diagnostics.kind, "content-not-array");
 });
+
+// ---------------------------------------------------------------------------
+// kernel-emitted stale-call recall pointer (#8153 replay guard)
+// ---------------------------------------------------------------------------
+
+test("a replayed stale-call recall pointer is classified as stale-recall-pointer, not a malformed fold", () => {
+  // Byte-for-byte the stub emitted by kernel/src/hide-consumed.ts staleCallStub().
+  const stale = JSON.stringify({
+    content: '[stale compress — summary archived in block(s) b10; restore with decompress({ blockId: "b10" })]',
+  });
+  const parsed = parseCompressArgs(stale);
+  assert.equal(parsed.ranges.length, 0);
+  assert.equal(parsed.diagnostics.ok, false);
+  assert.equal(parsed.diagnostics.kind, "stale-recall-pointer");
+  assert.equal(parsed.diagnostics.invalidItems, 0);
+});
+
+test("near-miss stale pointers keep the ordinary malformed-input classification", () => {
+  const nearMiss = JSON.stringify({
+    content: '[stale compress — summary archived in block(s) b10; restore with decompress({ blockId: "bX" })]',
+  });
+  const parsed = parseCompressArgs(nearMiss);
+  assert.equal(parsed.diagnostics.kind, "content-not-array");
+});
