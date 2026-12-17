@@ -72,6 +72,7 @@ import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2926,12 +2927,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
-    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — base/
     // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
     // (unsupported wire, walker failure, reanchor) degrade to the legacy
     // x-bili-msg-ids stamp below, byte-identical to before — and log once
     // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
     // silent steady-state; see the scoping note at the stamp site).
+    // #8753: dsh runs one-shot per turn (`dsh headless --session-id`), so the
+    // in-memory ack boundary dies with the process — that no longer matters:
+    // the base lives on the SERVER (sessions.egress_base_rid) and a restarted
+    // turn sends its whole branch as cmd "base", which the server resolves in
+    // that same request. The host-side boundary persistence this used to need
+    // (dsh-envelope-acks/) is gone.
     const dshEnvelope = createEnvelopeAttach();
     // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
     // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
@@ -3007,16 +3014,19 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
     state.onResponse = (_url, response, headers) => {
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
-        // envelope body with x-bili-ack "<base_rid>,<elements>" on 200; the
+        // envelope body with x-bili-ack "<base_rid>" on 200; the
         // shared SDK records it so the next dispatch stamps `append` with a
-        // fresh anchor. ANY non-200 must reach the SDK too: its contract
-        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
-        // create is the ONLY recovery path". Gating on the ack header (which
-        // the server stamps only on 200) kept a dead anchor after a hard 400
-        // and looped envelope_reanchor forever. The conversation header is
-        // stamped by the client on every envelope turn, and the SDK's own
-        // `sent` set filters to envelope dispatches — so it alone is the gate
-        // (pi precedent, pi.ts noteEnvelopeResponse).
+        // fresh anchor. ANY non-200 must reach the SDK too: its noteResponse
+        // records the fault through `lastError`, so a stuck session stays
+        // visible instead of failing silently. The old self-heal (drop the ack
+        // on any failure → the next turn re-creates) was REMOVED — the ack is
+        // kept now, so a hard fault no longer triggers a silent create-resend
+        // (and could not: with create FENCED on a non-empty ledger, 2026-12-15,
+        // a forgotten ack would make the next create reject and spend the
+        // session — this seam is mandatory). The conversation header is stamped
+        // by the client on every envelope turn, and the SDK's own `sent` set
+        // filters to envelope dispatches — so it alone is the gate (pi
+        // precedent, pi.ts noteEnvelopeResponse).
         const conversationId = headers?.["x-bili-plugin-conversation"];
         if (conversationId !== undefined) {
             dshEnvelope.noteResponse(conversationId, response.status, response.headers);

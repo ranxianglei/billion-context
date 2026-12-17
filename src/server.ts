@@ -846,7 +846,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             // Plugin envelope fault (discussions/7978): malformed envelope
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
-            // client's recovery is to re-send cmd=create (full branch).
+            // client keeps its ack (#8738) and re-appends from the retained
+            // boundary — a mid-session cmd=create is fenced (2026-12-15).
             if (err instanceof EnvelopeRejectError) {
                 // The 400 body goes to the client only — without this line a
                 // drifting client (malformed / gate-off / wrong-lane) leaves
@@ -2160,9 +2161,9 @@ export type Prepared = {
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
      *  egress_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
+     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
      *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound

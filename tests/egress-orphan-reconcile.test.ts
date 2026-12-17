@@ -15,8 +15,9 @@
  * spurious U/I) and the `h_…` id never reaches the log.
  *
  * Narrow by construction: an echoed `h_…` with NO recorded orphan counterpart
- * is left untouched — the #8098-7/-8 hard fault (a degraded/disconnected
- * turn's self-hash with nothing to reconcile against) still fires.
+ * is left untouched by reconcile and demoted to `""` like any idless self-hash.
+ * The #8514 re-base guard that used to hard-fault such a row in a proven
+ * session is retired with the pin (#8804) — it no longer fires.
  */
 
 import { test } from "node:test";
@@ -26,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, EgressIdentityFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
@@ -115,27 +116,6 @@ test("reconcile: the echoed h_ row matches the recorded orphan — same row, no 
     for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
 });
 
-test("reconcile is NARROW: a proven session's echoed h_ with no recorded orphan still faults (#8098-7 shape)", () => {
-    const st = openStore();
-    const sid = "s-orphan-narrow";
-    // #8514 server-issued identity: a genuinely-idless turn's self-hash is
-    // demoted to "" (it never reaches the log). But a session that already
-    // recorded a HOST id is proven — a degraded re-send that self-hashes with
-    // no recorded orphan counterpart must FAULT, not silently degrade. This is
-    // the narrow case the orphan reconcile + identity guard preserve: only
-    // recorded orphans are exempted; an unreconciled h_ still faults.
-    turn(st, sid, [M("u1", "real question")]);
-    const provenRows = flowRows(st, sid).length;
-    assert.ok(provenRows > 0, "setup: the host turn must record");
-    // The degraded re-send: h_ with no recorded orphan to reconcile against.
-    assert.throws(
-        () => turn(st, sid, [M("u1", "real question"), M(H(7), "degraded row", "assistant")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test((err as Error).message),
-    );
-    // Atomic: the faulting turn recorded NOTHING new.
-    assert.equal(flowRows(st, sid).length, provenRows);
-});
-
 test("reconcile: orphan bytes stay stable across a second echo (idempotent, still no fault)", () => {
     const st = openStore();
     const sid = "s-orphan-idempotent";
@@ -204,37 +184,52 @@ test("wiring: reply.save() records the generated reply via getStore() — the ho
     const sid = session.id;
     session.stats.requests = 1;
     // A request turn first (mirrors production: the flow exists before the reply).
-    // IDLESS session on purpose (kernel-shaped h_ id, demoted to "" on record):
-    // save()'s orphan hook host-skips — a ledger holding a real host msgid is a
-    // host session and gets no "" rows (see the host-skip policy test below).
+    // IDLESS session (kernel-shaped h_ id, demoted to "" on record): the client
+    // never mints a msgid, so the reply lands as a "" row carrying the server
+    // rid (#8751 capture-time recording — runs for every mode, host-skip removed).
     turn(st, sid, [M(H(5), "q")]);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
-    reply.save();
+    const captureRid = reply.save();
     const rows = flowRows(st, sid);
+    // save() RETURNS the capture rid (the rid assigned to the recorded orphan row).
+    // #8759: the wire no longer carries a tag — the rid is minted into the flow-table
+    // bytes, not stamped onto the wire. A non-null return confirms the capture pass ran.
+    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid, got ${captureRid}`);
     const orphans = rows.filter((r) => r.msgid === "");
     assert.ok(orphans.length >= 1, `save() should record the generated reply as an egress orphan via getStore(), got ${JSON.stringify(rows)}`);
+    assert.equal(captureRid, orphans[orphans.length - 1]!.rid, "save() returns the same rid as the recorded capture row");
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `a generated h_ id must never reach the log: ${r.msgid}`);
 });
 
-test("policy: a host session (ledger holds a host msgid) records NO generation orphan from save()", () => {
+test("policy (#8751): a host session records a capture-time reply row (msgid=\"\") from save()", () => {
     const st = openStore();
-    const session = createSession("s-host-skip");
+    const session = createSession("s-host-capture");
     const sid = session.id;
     session.stats.requests = 1;
-    // Host request turn: the ledger now holds a host msgid (u1) → host session.
+    // Host request turn: the ledger now holds a host msgid (u1).
     turn(st, sid, [M("u1", "q")]);
     const before = flowRows(st, sid);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
-    reply.save();
+    const captureRid = reply.save();
     const rows = flowRows(st, sid);
-    // Same policy as recordEgressReply: host sessions re-send their whole
-    // conversation (replies included), so a "" orphan row would only churn —
-    // fork tail-drop and fold positional coords break on extra "" rows.
-    assert.equal(rows.length, before.length,
-        `host session must not gain any flow row from save(): ${JSON.stringify(rows.slice(before.length))}`);
-    assert.equal(rows.filter((r) => r.msgid === "").length, 0,
-        `host session must not gain "" orphan rows: ${JSON.stringify(rows)}`);
+    // #8751: capture-time recording runs for EVERY mode (the old host-skip is
+    // gone — rid, not msgid, is the first-class identity now). The reply lands
+    // as a "" row carrying the server-issued rid: the client has not minted a
+    // msgid yet, and the rid is the server's number, assigned at capture time.
+    // The host's next turn re-sends the reply under its own msgid, which retires
+    // this row (D via the suffix-run exemption) — fork/fold tolerate the
+    // trailing "" row.
+    assert.equal(rows.length, before.length + 1,
+        `host session must gain exactly one capture row from save(): ${JSON.stringify(rows.slice(before.length))}`);
+    const capture = rows[rows.length - 1]!;
+    assert.equal(capture.msgid, "", "the capture row carries an empty msgid (the client echo has not arrived yet)");
+    assert.ok(capture.rid! > 0, "the capture row is assigned a server rid at capture time");
+    // #8759: save() returns the capture rid (the flow-table row's rid). The wire no
+    // longer carries a serve-time stamp; a non-null captureRid is what keeps the
+    // record-side fallback from double-recording the reply.
+    assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid, got ${captureRid}`);
+    assert.equal(captureRid, capture.rid, "save() returns the same rid as the recorded capture row");
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id must never reach the log: ${r.msgid}`);
 });
