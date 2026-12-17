@@ -909,7 +909,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
     // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
+    // in prepare so it arrives via Prepared.envDebug (cmd/anchorRid/entry
     // count) plus its x-bili-ack reply header. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
@@ -939,7 +939,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // Envelope (discussions/7978): x_bili_env is a BODY field stripped
             // during prepare (never forwarded upstream), so the regex above
             // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorId + entry count.
+            // Prepared.envDebug. Identity only: cmd + anchorRid + entry count.
             if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never

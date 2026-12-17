@@ -296,23 +296,23 @@ test("ack state machine through the SDK seam: base handshake → append → 500/
     const E = (id: string) => ({ id, msg: { role: "user", content: id } });
 
     // turn 1: the base handshake (whole branch — the server resolves it)
-    let env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    let env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; anchorRid?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "base");
     assert.deepEqual(env.entries.map((e) => e.id), ["u1", "a1", "u2"]);
 
     // 200 + ack (Headers instance — the dsh/pi shape) → the next turn APPENDS
     // from the anchor u2 (the last sent entry).
     sdk.noteResponse("conv-7", 200, new Headers({ "x-bili-ack": "12" }));
-    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorRid?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "append");
-    assert.equal(env.anchorId, "u2");
+    assert.equal(env.anchorRid, 12);
     assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
     // non-200 (no malformed fault) → the self-heal is REMOVED (#8738): the ack
     // is KEPT, so the next turn APPENDS from the retained anchor (no silent
     // create-resend — and create is fenced on a live ledger anyway).
     sdk.noteResponse("conv-7", 500, new Headers());
-    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorRid?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "append", "the ack is kept — no silent create-resend");
     assert.deepEqual(env.entries.map((e) => e.id), ["a2"]);
 
@@ -324,7 +324,7 @@ test("ack state machine through the SDK seam: base handshake → append → 500/
     // none anymore).
     sdk.noteResponse("conv-7", 400, new Headers({ "x-bili-env-fault": "envelope_malformed" }));
     assert.equal(sdk.client.lastError, "status=400 fault=envelope_malformed");
-    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorId?: string; entries: { id: string }[] };
+    env = sdk.attach(openAiBody(), "conv-7", () => [E("u1"), E("a1"), E("u2"), E("a2")])!["x_bili_env"] as { cmd: string; anchorRid?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "append", "stuck-malformed sessions keep the envelope, never silently re-create");
 });
 
@@ -347,7 +347,7 @@ test("a restarted SDK (fresh process, no persistence) rides the base handshake �
     // Process 1: turn 1 hands the whole branch over as "base", gets a 200+ack.
     const sdk1 = createEnvelopeAttach();
     const E = (id: string) => ({ id, msg: { role: "user", content: id } });
-    let env = sdk1.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; base?: number; anchorId?: string; entries: { id: string }[] };
+    let env = sdk1.attach(openAiBody(), "conv-9", () => [E("u1"), E("a1"), E("u2")])!["x_bili_env"] as { cmd: string; base?: number; anchorRid?: number; entries: { id: string }[] };
     assert.equal(env.cmd, "base");
     assert.deepEqual(env.entries.map((e) => e.id), ["u1", "a1", "u2"]);
     sdk1.noteResponse("conv-9", 200, new Headers({ "x-bili-ack": "12" }));

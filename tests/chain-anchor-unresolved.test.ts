@@ -30,8 +30,6 @@
  *  6. undeclared tail-only turn → records without a chain fault (the guard is
  *     declaration-driven), and the replacement is FROZEN — no U (the
  *     2026-12-16 no-U ruling; the permissive "edit = +U" contract is gone);
- *  7. host-id ledger + declared h_ tail → EgressIdentityFaultError FIRST
- *     (the re-base guard keeps precedence — identity loss outranks anchor);
  *  8. host-id ledger + declared msgid tail-only (D-run diff) →
  *     EgressChainAnchorError;
  *  9. declared empty-continuation (conversation []) against a full ledger →
@@ -48,7 +46,6 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
     recordEgressTurn,
     EGRESS_SYSTEM_MSGID,
-    EgressIdentityFaultError,
     EgressChainAnchorError,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -85,7 +82,7 @@ function turn(
     st: EgressOpLogStore,
     sid: string,
     msgs: EgressSourceMsg[],
-    opts: { systemText?: string; armed?: boolean; capabilityDeclared?: boolean; chainDeclared?: boolean; prev?: EgressViewRow[] } = {},
+    opts: { systemText?: string; armed?: boolean; chainDeclared?: boolean; prev?: EgressViewRow[] } = {},
 ) {
     return recordEgressTurn({
         store: st,
@@ -96,7 +93,6 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-        capabilityDeclared: opts.capabilityDeclared ?? false,
         chainDeclared: opts.chainDeclared ?? false,
     });
 }
@@ -188,22 +184,6 @@ test("6: UNDECLARED tail-only turn → records without a chain fault; the replac
     const db = dbOf(st);
     const uCount = Number((db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { c: number }).c);
     assert.equal(uCount, 0, "no U row exists — the no-U contract holds for undeclared turns too");
-});
-
-test("7: host-id ledger + declared h_ tail → EgressIdentityFaultError FIRST (identity outranks anchor)", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-chain-7";
-    turn(st, sid, [M("u1", "hello")]);
-    const countBefore = flowCount(dbOf(st), sid);
-    // The session EVER held a real msgid (sticky everProven): an h_ tail is a
-    // lost-id bug → the re-base guard fires before the diff, chain guard
-    // never reached. Both are 400-class; the identity fault is the precise one.
-    assert.throws(
-        () => turn(st, sid, [M(H(9), "tail")], { chainDeclared: true }),
-        EgressIdentityFaultError,
-        "the host-id re-base guard keeps precedence over the chain guard",
-    );
-    assert.equal(flowCount(dbOf(st), sid), countBefore, "nothing was recorded");
 });
 
 test("8: host-id ledger + declared msgid tail-only (D-run diff) → EgressChainAnchorError", { timeout: 60_000 }, () => {

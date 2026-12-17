@@ -1,5 +1,5 @@
 // #8732 opencode2 native review lane — the id-seam fix, end to end at the
-// unit/integration level. Three mechanisms are under test here:
+// unit/integration level. Two mechanisms are under test here:
 //
 // 1. RUN semantics (src/msgid-pin.ts + src/server/envelope.ts): one opencode
 //    assistant message fans out across several responses-wire items
@@ -12,13 +12,7 @@
 //    the host msgid with partNum 0..k (the Path A split-element model the
 //    ledger, the structural-key diff and the freeze all already speak).
 //
-// 2. tryEgressPin MERGE MODE (src/snapshot/stage0.ts): the append path's tail
-//    list carries runs; item-space matching cannot express that (every repeat
-//    reads as a fresh element, the offset never stays uniform). Merge mode
-//    run-merges the tail, merges consecutive view positions declaring the
-//    same element, and matches/pins in element space.
-//
-// 3. REPLY-TIME recording (src/server/egress-lane-io.ts): host sessions skip
+// 2. REPLY-TIME recording (src/server/egress-lane-io.ts): host sessions skip
 //    recordEgressReply (a "" reply row would collide with the idless
 //    sentinel), so the reply used to enter the flow only on the NEXT
 //    request's resend — after the lane's 1.5s reply check and after R6's
@@ -169,7 +163,7 @@ test("parseEnvelopeForLane: responses lane accepts run ids; every other lane kee
         /envelope_malformed/);
 });
 
-// ── 2. tryEgressPin MERGE MODE (element-space append pinning) ───────────────
+// ── 2. legacy positional pin (the non-eg mechanism, #8804 item 3) ────────────
 
 function harness(t: test.TestContext) {
     const dir = mkdtempSync(path.join(os.tmpdir(), "bili-8732-seam-"));
@@ -224,66 +218,7 @@ function w(id: string, wireIndex: number, role: string = "user"): BiliMessage {
     return { id, role, contentType: role === "user" ? "text" : "text", text: `t-${id}`, wireIndex } as unknown as BiliMessage;
 }
 
-test("#8732 merge mode turn 2: a run-declared tail pins to the ledger's element with CONTINUING part ordinals", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-t2";
-    // Ledger after turn 1 + reply-time recording: U, then the assistant step's
-    // three reply rows (message, fc, fc) as part rows of element A1.
-    seedEgress(db, sid, [
-        ["U", null, "user"],
-        ["A1", 0, "assistant"],
-        ["A1", 1, "assistant"],
-        ["A1", 2, "assistant"],
-    ]);
-    // Turn-2 view: prefix = U (the anchor), tail = the resent step (msg, fc, fc,
-    // fo, fo) — five items, ALL declaring A1 (the run). Contiguous wireIndex,
-    // exactly what the append path restamps.
-    const msgs = [
-        w("U", 0),
-        w("v1", 1, "assistant"), w("v2", 2, "assistant"), w("v3", 3, "assistant"),
-        w("v4", 4, "tool"), w("v5", 5, "tool"),
-    ];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["U", "A1", "A1", "A1", "A1", "A1"], quietLog);
-    assert.notEqual(r, null, "the egress pin never returns null");
-    // U keeps its ledger id; the whole A1 run merges into ONE element whose
-    // part ordinals continue the reply-time rows (p3, p4 are the fresh fo rows).
-    assert.deepEqual(r!.map((m) => m.id), ["U", "A1", "A1#p1", "A1#p2", "A1#p3", "A1#p4"],
-        "item-space matching would misread every repeat as a fresh element; element-space merge pins one element with continuing ordinals");
-    // R1 shape: the flow rows of this turn dedup to [U, A1] — one row set per
-    // opencode message, "" free.
-    const flowMsgids = [...new Set(r!.map((m) => m.id).map((id) => id.split("#p")[0]!))];
-    assert.deepEqual(flowMsgids, ["U", "A1"]);
-});
-
-test("#8732 merge mode turn 3: prefix elements keep ledger ids across a merged tail; the fresh run pins itself", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-t3";
-    // Ledger after turn 2: U + A1×5 part rows (p0 head + p1..p4).
-    seedEgress(db, sid, [
-        ["U", null, "user"],
-        ["A1", 0, "assistant"], ["A1", 1, "assistant"], ["A1", 2, "assistant"],
-        ["A1", 3, "assistant"], ["A1", 4, "assistant"],
-    ]);
-    // Turn-3 view: prefix rebuilt from the log (6 cores carrying ledger ids),
-    // tail = the new assistant step A2's 7 items.
-    const msgs = [
-        w("U", 0),
-        w("A1", 1, "assistant"), w("A1#p1", 2, "assistant"), w("A1#p2", 3, "assistant"),
-        w("A1#p3", 4, "assistant"), w("A1#p4", 5, "assistant"),
-        w("v1", 6, "assistant"), w("v2", 7, "assistant"), w("v3", 8, "assistant"),
-        w("v4", 9, "assistant"), w("v5", 10, "tool"), w("v6", 11, "tool"), w("v7", 12, "tool"),
-    ];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["A1", "A2", "A2", "A2", "A2", "A2", "A2", "A2"], quietLog);
-    assert.notEqual(r, null);
-    assert.deepEqual(r!.map((m) => m.id), [
-        "U", "A1", "A1#p1", "A1#p2", "A1#p3", "A1#p4",
-        "A2", "A2#p1", "A2#p2", "A2#p3", "A2#p4", "A2#p5", "A2#p6",
-    ], "prefix elements keep their ledger ids (identity-at-rank), the fresh run pins as one element");
-});
-
-test("#8732 merge mode is opt-in by runs: a run-free tail takes the byte-identical legacy path", (t: test.TestContext) => {
+test("#8732 a run-free tail takes the byte-identical legacy positional path (#8804: the egress pin is removed)", (t: test.TestContext) => {
     const { store } = harness(t);
     const db = (store as unknown as { db: DbLike }).db;
     const sid = "seam-ctrl";

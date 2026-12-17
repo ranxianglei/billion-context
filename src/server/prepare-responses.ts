@@ -59,7 +59,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -249,7 +249,7 @@ export async function prepareResponses(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorId?: string; anchorRid?: number; entries: number } | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -302,8 +302,7 @@ export async function prepareResponses(
         // (the lane's native system carrier). Legacy bodies (input present)
         // flow through untouched.
         const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, anchorRid: env.anchorRid, entries: env.ids.length };
-        let envSpliced: { prefixEls: number } | undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
         // Append-only override for the RECORD form (see the openai lane):
         // ledger prefix cores (element structure + client ids intact) + the
         // tail cores canonicalized alone — never the re-canonicalized
@@ -316,8 +315,7 @@ export async function prepareResponses(
             if (env.cmd === "create") {
                 parsed.input = entries;
             } else {
-                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorRid, env.anchorId);
-                envSpliced = { prefixEls };
+                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
                     const tailConv = responsesToCore({ ...parsed, input: entries });
@@ -359,10 +357,7 @@ export async function prepareResponses(
         let { msgs } = projection;
         if (envRecordMsgs !== undefined) msgs = envRecordMsgs;
         originalMessages = msgs;
-        // Envelope checks + pin handoff (same contract as the openai lane):
-        // create → full list; append → [anchor, ...tail] short list — both
-        // feed runStage0 below, which dispatches full vs incremental pin
-        // exactly as the openai lane does (same shared stage-0 helper).
+        // Envelope checks (same contract as the openai lane).
         if (env !== undefined) {
             // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
             // ONLY — a non-empty ledger is a hard 400; skipped for the internal
@@ -377,10 +372,7 @@ export async function prepareResponses(
             // post-fold re-prepare (same envelope, tail already recorded);
             // a genuine client replay stays fenced.
             if (!isReprepare) checkAppendReplay(env, sessionId);
-            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
-            incomingMsgIds = handoff.incomingMsgIds;
-            incomingTailIds = handoff.incomingTailIds;
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
         }
         // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
         // identity arrived (no biliMsgIds body field, no envelope) — lift the
@@ -478,7 +470,7 @@ export async function prepareResponses(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!egressSide && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, pinned: s0.pinned !== null, sideRequest: egressSide })
+            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: egressSide })
                 || (pluginMode && session.metadata["egressAuthority"] === true);
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
