@@ -24,6 +24,7 @@ import { isToolMessage } from "./message-kind.js";
 import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
+  activeTurnAnchorId,
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
@@ -149,6 +150,16 @@ export function computeProtectedRefs(
     const anchor = lastUserAnchor(messages, covered, config);
     if (anchor) {
       const ref = state.messageRefs.byRaw[anchor.id];
+      if (ref && ref !== "BLOCKED") result.add(ref);
+    }
+    // #8834: the active turn's anchor too, not just the newest
+    // one — an unclassified injection after the real request must not be
+    // able to steal the anchor role and leave the request foldable once
+    // the turn outgrows the recent-N window. Same preserveN coupling as
+    // the anchor above, so preserveRecentMessages = 0 still opts out fully.
+    const turnAnchorId = activeTurnAnchorId(messages, covered, config);
+    if (turnAnchorId !== undefined) {
+      const ref = state.messageRefs.byRaw[turnAnchorId];
       if (ref && ref !== "BLOCKED") result.add(ref);
     }
   }

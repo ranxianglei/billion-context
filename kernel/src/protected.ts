@@ -75,7 +75,7 @@ export function isFailedCompressResult(
 export function collectFailedCompressCallIds(
   messages: readonly CoreMessage[],
   config?: Pick<Config, "isCompressTool">,
-): Set<string> {
+): string | undefined {
   const ids = new Set<string>();
   for (const m of messages) {
     if (isFailedCompressResult(m, config) && m.toolCallId) ids.add(m.toolCallId);
@@ -341,6 +341,74 @@ export function lastUserAnchor(
     return msg;
   }
   return undefined;
+}
+
+/** #8834: the ACTIVE turn's anchor — the user request that started the turn
+ *  the model is still working. Rule 3 alone
+ *  pins only the newest user message, so an unclassified host injection
+ *  spliced into the user channel after the real request steals the anchor
+ *  role: once the turn's tool calls push the request out of the
+ *  preserveRecentMessages window, a nudge can offer a range starting AT the
+ *  request and the fold drops the very ask the turn is answering. The turn
+ *  boundary is wire shape only (same predecessor rule as turn-anchors.ts):
+ *  a user message whose nearest visible predecessor is assistant / system /
+ *  reasoning (or none) starts a turn; one after a user / tool-call /
+ *  tool-result is an append to the turn already running. The LAST turn
+ *  start wins, so a previous turn's request unpins as soon as a new turn
+ *  begins. Classified injections, summary carriers, and covered ids are
+ *  invisible here exactly as in lastUserAnchor — they neither start a turn
+ *  nor take the anchor role. No size cap: this pins one message, the
+ *  same bound Rule 3 already accepts for the newest user message. */
+export function activeTurnAnchorId(
+  messages: CoreMessage[],
+  covered: ReadonlySet<string>,
+  config: Pick<Config, "messagePathOf">,
+): Set<string> {
+  const invisible = (msg: CoreMessage): boolean =>
+    covered.has(msg.id) ||
+    msg.summaryOfBlockId !== undefined ||
+    (typeof msg.text === "string" && msg.text.startsWith(SUMMARY_HEADER)) ||
+    virtualToolPathOf(msg, config) !== undefined;
+  let turnStart = -1;
+  let prevVisible = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (invisible(msg)) continue;
+    if (msg.role === "user") {
+      const pred = prevVisible >= 0 ? messages[prevVisible]! : undefined;
+      if (
+        pred === undefined ||
+        (pred.role !== "user" &&
+          pred.contentType !== "tool-call" &&
+          pred.contentType !== "tool-result")
+      ) {
+        turnStart = i;
+      }
+    }
+    prevVisible = i;
+  }
+  if (turnStart < 0) return undefined;
+  // Only once the model is working PAST the newest user-channel message:
+  // until then Rule 3 already pins the newest human request and the turn
+  // anchor is either that same message or an older, answered turn. The
+  // steal shape is activity after an append/injection — the anchor is no
+  // longer the newest user message, yet the turn it started is live.
+  let lastUser = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!invisible(messages[i]!) && messages[i]!.role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  let working = false;
+  for (let i = lastUser + 1; i < messages.length; i++) {
+    if (!invisible(messages[i]!) && messages[i]!.role !== "user") {
+      working = true;
+      break;
+    }
+  }
+  if (!working) return undefined;
+  return messages[turnStart]!.id;
 }
 
 export function isMessageProtected(
