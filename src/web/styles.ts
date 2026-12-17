@@ -2,8 +2,8 @@ export const WEB_STYLES = String.raw`
 :root {
     /* #2473: bind the document canvas to the SAME signal that drives the
        palette (prefers-color-scheme). Without this the canvas stays white no
-       matter the scheme, so the embed face (--bg: transparent) painted its
-       light-scheme text on a white ground in dark mode → unreadable stats. */
+       matter the scheme, so a dark-scheme face painted its light text on a
+       white ground in dark mode → unreadable stats. */
     color-scheme: light dark;
     --bg: #ffffff;
     --bg-elev: #f6f8fa;
@@ -661,13 +661,16 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
 
 /* #2321: embeddable face (?embed=1) — framed inside a host settings page
    (dsh). The host draws its own chrome and tab bar, so ours hides; tokens
-   flatten toward dsh-like values: transparent ground, translucent gray
-   borders, no shadow, 8px radius. Text colors keep following the scheme. */
+   flatten toward dsh-like values: translucent gray borders, no shadow,
+   8px radius. Text colors keep following the scheme.
+   #8845: the ground stays OPAQUE (no --bg override, so body paints the
+   palette --bg). A transparent ground assumed an opaque host surface;
+   under wallpaper / translucent host themes the wallpaper showed through
+   the frame and the small text sat unreadable on the picture. */
 .embed .topbar { display: none; }
 .embed {
     --shadow: none;
     --radius: 8px;
-    --bg: transparent;
     --bg-elev: rgba(127, 127, 127, 0.05);
     --bg-muted: rgba(127, 127, 127, 0.09);
     --border: rgba(127, 127, 127, 0.4);
