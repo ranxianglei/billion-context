@@ -75,7 +75,7 @@ export function isFailedCompressResult(
 export function collectFailedCompressCallIds(
   messages: readonly CoreMessage[],
   config?: Pick<Config, "isCompressTool">,
-): string | undefined {
+): Set<string> {
   const ids = new Set<string>();
   for (const m of messages) {
     if (isFailedCompressResult(m, config) && m.toolCallId) ids.add(m.toolCallId);
@@ -363,7 +363,7 @@ export function activeTurnAnchorId(
   messages: CoreMessage[],
   covered: ReadonlySet<string>,
   config: Pick<Config, "messagePathOf">,
-): Set<string> {
+): string | undefined {
   const invisible = (msg: CoreMessage): boolean =>
     covered.has(msg.id) ||
     msg.summaryOfBlockId !== undefined ||
