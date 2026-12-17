@@ -625,7 +625,7 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string, lane: Enve
     // would over-consume (silently drop entries); those keep the id alignment
     // and are a separate #8804 follow-up. An id-bearing prefix (a pre-#8804
     // session) still takes the alignment below.
-    if (lane === "responses" && prefixRows.every((row) => row.msgid === "")) {
+    if (lane === "responses" && prefixRows.every((row) => row.msgid === "" && row.partNum === null)) {
         if (prefixRows.length > env.entries.length) {
             reject(sessionId, "envelope_base_mismatch", `the recorded prefix has ${prefixRows.length} rows but the branch carries only ${env.entries.length} entries — the client restarted or forked this session`);
         }

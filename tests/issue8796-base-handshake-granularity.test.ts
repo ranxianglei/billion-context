@@ -382,3 +382,96 @@ test("#8796 the idless '' slot still wildcards, and the tail cut aligns past a f
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
+
+test("#8804 the rid-only idless prefix reconciles POSITIONALLY — a fan-out run that 400'd on master ('branch has N id-runs but M elements') now appends its tail", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-8804-idless-"));
+    const store = openStore(dir);
+    installStore(store);
+    try {
+        const S = "s8804-idless";
+        seedSession(dir, S);
+        // Under the egress plane (#8804), stampEgressRids rewrites every kernel
+        // core id to the server-issued r<rid>, and buildEgressViewRows demotes
+        // r<rid> to msgid="" — the rid-only ledger is FULLY idless with no #pN
+        // part rows. rv1 records one user row plus an assistant reply fanned out
+        // into three rows (reasoning + message + function_call), each its own
+        // idless row: the responses wire is item-native, one entry = one row.
+        record(store, S, [
+            M("r1", "hello", "user"),
+            M("r2", "reasoning", "assistant"),
+            M("r3", "part one", "assistant"),
+            M("r4", "part two", "assistant"),
+        ]);
+        const base1 = ackedBaseRid(store, S);
+        store.setEgressBaseRid(S, base1);
+        const prefix = store.egressFlowRowsUpToRid(S, base1);
+        assert.ok(prefix !== null, "the prefix up to the base rid is readable");
+        assert.ok(
+            prefix.every((r) => r.msgid === "" && r.partNum === null),
+            "the recorded prefix is fully idless rid-only — the state the new branch keys on",
+        );
+        // rv2 is a FRESH process — opencode 2.x runs a new CLI per turn, so every
+        // turn re-handshakes cmd="base" (#8753 ⑤). Its branch is the same
+        // conversation plus a new user message; the assistant fan-out re-sends as
+        // a RUN of three equal host ids (#8732). On master the run/element
+        // alignment reads the 3-item run against the 4 idless rows and 400s,
+        // killing the session on the second turn. Positionally the 4 recorded
+        // rows consume themselves and the tail is the new user message.
+        const rv2 = parseEnvelopeForLane({
+            v: 1, cmd: "base",
+            entries: [USER("u1", "hello"), THINK("mA"), MSG("mA", "part one"), CALL("mA", "call_1"), USER("u2", "again")],
+        }, "responses", S);
+        assert.equal(rv2.cmd, "append", "the idless prefix reconciles positionally, not a 400");
+        assert.equal(rv2.anchorRid, base1, "the append anchors at the recorded base rid");
+        assert.deepEqual(rv2.ids, ["u2"], "the tail is the new user message");
+        assert.deepEqual(rv2.entries.map((e) => e.id), ["u2"]);
+    } finally {
+        _resetStoreForTest();
+        store.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#8804 the positional branch still surfaces a fork — a recorded prefix LONGER than the branch is rejected, never force-converged (rule 0)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-8804-fork-"));
+    const store = openStore(dir);
+    installStore(store);
+    try {
+        const S = "s8804-fork";
+        seedSession(dir, S);
+        // Six idless rows recorded — the ledger moved PAST the branch the client
+        // is about to send (a restart, fork, or compaction the server already
+        // saw).
+        record(store, S, [
+            M("r1", "one", "user"),
+            M("r2", "two", "assistant"),
+            M("r3", "three", "user"),
+            M("r4", "four", "assistant"),
+            M("r5", "five", "user"),
+            M("r6", "six", "assistant"),
+        ]);
+        const base1 = ackedBaseRid(store, S);
+        store.setEgressBaseRid(S, base1);
+        const prefix = store.egressFlowRowsUpToRid(S, base1);
+        assert.ok(prefix !== null && prefix.length === 6, "six idless rows recorded");
+        // The branch carries only four entries — SHORTER than the recorded
+        // prefix. Positional reconciliation must REJECT (surface the fork, never
+        // force a convergent success — a shorter branch would silently drop the
+        // recorded rows' worth of history).
+        assert.throws(
+            () => parseEnvelopeForLane({
+                v: 1, cmd: "base",
+                entries: [USER("u1", "one"), MSG("mA", "two"), USER("u2", "three"), MSG("mB", "four")],
+            }, "responses", S),
+            (e: unknown) =>
+                e instanceof EnvelopeRejectError &&
+                e.fault === "envelope_base_mismatch" &&
+                /restarted or forked/.test(e.message),
+            "a prefix longer than the branch is a fork, rejected not force-converged",
+        );
+    } finally {
+        _resetStoreForTest();
+        store.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
