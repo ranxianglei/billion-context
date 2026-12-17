@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -204,6 +204,11 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
+    // create/append split. Undefined for plugin turns (they carry their own
+    // envelope cmd) and for title-gen / non-record turns. Set on the first
+    // record attempt so the reanchor flag and the ack agree on the cmd.
+    let proxyEgressCmd: "create" | "append" | undefined;
     // #8718 (Review B major): stamp the envelope ack only when this turn's rows
     // landed in the op-log. The record paths below swallow a concurrent-write /
     // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
@@ -917,7 +922,21 @@ export async function prepareOpenai(
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8821: the proxy full-resend turn is split server-side into
+                // the plugin mode's create+append record shape (empty ledger →
+                // create, otherwise append anchored at the current base rid).
+                // The split is purely the server's record-side unification —
+                // the proxy client still transparently resends the full context.
                 try {
+                    // #8821: the plan runs INSIDE the try so a corrupt op-log
+                    // degrades exactly like a pre-split turn — the catch below
+                    // keeps legacy (kernel output + system injection still run),
+                    // instead of the plan's egressStateView throwing out to the
+                    // outer catch that would forward the client's raw resend with
+                    // no injection (a silent 200 degradation, review #8824).
+                    if (!pluginMode && proxyEgressCmd === undefined) {
+                        proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                    }
                     const view = recordEgressTurn({
                         store: st,
                         sessionId,
@@ -1207,6 +1226,14 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8821: fallback record path — compute the proxy split if the
+                // primary path (above) didn't. The primary runs its plan inside
+                // its own try, so a primary plan that threw (corrupt log) leaves
+                // proxyEgressCmd undefined and we re-plan here — degrading to
+                // "no ack" rather than leaking a raw forward.
+                if (!pluginMode && proxyEgressCmd === undefined) {
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                }
                 recordEgressTurn({
                     store: st,
                     sessionId,
@@ -1275,7 +1302,10 @@ export async function prepareOpenai(
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a
     // swallowed record failure must not advance the client's tail boundary past
     // unrecorded elements. The watermark headers (if any) ride alongside.
-    if (envRaw !== undefined && egressRecordOk) {
+    // #8821: the proxy turn gets the ack too — the client never reads it, but
+    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
+    // stays current, completing the create+append unification.
+    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
