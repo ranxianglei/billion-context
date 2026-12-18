@@ -40,6 +40,8 @@ import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
+import { recordEgressReply } from "../src/server/egress-lane-io.ts";
+import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-acp-tag-8856-"));
@@ -352,4 +354,54 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
         if (JSON.parse(r.bytes).contentType === "tool-call") continue;
         assertRowTagged(r, "tool conversation");
     }
+});
+
+// ── owner-assertion PROPAGATION (review P1-1): the fault must reach the wire ──
+
+test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethrow) and is error-logged — never swallowed as a warn", () => {
+    const st = openStore();
+    const sid = "s-8856-rethrow";
+    turn(st, sid, [M(H(1), "question")]);
+    // Spy store: every method inherited from the real store, but the append
+    // throws the owner's fault — standing in for a stamped-rows assertion trip
+    // inside recordEgressTurn (the last line before the wire).
+    const spy = Object.create(st) as EgressOpLogStore;
+    spy.egressAppendTurn = () => {
+        throw new EgressInvariantFaultError("simulated: a flow row's bytes carry no acp tag");
+    };
+    const lines: Array<[string, string]> = [];
+    const log = (level: string, msg: string) => { lines.push([level, msg]); };
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
+    assert.throws(
+        () => recordEgressReply(sid, reply, log, spy),
+        EgressInvariantFaultError,
+        "the fault must reach the caller: recordEgressReply is the reply path's last line, and a swallowed assertion is exactly what the owner forbade (issue #8856: 任何一个不成立直接报错)",
+    );
+    assert.ok(
+        lines.some(([level, msg]) => level === "error" && msg.includes("citation-tag assertion")),
+        `an error line names the fault before it flies (observability must not regress): ${JSON.stringify(lines)}`,
+    );
+    assert.ok(
+        !lines.some(([level]) => level === "warn"),
+        `no degraded warn on the fault path: ${JSON.stringify(lines)}`,
+    );
+});
+
+test("#8856-16: a NON-assertion append failure still degrades to warn + false (best-effort contract kept; only the owner's assertion is hard)", () => {
+    const st = openStore();
+    const sid = "s-8856-degrade";
+    turn(st, sid, [M(H(1), "question")]);
+    const spy = Object.create(st) as EgressOpLogStore;
+    spy.egressAppendTurn = () => {
+        throw new Error("simulated: concurrent write");
+    };
+    const lines: Array<[string, string]> = [];
+    const log = (level: string, msg: string) => { lines.push([level, msg]); };
+    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
+    const ok = recordEgressReply(sid, reply, log, spy);
+    assert.equal(ok, false, "best-effort: a non-assertion failure returns false, the response is never blocked by bookkeeping");
+    assert.ok(
+        lines.some(([level, msg]) => level === "warn" && msg.includes("reply record skipped")),
+        `a warn line explains the skip: ${JSON.stringify(lines)}`,
+    );
 });

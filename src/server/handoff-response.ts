@@ -292,8 +292,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         derived.push({ ...m, id: egressClusters.next(b) });
                     }
                     if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
-                } catch {
+                } catch (err) {
                     /* best-effort: reply recording must never break the response */
+                    // #8856 (review P1-1/P2-2): EXCEPT the owner's citation-tag
+                    // assertion — same rethrow rule as the capture path above.
+                    if (err instanceof EgressInvariantFaultError) throw err;
                 }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };

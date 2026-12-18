@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
+import { EgressInvariantFaultError } from "./storage/egress-record.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
@@ -4356,6 +4357,11 @@ export async function pipePluginChatWithStrip(
         maybeWarnNamelessToolCalls();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): the owner's citation-tag assertion is a hard fault —
+        // rethrow it before the misattribution branches below (which read any throw
+        // as "upstream read failed" and would send an in-band truncation signal).
+        // The top-level handler answers the fault loudly instead.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
@@ -5455,6 +5461,9 @@ export async function pipePluginResponsesWithStrip(
         settleUsage();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): same rule as the chat pipe — the owner's
+        // citation-tag assertion is a hard fault, never an upstream-read failure.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.

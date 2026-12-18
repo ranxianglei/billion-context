@@ -1086,7 +1086,13 @@ export function recordEgressReply(
         // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
         // never degrade it to a warn line on the response path. Same rule as
         // recordEgressTurnSafely's rethrow (:776): the row must not land untagged.
-        if (err instanceof EgressInvariantFaultError) throw err;
+        // Log it first, then rethrow — the throw silences every downstream warn,
+        // and a silent invariant fault is the one thing we must not ship (review
+        // P1-1: observability must not regress when the fault is loud).
+        if (err instanceof EgressInvariantFaultError) {
+            log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
+            throw err;
+        }
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
     }
