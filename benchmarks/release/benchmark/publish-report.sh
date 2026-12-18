@@ -98,6 +98,7 @@ if [ "$DO_PR" = "1" ]; then
     console.log("");
     console.log("报告产物入库(report.md/report.html/summary.json/meta.json + LATEST.md 历史);原始跑批数据留本地不入库。");
     console.log("");
+    console.log("model: human");
     console.log("no-close-object: 这是 benchmark 报告存档 PR,无对应 issue。");
   ' "$SRC/summary.json" "$SRC/meta.json")"
   git -C "$REPO" push -q -u origin "$BRANCH"

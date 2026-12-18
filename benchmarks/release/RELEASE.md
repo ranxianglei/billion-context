@@ -57,7 +57,7 @@ cd benchmark
 
 - **入库的只有小报告产物**(每份 KB 级);原始跑批数据(transcript / oc-home 会话存储 / call-log,数百 MB)留本地 `results/runs/`,永不入库(`reports/.gitignore` 防御性排除)。
 - `reports/findings/` 放诊断留档(每次跑批暴露的可疑/红格一份:数据集、臂、证据、定性、处置),对标 `gate-reports/findings/`;产品级缺陷同时开 issue,这里留一条指向它的记录。
-- 存档 PR:分支 `YYYY-MM-DD_bench-report`,标题「存档 benchmark 报告:<label>」,body 带关键数 + `no-close-object:` 行。
+- 存档 PR:分支 `YYYY-MM-DD_bench-report`,标题「存档 benchmark 报告:<label>」,body 带关键数 + `model: human` 行(脚本确定性生成,无模型参与)+ `no-close-object:` 行。
 
 完整常规流程(发版前):**跑 `release-bench.sh` → 看 `results/releases/<label>/report.md` 判回归 → `publish-report.sh <label> --pr` 存档**。
 
