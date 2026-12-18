@@ -1212,8 +1212,9 @@ export function prepareResponsesCompact(
         // #8888: the draft is retired — the forged wire is rebuilt DIRECTLY from the
         // processed kernel view (rebuildResponsesInput), never patched against the h_
         // projection, so the h_ vs r<rid> split no longer affects the rebuilt shape.
-        // Untracked slots (compaction_trigger → the codec's preamble bucket) ride
-        // re-prepended at input[0..] per the preamble contract; the snapshot stays on
+        // Head declarations ride re-prepended at input[0..]; the trailing
+        // compaction_trigger is re-appended LAST (upstream final-item contract,
+        // #280) — same as the old patch path kept it; the snapshot stays on
         // the projection (h_) as before. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });

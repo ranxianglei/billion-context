@@ -22,6 +22,12 @@
  *   T10 the wrapper batches consecutive unbound cores as ONE run, so split
  *       multipart items re-merge into a single wire item (the flattening the
  *       one-at-a-time decode caused); bound carriers still ride by source.
+ *   T11 distinct-items pairing keys on each item's FIRST core (an all-image
+ *       item spans several cores): positional pairing re-laid user text over
+ *       the "[image]" placeholder — silent text destruction (review P0-A).
+ *   T12 compaction_trigger stays the FINAL input item (upstream 400, #280);
+ *       head declarations lead, the trigger is re-appended, never prepended
+ *       (review P0-B).
  */
 
 import assert from "node:assert/strict";
@@ -258,5 +264,63 @@ describe("#8888: the kernel view is the one wire source (draft retired)", () => 
         const out2 = rebuildResponsesInput(bound, bound.msgs) as ResponseInputItem[];
         assert.equal(out2.length, 3);
         assert.equal(out2[0], body.input[0], "untouched bound carrier must ride the source by reference");
+    });
+
+    it("T11 distinct-items pairing keys on each item's FIRST core, not run position (review P0-A)", () => {
+        // An all-image multipart item spans several cores but contributes ONE
+        // distinct item. Positional pairing matched the NEXT item's rewrite
+        // check against this item's "[image]" placeholder core and re-laid
+        // the user's question over the placeholder — silent text destruction.
+        const png = "data:image/png;base64,AAAA";
+        const body = {
+            model: "gpt-5",
+            input: [
+                {
+                    type: "message",
+                    role: "user",
+                    content: [
+                        { type: "input_image", image_url: png },
+                        { type: "input_image", image_url: png },
+                    ],
+                },
+                { type: "message", role: "user", content: "what do you see?" },
+                { type: "message", role: "assistant", content: "two pngs" },
+                { type: "message", role: "user", content: "thanks" },
+            ],
+        };
+        const p = responsesToCore(body);
+        const rebuilt = rebuildResponsesInput(p, p.msgs) as ResponseInputItem[];
+        const serialized = JSON.stringify(rebuilt);
+        assert.ok(serialized.includes("what do you see?"), "the user's question must survive the rebuild");
+        assert.ok(serialized.includes("thanks"), "the trailing user turn must survive");
+        for (const item of rebuilt) {
+            assert.notEqual((item as Item).content, "[image]", "no item may be re-laid over the image placeholder");
+        }
+    });
+
+    it("T12 compaction_trigger stays the FINAL input item; head declarations lead (review P0-B)", () => {
+        // The upstream rejects a forwarded body whose trigger is not last
+        // (400 "The 'compaction_trigger' item must be the final input item.",
+        // #280 — tests/compaction-trigger-finality.test.ts). The rebuild must
+        // append it after the history, never prepend it with the head
+        // declarations. Reachable on the codex-compact pass mode and on the
+        // intercept gate's low-water path (the body is forwarded, not forged).
+        const body = {
+            model: "gpt-5",
+            input: [
+                { type: "additional_tools", tools: [{ type: "search" }] } as unknown as ResponseInputItem,
+                { type: "message", role: "user", content: "compact me" },
+                { type: "compaction_trigger" } as unknown as ResponseInputItem,
+            ],
+        };
+        const p = responsesToCore(body);
+        assert.equal(p.preamble.length, 2, "declaration + trigger both land in the preamble bucket");
+        const rebuilt = rebuildResponsesInput(p, p.msgs) as ResponseInputItem[];
+        assert.equal(rebuilt[0]!.type, "additional_tools", "head declarations lead");
+        assert.equal(rebuilt[rebuilt.length - 1]!.type, "compaction_trigger", "the trigger must be the final input item");
+        assert.ok(
+            rebuilt.some((item) => (item as Item).content === "compact me"),
+            "history survives between them",
+        );
     });
 });

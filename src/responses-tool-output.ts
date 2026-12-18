@@ -175,14 +175,19 @@ function boundCarrier(messages: PartBoundMessage[]): ResponseInputItem {
 // r<rid> split, #8847) and its swap-regression surface (#8858) are retired
 // with it: the kernel view is the one id space and the one source of truth.
 //
-// Preamble contract (kernel codec docs): opaque protocol declarations
-// (additional_tools / mcp_list_tools, and untracked trailing markers like
-// compaction_trigger that land in the codec's preamble bucket) are
-// re-prepended at input[0..] — they are protocol-level declarations, not
-// conversation history, so their position inside history is intentionally
-// not modeled. String input stays a string: a single user text core
-// unchanged from the decoded original rides as the original string (#8354
-// contract); changed text rides as the new text.
+// Preamble contract (kernel codec docs + #8888 review P0-B): the preamble
+// bucket holds two kinds of item with OPPOSITE position contracts. Head
+// declarations (additional_tools / mcp_list_tools, and untracked items with
+// no position contract) are protocol-level, not conversation history —
+// they ride re-prepended at input[0..] (position inside history is
+// intentionally not modeled). The trailing marker compaction_trigger must
+// stay the FINAL input item: the upstream rejects a forwarded body whose
+// trigger is not last (400 "The 'compaction_trigger' item must be the
+// final input item.", #280 — tests/compaction-trigger-finality.test.ts),
+// so it is re-appended after the rebuilt history, never prepended.
+// String input stays a string: a single user text core unchanged from the
+// decoded original rides as the original string (#8354 contract); changed
+// text rides as the new text.
 export function rebuildResponsesInput(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const si = projection.stringInput;
     if (si && messages.length === 1 && messages[0]!.role === "user" && messages[0]!.contentType === "text") {
@@ -190,7 +195,14 @@ export function rebuildResponsesInput(projection: ResponsesProjection, messages:
         return text === si.original ? si.original : text;
     }
     const rebuilt = coreToResponsesWithToolImages(messages, projection.customToolCallIds);
-    return projection.preamble.length > 0 ? [...projection.preamble, ...rebuilt] : rebuilt;
+    if (projection.preamble.length === 0) return rebuilt;
+    const head: ResponseInputItem[] = [];
+    const tail: ResponseInputItem[] = [];
+    for (const item of projection.preamble) {
+        if (item.type === "compaction_trigger") tail.push(item);
+        else head.push(item);
+    }
+    return [...head, ...rebuilt, ...tail];
 }
 
 // #1999: pre-codec re-voicing of bili's own summary carriers (systemToUser)

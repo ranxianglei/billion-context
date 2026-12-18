@@ -795,11 +795,19 @@ export function coreToResponses(
     if (run.every((m) => (m as BiliMessage).rawResponsesItem !== undefined)) {
       const seen = new Set<object>();
       const distinctItems: ResponseInputMessage[] = [];
+      // #8888 (review P0-A): pairing keys on each item's FIRST core, not on
+      // run position. One item can span several cores (an all-image multipart
+      // item decodes to one core per image part) while contributing one
+      // distinct item — positional pairing would pair the NEXT item's check
+      // with this item's image core (text "[image]") and re-lay the user's
+      // text over the placeholder.
+      const itemFirstCore: BiliMessage[] = [];
       for (const m of run) {
         const it = (m as BiliMessage).rawResponsesItem as ResponseInputItem;
         if (it.type === "message" && !seen.has(it)) {
           seen.add(it);
           distinctItems.push(it as ResponseInputMessage);
+          itemFirstCore.push(m);
         }
       }
       if (distinctItems.length > 1) {
@@ -814,7 +822,7 @@ export function coreToResponses(
             userDisplayText(
               item.content,
               messageContent(item.content),
-            ) !== ((run[i] as BiliMessage | undefined)?.text ?? ""),
+            ) !== (itemFirstCore[i]?.text ?? ""),
           );
         if (!rewritten) {
           // #8888: push one at a time — with batched runs a long sidecar-heavy
@@ -825,7 +833,7 @@ export function coreToResponses(
           return;
         }
         for (let i = 0; i < distinctItems.length; i++) {
-          const core = run[i] as BiliMessage | undefined;
+          const core = itemFirstCore[i];
           out.push(
             core !== undefined && rebaseableTextItem(distinctItems[i]!)
               ? rebaseMessageItemText(distinctItems[i]!, core)
