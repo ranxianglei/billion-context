@@ -174,3 +174,38 @@ test("fork adoption carries the covered refs of adopted folds into the child num
     assert.equal(plan.refs.byRaw.raw2, "m00002");
     assert.equal(plan.refs.byRef["m00001"], "raw1");
 });
+
+test("planForkAdoption ignores retired effectiveMessageIds absent from parent live snapshot while preserving genuine straddle detection", () => {
+    const withRetired: CompressionBlock = {
+        ...retainedBlock("b1"),
+        directMessageIds: ["h_retired_1", "raw1", "raw2"],
+        effectiveMessageIds: ["h_retired_1", "raw1", "raw2"],
+    };
+    const parent = retainedParent([withRetired]);
+    parent.pluginSnapshot = [
+        { id: "raw1", role: "user", contentType: "text", text: "question" },
+        { id: "raw2", role: "assistant", contentType: "text", text: "answer" },
+        { id: "raw3", role: "user", contentType: "text", text: "follow-up" },
+    ];
+
+    // Full live coverage: h_retired_1 is absent from both parent live snapshot and child incoming set.
+    const fullPlan = planForkAdoption(parent, new Set(["raw1", "raw2", "raw3"]));
+    assert.equal(fullPlan.adoptedActive, 1, "retired IDs absent from parent live snapshot must not cause false straddle");
+    assert.equal(fullPlan.straddled, 0);
+    assert.equal(fullPlan.blocks.find(b => b.blockId === "b1")?.active, true);
+
+    // Genuine straddle: raw2 IS live in parent snapshot, but missing from child incoming set.
+    const midPlan = planForkAdoption(parent, new Set(["raw1"]));
+    assert.equal(midPlan.adoptedActive, 0, "dropping a live parent message must still straddle the block");
+    assert.equal(midPlan.straddled, 1);
+
+    // Fallback to lastPassIds when pluginSnapshot is absent.
+    const noSnapshotParent = retainedParent([withRetired]);
+    noSnapshotParent.state.lastPassIds = ["raw1", "raw2", "raw3"];
+    const fallbackFull = planForkAdoption(noSnapshotParent, new Set(["raw1", "raw2", "raw3"]));
+    assert.equal(fallbackFull.adoptedActive, 1);
+    assert.equal(fallbackFull.straddled, 0);
+    const fallbackMid = planForkAdoption(noSnapshotParent, new Set(["raw1"]));
+    assert.equal(fallbackMid.adoptedActive, 0);
+    assert.equal(fallbackMid.straddled, 1);
+});

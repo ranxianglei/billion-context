@@ -1700,3 +1700,92 @@ test("fork protocol v2: revision is stable across state churn that does not move
         assert.notEqual(moved.body.parentRevision, before.body.parentRevision, "a snapshot change must flip the v2 revision");
     } finally { await h.close(); }
 });
+
+test("HTTP fork preserves blocks whose effectiveMessageIds retain retired IDs absent from the parent live snapshot", { timeout: 60_000 }, async () => {
+    const h = await harness(true);
+    try {
+        const history = [
+            ...h.messages,
+            { role: "assistant", content: "third response ".repeat(250) },
+            { role: "user", content: "fourth user turn ".repeat(250) },
+            { role: "assistant", content: "retained recent tail" },
+        ];
+        await sendModel(h, "parent", history);
+        await compress(h);
+        await compress(h, "parent", "b1", "m00005");
+        const parent = resolveConversation("parent").session!;
+        assert.equal(parent.state.blocks.length, 2);
+        // Simulate retired legacy content-hash IDs left inside historical
+        // effectiveMessageIds after host-pinned UUID migration — absent from
+        // the parent's live pluginSnapshot, yet still listed on b1 and b2.
+        const retiredId = "h_retiredlegacy0001";
+        parent.state.blocks[0]!.effectiveMessageIds.unshift(retiredId);
+        parent.state.blocks[1]!.effectiveMessageIds.unshift(retiredId);
+        markDirty(parent);
+
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        // Head fork: suffixIds is empty, so neither b1 nor b2 straddles the branch point.
+        const headFork = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "retired-head", snapshot.orderedMessages.length));
+        assert.equal(headFork.status, 201, JSON.stringify(headFork.body));
+        assert.equal(headFork.body.status, "exact");
+        assert.deepEqual(headFork.body.expandedBlocks, []);
+        assert.equal(headFork.body.inheritedBlocks.length, 2);
+        const headChild = resolveConversation("retired-head").session!;
+        assert.equal(headChild.state.blocks.find((b) => b.blockId === "b2")?.active, true);
+        assert.notEqual(headChild.state.blocks.find((b) => b.blockId === "b1")?.expanded, true);
+
+        // Mid fork (prefix ends at 2): b2 genuinely covers live suffix messages -> still expanded.
+        const midFork = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "retired-mid", 2));
+        assert.equal(midFork.status, 201, JSON.stringify(midFork.body));
+        assert.equal(midFork.body.status, "expanded");
+        assert.deepEqual(midFork.body.expandedBlocks, ["b2"]);
+    } finally { await h.close(); }
+});
+
+test("publicForkInputCheck applies biliMsgIds before comparing against host-pinned pluginSnapshot", { timeout: 60_000 }, async () => {
+    const h = await harness();
+    try {
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body;
+        const forked = await h.request("/__bili/plugin/fork", forkRequest(snapshot, "pinned-child", 2));
+        assert.equal(forked.status, 201, JSON.stringify(forked.body));
+        const child = resolveConversation("pinned-child").session!;
+        const pinnedIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
+        for (let i = 0; i < 2; i += 1) {
+            const cell = child.pluginSnapshot![i]!;
+            const oldId = cell.id;
+            const ref = child.state.messageRefs.byRaw[oldId]!;
+            delete child.state.messageRefs.byRaw[oldId];
+            cell.id = pinnedIds[i]!;
+            child.state.messageRefs.byRaw[pinnedIds[i]!] = ref;
+            if (child.state.messageRefs.byRef[ref] === oldId) {
+                child.state.messageRefs.byRef[ref] = pinnedIds[i]!;
+            }
+        }
+        const openaiMessages = [
+            ...h.messages.slice(0, 2),
+            { role: "user", content: "follow-up question" },
+        ];
+        const withoutIds = { model: "gpt-test", stream: false, messages: openaiMessages };
+        const miss = publicForkInputCheck(child, "openai", withoutIds);
+        assert.equal(miss.ok, false);
+        if (!miss.ok) assert.match(miss.reason, /cell-mismatch@0 id-drift/);
+
+        const withIds = {
+            model: "gpt-test",
+            stream: false,
+            messages: openaiMessages,
+            biliMsgIds: [...pinnedIds, "00000000-0000-4000-8000-000000000003"],
+        };
+        assert.deepEqual(publicForkInputCheck(child, "openai", withIds), { ok: true });
+
+        const withWrongIds = {
+            model: "gpt-test",
+            stream: false,
+            messages: openaiMessages,
+            biliMsgIds: ["00000000-0000-4000-8000-999999999999", pinnedIds[1]!, "00000000-0000-4000-8000-000000000003"],
+        };
+        const wrong = publicForkInputCheck(child, "openai", withWrongIds);
+        assert.equal(wrong.ok, false);
+        if (!wrong.ok) assert.match(wrong.reason, /cell-mismatch@0 id-drift/);
+    } finally { await h.close(); }
+});
