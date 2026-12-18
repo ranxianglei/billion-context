@@ -357,7 +357,9 @@ test("diff: cases 2+3 — nudge appears (+I) and vanishes (-D) without touching 
 
 test("diff: case 4 — fold replaces a range with one summary row after the surviving anchor", () => {
     const prev = stamped([V("a"), V("b"), V("c"), V("d"), V("e"), V("f")]);
-    const folded = [V("a"), V("sum", "h_sum", 42, "acp_summary"), V("f")];
+    // rid-only: survivors keep their rid (prev[0]=a rid1, prev[5]=f rid6); the
+    // summary is new (no rid) -> fresh I; b..e (rid2..5) leave via D.
+    const folded = [prev[0], V("sum", "h_sum", 42, "acp_summary"), prev[5]];
     assert.deepEqual(diffEgressView(prev, folded), [
         { type: "D", start: 2, end: 5 },
         { type: "I", direction: "req", rid: 7, msgid: "sum", after: 1, tokens: 42, typeTag: "acp_summary", bytes: "h_sum" },
@@ -383,7 +385,7 @@ test("diff: case U — content edit of an existing row is a +U, position and tri
 test("diff: collision pair — deleting the second row is a pure -D, no ghost (issue repro case 1)", () => {
     // prev = [A(x,bytesA,rid1), B(x,bytesB,rid2)]; next = [A(x,bytesA)]
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
-    const next = [V("x", "h_xA")];
+    const next = [prev[0]];
     const ops = diffEgressView(prev, next);
     // The survivor keeps its OWN rid (bytes match the first occurrence) — a
     // pure -D of the deleted occurrence. The old first-wins spine marked both
@@ -400,7 +402,7 @@ test("diff: collision pair — deleting the second row is a pure -D, no ghost (i
 test("diff: collision pair — deleting the first row keeps the second's bytes on its own rid (issue repro case 2)", () => {
     // prev = [A(x,bytesA,rid1), B(x,bytesB,rid2)]; next = [B(x,bytesB)]
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
-    const next = [V("x", "h_xB")];
+    const next = [prev[1]];
     const ops = diffEgressView(prev, next);
     // The survivor (B) keeps its OWN rid (bytes match the second occurrence)
     // — a pure -D of A. The old first-wins code matched next to A (rid1) and
@@ -419,7 +421,7 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     // A survives with CHANGED bytes — the U must land on A's rid (1), not
     // silently target the first-wins row's bytes.
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
-    const next = [V("x", "h_xA2")];
+    const next = [{ ...prev[0], bytes: "h_xA2" }];
     const ops = diffEgressView(prev, next);
     // D ops are emitted before U ops (the diff's fixed op order).
     assert.deepEqual(ops, [
@@ -438,7 +440,7 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
 // must handle the general N case (not just #7851's 2-row adversarial pair).
 test("diff: 3-part message (one element, N occurrences) — editing part 3 is a +U on its own rid (Path A shape)", () => {
     const prev = stamped([V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2")]); // rids 1,2,3
-    const next = [V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2x")]; // part 3 edited
+    const next = [prev[0], prev[1], { ...prev[2], bytes: "h_p2x" }]; // part 3 (rid3) edited
     const ops = diffEgressView(prev, next);
     assert.deepEqual(ops, [{ type: "U", rid: 3, msgid: "m1", bytes: "h_p2x" }], "exactly one +U on the edited part's rid");
     const replayed = egressReplay(prev, ops);
@@ -448,7 +450,7 @@ test("diff: 3-part message (one element, N occurrences) — editing part 3 is a 
 
 test("diff: deleting the last part of a 3-part message is a clean -D of its rid (Path A shape)", () => {
     const prev = stamped([V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2")]); // rids 1,2,3
-    const next = [V("m1", "h_p0"), V("m1", "h_p1")]; // part 3 removed
+    const next = [prev[0], prev[1]]; // part 3 (rid3) removed
     const ops = diffEgressView(prev, next);
     assert.deepEqual(ops, [{ type: "D", start: 3, end: 3 }], "a pure -D of the removed part, no ghost");
     const replayed = egressReplay(prev, ops);
@@ -465,7 +467,7 @@ test("diff: deleting the last part of a 3-part message is a clean -D of its rid 
 
 test("diff: fold — the summary takes a FRESH rid and never inherits a folded row's", () => {
     const prev = stamped([V("a"), V("b"), V("c"), V("d"), V("e")]); // rids 1..5
-    const next = [V("a"), V("sum", "h_sum", 40, "acp_summary"), V("e")];
+    const next = [prev[0], V("sum", "h_sum", 40, "acp_summary"), prev[4]];
     assert.deepEqual(diffEgressView(prev, next), [
         { type: "D", start: 2, end: 4 },
         { type: "I", direction: "req", rid: 6, msgid: "sum", after: 1, tokens: 40, typeTag: "acp_summary", bytes: "h_sum" },
@@ -518,16 +520,14 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
     }
 });
 
-test("diff: move = D+I (no M op), msgid survives both ops — and the move CONSUMES a rid", () => {
+test("diff: rid-only — reordering rid-tagged rows is a no-op (rid is stable identity, no renumber)", () => {
     const prev = stamped([V("a"), V("b")]);
-    const next = [prev[1], prev[0]];
-    assert.deepEqual(diffEgressView(prev, next), [
-        { type: "D", start: 1, end: 1 },
-        { type: "I", direction: "req", rid: 3, msgid: "a", after: 2, tokens: 3, typeTag: "text", bytes: "h_a" },
-    ]);
-    const moved = egressReplay(prev, diffEgressView(prev, next));
-    assert.deepEqual(norm(moved), norm(next));
-    assert.equal(moved.find((r) => r.msgid === "a")!.rid, 3, "2026-11-28: the D+I move lands on a FRESH rid (= number); the retired one (1) stays spent forever");
+    const next = [prev[1], prev[0]]; // swap: b, a — both rows carry their own rid
+    // rid is the row identity (ruling 2026-12-18): a row with the same rid IS
+    // the same row, so a pure reorder binds both by rid and emits nothing. The
+    // old "move = D+I (consumes a rid)" was composite-spine monotonicity-repair
+    // fallback — removed; rows no longer renumber when their order changes.
+    assert.deepEqual(diffEgressView(prev, next), []);
 });
 
 test("diff: mid-conversation insertion in an idless session keeps stable rids (server-issued identity C1)", () => {
@@ -558,7 +558,7 @@ test("diff: mid-conversation insertion in an idless session keeps stable rids (s
 
 test("diff: empty views and empty diff (both directions)", () => {
     assert.deepEqual(diffEgressView([], []), []);
-    assert.deepEqual(diffEgressView(stamped([V("a"), V("b")]), [V("a"), V("b")]), []);
+    assert.deepEqual(diffEgressView(stamped([V("a"), V("b")]), stamped([V("a"), V("b")])), []);
     const fromEmpty = diffEgressView([], [V("a"), V("b")]);
     assert.deepEqual(fromEmpty, [
         { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", bytes: "h_a" },
@@ -574,7 +574,7 @@ test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next
         let view: EgressViewRow[] = [];
         const rand = (n: number) => Math.floor(Math.random() * n);
         for (let iter = 0; iter < 300; iter++) {
-            const op = rand(5);
+            const op = rand(4);
             const prev = view;
             const next = [...view];
             if (op === 0 && next.length < 40) {
@@ -589,12 +589,10 @@ test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next
             } else if (op === 3 && next.length > 0) {
                 const i = rand(next.length);
                 next[i] = { ...next[i], bytes: "edited_" + i + "_" + iter };
-            } else if (next.length > 1) {
-                // move a row to a new position
-                const i = rand(next.length);
-                const j = rand(next.length);
-                next.splice(j, 0, ...next.splice(i, 1));
             }
+            // (the old "move a row to a new position" mutation is gone: under
+            // rid-only a pure reorder emits no op and replay identity is
+            // order-sensitive, so it no longer models a real transition.)
             const ops = diffEgressView(prev, next);
             assert.deepEqual(norm(egressReplay(prev, ops)), norm(next), `replay identity at iter ${iter}`);
             // carry the REPLAYED view forward (it carries the rids the next
