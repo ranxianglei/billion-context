@@ -552,6 +552,12 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
+  /** Host-declared egress-plane state (#8797): true while the egress plane is
+   *  ON (host injects from its rollout gate). Gates the assignRefs tripwire:
+   *  with the plane on, a content-hash id (h_…) reaching the kernel is a
+   *  rid-channel identity violation and fails loud. Unset/false = tripwire
+   *  dormant (ledgerSeq may still ride h_ rows off the egress plane). */
+  egressPlaneOn?: boolean;
   // young→old promotion after N survivals (drives merge-blocks). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;

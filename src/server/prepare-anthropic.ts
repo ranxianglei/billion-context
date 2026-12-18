@@ -54,7 +54,7 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -209,6 +209,11 @@ export async function prepareAnthropic(
     // (envelope_create_not_first), so the convergence path is a re-append, never a
     // silent re-create.
     let egressRecordOk = false;
+    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
+    // create/append split. Undefined for plugin turns / title-gen. Set on the
+    // first record attempt so the reanchor flag and the ack agree. Function
+    // scope (like egressRecordOk) so BOTH the record block and the ack see it.
+    let proxyEgressCmd: "create" | "append" | undefined;
     let anthropicCacheMarks: Map<string, { type: "ephemeral" }> | undefined;
     let clientCacheControls: Map<string, unknown> | undefined;
     let systemOut = parsed.system;
@@ -411,8 +416,10 @@ export async function prepareAnthropic(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: anthropicTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel: only the PLUGIN lane arms the authority
+            // seam. Anonymous proxy/idless turns are unarmed record-only (the
+            // kernel runs on their bytes, the permissive diff still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -494,7 +501,7 @@ export async function prepareAnthropic(
         // BEFORE absorb (ID-reference wins over distill); armed policy is
         // stamped per-request — strip `ccr` from the loop config when disarmed
         // (plugin mode / no tool channel) so placeholders never hit the wire.
-        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+        const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432/#2658: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly and
         // manual /compact / idle-session paths have no ALS attribution, so the
@@ -753,6 +760,12 @@ export async function prepareAnthropic(
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
+                // #8821: the proxy full-resend turn is split server-side into
+                // the plugin mode's create+append record shape (empty ledger →
+                // create, otherwise append anchored at the current base rid).
+                if (!pluginMode && proxyEgressCmd === undefined) {
+                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
+                }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
@@ -975,7 +988,10 @@ export async function prepareAnthropic(
     // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
     // fenced — never a silent re-create).
     let ackHeaders = msgidModeHeaders;
-    if (envRaw !== undefined && egressRecordOk) {
+    // #8821: the proxy turn gets the ack too — the client never reads it, but
+    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
+    // stays current, completing the create+append unification.
+    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

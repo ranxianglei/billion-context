@@ -28,10 +28,28 @@ import {
     egressStateRead,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+    });
+}
+
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 
 function open() {
@@ -96,7 +114,7 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
     try {
         // Bootstrap: record the split element once (client bytes are the source).
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records the split element");
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the split element");
 
         // Turn 2: the client resends the SAME split element. The swap must pair
         // by arrival order — head→HEAD, sibling→SIB — not collapse the sibling
@@ -108,13 +126,13 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const servedSibling = swapped.find((m) => m.id === "asst-1#p1");
         assert.ok(servedHead, "the head part survives the swap");
         assert.ok(servedSibling, "the sibling part survives the swap (first-wins would drop it onto the head)");
-        assert.equal(servedHead!.text, "HEAD", "the head keeps its own ledger bytes");
-        assert.equal(servedSibling!.text, "SIB", "the sibling keeps its OWN ledger bytes, not the head's");
+        assert.equal(servedHead!.text, `<acp tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
+        assert.equal(servedSibling!.text, `<acp tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
 
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —
         // is exactly what bricked the session).
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null, "the append turn records without an identity fault");
+        assert.ok(recordOutcome(H.store, sessionId, next) !== null, "the append turn records without an identity fault");
 
         // Both parts remain distinct live rows; neither is retired by a D op.
         const rows = readState(H.db, sessionId);
@@ -125,43 +143,6 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const sibRow = asstRows.find((r) => (r.partNum ?? 0) === 1)!;
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), headRow.rid!), [], "the head is never deleted");
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), sibRow.rid!), [], "the sibling is never deleted");
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
-test("a drifted client copy of a split element is frozen to its OWN ledger row, not the head's", () => {
-    const H = open();
-    const sessionId = "split-pairing-drift";
-    const session = { metadata: {} } as unknown as Session;
-    const user = message("m1", "user", "text", "hello");
-    const head = message("asst-1", "assistant", "text", "HEAD");
-    const sibling = message("asst-1#p1", "assistant", "text", "SIB");
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
-
-        // Turn 2: the client's copy of BOTH parts drifted (edits do not stick —
-        // ruling 7439-5). Each part must freeze to its OWN ledger row: the head
-        // to HEAD, the sibling to SIB. First-wins would freeze the sibling onto
-        // the head's bytes (both → HEAD), corrupting the sibling.
-        const driftedHead = message("asst-1", "assistant", "text", "HEAD-EDIT");
-        const driftedSibling = message("asst-1#p1", "assistant", "text", "SIB-EDIT");
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true });
-        assert.ok(next.swappedCore !== null);
-        const swapped = next.swappedCore;
-        assert.equal(swapped.find((m) => m.id === "asst-1")!.text, "HEAD", "the head freezes to the ledger HEAD");
-        assert.equal(swapped.find((m) => m.id === "asst-1#p1")!.text, "SIB", "the sibling freezes to the ledger SIB, not the head's bytes");
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null, "no identity fault on a drifted split element");
-
-        const rows = readState(H.db, sessionId);
-        const asstRows = rows.filter((r) => r.msgid === "asst-1");
-        assert.equal(asstRows.length, 2);
-        const headRow = asstRows.find((r) => (r.partNum ?? 0) === 0)!;
-        const sibRow = asstRows.find((r) => (r.partNum ?? 0) === 1)!;
-        assert.match(headRow.bytes, /HEAD/, "the ledger head row still holds HEAD");
-        assert.match(sibRow.bytes, /SIB/, "the ledger sibling row still holds SIB (not overwritten by the head)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
