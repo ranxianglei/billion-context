@@ -571,7 +571,7 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
     });
 }
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; retireAll?: boolean }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; retireAll?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -791,6 +791,26 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             for (const i of occs) {
                 if (consumed.has(i)) continue;
                 if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
+                // #8841: a row is never bound to an occurrence from a
+                // different direction. Server-captured reply rows ("res") sit
+                // in the same structural key group as client rows ("req")
+                // because #8804 demotes their msgid, so without this guard a
+                // fresh client row binds to a captured-reply occurrence and is
+                // overwritten — its content is lost (the child's new message
+                // never reaches the flow). Mirrors the rid-first pass guard.
+                const pd = prev[i].direction;
+                if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+                // #8841: a fork child must never bind a fresh row onto a
+                // post-fork-point occurrence. The child inherits the parent's
+                // full flow, but its branch diverged at the fork point; rows
+                // beyond that (rid > matchCutoffRid) belong to the parent's
+                // continuation and must stay unmatched (retired via the D-run),
+                // not be claimed by the child's new message — otherwise the new
+                // row's content is lost. Normal sessions carry matchCutoffRid ==
+                // prev's max rid (buildAck re-seeds it every turn), so the skip
+                // never fires there.
+                const cut = opts?.matchCutoffRid;
+                if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number" && prev[i].rid > cut) continue;
                 match = i;
                 break;
             }

@@ -798,6 +798,14 @@ export interface EgressOpLogStore {
      *  UnifiedStore implements it (identity row + arm-turn l1 cleanup in
      *  one transaction). */
     ensureEgressIdentity?(input: EgressIdentityInput): void;
+    /** #8841: the STORED egress base rid (sessions.egress_base_rid), written on
+     *  every envelope ack by buildAck. The fork path seeds a mid-history child's
+     *  base at its fork point so the child's first append-protocol turn re-anchors
+     *  there instead of falling back to the inherited flow's last rid; resolveEgressAuthority
+     *  then caps its swap base at that rid (a diverged child must not pair its fresh
+     *  tail onto a parent row past the fork). Optional: a shim without it keeps
+     *  running (the cap no-ops); the production UnifiedStore implements it. */
+    getEgressBaseRid?(sessionId: string): number | null;
 }
 
 /** Input to EgressOpLogStore.ensureEgressIdentity — the column mapping the
@@ -983,7 +991,7 @@ export function recordEgressTurn(args: {
     // identities retires every existing row and enters the create's rows fresh;
     // a turn whose rows carry rid tags keeps their identity (tagged rows keep
     // their rid, rows the create does not cite retire via the D-run).
-    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: args.reanchor === true, retireAll: args.retireAll === true });
+    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: args.reanchor === true, retireAll: args.retireAll === true, matchCutoffRid: store.getEgressBaseRid?.(sessionId) ?? undefined });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
