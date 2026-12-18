@@ -137,9 +137,14 @@ test("3: declared turn whose only U is the system row → records (system churn 
     const sid = "s-chain-3";
     turn(st, sid, [M(H(1), "hello")]);
     const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true, systemText: "SYS2" });
+    // #8856: the pinned message row's bytes now carry the record-time citation
+    // tag declaring their own rid (owner assertion #1 — every addressable flow
+    // row's bytes carry one). The tag is the ONLY delta: id/role/contentType/
+    // text content unchanged, and the system row still updates to SYS2.
+    const pinnedBytes = JSON.stringify({ ...M(H(1), "hello"), text: `<acp tokens="2" type="text">m00001</acp>\nhello` });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid, r.bytes]),
-        [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, JSON.stringify(M(H(1), "hello"))]],
+        [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, pinnedBytes]],
         "the system row updates, the message row pins — no fault",
     );
 });

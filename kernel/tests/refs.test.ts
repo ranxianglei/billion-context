@@ -131,6 +131,50 @@ test("assignRefs skips free indices already taken (no collision)", () => {
   assert.equal(result.nextIndex, 2);
 });
 
+// #8878: (session, ledgerSeq) is a PK, so a ledger stamp's registry ref MUST
+// equal indexToRef(ledgerSeq). A slot can be squatted by an earlier
+// counter-allocated ref — a content-hash row that rode the kernel WITHOUT a
+// ledgerSeq took a counter number, and once that row was folded/pruned its ref
+// went DEAD while still holding the slot. The live ledger stamp must reclaim
+// its number (evict the dead squatter) so ref == ledgerSeq == flow rid.
+test("#8878: a ledger stamp reclaims its slot from a DEAD squatter", () => {
+  const existing = emptyRefMap();
+  // h_deadghost took m00100 via the counter in an earlier pass, then was
+  // folded/pruned — its ref is dead but still squats the ledger slot.
+  existing.byRaw["h_deadghost"] = "m00100";
+  existing.byRef["m00100"] = "h_deadghost";
+
+  // The live message whose ledgerSeq is 100 arrives. h_deadghost is NOT in the
+  // visible set → dead → evicted; the ledger stamp reclaims m00100.
+  const result = assignRefs([{ ...msg("r100"), ledgerSeq: 100 }], {
+    existing,
+    nextIndex: 1,
+  });
+  assert.equal(refForRaw(result.map, "r100"), "m00100");
+  assert.equal(rawForRef(result.map, "m00100"), "r100");
+  // The dead squatter's bindings are gone (ref number handed back).
+  assert.equal(refForRaw(result.map, "h_deadghost"), null);
+  assert.equal(rawForRef(result.map, "m00100"), "r100");
+});
+
+test("#8878: a ledger stamp never evicts a LIVE occupant", () => {
+  const existing = emptyRefMap();
+  existing.byRaw["live-other"] = "m00100";
+  existing.byRef["m00100"] = "live-other";
+
+  // live-other IS in the visible set (still owns its ref) — the arriving
+  // ledger-100 message must NOT steal a ref from under a visible message; it
+  // falls through to the counter instead.
+  const result = assignRefs([{ ...msg("r100"), ledgerSeq: 100 }, msg("live-other")], {
+    existing,
+    nextIndex: 1,
+  });
+  // live-other keeps its existing ref (frozen).
+  assert.equal(refForRaw(result.map, "live-other"), "m00100");
+  // r100 did NOT reclaim m00100 (live occupant) — it fell to the counter.
+  assert.notEqual(refForRaw(result.map, "r100"), "m00100");
+});
+
 test("rebuildRefIndex drops stale byRef entries and ignores BLOCKED", () => {
   const map = emptyRefMap();
   map.byRaw["a"] = "m00001";

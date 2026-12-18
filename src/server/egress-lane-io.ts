@@ -65,7 +65,6 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -272,10 +271,10 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
  * role — text is an exact JSON string field and round-trips the wire
  * byte-for-byte, so a faithful echo can never false-positive here. One
  * server-side exception: a recorded row's text may carry a LEADING ref tag
- * (`<acp …>mNNNNN</acp>` — the kernel's renderTags pass mints it when the row
- * is recorded; stampEgressCitations exempts idless rows, but the kernel's own
- * tag pass does not). A leading ref tag is server metadata, never a client
- * edit — comparison strips leading tags from each side first.
+ * (`<acp …>mNNNNN</acp>` — #8856: the record-time stamper
+ * (stampEgressOpCitations in egress-record.ts) mints it into EVERY recorded
+ * row's bytes, req and res alike). A leading ref tag is server metadata,
+ * never a client edit — comparison strips leading tags from each side first.
  *
  * Stripping LOOPS, not once (PR #8854 review round 2 P1-1): client content can
  * itself start with a well-formed acp tag (the model mimics one, the client
@@ -604,7 +603,35 @@ export function resolveEgressAuthority(args: {
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core, surgery: false };
     }
-    const base = rebuildCoreFromLog(base0.view) ?? [];
+    // #8841: the swap base must NOT contain capture-time reply rows (direction
+    // "res"). They are server-generated, never echoed by the client, and share
+    // the text structural key with real conversation rows (role is not part of
+    // biliStructKeys) — so arrival-order pairing stole a fresh client row onto a
+    // capture occurrence and the client message vanished from the flow. Filter
+    // them out of the REBUILD source only; the returned `base` (auth.base = the
+    // record diff's `prev`) stays the full view so capture rows are still retired
+    // / preserved by the diff.
+    //
+    // #8841 (mid-history fork): also cap the swap base at the fork point
+    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
+    // branch diverges at the fork point — rows beyond it are the PARENT's
+    // continuation, never the child's lineage. Without the cap, arrival-order
+    // pairing over-pairs the child's fresh tail onto a parent row past the fork
+    // (the child's new message was replaced by the parent's: T2 child conv showed
+    // the parent's u5 where the child's message-6 belonged). For a normal session
+    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
+    // each turn), so the cap is a no-op; it only bites a diverged child whose
+    // seeded base rid sits behind the inherited flow's max rid. The returned
+    // `base` (the record diff's prev) stays the FULL view so the parent rows past
+    // the fork are still retired by the diff (one D-run), never copied into the
+    // child's swap identity.
+    const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
+    const swapBaseView = base0.view.filter((r) => {
+        if (r.direction === "res") return false;
+        if (forkPointRid !== null && forkPointRid > 0 && (r.rid ?? 0) > forkPointRid) return false;
+        return true;
+    });
+    const base = rebuildCoreFromLog(swapBaseView) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
@@ -907,7 +934,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true, retireAll: opts?.retireAll === true });
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true, retireAll: opts?.retireAll === true, matchCutoffRid: st.getEgressBaseRid?.(sessionId) ?? undefined });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {
@@ -952,60 +979,20 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
     return { ...m, id };
 }
 
-// #8732 native review lane (R5): the citation-tag stamper.
-//
-// The kernel's render strategies tag only the cores a lane asks for —
-// "text-plus-tool-result" covers contentType text + tool-result, so a
-// REASONING core and a TOOL-CALL core reach the ledger WITHOUT their
-// `<acp ...>ref</acp>` tag. The native review lane's R5 requires EVERY
-// recorded row's bytes text to carry its own row's ref tag; the stamper
-// closes that gap for exactly the cores the kernel skipped.
-//
-// Identity comes from stampEgressRids' prospective stamp: ledgerSeq IS the
-// rid this core's row will get (same diffEgressView the record runs —
-// "the number minted here IS the number recorded"), and indexToRef(ledgerSeq)
-// is the ref the kernel's own assignRefs ledgerSeq path would have minted
-// (refs.ts), so request rows and stamped rows stay consistent.
-//
-// Idless rows are exempt and stay byte-identical: the "" sentinel, h_-root
-// elements (legacy rows) and r<rid> server-issued ids (#8781) never reach a
-// pinned host lane, and the proxy/idless lanes golden-pin their bytes
-// (R5-proxy checks bytes.id, not tags).
-// #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
-// owns the declared-rid reading (the diff's rid-first pass and this stamp
-// share ONE definition; a storage→server import would be a cycle).
-
-export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
-    let touched = false;
-    const out = msgs.map((m) => {
-        const stamped = stampEgressCitation(m);
-        if (stamped !== m) touched = true;
-        return stamped;
-    });
-    return touched ? out : (msgs as BiliMessage[]);
-}
-
-function stampEgressCitation(m: BiliMessage): BiliMessage {
-    const seq = m.ledgerSeq;
-    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
-    const element = elementOfCore(m.id).element;
-    // #8781: idless rows stay byte-identical — the "" sentinel, the kernel
-    // content hash (h_, legacy rows not yet rewritten) AND the server-issued
-    // row id (r<rid>, the rewrite stampEgressRids applies) are all exempt.
-    // The proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id,
-    // not tags); minting a citation tag for an idless row is a separate,
-    // model-facing change and is NOT part of #8781.
-    if (element === "" || EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element)) return m;
-    const ref = indexToRef(seq);
-    const text = m.text ?? "";
-    // Already tagged with this row's ref (the kernel tagged it, or an earlier
-    // stamp) → leave it. A foreign leading tag is left in place: the new tag
-    // prepends ahead of it, so the row's own ref stays the first match.
-    const leading = LEADING_ACP_TAG_RE.exec(text);
-    if (leading !== null && leading[1] === ref) return m;
-    const tokens = defaultCountTokens(text) + thinkingTokenValue(m.thinkingTokens);
-    return { ...m, text: `${acpTag(ref, tokens, classifyType(m))}\n${text}` };
-}
+// #8856 (owner ruling 2026-12-18): the citation-tag stamper lived here
+// (stampEgressCitations / stampEgressCitation, the #8732 native review lane's
+// R5 tagger) and is REMOVED — the tag is now minted at record time in the
+// storage layer (stampEgressOpCitations in egress-record.ts), from the same
+// diff that issues the row's rid. The server-side stamper was wrong by
+// construction on three counts (issue #8856): it tagged from a look-ahead
+// ledgerSeq a later-inserted turn separator could shift (the rid-29/30
+// off-by-one between the stamped rid and the recorded rid); its idless-row
+// exemption (#8781) covered EVERY row after #8804 removed the pin, so the
+// stamping was dead; and it ran on the req path only — the res records
+// (recordEgressReply / recordEgressGenerationOrphan) never saw it. The record
+// layer sees every lane and every direction, and the owner's two assertions
+// (the flow-table bytes carry a tag; the tag's rid IS the row's rid) are
+// checked there before any write.
 
 /**
  * 2026-12-10 (server-issued identity): record the assistant REPLY into the
@@ -1124,6 +1111,16 @@ export function recordEgressReply(
         });
         return recorded.length > before;
     } catch (err) {
+        // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
+        // never degrade it to a warn line on the response path. Same rule as
+        // recordEgressTurnSafely's rethrow (:776): the row must not land untagged.
+        // Log it first, then rethrow — the throw silences every downstream warn,
+        // and a silent invariant fault is the one thing we must not ship (review
+        // P1-1: observability must not regress when the fault is loud).
+        if (err instanceof EgressInvariantFaultError) {
+            log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
+            throw err;
+        }
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
     }

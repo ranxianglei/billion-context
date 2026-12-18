@@ -8,7 +8,7 @@
  *     after the fact, and not by the msgid "" sentinel (which now means only
  *     "no client identity").
  *  2. IDENTITY comes BEFORE change detection: a next row whose text declares
- *     a rid in its own leading acp tag (the tag stampEgressCitations mints
+ *     a rid in its own leading acp tag (the tag stampEgressOpCitations mints
  *     from the row's rid, #8759) IS the live row with that rid — the diff
  *     compares bytes, it never re-mints ("assigned once and never re-minted —
  *     byte churn cannot renumber citations", kernel/src/refs.ts). Untagged
@@ -56,7 +56,7 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
 /** A server-generated response: recorded as an orphan (empty msgid) → 'res'. */
 const orphan = (id: string, text: string, role: "assistant" = "assistant") =>
     ({ ...M(id, text, role), orphan: true }) as EgressSourceMsg;
-/** The acp citation tag shape stampEgressCitations mints (#8759) — the row's
+/** The acp citation tag shape stampEgressOpCitations mints at record time (#8759, #8856) — the row's
  *  rid made visible on the wire. \x3c/\x3e escapes per the repo source rule. */
 const TAG = (rid: number, tokens = 177) => `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 

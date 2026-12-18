@@ -450,7 +450,11 @@ test("sliding context window: the ledger bytes ride, the log re-anchors — no p
         ] });
         assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
         assert.equal(surgeryWarns(h), 0, "a front-truncation window is NOT a divergent surgery — no warn; the ledger bytes ride and the log re-anchors");
-        assert.deepEqual(upstreamContents(h), ["ok", "BBB-second", "CCC-third"], "the retained window serves from the log + the fresh tail");
+        // #8856: the retained window serves from the LOG — and the log's bytes
+        // carry the record-time citation tag (owner assertion #1), so the
+        // served text is the tagged ledger bytes; the fresh tail is the
+        // client's (untagged).
+        assert.deepEqual(upstreamContents(h), [`<acp tokens="1" type="text">m00004</acp>\nok`, "BBB-second", "CCC-third"], "the retained window serves from the log + the fresh tail");
         // t4: a faithful echo of the slid view — the swap stays converged.
         r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
             { role: "assistant", content: "ok" },
@@ -498,19 +502,26 @@ test("surgery turn: the recorded rows' ref tag IS their rid — one generation (
         assert.equal(surgeryWarns(h), 1, "the edit is a surgery turn");
         const rows = stateRows(h.dbPath, S).filter((x) => Number(x["rid"]) !== 0);
         assert.ok(rows.length >= 3, `the re-anchored log has rows (got ${rows.length})`);
-        let tagged = 0;
         for (const row of rows) {
             const bytes = JSON.parse(String(row["bytes"])) as { text?: string; id?: string };
             const m = /^<acp [^>]*>m(\d+)<\/acp>/.exec(bytes.text ?? "");
-            // Model-output rows are recorded WITHOUT a leading tag (content-
-            // addressed orphans, id h_*); the one-generation invariant is about
-            // the rows that CARRY a tag — the citation anchors.
-            if (!m) continue;
-            tagged += 1;
+            // #8856 (owner assertion #1): EVERY addressable row now carries a
+            // record-time tag — the old "model-output rows are recorded
+            // WITHOUT a leading tag" skip is dead. The one-generation
+            // invariant: the tag's number IS the row's rid.
+            assert.ok(m, `row rid=${row["rid"]}: no leading citation tag — flow bytes must carry one (owner assertion #1)`);
             assert.equal(Number(m[1]), Number(row["rid"]), `row rid=${row["rid"]}: its recorded tag is m${m[1]} — the stamp minted a different generation (B-P1-1)`);
-            assert.equal(bytes.id, `r${row["rid"]}`, `row rid=${row["rid"]}: the recorded wire id is ${bytes.id}`);
+            // The wire id: echo rows ride the server-issued r<rid> (the
+            // look-ahead stamp rewrote their h_ id before record); model-
+            // output rows are created AFTER the look-ahead and keep their
+            // content-addressed h_ id in bytes — the server row identity for
+            // those lives in the rid column, not in bytes.id.
+            if (typeof bytes.id === "string" && bytes.id.startsWith("r")) {
+                assert.equal(bytes.id, `r${row["rid"]}`, `row rid=${row["rid"]}: the recorded wire id is ${bytes.id}`);
+            } else {
+                assert.match(bytes.id ?? "", /^h_[0-9a-f]{16}/, `row rid=${row["rid"]}: unexpected wire id shape ${bytes.id}`);
+            }
         }
-        assert.ok(tagged >= 2, `the re-anchored log has tagged rows to compare (got ${tagged})`);
     } finally { await h.close(); }
 });
 
