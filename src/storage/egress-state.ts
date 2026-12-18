@@ -485,26 +485,22 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
 
 /** Deterministic diff between two consecutive views (owner design, 4 upper
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
- * The diff keys on STRUCTURAL identity OCCURRENCE + bytes.
+ * The diff keys on RID identity (the server-issued row number) + bytes.
+ * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
+ * whose tag declares a rid binds to the prev row carrying that rid — and the
+ * binding must agree on msgid TOO (rid and msgid are two identity fields; a
+ * tag pointing at a live row of a different msgid is forged/stale and does not
+ * bind). Bytes differ → U; otherwise the row is unchanged. Rows that do not
+ * bind enter fresh (I); their prev counterparts retire (D-runs). The system
+ * row (rid 0) is position-matched and never retired.
  *
- * Spine = a monotonically increasing subsequence of `next` matched to
- * SPECIFIC prev occurrences (greedy pointer scan, O(n+m); any monotone
- * sub-spine replays equivalently, the greedy one is what this implementation
- * picks). Matching is OCCURRENCE-AWARE, not first-wins on the structural key
- * (#7851/#8351): a collision pair (two prev rows, same structural key, distinct
- * rids) is addressed per occurrence — a next row prefers the occurrence whose
- * bytes agree (the survivor keeps its own rid, a pure -D), else the first
- * occurrence after the pointer (structural-key-only, so a content edit still
- * emits a U). Views with one row per structural key match as before.
- * Spine rows with CHANGED BYTES (direct inequality — no hash) emit +U;
- * everything else emits -D (maximal contiguous runs in PREV order) plus +I
- * in NEXT order with the preceding row as anchor. egressReplay(prev, diff)
- * always reproduces `next` exactly.
- *
- * Moves (same msgid, new position) are deliberately expressed as D+I — there
- * is no M op; the msgid stays the identity through both ops, and the NEW
- * rid the D+I takes is the message's number from then on (the old rid stays
- * retired — never re-issued).
+ * Consequence of dropping the structural-key / occurrence / monotonicity
+ * spines: the binding pass follows rid VALUE, not position. A next view that
+ * REORDERS existing rid-tagged rows therefore binds to a non-monotonic spine —
+ * a pure reorder emits no ops and the ledger keeps its canonical (prev) order,
+ * so egressReplay(prev, diff) reproduces the LEDGER order, not the client's
+ * reordered view. Real conversations append (monotonic), so reorder is an
+ * accepted edge case under rid-only, not silently repaired.
  */
 /**
  * #8351: STRUCTURAL row-identity key for the egress ledger. The positional
@@ -665,6 +661,13 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             if (bindRid === undefined) continue;
             const i = prevByRid.get(bindRid);
             if (i === undefined || consumed.has(i)) continue;
+            // rid and msgid are two identity fields and a binding must agree on
+            // BOTH. A tag whose rid points at a live row with a DIFFERENT msgid
+            // is forged/stale: binding it would emit a U whose msgid contradicts
+            // its rid, which egressReplay rejects (EgressStateCorruptError) and
+            // wedges the ledger. Skip — the row enters fresh (I), the mismatched
+            // prev retires (D).
+            if (prev[i].msgid !== r.msgid) continue;
             spinePrev.set(j, i);
             consumed.add(i);
         }
@@ -684,8 +687,9 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
         // positional fallback) REMOVED — a row binds only by its declared rid now.
         // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
-        // With rid-only binding there is a single binding pass, so its output is
-        // already order-preserving by construction — there is no composite to repair.
+        // Binding follows rid VALUE, not position, so a reordered next view binds to
+        // a non-monotonic spine and the ledger keeps its canonical order — reorder
+        // is an accepted edge case under rid-only, not repaired (see module doc).
     }
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);

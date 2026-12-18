@@ -366,8 +366,13 @@ function assertEgressOpsInvariants(
     // diff-produced U ops (the unconditional drop is gone), so this gate rejects
     // a non-system U before anything is written. Record-only lanes skip this gate
     // and record the U. Restores the check #8767 removed.
+    // Exemption: a PURE h_→r<rid> id migration (isServerIdMigrationU — bytes
+    // identical apart from the server-managed id field) is NOT content drift.
+    // The chain guard below already exempts it (#8781); this gate must agree or
+    // a legacy idless row re-stamped after the upgrade would 500 in a permanent
+    // loop — the client's faithful resend re-mints the same migration every turn.
     for (const op of ops) {
-        if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
+        if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev)) {
             throw new EgressInvariantFaultError(
                 `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
             );
