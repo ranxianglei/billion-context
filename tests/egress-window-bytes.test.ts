@@ -59,33 +59,36 @@ test("window surgery: the retained window rides the LEDGER rows, the fresh tail 
     const log = (_level: string, msg: string) => { lines.push(msg); };
     try {
         // Bootstrap: the ledger holds [u1, a1, u2] with LEDGER identities.
+        // Ids use the r-root shape — structElementOf only demotes h_/r roots
+        // to the "" pairing sentinel (egress-lane-io.ts), so free-form ids
+        // would never pair across sides and the window branch could not fire.
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [
-            message("ledger-u1", "user", "text", "AAA-first"),
-            message("ledger-a1", "assistant", "text", "ok"),
-            message("ledger-u2", "user", "text", "BBB-second"),
+            message("r1", "user", "text", "AAA-first"),
+            message("r2", "assistant", "text", "ok"),
+            message("r3", "user", "text", "BBB-second"),
         ], log, armed: true });
         assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records");
 
         // The client slides — drops AAA-first, keeps the rest under its OWN
-        // identities, appends a fresh tail. Same texts, different ids: the
-        // equivalence compare (role+contentType+text) still pairs them, the
-        // window detection fires, and the served rows must be the LEDGER's —
-        // not the content-equal client rows (the unpinned failure A-P2-2
+        // h-root identities, appends a fresh tail. Same texts, different ids:
+        // the equivalence compare (role+contentType+text) still pairs them,
+        // the window detection fires, and the served rows must be the LEDGER's
+        // — not the content-equal client rows (the unpinned failure A-P2-2
         // describes: `core.map((cc) => cc)` would pass the e2e content
         // assertions while silently serving client bytes).
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [
-            message("client-a1", "assistant", "text", "ok"),
-            message("client-u2", "user", "text", "BBB-second"),
-            message("client-u3", "user", "text", "CCC-third"),
+            message("h_00000000000000c1", "assistant", "text", "ok"),
+            message("h_00000000000000c2", "user", "text", "BBB-second"),
+            message("h_00000000000000c3", "user", "text", "CCC-third"),
         ], log, armed: true, surgeryEligible: true });
         assert.equal(next.surgery, true, "a front-truncation window re-anchors the log (the surgery record path)");
         assert.ok(next.swappedCore !== null, "the window swaps");
         assert.ok(lines.some((l) => l.includes("sliding context window")), `the window branch fired (logs: ${JSON.stringify(lines.slice(-8))})`);
         const served = next.swappedCore;
         assert.equal(served.length, 3, "the retained window + the fresh tail");
-        assert.notEqual(served[0]!.id, "client-a1", "the retained assistant row IS the ledger's row — not the client's content-equal copy");
-        assert.notEqual(served[1]!.id, "client-u2", "the retained user row IS the ledger's row");
-        assert.equal(served[2]!.id, "client-u3", "the fresh tail is the client's own new row");
+        assert.equal(served[0]!.id, "r2", "the retained assistant row IS the ledger's row — not the client's content-equal copy");
+        assert.equal(served[1]!.id, "r3", "the retained user row IS the ledger's row");
+        assert.equal(served[2]!.id, "h_00000000000000c3", "the fresh tail is the client's own new row");
         assert.equal(served[0]!.text, "ok");
         assert.equal(served[1]!.text, "BBB-second");
         assert.equal(served[2]!.text, "CCC-third");
