@@ -2863,42 +2863,36 @@ export async function handlePluginTool(
                 const foldStore = getStore()?.egressOpLogStore();
                 const foldSrc = egressOpLogSource(session);
                 if (foldStore && foldSrc && foldSrc.length > 0) {
-                    // #8887 review#1 #3: a booking failure must never turn an already-committed fold
-                    // into a 500. applyCompression committed the kernel fold (session.state) above; if
-                    // the flow booking throws (concurrent-write guard, corrupt state), degrade to the
-                    // deferred behavior — the fold lands on the next turn that resends the folded branch,
-                    // or the next compress self-heals — instead of losing the receipt and triggering a
-                    // superseded-ref retry that strands the fold.
-                    try {
-                        const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
-                        const turn = deps.core.processTurn({
-                            messages: foldMessages,
-                            state: session.state,
-                            config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
-                            tokenCount: statusInputBaseline(session),
-                            renderTags: "none",
-                            contentStore: contentStoreOf(session),
-                        });
-                        session.state = turn.state;
-                        const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                        // armed is intentionally omitted (record-only). assertEgressOpsInvariants' D-gate
-                        // matches coverage exemptions by msgid, which misses msgid="" flow rows (the #8804
-                        // h_-root demotion); arming here would fault on those. The op shape — summary I
-                        // flanked after a surviving row, retired-reply D at the tail — would pass the
-                        // flanked/suffix-run exemptions, but that is not proven end-to-end, so we book
-                        // unarmed rather than risk a spurious invariant fault.
-                        recordEgressTurn({
-                            store: foldStore,
-                            sessionId: session.id,
-                            prev: undefined,
-                            conversation: turn.messages as unknown as EgressSourceMsg[],
-                            systemText,
-                            nowMs: Date.now(),
-                            blockLedger: egressBlockLedgerFor(session),
-                        });
-                    } catch (foldErr) {
-                        deps.log("warn", `[${session.id}] [plugin] #8887 fold booking failed (deferred to next turn): ${String(foldErr)}`);
-                    }
+                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    const turn = deps.core.processTurn({
+                        messages: foldMessages,
+                        state: session.state,
+                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
+                        tokenCount: statusInputBaseline(session),
+                        renderTags: "none",
+                        contentStore: contentStoreOf(session),
+                    });
+                    session.state = turn.state;
+                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+                    // armed is intentionally omitted (record-only). assertEgressOpsInvariants' D-gate
+                    // matches coverage exemptions by msgid, which misses msgid="" flow rows (the #8804
+                    // h_-root demotion); arming here would fault on those. The op shape — summary I
+                    // flanked after a surviving row, retired-reply D at the tail — would pass the
+                    // flanked/suffix-run exemptions, but that is not proven end-to-end, so we book
+                    // unarmed rather than risk a spurious invariant fault.
+                    // No try/catch here: a booking failure propagates to the handler's outer catch and
+                    // surfaces as a 500. Degrading to the old deferred booking would hide a broken
+                    // receipt behind a warn — the fold is already committed in session.state, so the
+                    // error must be loud, not swallowed (owner ruling 2026-12-19, AGENTS.md rule 0).
+                    recordEgressTurn({
+                        store: foldStore,
+                        sessionId: session.id,
+                        prev: undefined,
+                        conversation: turn.messages as unknown as EgressSourceMsg[],
+                        systemText,
+                        nowMs: Date.now(),
+                        blockLedger: egressBlockLedgerFor(session),
+                    });
                 }
             }
             return toolResult;
