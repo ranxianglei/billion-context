@@ -572,7 +572,7 @@ export async function prepareOpenai(
         // m + rid are one space from the very first turn — no restart
         // re-tagging, no foreign-tag drift). Same reference when the plane
         // is off or nothing changes.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" || egressSurgery, retireAll: egressSurgery });
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -971,9 +971,17 @@ export async function prepareOpenai(
                     });
                     egressRecordOk = true;
                     // Surgery turn: the outbound stays the client's bytes (the
-                    // kernel output over them) — a rebuild from the just-re-
-                    // anchored view would re-render the client's own history
-                    // and churn the echo.
+                    // kernel output over them). `view` here is the PRE-record
+                    // snapshot — the stale, divergent log — and
+                    // rebuildOutboundFromLog serves stored row bytes verbatim
+                    // (rebuildCoreFromLog), so rebuilding would put the OLD
+                    // view back on the wire over the client's surgery bytes.
+                    // (The other three lanes gate the rebuild on
+                    // `egressSwapApplied`, which a full surgery never sets —
+                    // same decision, same reason. A WINDOW surgery rebuilds
+                    // content-identically either way: the record just stored
+                    // the windowed core, so the rebuilt bytes ARE the ledger
+                    // bytes the kernel ate.)
                     if (!egressSurgery) {
                         const reb = rebuildOutboundFromLog(view);
                         if (reb !== null) {

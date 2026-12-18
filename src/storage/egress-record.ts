@@ -994,9 +994,9 @@ export function recordEgressTurn(args: {
     // Precedes the armed gate: this precise 400-class fault supersedes the
     // invariant assertion's 500 for the chain-declaration case.
     // #8774 (review B Minor-1): a REANCHOR turn is exempt. reanchor=true
-    // means the diff is the server-driven create bootstrap, not a
-    // client-driven tail-only chain record: the only reanchor turns that
-    // reach record with a non-empty prev are the internal re-prepare rounds
+    // means the diff is a server-side re-anchor, not a client-driven
+    // tail-only chain record. TWO reanchor kinds reach record with a
+    // non-empty prev: (1) the create bootstrap's internal re-prepare rounds
     // (the create fence serializes genuine creates under the session lock,
     // and a mid-session create faults envelope_create_not_first before
     // record). Round 1 of such a turn was never served, so retiring its
@@ -1013,6 +1013,16 @@ export function recordEgressTurn(args: {
     // envelope so record sees the client id channel — pre-fix the re-run ran
     // envelope-less and faulted envelope_required at record (the create fence
     // was never the blocker; with env undefined the fence block is skipped).
+    // (2) The client-driven SURGERY re-anchor (#8854 review round 2 P0-1): a
+    // divergent idless resend retires the whole log and re-anchors to the
+    // client's bytes. The exemption is behaviorally REQUIRED for this kind:
+    // without it a chain-declaring client that edits history gets a 400, the
+    // record never lands, the log stays on the stale view, and every resend
+    // re-diverges — a 400 loop with no exit. A surgery turn's client IS the
+    // truth the record must follow (that is the contract), so retiring the
+    // old rows is the point, not corruption. Pinned by
+    // tests/proxy-surgery-degrade.test.ts (chain-declared + divergent
+    // resend records successfully).
     // Client-driven chain
     // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
     // demands.

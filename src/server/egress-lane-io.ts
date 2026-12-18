@@ -328,9 +328,14 @@ function egressRowsEquivalent(a: BiliMessage, b: BiliMessage): boolean {
  * whole kept span. That shape is a legitimate client choice, NOT surgery:
  * serving the ledger bytes for the retained window keeps the kernel on the
  * delta view instead of degrading a window-sliding session to client-byte
- * turns forever (the busiest anonymous shape). The retire run the record
- * produces for the dropped front is exempted by the D-gate's prefix-run rule
- * (egress-record.ts, symmetric with the suffix-run exemption). Ascending k =
+ * turns forever (the busiest anonymous shape). The record re-anchors through
+ * the surgery mechanism (retire-all + re-insert of the windowed core): the
+ * diff's occurrence pairing cannot represent a dropped front for idless rows
+ * (their kernel-minted refs are not declared rids — pairing shifts by k, the
+ * U ops get dropped and the stale view would persist). The re-anchor
+ * short-circuits both record gates — the D-gate (`if (reanchor) return`) and
+ * the chain-anchor exemption — so the bulk retire trips neither; dropping
+ * reanchor/retireAll here would fault 500. Ascending k =
  * the smallest honest truncation; a wrong k dies on its first kept slot.
  * A client that dropped the front AND the tail is not a window (kept span
  * must be fully covered) — that shape stays surgery. Called only when the
@@ -509,8 +514,11 @@ export function resolveEgressAuthority(args: {
      *  deleted rows). The plugin lane (declared ids) keeps ruling 7439-5:
      *  server bytes win, the divergence sampler only warns — a plugin
      *  client's resend is the host echoing the server's conversation, and a
-     *  slot that diverges is server-side drift (a tampered view, D1), not a
-     *  client edit; re-anchoring would silently revert operator changes.
+     *  divergent slot is treated as server-side drift (the view was tampered
+     *  with or fell behind — D1): the ruling serves the table and warns. A
+     *  plugin client that EDITED its own history is indistinguishable from
+     *  that drift at this seam, and re-anchoring would silently revert
+     *  operator changes.
      *  Lanes pass `anonymousProxyLane` (mutually exclusive with pluginMode).
      *  Default false = the table always wins, so a direct seam call without
      *  the flag gets the 7439-5 behavior. */
@@ -664,7 +672,7 @@ export function resolveEgressAuthority(args: {
                 // the swap runs BEFORE the diff, so an idless client's edits are
                 // structurally invisible to it — this comparison is the only
                 // place the divergence exists.
-                log("warn", `[${sessionId}] egress-authority: the client's resend diverges from the served view (edit/insert/delete/replacement) — this turn serves the client's bytes and re-anchors the log to them; the swap resumes on the next faithful echo`);
+                log("warn", `[${sessionId}] egress-authority: the client's resend diverges from the served view at slot ${i}/${core.length} (edit/insert/delete/replacement) — this turn serves the client's bytes and re-anchors the log to them; the swap resumes on the next faithful echo`);
                 return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core, surgery: true };
             }
             // NOT eligible (plugin lane — declared ids): ruling 7439-5 (D1,
@@ -948,6 +956,12 @@ export function stampEgressSeqs(
  * (#8774 review F2: without the flag here, a re-prepare round would stamp
  * the OLD rids into the response while the record force-retires them —
  * every citation the client echoes back would anchor on a retired row).
+ * The surgery outcome needs the same forwarding (PR #8854 review round 3
+ * B-P1-1): a divergent idless resend re-anchors the log too (retireAll), so
+ * the stamp's prospective diff must retire-all as well — otherwise the turn
+ * stamps the OLD generation's rids into the outbound while the record mints
+ * fresh ones: the same one-generation drift #8774-F2 was fixed for, on the
+ * PR's own headline path.
  *
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
@@ -958,7 +972,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; retireAll?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -971,7 +985,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true, retireAll: opts?.retireAll === true });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {

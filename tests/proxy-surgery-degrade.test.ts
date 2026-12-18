@@ -57,6 +57,14 @@ function flowRows(dbPath: string, sessionId: string): Array<Record<string, unkno
         ).all(sessionId) as Array<Record<string, unknown>>;
     } finally { db.close(); }
 }
+function stateRows(dbPath: string, sessionId: string): Array<Record<string, unknown>> {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+        return db.prepare(
+            "SELECT rid, msgid, type, direction, bytes FROM egress_state WHERE session_id = ? ORDER BY rid",
+        ).all(sessionId) as Array<Record<string, unknown>>;
+    } finally { db.close(); }
+}
 
 interface Harness {
     post: (path: string, session: string, body: unknown) => Promise<{ status: number; text: string }>;
@@ -414,7 +422,10 @@ test("in-place text edit in a paired slot: surgery — the client's edited bytes
 // client that slides every turn degraded forever and the kernel ate its raw
 // resend every turn — the red line, permanently broken for the busiest
 // anonymous shape. The window check serves the ledger bytes for the retained
-// window; the retire run records the truncation (D-gate prefix exemption).
+// window and re-anchors the log to it (the surgery record path — the diff's
+// occurrence pairing cannot represent a dropped front for idless rows). The
+// seam-level identity pin (the retained rows ARE the ledger's rows) lives in
+// tests/egress-window-bytes.test.ts.
 // ---------------------------------------------------------------------------
 test("sliding context window: the ledger bytes ride, the log re-anchors — no permanent degradation (review P1-2)", async () => {
     const h = await makeHarness();
@@ -438,7 +449,7 @@ test("sliding context window: the ledger bytes ride, the log re-anchors — no p
             { role: "user", content: "CCC-third" },
         ] });
         assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
-        assert.equal(surgeryWarns(h), 0, "a front-truncation window is NOT surgery — the ledger bytes ride");
+        assert.equal(surgeryWarns(h), 0, "a front-truncation window is NOT a divergent surgery — no warn; the ledger bytes ride and the log re-anchors");
         assert.deepEqual(upstreamContents(h), ["ok", "BBB-second", "CCC-third"], "the retained window serves from the log + the fresh tail");
         // t4: a faithful echo of the slid view — the swap stays converged.
         r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
@@ -453,5 +464,127 @@ test("sliding context window: the ledger bytes ride, the log re-anchors — no p
         const rows = flowRows(h.dbPath, S);
         assert.ok(rows.some((x) => x["row_type"] === "D"), `the retire run is recorded: ${JSON.stringify(rows.map((x) => x["row_type"]))}`);
         assert.ok(rows.some((x) => x["row_type"] === "I"), "the fresh tail is recorded");
+    } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 3 B-P1-1: a surgery turn stamps its outbound ref tags with one
+// rid generation and the record re-anchors with another UNLESS the stamp
+// forwards retireAll — the wire would carry one generation's numbers over the
+// other's rows (#8774-F2's failure class: the number minted must BE the
+// number recorded). Pre-fix: the stamp's prospective diff ran without
+// retireAll (it paired the pre-surgery view), the record force-retired it —
+// every re-anchored row's tag pointed at a retired rid.
+// ---------------------------------------------------------------------------
+test("surgery turn: the recorded rows' ref tag IS their rid — one generation (review B-P1-1)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-ridtag";
+    try {
+        let r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "AAA-first" }] });
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first" },
+            { role: "assistant", content: "ok" },
+        ] });
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: in-place edit — a surgery turn. The re-anchored log rows must
+        // carry tags whose numbers ARE their rids.
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first-EDITED" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "CCC-third" },
+        ] });
+        assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 1, "the edit is a surgery turn");
+        const rows = stateRows(h.dbPath, S).filter((x) => Number(x["rid"]) !== 0);
+        assert.ok(rows.length >= 3, `the re-anchored log has rows (got ${rows.length})`);
+        for (const row of rows) {
+            const bytes = JSON.parse(String(row["bytes"])) as { text?: string; id?: string };
+            const m = /^<acp [^>]*>m(\d+)<\/acp>/.exec(bytes.text ?? "");
+            assert.ok(m, `row rid=${row["rid"]} carries a ref tag (got ${JSON.stringify((bytes.text ?? "").slice(0, 60))})`);
+            assert.equal(Number(m[1]), Number(row["rid"]), `row rid=${row["rid"]}: its recorded tag is m${m[1]} — the stamp minted a different generation (B-P1-1)`);
+            assert.equal(bytes.id, `r${row["rid"]}`, `row rid=${row["rid"]}: the recorded wire id is ${bytes.id}`);
+        }
+    } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 3 B-P2-1: the chain-anchor gate exempts reanchor turns — and
+// since #8854 a SURGERY re-anchor is client-driven. Without that exemption a
+// chain-declaring client that edits history would 400, the record would never
+// land, the log would stay stale, and every resend would re-diverge: a 400
+// loop with no exit. The exemption predates the surgery contract (it was the
+// create bootstrap's); this pin keeps it for the second kind.
+// ---------------------------------------------------------------------------
+test("chain-declared client + divergent resend: the surgery re-anchor records — no chain fault (review B-P2-1)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-chain";
+    const turn = (input: Array<Record<string, unknown>>, previous?: string) =>
+        h.post("/v1/responses", S, { model: MODEL, max_output_tokens: 1024, input, ...(previous === undefined ? {} : { previous_response_id: previous }) });
+    try {
+        let r = await turn([{ type: "message", role: "user", content: "AAA-first", id: "msg_adv_r1" }]);
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await turn([
+            { type: "message", role: "user", content: "AAA-first", id: "msg_adv_r1" },
+            { type: "message", role: "assistant", content: "ok", id: "msg_adv_a1" },
+        ], "resp-boot");
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: chain-declared AND divergent (in-place edit) — the surgery
+        // re-anchor must record (reanchor exemption), not fault 400.
+        r = await turn([
+            { type: "message", role: "user", content: "AAA-first-EDITED", id: "msg_adv_r1" },
+            { type: "message", role: "assistant", content: "ok", id: "msg_adv_a1" },
+            { type: "message", role: "user", content: "CCC-third", id: "msg_adv_r2" },
+        ], "resp-1");
+        assert.equal(r.status, 200, `t3 surgery recorded, not faulted: ${r.status} ${r.text.slice(0, 300)}`);
+        assert.equal(surgeryWarns(h), 1, "the divergence is loud");
+        assert.ok(!h.logs.some((l) => l.includes("chain declaration unverifiable")), "no chain-anchor fault fired");
+        // t4: the faithful echo converges — the log re-anchored to the edit.
+        r = await turn([
+            { type: "message", role: "user", content: "AAA-first-EDITED", id: "msg_adv_r1" },
+            { type: "message", role: "assistant", content: "ok", id: "msg_adv_a1" },
+            { type: "message", role: "user", content: "CCC-third", id: "msg_adv_r2" },
+        ], "resp-2");
+        assert.equal(r.status, 200, `t4: ${r.status} ${r.text.slice(0, 300)}`);
+        assert.equal(surgeryWarns(h), 1, "the echo after re-anchor does NOT re-trip surgery");
+        assert.ok(upstreamContents(h).includes("AAA-first-EDITED"), "the re-anchored view is served back");
+    } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 3 A-P2-4: TWO consecutive foreign leading tags — the loop
+// strip must peel the FULL run (the kernel's tag + both foreign ones), not
+// one. A single strip leaves the second foreign tag on the server side: the
+// comparison is permanently asymmetric again — P1-1's surgery loop, one tag
+// deeper.
+// ---------------------------------------------------------------------------
+test("double foreign leading tags: the loop strip peels the full run — no surgery loop (review A-P2-4)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-double-tag";
+    // Both numbers are unreachable in a short session, so the kernel's own
+    // tag peel never claims them (same reasoning as the single-tag test).
+    const TRICKY = '<acp tokens="3" type="text">m00998</acp>\n<acp tokens="3" type="text">m00999</acp>\nDOUBLE';
+    try {
+        let r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "A1" }] });
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "A1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: TRICKY },
+        ] });
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: the echo pairs the TRIPLE-tagged log row (kernel + both foreign)
+        // against the client's double-tag row — the loop strip makes them
+        // equal. Pre-fix (single strip): surgery every turn, no exit.
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "A1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: TRICKY },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "D1" },
+        ] });
+        assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 0, `surgery warns=${surgeryWarns(h)} — a double foreign tag must not loop (single strip: +1 per turn, no exit)`);
+        assert.ok(upstreamContents(h).some((c) => c.includes("DOUBLE")), "the tagged content still reaches the model");
     } finally { await h.close(); }
 });
