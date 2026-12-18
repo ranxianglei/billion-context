@@ -32,7 +32,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { parseEnvelope, parseEnvelopeForLane, buildAck, EnvelopeRejectError } from "../src/server/envelope.js";
+import { parseEnvelope, parseEnvelopeForLane, buildAck, persistAckedBase, EnvelopeRejectError } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 
 process.env.NODE_ENV = "test";
@@ -132,6 +132,7 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
             M("mA#p2", "part two", "assistant"),
         ]);
         const base1 = Number(buildAck(S)!);
+        persistAckedBase(S, String(base1)); // delivered-ack seam (#8868)
         assert.ok(base1 > 0, "the create turn acks");
         assert.equal(store.getEgressBaseRid(S), base1, "the ack persisted the base");
         // rv1 turn 2: a SECOND fan-out reply mB (2 items) — head + one part.
@@ -149,6 +150,7 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
             M("mB#p1", "part five", "assistant"),
         ]);
         const base2 = Number(buildAck(S)!);
+        persistAckedBase(S, String(base2)); // delivered-ack seam (#8868)
         assert.ok(base2 > base1, "the second turn acked a further base");
 
         // THE #8796 SEQUENCE: rv2 is a FRESH process — its in-memory ack map
@@ -184,6 +186,7 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
             M("u2", "two"),
         ]);
         const base3 = Number(buildAck(S)!);
+        persistAckedBase(S, String(base3)); // delivered-ack seam (#8868)
         assert.ok(base3 > base2);
         const rv3 = parseEnvelopeForLane({ v: 1, cmd: "base", entries: branch }, "responses", S);
         assert.equal(rv3.cmd, "append");

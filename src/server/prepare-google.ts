@@ -704,8 +704,8 @@ export async function prepareGoogle(
     // fenced — never a silent re-create).
     let googleResponseHeaders: Record<string, string> | undefined;
     // #8821: the proxy turn gets the ack too — the client never reads it, but
-    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
-    // stays current, completing the create+append unification.
+    // the server-side egress_base_rid pointer (persisted by the relay when
+    // the ack is delivered on a 2xx, #8868) stays current.
     if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };

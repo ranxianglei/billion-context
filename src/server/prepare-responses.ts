@@ -1100,8 +1100,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {
             // #8821: the proxy turn gets the ack too — the client never reads
-            // it, but the server-side egress_base_rid pointer (buildAck's
-            // setEgressBaseRid) stays current, completing the unification.
+            // it, but the server-side egress_base_rid pointer (persisted by
+            // the relay on delivered ack, #8868) stays current.
             const ack = (envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
