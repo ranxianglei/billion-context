@@ -226,10 +226,15 @@ test("#8351 structural keys ignore part ordinals but preserve single-vs-split sh
 test("#8351 flow type is populated for I, U and single-type D", () => {
     const H = open();
     const sessionId = "issue8351-types";
-    const t = incidentTurns();
+    // rid-only (#8877): a recorded row carries its own rid tag (the serve path
+    // stamps it), so re-recording the same row across turns binds it by rid and
+    // it does NOT churn. An untagged row would carry no identity and re-enter as
+    // a fresh I every turn, polluting the insert-type list this test inspects.
+    const ridTag = "\x3cacp tokens=\"177\" type=\"text\x3em00001\x3c/acp\x3e\n";
+    const taggedUser = message("m1", "user", "text", ridTag + "hello");
     try {
-        recordTurn(H.store, sessionId, [t.user]);
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [t.user], systemText: "sys-updated", nowMs: Date.now() });
+        recordTurn(H.store, sessionId, [taggedUser]);
+        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() });
         recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", nowMs: Date.now() });
 
         const flow = readFlow(H.db, sessionId);
