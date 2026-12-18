@@ -1,9 +1,36 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { createCore, createInitialState, defaultConfig, coveredMessageIds } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { prepareCountTokens, isCountTokensRequest } from "../src/server.ts";
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
+import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+
+// #8843: CI runs every test file under tests/preload-storage-baseline.mjs, which
+// pins BILI_STORAGE_UNIFIED to "legacy" — there egressOpLogStore() is null, so
+// stampEgressRids no-ops and the codec's h_ ids reach the ARMED kernel
+// (prepareCountTokens arms egressPlaneOn), tripping the refs.ts:125 tripwire →
+// passthrough → no prune. This suite tests prepareCountTokens' prune behavior
+// under the egress plane, so it pins unified storage + a real op-log store and
+// stamps the fixture state — the production id-space post-#8832 (the shape that
+// prunes 40→27). node --test runs each file in its own process, so these env
+// pins cannot leak to other suites.
+process.env.BILI_PERSIST_ZSTD = "0";
+const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-count-tokens-"));
+process.env.BILI_CONFIG_FILE = path.join(storeDir, "no-config.json");
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+setRegistryForTest({});
+_setStoreForTest(new SessionStore({ dir: path.join(storeDir, "sessions"), enabled: true, debounceMs: 15 }));
+// Clean the temp session dir on exit (ephemeral CI containers would reap it anyway,
+// but dev machines would accumulate one dir per run — NIT-3).
+process.on("exit", () => fs.rmSync(storeDir, { recursive: true, force: true }));
 
 function makeSession(): Session {
     return {
@@ -23,9 +50,11 @@ function makeSession(): Session {
 
 // 40 alternating user/assistant messages. Compressing m00001-m00015 lands
 // entirely in the "old history" zone (the kernel protects the recent/last-user
-// zone), so all 15 are actually covered (no protection exclusion). IDs are
-// derived through anthropicToCore (content-hash) so they match what
-// prepareCountTokens will re-derive from the same body.
+// zone), so all 15 are actually covered (no protection exclusion). The fixture
+// ids are stamped onto the server-issued r<rid> space (exactly what
+// prepareCountTokens does internally), so the session state and the counted
+// messages share one id-space and the coverage refs resolve — the production
+// shape post-#8832.
 function buildSessionWithCoverage(): { session: Session; core: ReturnType<typeof createCore>; body: AnthropicRequestBody } {
     const session = makeSession();
     const core = createCore();
@@ -38,7 +67,8 @@ function buildSessionWithCoverage(): { session: Session; core: ReturnType<typeof
         body.messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `message ${i} ${"y".repeat(2000)}` });
     }
     const { msgs } = anthropicToCore(body);
-    const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, msgs, undefined);
+    const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     const res = core.applyCompression({
         ranges: [{ startRef: "m00001", endRef: "m00015", summary: "early history summary long enough to pass min length check".repeat(3) }],
@@ -97,7 +127,8 @@ test("prepareCountTokens strips the redundant in-place anchor when the compress 
         ],
     });
     const { msgs } = anthropicToCore(body);
-    const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, msgs, undefined);
+    const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     const res = core.applyCompression({
         ranges: [{ startRef: "m00001", endRef: "m00015", summary, compressCallId: "call_pf_1" }],
