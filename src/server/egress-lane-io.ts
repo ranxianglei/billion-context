@@ -49,7 +49,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressProxyLaneOfflineError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
@@ -150,44 +150,27 @@ export interface EgressAuthorityOutcome {
     recordCore: BiliMessage[] | null;
 }
 
-/** #7574: the ONE arming rule of the authority seam. The server log may
- * replace the conversation only when (a) the plane is on for this install,
- * (b) the request is a plugin-lane turn and (c) the request is not a side
- * request (title generation and the other small utility calls share the
- * session's history but are not the conversation). #8804 removed the pin
- * rule this function used to enforce (that lane's msgid pin succeeded):
- * row identity is the server-issued rid, so "same id = same row" is no
- * longer an arming precondition.
- * The OpenAI lane always used this rule; the anthropic / responses /
- * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
- * session could have its conversation replaced by the log. A turn that is
- * not armed is still recorded (the log stays the record of the turn). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && !input.sideRequest;
-}
-
-/** #8821 follow-up (owner decision 2026-12-18): retire the permissive
- * record-only PROXY lane. With the egress plane on, every RECORDED client
- * turn must be armed (the plugin lane). An ANONYMOUS turn — no plugin
- * identity resolved (wire header / affinity / pending register / sticky
- * session.metadata.pluginAgent all absent), not a memory or qoder sidecar,
- * not an explicit compression-proxy request — resends the full context with
- * no plugin handshake and is now a hard reject (EgressProxyLaneOfflineError,
- * 403-class) instead of being recorded permissively, forcing the proxy lane
- * onto the plugin channel (the full→incremental unification #8821 started on
- * the record side). A turn that keeps a plugin identity stays served — that
- * includes the internal fallbacks that are record-only by design but are NOT
- * anonymous clients (pi subagent compression channel #2268, the degraded
- * zombie lane #2155, the compression-proxy channel #4855). Side requests
- * (title-gen / compaction / tiny-budget) never enter the egress record path
- * and stay exempt; with the plane off there is no egress lane to reject.
- * Called PRE-kernel in all four lanes, right where `egressArmed` is decided,
- * so the reject lands before any kernel/record side effect. */
-export function assertEgressProxyLaneOffline(args: { anonymousProxy: boolean; sideRequest: boolean; sessionId: string }): void {
-    if (!egressPlaneGateOn() || args.sideRequest || !args.anonymousProxy) return;
-    throw new EgressProxyLaneOfflineError(
-        `session ${args.sessionId}: the proxy lane is offline — a full-context resend with no plugin handshake (x-bili-plugin) is no longer recorded. With the egress plane on every client turn must run on the plugin channel; migrate by sending x-bili-plugin.`,
-    );
+/** #8821 (the full→incremental unification, owner decision 2026-12-18):
+ * the ONE arming rule of the authority seam — the plane is on for this
+ * install and the request is not a side request (title generation and the
+ * other small utility calls share the session's history but are not the
+ * conversation). EVERY recorded lane arms: the plugin lane AND the
+ * proxy/idless lane (the bare full-context resend with no plugin handshake)
+ * AND the internal fallbacks (pi subagent compression channel #2268, the
+ * degraded zombie lane #2155, the compression-proxy channel #4855, the
+ * memory worker). #8804 removed the pin precondition (row identity is the
+ * server-issued rid); this removes the pluginMode precondition — #8852
+ * retired the permissive record-only proxy lane with a 403 hard reject to
+ * force the migration, and this flip REPLACES that reject with the armed
+ * channel the reject was forcing: a proxy request entering bili runs the
+ * plugin channel's full→incremental machinery (PRE-kernel authority seam —
+ * the log view is the kernel's input domain, the client's resend is demoted
+ * to identity/order channel + fresh-tail bytes), so the kernel never eats a
+ * raw full resend on any lane. A turn that is not armed (side request or
+ * plane off) is still recorded when the log exists (the permissive diff);
+ * with the plane off there is no egress lane at all. */
+export function egressAuthorityArmed(input: { sideRequest: boolean }): boolean {
+    return egressPlaneGateOn() && !input.sideRequest;
 }
 
 /** #8781 (owner task — server-issued row identity): the structural element a
@@ -305,16 +288,16 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
  *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
  *  the inbound envelope itself).
  *
- *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
- *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
- *  the pinned plugin lane's contract; generic proxy clients may edit their
- *  own history and the install-global rollout gate must not brick them
- *  (egress-record.ts recordEgressTurn: "Record-only turns keep the permissive
- *  diff"). The kernel INPUT also stays the client's raw resend — the proxy
- *  gets ruling 5 on the EGRESS side (outbound served from the log), not the
- *  pre-kernel swap the plugin lane does (see prepare-openai.ts kernel-input
- *  note: a post-fold replay view would double-fold, trips #1001/#2432/#4521).
- *  Flipping the proxy to armed=true is a deliberate follow-up decision. */
+ *  SCOPE (#8821 unification, owner decision 2026-12-18): the proxy lane is
+ *  ARMED like every other lane — the client's full resend runs the plugin
+ *  channel's PRE-kernel authority seam (the log view is the kernel's input
+ *  domain; the resend is demoted to identity/order + fresh-tail bytes), and
+ *  the record is the strict plugin-lane diff (the D-gate hard assertion is
+ *  now the contract of EVERY lane — a proxy client that rewrites its own
+ *  history mid-conversation trips it exactly like a plugin host does; the
+ *  egress update API (discussions/7439 ruling 5) is the legitimate edit
+ *  path). #8852's 403 hard reject forced this migration; this flip IS the
+ *  migrated channel. */
 export function planProxyCreateAppend(args: {
     store: EgressOpLogStore;
     sessionId: string;

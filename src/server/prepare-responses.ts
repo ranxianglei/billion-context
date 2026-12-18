@@ -56,8 +56,8 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, assertEgressProxyLaneOffline, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { EgressAuthorityRejectError, EgressProxyLaneOfflineError } from "../storage/egress-record.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
@@ -73,7 +73,6 @@ export async function prepareResponses(
     session: Session,
     identity: ConversationIdentity,
     pluginMode: boolean,
-    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -476,9 +475,10 @@ export async function prepareResponses(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!egressSide && egressPlaneGateOn()) {
-            assertEgressProxyLaneOffline({ anonymousProxy: anonymousProxyLane, sideRequest: egressSide, sessionId });
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: egressSide })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // #8821 unification: EVERY lane arms — the proxy/idless full
+            // resend runs this same PRE-kernel seam (the kernel never eats a
+            // raw resend on a healthy flow; #8852's 403 forced this flip).
+            egressArmed = egressAuthorityArmed({ sideRequest: egressSide });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -935,9 +935,6 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
-        // #8821 follow-up: the proxy lane is retired — an unarmed (plain-proxy)
-        // turn is a hard reject, never the generic forward-on-client-bytes.
-        if (err instanceof EgressProxyLaneOfflineError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }

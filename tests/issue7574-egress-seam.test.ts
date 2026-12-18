@@ -148,17 +148,20 @@ test("another request on the same session recorded first: this turn is served, n
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
-test("one arming rule for the four lanes: plane on, plugin lane, not a side request", () => {
-    // #8804: the pin precondition is gone — row identity is the server-issued
-    // rid, so arming no longer waits on "that lane's msgid pin succeeded".
-    const armed = (pluginMode: boolean, sideRequest: boolean) => egressAuthorityArmed({ pluginMode, sideRequest });
-    assert.equal(armed(true, false), true);
-    assert.equal(armed(false, false), false, "a plain proxy session is never on the log");
-    assert.equal(armed(true, true), false, "a title request (or any side request) never touches the log");
+test("one arming rule for every lane: plane on, not a side request — no plugin identity required", () => {
+    // #8821 unification (the flip #8852's 403 forced): every non-side turn on
+    // an egress-plane-ON session arms — the proxy/idless lane included. The
+    // server converts the client's full resend into the delta itself (PRE-kernel
+    // swap + strict record); the kernel never eats a raw resend on a healthy
+    // flow. #8804 had already removed the pin precondition; this removes the
+    // pluginMode precondition.
+    const armed = (sideRequest: boolean) => egressAuthorityArmed({ sideRequest });
+    assert.equal(armed(false), true, "a plain proxy (anonymous) session arms — full→delta happens server-side");
+    assert.equal(armed(true), false, "a title request (or any side request) never touches the log");
     // "plane off" must be forced, not "unset": unset resolves against the
     // code default (0) AND any local config file — env "0" wins over both.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(armed(true, false), false, "plane off: nothing arms");
+    assert.equal(armed(false), false, "plane off: nothing arms");
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 });
 
