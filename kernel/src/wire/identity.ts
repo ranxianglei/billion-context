@@ -89,12 +89,41 @@ export function __setMessageIdSaltForTests(salt: string | null): void {
     idSalt = salt;
 }
 
+/** #8781 — egress-plane row identity is the flow rid, never a content hash.
+ *
+ * On the egress plane a row's stable identity is the flow-assigned rid
+ * (serialized as `r<rid>` once the host stamps it). Minting an `h_` content
+ * hash for id-less messages there is wrong twice over: the hash is unstable
+ * (any byte change re-mints it → churn) and it competes with the rid as a
+ * second identity source. So when `egressPlaneOn` is set, the codec does NOT
+ * derive a content hash at all — it returns this fixed base and lets the
+ * per-pass ClusterCounter hand out distinct positional ordinals
+ * (`acp_flow`, `acp_flow_1`, …). The id is a TRANSPORT PLACEHOLDER only: it
+ * carries no identity and is never persisted. The host's prospective egress
+ * diff (which matches rows structurally, independent of message id) predicts
+ * each row's rid and `stampEgressRids` rewrites the placeholder to `r<rid>`
+ * before the kernel ever sees it. Client-supplied ids win over the
+ * placeholder via the normal msgid-pin path.
+ *
+ * Off the egress plane behaviour is unchanged: content-addressed `h_` ids,
+ * because those lanes have no rid to defer to.
+ */
+export const FLOW_PLACEHOLDER_BASE = "acp_flow";
+
+/** Matches a positional egress-plane placeholder minted by
+ *  `deriveCanonicalMessageId` under `egressPlaneOn` (base plus any
+ *  ClusterCounter `_N` ordinal). Host-side code uses this to recognise
+ *  placeholders for rewrite/demotion; it must NEVER match a client id
+ *  (the `acp_flow` prefix is reserved in the host msgid pin). */
+export const FLOW_PLACEHOLDER_RE = /^acp_flow(?:_\d+)?$/;
+
 export function deriveCanonicalMessageId(
   role: string,
   contentType: string,
   text: string,
-  options: { toolName?: string; mediaFingerprint?: string } = {},
+  options: { toolName?: string; mediaFingerprint?: string; egressPlaneOn?: boolean } = {},
 ): string {
+  if (options.egressPlaneOn) return FLOW_PLACEHOLDER_BASE;
   const seed =
     `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|${text}` +
     (options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "");

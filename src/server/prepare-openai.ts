@@ -375,7 +375,7 @@ export async function prepareOpenai(
                     const tailConv = openaiToCore({
                         model: String((parsed as Record<string, unknown>)["model"] ?? "env"),
                         messages: env.entries.map((e) => e.msg as OpenAIMessage),
-                    } as OpenAIRequestBody);
+                    } as OpenAIRequestBody, { egressPlaneOn: egressPlaneGateOn() });
                     envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 const prefixWire = hardenOpenaiAssistantContent(coreToOpenai(prefix));
@@ -388,7 +388,7 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
-        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed);
+        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).

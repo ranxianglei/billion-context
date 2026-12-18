@@ -47,6 +47,7 @@ import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, Egres
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { indexToRef, refToIndex } from "../../kernel/src/refs.js";
 import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokenize.js";
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
@@ -702,12 +703,18 @@ export function buildEgressViewRows(
         // pass through unchanged. #8804 retired the recordEgressTurn pre-check
         // that used to 400 a degraded turn on a host-id ledger: row identity
         // is the rid alone, so there is no second identity left to re-base.
-        // #8781: the r<rid> element is the SAME demotion from the identity
-        // side — stampEgressRids rewrites a kernel h_ id to r<rid> (the flow
-        // message number) so the kernel never dispatches an h_ when the plane
-        // is on, and that server-issued id is never a client msgid either: it
-        // demotes to "" exactly like the h_ it replaced.
-        const msgid = EGRESS_H_ROOT_RE.test(elementId) || EGRESS_R_ROOT_RE.test(elementId) ? "" : elementId;
+        // #8781: on the egress plane the codec mints a transient flow
+        // placeholder (`acp_flow`) instead of a content hash — the kernel no
+        // longer dispatches an h_ when the plane is on. The placeholder is a
+        // server-side transport id, not a client identity, so it demotes to ""
+        // exactly like the h_ it replaced. A legacy h_ root and the
+        // server-issued r<rid> element demote the same way (stampEgressRids
+        // rewrites placeholder/h_ to r<rid>, and that r<rid> is never a client
+        // msgid either).
+        const msgid =
+            EGRESS_H_ROOT_RE.test(elementId) || EGRESS_R_ROOT_RE.test(elementId) || FLOW_PLACEHOLDER_RE.test(elementId)
+                ? ""
+                : elementId;
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
             // echoed them yet; the `h_…` self-hash is forbidden on the log by

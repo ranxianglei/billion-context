@@ -323,14 +323,14 @@ export async function prepareResponses(
                 const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
-                    const tailConv = responsesToCore({ ...parsed, input: entries });
+                    const tailConv = responsesToCore({ ...parsed, input: entries }, { egressPlaneOn: egressPlaneGateOn() });
                     envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 parsed.input = [...coreToResponses(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const projection = responsesToCore(parsed);
+        const projection = responsesToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
             const gap = foldCoverage(covered, projection.msgs.map(message => message.id));
@@ -1217,7 +1217,7 @@ export function prepareResponsesCompact(
     // foreign compaction blob.
     let transformOk = false;
     try {
-        const projection = responsesToCore(forgeBody);
+        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneGateOn() });
         // The forged handoff is one-shot with no tool channel: strip absorb so
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
