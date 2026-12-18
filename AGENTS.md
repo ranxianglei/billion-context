@@ -321,6 +321,7 @@ Commit convention: `feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `release
 - **One issue = one scope.** Split extra findings into separate issues/PRs; never bundle unrelated changes or mass whitespace/reformatting.
 - **Open a PR, never just push a branch.** A bare branch is not a deliverable.
 - **Close/fix object rule (CI-enforced, #7973, owner ruling 2026-11-29).** Every PR must carry at least one GitHub closing reference IN ITS BODY — `Closes #NNN` / `Fixes #NNN` / `Resolves #NNN` (bare number = this repo, `OWNER/REPO#NNN` = cross-repo) or a full issue/PR URL. A PR that cannot name the issue it closes cannot be traced back to a complaint or request, so CI job `close-object-guard` fails it (一律失败, drafts included). Exactly two carve-outs: (a) release-family branches (`*_release-v*`, `*_release-kernel-v*`, `bugfix-release/*`, `bugfix-v*`, `bugfix`, `backport/carry-*` — same list as `version-guard`); (b) the body carries a `no-close-object: <reason>` line — for PRs that genuinely have no issue to close (infra, docs sync); the reason must be real (a human reviews it) and the line stays in the merged description.
+- **Model-report rule (CI-enforced, owner ruling 2026-12-18).** Every PR body must declare, on its own line, the model that authored it: `model: <provider>/<model-id>` for an AI-authored PR (the ACTUAL model that wrote the PR, same identity as the §7.2 comment grammar), or `model: human` for a PR written by a human without model assistance (the same explicit-declaration posture as the open #7451 proposal's `Attribution: human`). A PR body with no such declaration cannot be traced back to its author model, so CI job `model-report-guard` fails it (一律失败). Exactly one carve-out: release-family branches (same exemption list as `close-object-guard` #7973) — release PR bodies are template/fallback-generated and carry no model line.
 
 ### 7.2 Review Discipline
 
@@ -331,7 +332,7 @@ Commit convention: `feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `release
 - **Minor flaws found during review get fixed, not filed** (小问题直接修, §4): a small non-semantic flaw (typo, misaligned indent, log wording) becomes a one-line fix pushed to the PR branch immediately — on ANY PR branch, external contributors included.
 - **Done = evidence, not "should work".** Double-review, then RUN the changed behavior and observe it; for context/wire fixes prefer a real e2e A/B against the issue repro over unit tests alone (#254).
 - **Tests must be deterministic.** No environmental luck (assume no port range is free — Windows' ephemeral range 49152–65535 collides with fixed picks; request a port via `listen(0)` instead, #360).
-- **AI-posted comments self-declare their model.** Any comment/reply/review an Agent posts on GitHub opens with `(ai: <provider>/<model-id>)` on the first line — provenance for the reader; a silent mix of models in one thread is unauditable. Applies to posted text only, not PR descriptions.
+- **AI-posted comments self-declare their model.** Any comment/reply/review an Agent posts on GitHub opens with `(ai: <provider>/<model-id>)` on the first line — provenance for the reader; a silent mix of models in one thread is unauditable. For PR descriptions, the model-report rule above (§7.1) is the enforced surface: the body carries a `model:` declaration line instead.
 
 ### 7.3 Correctness Guardrails
 
