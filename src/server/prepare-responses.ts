@@ -61,6 +61,41 @@ import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
+/**
+ * #8847: remap a responses projection's id space onto the stamped (r<rid>) ids of
+ * `stampedMsgs`, which must be positionally parallel to `projection.msgs` — the kernel
+ * input after stampEgressRids. patchResponsesInput matches purely by core id, so without
+ * this the h_ projection vs r<rid> kernel messages mismatch and the patch rebuilds every
+ * item via coreToResponses (flattening content arrays, splitting multipart cores) and
+ * reorders no-coreId slots (compaction_trigger hoists from last position). With the remap
+ * the patch reuses the original wire items — the same matching path the plane-off lane
+ * already uses, so the outbound shape is stable across the egress boundary.
+ *
+ * Returns the ORIGINAL projection when nothing changed (plane off → stampedMsgs keeps the
+ * h_ ids, idMap empty), so the plane-off path is byte-identical to before.
+ */
+export function remapProjectionToIdSpace(projection: ResponsesProjection, stampedMsgs: BiliMessage[]): ResponsesProjection {
+    const idMap = new Map<string, string>();
+    projection.msgs.forEach((m, i) => {
+        const stamped = stampedMsgs[i];
+        if (stamped && stamped.id !== m.id) idMap.set(m.id, stamped.id);
+    });
+    if (idMap.size === 0) return projection;
+    const remapId = (id: string): string => idMap.get(id) ?? id;
+    return {
+        ...projection,
+        msgs: stampedMsgs,
+        layout: projection.layout.map((slot) => ({
+            ...slot,
+            coreId: slot.coreId !== undefined ? remapId(slot.coreId) : slot.coreId,
+            coreIds: slot.coreIds?.map(remapId),
+        })),
+        stringInput: projection.stringInput
+            ? { ...projection.stringInput, coreId: remapId(projection.stringInput.coreId) }
+            : projection.stringInput,
+    };
+}
+
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
     req: http.IncomingMessage,
@@ -515,6 +550,10 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
+        // #8847: the render lane handing back the inbound array unchanged is the
+        // signal that renderMsgs stays positionally parallel to projection.msgs —
+        // the id-space remap at the patch site below depends on that.
+        const renderLaneIdle = renderMsgs === msgs;
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" || egressSurgery, retireAll: egressSurgery });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -717,7 +756,14 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        // #8847: the ordering repair rebuilds assistant runs from `original` and
+        // matches the folded messages against it BY ID. The kernel input/output
+        // carries the stamped r<rid> ids (not the codec's h_), so feed it
+        // renderMsgs — the same space as turn.messages — or the reasoning-drop
+        // rule (responses-ordering.ts: runHasBody && survivorCount===1) never
+        // fires while the plane is armed. Plane off: renderMsgs === originalMessages,
+        // no behavior change.
+        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), renderMsgs);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
         // #3477: consume the announced native-compaction boundary (pi session_compact
@@ -787,7 +833,23 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 }
             }
         }
-        rebuiltInput = patchResponsesInput(projection, laneCore);
+        // #8847: unify the responses-lane id space at the patch consumer. The
+        // projection keeps the codec's h_ content-hash ids while the kernel (and
+        // therefore laneCore) carries the stamped r<rid> ids; patchResponsesInput
+        // matches purely by core id, so the split makes every slot miss — items
+        // rebuild via coreToResponses (content arrays flatten, multipart cores
+        // split) and no-coreId slots (compaction_trigger) reorder. Remap the
+        // projection onto the stamped ids so the patch reuses the original wire
+        // items — the same matching path the plane-off lane already uses. The
+        // snapshot (snapshotMessages above) stays on the raw projection ids, so
+        // this touches only the outbound patch, not the persisted id space.
+        // Remap is only valid when the render lane was idle (renderMsgs parallel
+        // to projection.msgs) and there was no envelope splice (envRecordMsgs
+        // replaces msgs wholesale); otherwise fall back to the legacy rebuild.
+        const patchedProjection = envRecordMsgs === undefined && renderLaneIdle
+            ? remapProjectionToIdSpace(projection, renderMsgs)
+            : projection;
+        rebuiltInput = patchResponsesInput(patchedProjection, laneCore);
         if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
         // #3400: the Responses steady path rebuilds items from the RAW parsed
         // input (patchOriginalItem), so BiliMessage-level modifications never
@@ -1202,13 +1264,15 @@ export function prepareResponsesCompact(
         // r<rid> identity, not the codec's h_ content hash, before the ARMED kernel
         // (egressPlaneOn) tripwire sees it. Stamp the projection's messages so processTurn
         // and the ordering repair share the r<rid> space (repair matches by id).
-        // patchResponsesInput is ID-keyed (it matches projection.msgs against the processed
-        // messages by core id), so the h_ projection vs r<rid> processed messages mismatch
-        // is real — items rebuild via coreToResponses and no-coreId slots (compaction_trigger)
-        // reorder. That mismatch is deliberate and main-lane-consistent (the main lane has
-        // patched the h_ projection against r<rid> laneCore the same way since #8774), and
-        // the snapshot stays on the projection (h_) for the same reason; both are left as-is.
-        // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
+        // #8847: patchResponsesInput is ID-keyed (it matches projection.msgs against the
+        // processed messages by core id). To keep the forged shape stable (items not
+        // rebuilt via coreToResponses, compaction_trigger slots not hoisted) the
+        // projection's id space is remapped onto the stamped r<rid> ids just below the
+        // repair, so the patch reuses the original wire items — the same matching path
+        // the plane-off lane uses. stampedMsgs is positionally parallel to projection.msgs
+        // (no envelope/swap on this forge path), so the remap is exact. The snapshot stays
+        // on the projection (h_) ids — the patch is the only consumer needing the unified
+        // space. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         session.state = turn.state;
@@ -1222,7 +1286,12 @@ export function prepareResponsesCompact(
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
         const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), stampedMsgs).messages;
-        let output = patchResponsesInput(projection, processed);
+        // #8847: remap the projection's id space onto the stamped r<rid> ids so the
+        // patch matches and reuses the forged wire items (stable shape, no rebuild).
+        // stampedMsgs is positionally parallel to projection.msgs (no envelope/swap on
+        // this forge path), so the remap is exact; plane off → no-op.
+        const patchedProjection = remapProjectionToIdSpace(projection, stampedMsgs);
+        let output = patchResponsesInput(patchedProjection, processed);
         if (typeof output === "string") {
             session.state = prevState;
             session.contentStore = prevStore;
