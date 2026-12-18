@@ -2578,7 +2578,7 @@ bili plugin remove pi       # 撤销（原文件一次性备份为 *.bili-bak）
      retainCompactionHookPresets: [my-preset]
  ```
 
- `bili dsh` 启动器在 profile 补丁之后插入 gate，故需把同样的 YAML 写入 `retain-hooks.yml` 并传入后置补丁，例如 `bili dsh --patch retain-hooks.yml`（或 `bili dsh web --patch retain-hooks.yml`）。
+ `bili dsh` 启动器在 profile 补丁之后插入 gate，故需把同样的 YAML 写入 `retain-hooks.yml` 并传入后置补丁，例如 `bili dsh --profile web --patch retain-hooks.yml`（或 `bili dsh web --patch retain-hooks.yml`）。
 
  **禁用与移除的区别（#3662）。** 禁用 `bili-native`（dsh 插件管理器或 patch 层里的 `disabled: true`）不再会导致会话创建被「砖」：门控服务存活在独立的常驻条目 `bili-compaction-gate` 里，preset 回落到**原生**自动压缩而不是永久 pending —— 压缩关闭、dsh 完全可用。请勿禁用 `bili-compaction-gate` 本身（那会重新造成「砖」）；要彻底卸载，从 profile 的 `dsh.profile.bundles` 移除 `billion-context` 后重启。卡在 #3662 之前版本且已被禁用的安装，升级即自愈；手动解砖是在 `$DSH_HOME/cordis.patch.yml`（HOME 层；默认 `~/.dsh/cordis.patch.yml`）追加 `- id: preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis`，各配 `inject: null` —— 顶层键为整体替换，清掉 pending 锁。
 

@@ -2620,7 +2620,7 @@ Two compressors on one conversation double-compress and corrupt message refs, so
      retainCompactionHookPresets: [my-preset]
  ```
 
- For `bili dsh` launcher installations, the launcher inserts its gate after the profile patch. Put the same YAML in `retain-hooks.yml` and pass a later patch, for example `bili dsh --patch retain-hooks.yml` (or `bili dsh web --patch retain-hooks.yml`).
+ For `bili dsh` launcher installations, the launcher inserts its gate after the profile patch. Put the same YAML in `retain-hooks.yml` and pass a later patch, for example `bili dsh --profile web --patch retain-hooks.yml` (or `bili dsh web --patch retain-hooks.yml`).
  
  **Disabling vs removing (#3662).** Disabling `bili-native` (dsh plugin manager or `disabled: true` in a patch layer) no longer bricks session creation: the gate service survives in the separate always-on `bili-compaction-gate` entry, so the presets fall back to STOCK native compaction instead of pending forever — compression off, dsh fully usable. Never disable `bili-compaction-gate` itself (that re-creates the brick); to fully uninstall remove `billion-context` from the profile's `dsh.profile.bundles` and restart. Pre-#3662 installs left bricked self-heal on upgrade; manually, append `- id: preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis`, each with `inject: null`, to `$DSH_HOME/cordis.patch.yml` (home layer; default `~/.dsh/cordis.patch.yml`) — top-level keys replace wholesale, clearing the pending latch.
  
