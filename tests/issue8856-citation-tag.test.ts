@@ -26,8 +26,10 @@ import {
     recordEgressTurn,
     recordEgressGenerationOrphan,
     EgressCitationInvariantError,
+    EgressInvariantFaultError,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
+import { EgressIdentityFaultError, EgressChainAnchorError } from "../src/storage/egress-state.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
 process.env.NODE_ENV = "test";
@@ -254,4 +256,32 @@ test("#8856 the assertion error class is exported and shaped (safety net contrac
     assert.match(err.message, /egress citation invariant violated/);
     assert.match(err.message, /ses_x/);
     assert.match(err.message, /rid=29/);
+});
+
+test("#8856 MAJOR#1 (review): the citation error is an EgressInvariantFaultError, so the record dispatch RETHROWS it as a loud 500 — it is never swallowed into the warn+skip catch-all that silently stalled the ledger", () => {
+    // THE BUG: EgressCitationInvariantError extended Error (NOT EgressInvariantFaultError).
+    // recordEgressTurnSafely's catch (egress-lane-io.ts:621-653) dispatches on the class:
+    //   EgressIdentityFaultError → 400; EgressChainAnchorError → 400;
+    //   EgressInvariantFaultError → `throw err` (loud 500, :644);
+    //   else → warn + return null (catch-all, :649-650).
+    // A plain Error fell into the catch-all: the turn "succeeded" but recorded NOTHING —
+    // the ledger silently stalled and the next turn re-recorded with a fresh rid (rid
+    // churn), so the owner's hard assertion (#8856 "any violation → report directly") was
+    // swallowed. THE FIX: extend EgressInvariantFaultError so :644 re-throws it.
+    const err = new EgressCitationInvariantError("ses_x", 29, "", "minted tag ref m00028 != row rid 29");
+    // (1) It IS an EgressInvariantFaultError → the dispatch's loud-500 branch (:644) catches it.
+    assert.ok(
+        err instanceof EgressInvariantFaultError,
+        "must subclass EgressInvariantFaultError so recordEgressTurnSafely re-throws it (was: swallowed by the catch-all)",
+    );
+    assert.ok(err instanceof Error);
+    // (2) Identity/chain faults are SIBLINGS (each extends Error directly, egress-state.ts:176/200),
+    //     NOT parents — so the citation error is NOT misrouted to a 400 (:627/:641). It reaches
+    //     the re-throw branch and fails the turn as a server-side 500.
+    assert.ok(!(err instanceof EgressIdentityFaultError), "not an identity fault — must not be misrouted to the 400 path");
+    assert.ok(!(err instanceof EgressChainAnchorError), "not a chain-anchor fault — must not be misrouted to the 400 path");
+    // (3) Because it is an EgressInvariantFaultError, the dispatch NEVER reaches the `else`
+    //     catch-all (warn + return null). The throw happens in stampCitationsOnOps BEFORE
+    //     egressAppendTurn, so a violation records NOTHING (zero writes) and fails the turn.
+    assert.equal(err.name, "EgressCitationInvariantError");
 });

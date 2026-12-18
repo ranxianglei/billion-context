@@ -628,8 +628,12 @@ function egressDeclaredRid(text: string): number | undefined {
 
 /** #8856: a recorded row's citation tag is missing, unparseable, or does not
  *  equal the row's own rid. The tag and the rid are ONE identity (#8774), so a
- *  mismatch is a corrupt ledger — thrown at the record chokepoint, never warned. */
-export class EgressCitationInvariantError extends Error {
+ *  mismatch is a corrupt ledger — thrown at the record chokepoint, never warned.
+ *  A SUBCLASS of EgressInvariantFaultError so every invariant dispatch site
+ *  (recordEgressTurnSafely, prepare-openai, server.ts) re-throws it as a loud
+ *  500 instead of letting it fall into the warn+skip catch-all — the assertion
+ *  must fail the turn, not silently stall the ledger (owner #8856). */
+export class EgressCitationInvariantError extends EgressInvariantFaultError {
     constructor(sessionId: string, rid: number, msgid: string, detail: string) {
         super(`egress citation invariant violated [session=${sessionId} rid=${rid} msgid=${msgid || "(idless)"}]: ${detail}`);
         this.name = "EgressCitationInvariantError";
@@ -664,6 +668,14 @@ function stampCitationsOnOps(ops: readonly EgressOp[], sessionId: string): void 
         const msgid = op.msgid;
         if (rid < 1) continue;                                  // system row (rid 0)
         if (msgid.startsWith("acp_turn_sep_")) continue;        // turn separator (structural)
+        // #8856 F2: the fold carrier (`acp_summary_*`) is STRUCTURAL like the
+        // separator/system rows — the kernel re-renders it untagged from the
+        // block ledger every turn, so a stamped carrier would mismatch its own
+        // re-render and burn a no-U drop+warn each turn. The gate R5 already
+        // excludes carriers (review-db-assert.mjs isCarrierId) and #8753 already
+        // excludes them from the prefix count (store.ts) — keep the ledger byte
+        // identical to the kernel render here too.
+        if (msgid.startsWith("acp_summary_")) continue;         // fold carrier (structural)
         let core: { contentType?: unknown; text?: unknown; toolName?: unknown; thinkingTokens?: unknown };
         try {
             core = JSON.parse(op.bytes) as typeof core;
@@ -673,7 +685,20 @@ function stampCitationsOnOps(ops: readonly EgressOp[], sessionId: string): void 
         const contentType = typeof core.contentType === "string" ? core.contentType : "";
         if (!CITATION_TAG_CONTENT_TYPES.has(contentType)) continue; // unknown type — leave byte-identical
         const text = typeof core.text === "string" ? core.text : "";
-        const stripped = text.replace(LEADING_CITATION_TAG_LINE_RE, ""); // drop any predicted-rid / prior tag (and its newline)
+        // #8856 F4: a row can carry a FOREIGN leading tag — a predicted-rid stamp
+        // that drifted (the separator insertion after stampEgressRids), or the
+        // model echoing a citation at the start of its text. Strip ALL leading
+        // tags (the regex is anchored + non-global, so loop to a fixed point) so
+        // the re-minted tag is the ONLY one: the row's identity (rid) and its tag
+        // are ONE (#8774). A single .replace would leave the foreign tag in second
+        // position, where the assertion below — which inspects only the FIRST tag —
+        // would pass a row whose leading identity is ambiguous.
+        let stripped = text;
+        let prevStripped: string;
+        do {
+            prevStripped = stripped;
+            stripped = stripped.replace(LEADING_CITATION_TAG_LINE_RE, "");
+        } while (stripped !== prevStripped);
         const ref = indexToRef(rid);
         const thinking = typeof core.thinkingTokens === "number" ? core.thinkingTokens : undefined;
         const tokens = defaultCountTokens(stripped) + thinkingTokenValue(thinking);
