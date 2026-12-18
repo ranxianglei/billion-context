@@ -19,10 +19,10 @@
  *       and the next turn's diff re-I's the missing block (self-heal).
  *   D4  record-only (unarmed) turns never swap: the table is write-only for
  *       them — the lane serves the client bytes (the OFF-side contract).
- *   D5  plugin lane (surgeryEligible=false) + a window-shaped divergence:
- *       the TABLE wins and NO surgery/re-anchor happens — the window branch
- *       and the surgery branch both live behind the `surgeryEligible` gate
- *       (review round 3, B-P1-1 regression pin).
+ *   D5  a window-shaped divergence (front-shifted resend): the TABLE wins at
+ *       every paired slot and only the fresh tail rides — the surgery/window
+ *       path is gone (single egress channel), so a divergent slot is server-
+ *       side drift (ruling 7439-5) and the probe logs a warn.
  */
 
 import { test } from "node:test";
@@ -169,7 +169,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
     }
 });
 
-test("#8312-D5: plugin lane + window-shaped divergence → TABLE wins, no surgery (#8854 review round 3, B-P1-1)", () => {
+test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (single egress channel; the surgery path is removed)", () => {
     const H = open();
     try {
         const S = "s-destructive-window-plugin";
@@ -185,25 +185,19 @@ test("#8312-D5: plugin lane + window-shaped divergence → TABLE wins, no surger
         assert.equal(v1.length, 3);
 
         // Turn 2 — the client resends a FRONT-SHIFTED history (every kept row
-        // carries the NEXT slot's served text — exactly the shape
-        // findFrontWindowOffset detects, k=1) plus a fresh tail. On the
-        // idless lane this is the sliding-window surgery (pinned by
-        // tests/proxy-surgery-degrade.test.ts + tests/egress-window-bytes.test.ts).
-        // On the PLUGIN lane the same shape must NOT surgery: the window and
-        // surgery branches both live behind `if (surgeryEligible)` — a plugin
-        // client's resend is the host echoing the server's conversation, so a
-        // divergent slot is server-side drift (ruling 7439-5, D1): the table
-        // wins and only the fresh tail rides. If the gate ever moves (or the
-        // window check is hoisted above it), `surgery` flips true and the
-        // served texts below change to the windowed view — this test fails.
+        // carries the NEXT slot's served text — a divergent echo) plus a fresh
+        // tail. The surgery/window path is GONE (single egress channel: only the
+        // plugin lane arms, and a plugin resend echoes the server's own
+        // conversation), so a divergent slot is server-side drift (ruling
+        // 7439-5, D1): the table wins at every paired slot, the probe logs a
+        // warn, and only the fresh tail rides.
         const clientCore = [
             M("u1", "BBB-second"), M("u2", "CCC-third"), M("u3", "DDD-fourth"), M("u4", "EEE-fifth"),
         ] as unknown as BiliMessage[];
         const outcome = resolveEgressAuthority({
             session: fakeSession(), st: H.store, sessionId: S, core: clientCore, log,
-            armed: true, surgeryEligible: false,
+            armed: true,
         });
-        assert.equal(outcome.surgery, false, "the plugin lane never takes the surgery/window path");
         assert.ok(outcome.swappedCore !== null, "the swap happened (healthy table)");
         // The table beat the client at every paired slot; only the fresh tail rides.
         assert.deepEqual(

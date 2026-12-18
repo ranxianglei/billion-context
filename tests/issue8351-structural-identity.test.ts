@@ -114,7 +114,7 @@ function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: Bi
 // tests pin the same contract through the production call itself: the
 // outcome's recordCore IS the conversation, an empty base means undefined
 // prev, recordCore null means the lane skips the record entirely.
-function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean } = {}) {
     if (outcome.recordCore === null) return null;
     return recordEgressTurnSafely(store, sessionId, {
         prev: outcome.base.length > 0 ? outcome.base : undefined,

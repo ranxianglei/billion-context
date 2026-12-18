@@ -571,7 +571,7 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
     });
 }
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; retireAll?: boolean; matchCutoffRid?: number }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -654,17 +654,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // the armed gate allows for rid 0). A create WITH rid tags takes the
     // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
     // rid"); old rows the create does not cite retire via the D-run.
-    // retireAll (#8854 review P0-1): the surgery turn's client bytes ARE the
-    // new truth. The reanchor form above cannot express that for an idless
-    // client whose kernel output carries ref tags (renderTags stamps every
-    // row, tagged or not) — `next.some(declaredRid)` is then always true and
-    // the structural pass "matches" the edited rows onto shifted prev rows,
-    // emits U, and the no-U contract drops it: the log never re-anchors and
-    // the divergence recurs every turn. An explicit retireAll (recorded only
-    // for a verified per-slot divergence) retires every row unconditionally.
-    const forceRetire = opts?.retireAll === true
-        || (opts?.reanchor === true
-            && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined));
+    const forceRetire = opts?.reanchor === true
+        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
     if (forceRetire) {
