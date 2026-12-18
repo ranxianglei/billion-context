@@ -370,6 +370,25 @@ test("plugin responses does not retry a turn that produced a function call", asy
     assert.ok(out.join("").includes('"function_call"'), "the agent's own tool surface still passes through");
 });
 
+test("#8538: plugin Responses keeps a client tool search after stripping the turn's only prose", async (t) => {
+    const out: string[] = [];
+    const refetch = t.mock.fn(async () => streamOf(responsesProseTurn("unwanted retry")));
+    const added = { id: "ts_1", type: "tool_search_call", execution: "client", call_id: "call_search", status: "in_progress", arguments: {} };
+    const done = { ...added, status: "completed", arguments: { query: "calendar" } };
+    const search = [
+        sse("response.output_item.added", { type: "response.output_item.added", output_index: 1, item: added }),
+        sse("response.output_item.done", { type: "response.output_item.done", output_index: 1, item: done }),
+    ];
+    const events = [
+        ...responsesProseTurn(`${TAG_OPEN}m00155${TAG_CLOSE}`).slice(0, -1),
+        ...search,
+        sse("response.completed", { type: "response.completed", response: { id: "resp_2", status: "completed", output: [done] } }),
+    ];
+    await pipePluginResponsesWithStrip(streamOf(events), makeRes(out), makeSession(), undefined, refetch);
+    assert.equal(refetch.mock.callCount(), 0);
+    assert.ok(out.join("").includes(search.join("")), "both native lifecycle events reach the host in order");
+});
+
 test("plugin responses does not retry a turn the provider failed or cut", async () => {
     const out: string[] = [];
     let calls = 0;

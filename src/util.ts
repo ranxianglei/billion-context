@@ -68,6 +68,12 @@ export function hashId(s: string): string {
     return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
+export function isClientToolSearchCall(
+    item: Record<string, unknown> | undefined,
+): item is Record<string, unknown> & { type: "tool_search_call"; execution: "client" } {
+    return item?.type === "tool_search_call" && item.execution === "client";
+}
+
 /**
  * #1954 safety signal. bili's Responses adapter replays `input` as the FULL
  * conversation and strips `previous_response_id`, so it CANNOT materialize the

@@ -1,15 +1,16 @@
 import type { CoreMessage } from "acp-kernel";
+import { applyEdits, modify } from "jsonc-parser";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
-import { hashId, strippedResponseIdWarning } from "../util.js";
+import { hashId, isClientToolSearchCall, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer } from "../sse-util.js";
+import { createSseFramer, replaceSseEventData } from "../sse-util.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -412,6 +413,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 namelessFc.clear();
             };
             const remapped = new Map<string, MappedItem>();
+            const searchIndexes = new Map<number, number>();
             // #206: render-tag echo filter — deltas stream through the filter;
             // full-text events (.done / output_item.done / completed response)
             // are stripped wholesale via stripResponsesText. #1881: reasoning
@@ -509,6 +511,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 // back to it when no event: line is present (explicit line still wins).
                 const type = explicitType ?? (typeof obj.type === "string" ? obj.type : null);
                 if (!type) continue;
+                const item = obj.item as Record<string, unknown> | undefined;
                 if (type.startsWith("response.reasoning")) sawReasoning = true;
                 const rawBuf = Buffer.from(eventStr + "\n\n", "utf8");
                 if (round === 1 && typeof obj.output_index === "number") {
@@ -522,8 +525,30 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         if (round === 1) createdForwarded = true;
                     }
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                } else if ((type === "response.output_item.added" || type === "response.output_item.done") && isClientToolSearchCall(item)) {
+                    let chunk: Buffer = rawBuf;
+                    if (round > 1 && typeof obj.output_index === "number") {
+                        // Each upstream response restarts its indexes. Keep the provider's
+                        // item and call IDs, but give the search its own slot on the joined stream.
+                        const index = searchIndexes.get(obj.output_index) ?? outputIndex++;
+                        searchIndexes.set(obj.output_index, index);
+                        if (index !== obj.output_index) {
+                            const data = applyEdits(dataLine, modify(dataLine, ["output_index"], index, {}));
+                            chunk = Buffer.from(replaceSseEventData(eventStr, data) + "\n\n");
+                        }
+                    }
+                    yield { kind: "meta", chunk, firstRoundOnly: false } as ParsedStreamEvent;
+                    if (type === "response.output_item.done") {
+                        toolCallsEmitted++;
+                        yield {
+                            kind: "tool_call",
+                            execution: "client",
+                            name: "tool_search",
+                            callId: typeof item.call_id === "string" ? item.call_id : "",
+                            arguments: JSON.stringify(item.arguments ?? {}),
+                        } as ParsedStreamEvent;
+                    }
                 } else if (type === "response.output_item.added") {
-                    const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
                         const fcName = typeof item.name === "string" ? item.name : "";
                         // absorb is deliberately outside PROXY_TOOL_NAMES (kernel ACP_TOOL_NAMES);
@@ -616,7 +641,6 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     // #1864: forward every round like the function_call_arguments siblings (the catch-all drops them in re-request rounds).
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
                 } else if (type === "response.output_item.done") {
-                    const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
                         const itemId = typeof item.id === "string" ? item.id : "";
                         const doneName = typeof item.name === "string" ? item.name : "";
