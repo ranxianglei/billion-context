@@ -172,7 +172,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressProxyLaneOfflineError } from "./storage/egress-record.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -886,6 +886,20 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8821 follow-up (owner decision 2026-12-18): the proxy lane is
+            // retired. An unarmed turn (a plain proxy client resending the full
+            // context with no x-bili-plugin handshake) is a hard 403 — the
+            // client must migrate to the plugin channel, not retry, and never
+            // the generic forward-on-client-bytes degrade.
+            if (err instanceof EgressProxyLaneOfflineError) {
+                if (!res.headersSent) {
+                    res.writeHead(403, { "content-type": "application/json", "x-bili-egress": "proxy-offline" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "proxy_lane_offline" } }));
                 } else {
                     res.end();
                 }

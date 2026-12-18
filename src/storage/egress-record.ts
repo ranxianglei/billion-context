@@ -84,6 +84,23 @@ export class EgressInvariantFaultError extends Error {
     }
 }
 
+/** #8821 follow-up (owner decision 2026-12-18): the permissive record-only
+ * PROXY mode is retired. Thrown by the lanes' pre-kernel guard when a turn
+ * would run UNARMED — a plain proxy client resending the full context with
+ * no plugin handshake (x-bili-plugin) — while the egress plane is on. The
+ * full→incremental unification #8821 started on the record side now reaches
+ * the lane itself: there is no unarmed record-only lane to fall back to.
+ * Rethrown into the server funnel by the lane catch (like
+ * EgressAuthorityRejectError) so the generic "forwarding unchanged" path —
+ * which would serve the CLIENT's bytes — can never swallow it. 403-class:
+ * the client must migrate to the plugin channel, not retry. */
+export class EgressProxyLaneOfflineError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressProxyLaneOfflineError";
+    }
+}
+
 // One warn per (session, rid) for the U drop (a drifted resend whose PASS-2
 // binding produced a non-system U) — round-4 review F4: a session-keyed warn
 // hid a recurrence (run3: 17 divergences collapsed into ONE line); per-rid
