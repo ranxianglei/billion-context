@@ -247,14 +247,10 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         recordOutcome(H.store, S, a1);
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         // turn 2: echo both "" rows IN ORDER and append a THIRD idless tool
-        // result — one occurrence beyond the base count. (An EDITED echo is a
-        // surgery turn now — #8854 review P0-1: a divergent slot serves the
-        // client's bytes and re-anchors the log to them instead of silently
-        // discarding the edit; pinned in proxy-surgery-degrade.test.ts.)
+        // result — one occurrence beyond the base count.
         const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")];
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
-        assert.equal(a2.surgery, false, "a faithful echo is never surgery");
         assert.ok(a2.swappedCore !== null, "an echo plus one fresh '' row swaps");
         assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
         assert.ok(a2.swappedCore!.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");

@@ -670,6 +670,52 @@ jobs:
             exit 1
           fi
 
+  # Owner ruling 2026-12-18: every PR body must report the model that authored
+  # it — a PR with no model declaration cannot be traced back to its author
+  # model, so it fails 一律. The declaration is a line `model: <provider>/<model-id>`
+  # (AI-authored, the ACTUAL model — same identity as the AGENTS.md §7.2 comment
+  # grammar) or `model: human` (a PR written without model assistance; the same
+  # explicit-declaration posture as the open #7451 proposal's `Attribution: human`).
+  # One carve-out: release-family branches (same exemption list as
+  # close-object-guard) — release PR bodies are template/fallback-generated.
+  # Runs early, in parallel with the other cheap body-only guards.
+  model-report-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && github.event_name == 'pull_request' }}
+    steps:
+      - name: Verify the PR body reports its model (owner ruling 2026-12-18)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          # Carve-out: release-family branches (same exemption list as
+          # close-object-guard #7973) — release PR bodies are template-generated.
+          if [[ "$BRANCH" == *_release-v* || "$BRANCH" == *_release-kernel-v* || "$BRANCH" == bugfix-release/* || "$BRANCH" == bugfix-v* || "$BRANCH" == bugfix || "$BRANCH" == backport/carry-* ]]; then
+            echo "✓ release carve-out branch ($BRANCH) — model declaration not required"
+            exit 0
+          fi
+          # Declaration grammar (AGENTS.md §7.1 'Model-report rule'): a line whose
+          # entire content is `model: <provider>/<model-id>` or `model: human`.
+          # Herestring, NOT `printf | grep`: under pipefail a >64KB body whose match
+          # sits near the front makes grep -q exit early, printf dies of SIGPIPE
+          # (141), and pipefail turns a VALID declaration into a false red.
+          MODEL_RE='^[[:space:]]*model:[[:space:]]*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+|human)[[:space:]]*$'
+          if grep -Eq "$MODEL_RE" <<<"${PR_BODY:-}"; then
+            # Pipeless extraction (grep|head would carry the same SIGPIPE exposure).
+            DECL="$(grep -E "$MODEL_RE" <<<"${PR_BODY:-}")"
+            DECL="${DECL%%$'\n'*}"
+            echo "✓ model declaration present: ${DECL}"
+          else
+            echo "::error::This PR body does not report the model that authored it — CI fails by owner ruling (2026-12-18)."
+            echo "Add a line to the PR description: 'model: <provider>/<model-id>' (an AI-authored PR names the
+            ACTUAL model that wrote it), or 'model: human' (a PR written without model assistance). Only carve-out:
+            release-family branches (AGENTS.md §7.1 'Model-report rule'). Note: editing the body alone does NOT
+            re-run CI — push a commit (or add a label) after adding the declaration."
+            exit 1
+          fi
+
   kernel-guard:
     runs-on: ubuntu-latest
     timeout-minutes: 20

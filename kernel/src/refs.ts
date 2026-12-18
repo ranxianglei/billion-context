@@ -142,9 +142,7 @@ export function assignRefs(
       ) {
         delete map.byRaw[message.id];
         migratedIds.push(message.id);
-      } else {
-        continue;
-      }
+      } else continue;
     }
 
     if (protectedNow) {
@@ -166,35 +164,13 @@ export function assignRefs(
       ledgerSeq <= MAX_INDEX
     ) {
       const text = indexToRef(ledgerSeq);
-      const occupant = map.byRef[text];
-      // #8878: a ledger stamp is the legitimate owner of its number —
-      // (session, ledgerSeq) is a PK, so the registry ref MUST equal
-      // indexToRef(ledgerSeq). A slot can be squatted by an earlier
-      // counter-allocated ref: a content-hash row that rode the kernel
-      // WITHOUT a ledgerSeq (egress lane did not stamp it) took a counter
-      // number, and after that row was folded/pruned its ref went DEAD while
-      // still holding the slot. A live ledger stamp arriving at that slot then
-      // fell through to the counter and drifted (ref > ledgerSeq > rid), which
-      // is exactly the two-number-per-message bug #8878 is about. When the
-      // squatter is no longer in the visible set, evict it and let the ledger
-      // stamp reclaim its number, keeping ref == ledgerSeq == flow rid. A LIVE
-      // occupant is never evicted — that message still owns its ref, so we fall
-      // through to the counter (the pre-#8878 behaviour) rather than steal a
-      // ref out from under a visible message.
-      const occupantDead =
-        occupant !== undefined && !messages.some((m) => m.id === occupant);
-      if (!occupant || occupantDead) {
-        if (occupantDead && occupant !== undefined) {
-          delete map.byRef[text];
-          delete map.byRaw[occupant];
-        }
+      if (!map.byRef[text]) {
         map.byRaw[message.id] = text;
         map.byRef[text] = message.id;
         newlyAssigned++;
         if (ledgerSeq >= cursor) cursor = ledgerSeq + 1;
         continue;
       }
-      // Occupant is a LIVE message — cannot evict; fall through to counter.
     }
 
     const ref = allocateFreeRef(map, cursor);
