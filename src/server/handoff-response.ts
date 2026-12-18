@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphan, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
@@ -134,9 +134,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
-            // reply's rid before any client echo (the recorded bytes stay raw —
-            // #8759 retires the serve-time tag; echoes are matched by req/res
-            // structure, not a client-reported {rid, msgid}). The old host-skip is
+            // reply's rid before any client echo (#8856: the recorded bytes carry
+            // the record-time citation tag like every addressable row — the wire
+            // reply stays clean; echoes are matched by req/res structure, not a
+            // client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
             // captured "" row retires via the suffix-run D exemption and the echo
@@ -173,9 +174,23 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         }
                     }
                 }
-            } catch {
+            } catch (err) {
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
+                // #8856 (review P1): EXCEPT the owner's citation-tag assertion —
+                // a contract violation is a loud fault, never a silent skip
+                // (same rule as recordEgressReply / recordEgressTurnSafely).
+                // Log BEFORE rethrowing: every downstream hop (the plugin pipe's
+                // rethrow, relay's header-less catch, the server funnel) only
+                // rethrows, and once the reply stream has been flushed the funnel
+                // just ends the response — so without a line here the fault would
+                // be silent end to end: the client gets a clean stream while the
+                // reply row never lands, with nothing on the server to diagnose it
+                // (review A P1-1: observability must not regress on a loud fault).
+                if (err instanceof EgressInvariantFaultError) {
+                    loggerLog("error", `[egress] reply capture FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                    throw err;
+                }
             }
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).
@@ -287,8 +302,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         derived.push({ ...m, id: egressClusters.next(b) });
                     }
                     if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
-                } catch {
+                } catch (err) {
                     /* best-effort: reply recording must never break the response */
+                    // #8856 (review P1-1/P2-2): EXCEPT the owner's citation-tag
+                    // assertion — same rethrow rule as the capture path above.
+                    if (err instanceof EgressInvariantFaultError) throw err;
                 }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };

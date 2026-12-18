@@ -67,7 +67,10 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
-        assert.equal(JSON.stringify(rebuilt), JSON.stringify([M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }]), "rebuilt core equals the FROZEN conversation — the turn-3 edit never overwrote the accepted bytes");
+        assert.equal(JSON.stringify(rebuilt), JSON.stringify([
+            { id: "m1", role: "user", contentType: "text", text: `<acp tokens="2" type="text">m00001</acp>\nalpha` },
+            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp tokens="6" type="text">m00003</acp>\n<summary>beta</summary>` },
+        ]), "rebuilt core equals the FROZEN conversation (with the #8856 record-time tag layer) — the turn-3 edit never overwrote the accepted bytes");
         const uRows = (db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { n: number }).n;
         assert.equal(uRows, 0, "no U row exists — the no-U contract holds (2026-12-16 owner ruling)");
 

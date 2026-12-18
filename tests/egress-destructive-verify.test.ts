@@ -53,6 +53,7 @@ import {
 } from "../src/storage/egress-block.ts";
 import {
     recordEgressTurn,
+    LEADING_ACP_TAG_RE,
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
@@ -101,6 +102,15 @@ function close(H: Harness): void {
 
 const M = (id: string, text: string, role = "user") => ({ id, role, contentType: "text", text }) as EgressSourceMsg;
 const textOf = (m: unknown): string | undefined => (m as { text?: unknown }).text as string | undefined;
+// #8856: recorded bytes carry a leading record-time acp tag. Strip it (and the
+// newline right after) so an assertion can be about the LOGICAL text, not the
+// tag layer — used by the #8880-D6 no-U-contract test below.
+const bare = (m: unknown): string | undefined => {
+    const t = textOf(m);
+    if (t === undefined) return undefined;
+    const stripped = t.replace(LEADING_ACP_TAG_RE, "");
+    return stripped.startsWith("\n") ? stripped.slice(1) : stripped;
+};
 const blockStateCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_state WHERE session_id = ?").get(sid) as { n: number }).n);
 /** The kernel block set a fold hands the recorder — EMPTY (no blocks). */
@@ -134,7 +144,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), "hello world");
+        assert.equal(textOf(base0[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -149,7 +159,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), "hi there");
+        assert.equal(textOf(outcome.swappedCore[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -206,7 +216,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         // The table beat the client at every paired slot; only the fresh tail rides.
         assert.deepEqual(
             (outcome.swappedCore as unknown as { text?: string }[]).map(textOf),
-            ["AAA-first", "BBB-second", "CCC-third", "EEE-fifth"],
+            [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
         );
 
         // The record keeps the table bytes (no re-anchor): the next faithful
@@ -219,7 +229,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         });
         const served = rebuildCoreFromLog(recorded);
         assert.ok(served !== null);
-        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), ["AAA-first", "BBB-second", "CCC-third", "EEE-fifth"]);
+        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
         // The divergence was warned (server bytes win — ruling 7439-5).
         assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
     } finally {
@@ -245,8 +255,8 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), "hello world", "the ORIGINAL bytes came back (the flow is the permanent authority)");
-        assert.equal(textOf(core[1]), "hi there");
+        assert.equal(textOf(core[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
+        assert.equal(textOf(core[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
         // rebuilt view (numbering continues above the flow frontier).
         const v2 = recordEgressTurn({
@@ -353,7 +363,7 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         });
         let served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
-        assert.deepEqual(served.map(textOf), ["AAA-original", "BBB-reply", "CCC-third"]);
+        assert.deepEqual(served.map(bare), ["AAA-original", "BBB-reply", "CCC-third"]);
 
         // Turn 2 — the anonymous client resends with slot0 EDITED in place
         // (AAA-original → AAA-EDITED) plus a fresh tail. Record-only turns
@@ -369,9 +379,9 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         });
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
-        assert.equal(textOf(served[0]), "AAA-original", "the in-place edit was DROPPED (no-U contract) — the ledger's bytes win");
+        assert.equal(bare(served[0]), "AAA-original", "the in-place edit was DROPPED (no-U contract) — the ledger's bytes win");
         assert.ok(!JSON.stringify(served).includes("AAA-EDITED"), "the edited bytes never reached the ledger");
-        assert.equal(textOf(served[3]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
+        assert.equal(bare(served[3]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
 
         // Turn 3 — the anonymous client drops the middle row (BBB-reply). A D
         // op retires it — deletes ARE served (the lane is not uniformly lossy).
@@ -382,7 +392,7 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         });
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
-        assert.ok(!served.some((m) => textOf(m) === "BBB-reply"), "the mid-list delete IS served (the D op retired the row)");
+        assert.ok(!served.some((m) => bare(m) === "BBB-reply"), "the mid-list delete IS served (the D op retired the row)");
     } finally {
         close(H);
     }

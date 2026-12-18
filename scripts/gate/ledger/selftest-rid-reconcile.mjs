@@ -1,56 +1,54 @@
 #!/usr/bin/env node
-// selftest-rid-reconcile.mjs — #8778: OFFLINE self-check for the post-#8751
-// host/egress ledger reconciliation in review-db-assert.mjs (R1/R6) and the
+// selftest-rid-reconcile.mjs — OFFLINE self-check for the post-#8804
+// host/egress ledger reconciliation in review-db-assert.mjs (R1/R5/R6) and the
 // unified per-turn window check semantics in plugin-lanes.mjs. No model, no
 // network, no npm install, no build: synthetic SQLite fixtures (node:sqlite)
 // are pushed through the real review-db-assert.mjs exactly like a lane
 // checkpoint.
 //
-// Why: since #8751 every mode records the server reply into egress_flow at
-// GENERATION time with msgid="" (the client has not minted an id yet); the
-// reply's host msgid only appears in the NEXT request's echo rows. The
-// pre-#8751 checks looked the reply up BY HOST MSGID 1.5s after the response
-// — a lookup that can never see the current turn's reply — so every native
-// review lane failed R1/per-turn/R6 on a healthy run (issue #8778). The fix
-// keeps the teeth of both directions:
-//   • R1: the flow msgid set must be an exact PREFIX of the host ledger
-//     (converged messages echoed in order, nothing extra) and the pending
-//     tail must be assistant messages covered by idless capture rows after
-//     every real row.
-//   • R6: the last host reply is converged (echo row with a rid) OR pending
-//     behind an idless capture tail (the normal final-turn shape — no next
-//     request ever comes). A reply with neither is the honest failure.
+// Why: #8804 made the server rid the row identity — every egress_flow row is
+// idless (msgid '' — buildEgressViewRows demotes h_/r<rid> roots to the empty
+// sentinel), so the pre-#8804 host-msgid prefix reconciliation (#8778's
+// post-#8751 shape) and its capture-tail / tethered-R6 machinery are obsolete:
+// the flow msgid set is empty by construction and those lookups can never
+// match. The post-#8804 checks (review-db-assert.mjs) and the teeth these legs
+// pin:
+//   • R1: identity discipline — a real host msgid on any non-sentinel,
+//     non-carrier flow row is a leak (FAIL); a fully idless flow reconciles
+//     VACUOUSLY with a loud note (the honest post-#8804 shape), identity being
+//     validated by R4 (rid density) + R5 (tag==rid) + R2 (state replay) +
+//     R7 (no-U).
+//   • R5: every STAMPED row (core bytes contentType text/tool-result/
+//     reasoning, rid>=1, non-sentinel, non-carrier) carries a LEADING acp tag
+//     whose ref === m+pad5(rid); a ref belonging to another rid is a mismatch;
+//     an empty stamped set (checked=0) FAILS — the vacuity tooth.
+//   • R6: the last recorded ASSISTANT row (role from its core bytes) carries a
+//     server-issued rid; a NULL rid or no assistant row at all FAILS.
 //
 // Legs:
-//   A  fully converged ledger (pre-#8751 shape)      → R1/R6 PASS, exit 0
-//   B  pending tail = generation-time captures      → R1/R6 PASS, exit 0
-//      (with a real capture→D→echo fold cycle, measured shape)
-//   C  pending tail WITHOUT capture coverage        → R1/R6 FAIL (teeth)
-//   D  missing middle message (prefix diverges)     → R1 FAIL, R6 PASS (teeth)
-//   E  pending tail contains a USER message         → R1 FAIL (teeth)
-//   F  capture tail covers FEWER pending messages   → R1/R6 FAIL (count
-//      than exist (1 capture, 2 pending)              teeth — review round 1, A#2)
-//   G  tail is ONLY a tool-result row (silent       → R1/R6 FAIL (role teeth —
-//      capture failure for the pending reply)         review round 1, B F2;
-//                                                    pre-fix code false-passed)
-//   H  flow has an EXTRA row not in the host ledger → R1 FAIL (prefix diverges,
-//      review round 1, B F4d — the "nothing extra" direction)
-//   I  proxy smoke (idless rows, --proxy)           → proxy R1/R6/R8 PASS
-//   J  identity smoke (lifted wire ids, --identity) → identity R1/R1b PASS +
-//      R1b subset teeth (review round 1, A F4 — identity mode had zero
-//      committed coverage before this leg)
+//   A  healthy idless ledger (with one fold)          → R1/R2/R4/R5/R6/R7 PASS,
+//                                                       exit 0
+//   B  a flow row carries a real host msgid (leak)    → R1 FAIL (leak tooth)
+//   C  stamped row without a leading tag              → R5 FAIL (missingTag)
+//   D  stamped row tagged with ANOTHER rid's ref      → R5 FAIL (wrongTag)
+//   E  foreign tag NOT leading (mid-text)             → R5 FAIL (the ^-anchor
+//                                                       tooth, #8856 F3 — an
+//                                                       unanchored match would
+//                                                       false-pass this row)
+//   F  no stamped-type row at all (tool-call only)    → R5 FAIL (checked=0
+//                                                       vacuity tooth)
+//   G  R6 teeth: last assistant row rid NULL / no
+//      assistant row in the flow at all               → R6 FAIL
+//   H  proxy smoke (idless rows, --proxy)             → proxy R1/R6/R8 PASS
+//   I  identity smoke (lifted wire ids, --identity)   → identity R1/R1b PASS +
+//      R1b subset teeth
 //
-// Review round 1 (A#1–A#5 / B F1–F3) tightened the checks these legs pin:
-// ordering-repair carriers (acp_summary_ AND acp_turn_sep_) are excluded
-// from the flow side; capture-tail coverage is counted by assistant-role
-// rows (a tool-result row cannot masquerade as a reply capture); R6 is
-// tethered to R1's prefix+pending set; the per-turn window (plugin-lanes,
-// end-to-end only) requires an idless assistant capture so a stale echo
-// row cannot masquerade as this turn's reply.
-//
-// The per-turn window check (plugin-lanes.mjs runReviewLane) lives inside the
-// live lane loop and is NOT unit-testable here; it is covered end-to-end by
-// the opencode2review / opencode2proxyreview gate lanes.
+// The pre-#8804 legs (msgid prefix divergence, capture-tail coverage counts,
+// role-checked tails, tethered R6 — #8778's shape) are retired WITH the checks
+// they locked: those code paths no longer exist in native mode. The per-turn
+// window check (plugin-lanes.mjs runReviewLane) lives inside the live lane
+// loop and is NOT unit-testable here; it is covered end-to-end by the
+// opencode2review / opencode2proxyreview gate lanes.
 //
 // Usage: node scripts/gate/ledger/selftest-rid-reconcile.mjs
 // Exit 0 = all green.
@@ -75,10 +73,10 @@ const pad5 = (n) => "m" + String(n).padStart(5, "0");
 const SESS = "ses_fixture0123456789";
 
 // --------------------------------------------------------------------------
-// Fixture builder. ops: {t:"I", rid, msgid, role, text, after, id?, bytes?}
-// for I rows (msgid "" = idless capture row) and {t:"D", start, end} for
-// fold rows. op_seq is assigned sequentially; egress_state is materialized
-// by a faithful applyOpsToState replay (mirrors review-db-assert R2).
+// Fixture builder. ops: {t:"I", rid, msgid, role, after, bytes?} for I rows
+// (msgid "" = idless, the post-#8804 shape) and {t:"D", start, end} for fold
+// rows. op_seq is assigned sequentially; egress_state is materialized by a
+// faithful applyOpsToState replay (mirrors review-db-assert R2).
 // --------------------------------------------------------------------------
 function buildFixture(dir, { messages, ops, debug = false }) {
   const ocPath = path.join(dir, "opencode.db");
@@ -135,16 +133,26 @@ function buildFixture(dir, { messages, ops, debug = false }) {
   return { ocPath, biliPath };
 }
 
-// A converged ("echo") row carries the kernel's acp citation tag == m+pad5(rid)
-// in its bytes text (R5 native); idless capture rows do NOT carry tags.
-const echoOp = (rid, msgid, role, after) => ({
-  t: "I", rid, msgid, role, after,
-  bytes: JSON.stringify({ id: msgid, role, contentType: "text", text: `payload <acp tokens="9" type="text">${pad5(rid)}</acp>` }),
-});
-const captureOp = (rid, role, after) => ({
-  t: "I", rid, msgid: "", role, after,
-  bytes: JSON.stringify({ id: `h_fixture${rid}`, role, contentType: "text", text: "generated reply part" }),
-});
+// --------------------------------------------------------------------------
+// Row builders. A healthy post-#8804 row is idless (msgid "") and carries the
+// kernel's LEADING acp tag == m+pad5(rid) in its core text (R5 native). The
+// `over` knobs let one leg break exactly one invariant at a time:
+//   msgid      — a leaked host msgid (default "" = idless)
+//   tag        — the ref inside the leading tag; null = no tag at all
+//   text       — replaces the whole core text (e.g. a NON-leading foreign tag)
+//   contentType — defaults to "text" (stamped set = text/tool-result/reasoning)
+// --------------------------------------------------------------------------
+function rowOp({ rid, role, after, msgid = "", contentType = "text", tag, text }) {
+  const body = text ?? (tag == null
+    ? `payload ${rid}`
+    : `<acp tokens="9" type="${contentType}">${tag}</acp> payload ${rid}`);
+  return {
+    t: "I", rid, msgid, role, after,
+    bytes: JSON.stringify({ id: `h_fixture${rid}`, role, contentType, text: body }),
+  };
+}
+// The healthy stamped row: idless, leading tag == m+pad5(rid).
+const tagged = (rid, role, after) => rowOp({ rid, role, after, tag: pad5(rid) });
 const sysOp = () => ({ t: "I", rid: 0, msgid: "egress-system", role: "system", after: null, bytes: JSON.stringify({ id: "egress-system", role: "system", text: "" }) });
 
 function runAssert({ ocPath, biliPath, proxy = false, identity = false, rolloutPath = null }) {
@@ -167,8 +175,8 @@ function runAssert({ ocPath, biliPath, proxy = false, identity = false, rolloutP
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "selftest-rid-reconcile-"));
 try {
-  // ---- leg A: fully converged ledger (pre-#8751 shape) ----------------------
-  console.log("leg A: fully converged — R1/R6 must PASS (converged path untouched):");
+  // ---- leg A: healthy idless ledger (post-#8804 shape) ----------------------
+  console.log("leg A: healthy idless ledger (one fold) — R1/R2/R4/R5/R6/R7 must PASS:");
   {
     const dir = path.join(tmp, "a"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
@@ -178,223 +186,177 @@ try {
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        echoOp(2, "msg_a1", "assistant", 1),
-        echoOp(3, "msg_u2", "user", 2),
-        echoOp(4, "msg_a2", "assistant", 3),
+        tagged(1, "user", 0),
+        tagged(2, "assistant", 1),
+        { t: "D", start: 2, end: 2 },           // a fold: rid 2 leaves the state (flow keeps it)
+        tagged(3, "user", 1),
+        tagged(4, "assistant", 3),
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(Boolean(r1 && r6), "R1/R6 checks present", `stdout=${r.stdout.slice(0, 200)}`);
-    ok(r1?.ok === true, "R1 PASS (flowAll == ocIds, no pending)", r1?.note);
-    ok(r6?.ok === true && /at rid=4/.test(r6.note ?? ""), "R6 PASS via echo row", r6?.note);
-    ok(r.by("R2 egress_state")?.ok === true, "R2 PASS (fixture well-formed)", r.by("R2 egress_state")?.note);
+    const r1 = r.by("R1 host/egress"), r5 = r.by("R5 every stamped"), r6 = r.by("R6 last assistant");
+    ok(Boolean(r1 && r5 && r6), "R1/R5/R6 checks present", `stdout=${r.stdout.slice(0, 200)}`);
+    ok(r1?.ok === true && /VACUOUS/.test(r1?.note ?? "") && /leakedHostMsgids=0/.test(r1?.note ?? "") && /''-rows=4/.test(r1?.note ?? ""), "R1 PASS (idless flow, vacuous with loud note)", r1?.note);
+    ok(r5?.ok === true && /checked=4/.test(r5?.note ?? "") && /missingTag=0/.test(r5?.note ?? "") && /wrongTag=0/.test(r5?.note ?? ""), "R5 PASS (all stamped rows tagged == m+rid)", r5?.note);
+    ok(r6?.ok === true && /reply at rid=4/.test(r6?.note ?? ""), "R6 PASS (last assistant row carries a rid)", r6?.note);
+    ok(r.by("R2 egress_state")?.ok === true, "R2 PASS (fold replay well-formed)", r.by("R2 egress_state")?.note);
     ok(r.by("R4 autoincrement")?.ok === true, "R4 PASS (dense ids)", r.by("R4 autoincrement")?.note);
-    ok(r.by("R5 every real")?.ok === true, "R5 PASS (echo rows tagged)", r.by("R5 every real")?.note);
     ok(r.by("R7 no non-system")?.ok === true, "R7 PASS (no U rows)", r.by("R7 no non-system")?.note);
     ok(r.status === 0, "exit 0 (all pass)", `status=${r.status}`);
   }
 
-  // ---- leg B: pending tail = generation-time captures (#8751 healthy shape) -
-  console.log("leg B: pending capture tail (capture→D→echo folds + trailing capture) — R1/R6 must PASS:");
+  // ---- leg B: a flow row carries a real host msgid (R1 leak tooth) ----------
+  console.log("leg B: a flow row carries a real host msgid — R1 must FAIL (leak tooth):");
   {
     const dir = path.join(tmp, "b"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
         { id: "msg_u2", type: "user", seq: 3 }, { id: "msg_a2", type: "assistant", seq: 4 },
-        { id: "msg_a3", type: "assistant", seq: 5 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        captureOp(2, "assistant", 1),          // a1 generated (idless)
-        { t: "D", start: 2, end: 2 },           // next request folds it
-        echoOp(3, "msg_a1", "assistant", 1),    // a1 echoed with host msgid
-        echoOp(4, "msg_u2", "user", 3),
-        captureOp(5, "assistant", 4),
-        { t: "D", start: 5, end: 5 },
-        echoOp(6, "msg_a2", "assistant", 4),
-        captureOp(7, "assistant", 6),           // a3 generated — NO next request
+        tagged(1, "user", 0),
+        rowOp({ rid: 2, role: "assistant", after: 1, msgid: "msg_a1", tag: pad5(2) }), // LEAK: post-#8804 rows are idless
+        tagged(3, "user", 2),
+        tagged(4, "assistant", 3),
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === true, "R1 PASS (prefix + pending=1 covered by capture tail)", r1?.note);
-    ok(/pending=1/.test(r1?.note ?? "") && /capture-tail=1/.test(r1?.note ?? ""), "R1 note reports pending=1 capture-tail=1", r1?.note);
-    ok(r6?.ok === true && /pending echo/.test(r6?.note ?? ""), "R6 PASS via capture tail (pending echo)", r6?.note);
-    ok(r.by("R2 egress_state")?.ok === true, "R2 PASS (fold replay well-formed)", r.by("R2 egress_state")?.note);
-    ok(r.by("R5 every real")?.ok === true, "R5 PASS (capture rows excluded, echoes tagged)", r.by("R5 every real")?.note);
-    ok(r.status === 0, "exit 0 (all pass)", `status=${r.status}`);
+    const r1 = r.by("R1 host/egress"), r5 = r.by("R5 every stamped"), r6 = r.by("R6 last assistant");
+    ok(r1?.ok === false && /leakedHostMsgids=1/.test(r1?.note ?? ""), "R1 FAIL (host msgid leaked into the plane)", r1?.note);
+    ok(r5?.ok === true && /checked=4/.test(r5?.note ?? ""), "R5 PASS (the leaked row is still stamped — teeth isolated)", r5?.note);
+    ok(r6?.ok === true, "R6 PASS (rid shape intact)", r6?.note);
+    ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg C: pending tail WITHOUT capture coverage (regression teeth) ------
-  console.log("leg C: pending tail with NO capture rows — R1/R6 must FAIL (teeth kept):");
+  // ---- leg C: stamped row WITHOUT a leading tag (R5 missingTag tooth) -------
+  console.log("leg C: a stamped row has no tag — R5 must FAIL (missingTag):");
   {
     const dir = path.join(tmp, "c"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-        { id: "msg_u2", type: "user", seq: 3 }, { id: "msg_a2", type: "assistant", seq: 4 },
-        { id: "msg_a3", type: "assistant", seq: 5 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        captureOp(2, "assistant", 1),
-        { t: "D", start: 2, end: 2 },
-        echoOp(3, "msg_a1", "assistant", 1),
-        echoOp(4, "msg_u2", "user", 3),
-        captureOp(5, "assistant", 4),
-        { t: "D", start: 5, end: 5 },
-        echoOp(6, "msg_a2", "assistant", 4),
-        // a3 (seq 5) exists in the host ledger but NOTHING recorded it —
-        // the honest failure: no echo row, no capture tail.
+        tagged(1, "user", 0),
+        rowOp({ rid: 2, role: "assistant", after: 1, tag: null }), // untagged reply
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /capture-tail=0/.test(r1?.note ?? ""), "R1 FAIL (pending uncovered: capture-tail=0)", r1?.note);
-    ok(r6?.ok === false && /no idless capture tail/.test(r6?.note ?? ""), "R6 FAIL (reply neither echoed nor captured)", r6?.note);
+    const r5 = r.by("R5 every stamped"), r1 = r.by("R1 host/egress");
+    ok(r5?.ok === false && /missingTag=1/.test(r5?.note ?? "") && /checked=2/.test(r5?.note ?? ""), "R5 FAIL (missingTag=1 of checked=2)", r5?.note);
+    ok(r1?.ok === true, "R1 PASS (identity discipline intact — teeth isolated)", r1?.note);
     ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg D: missing middle message (regression teeth) ---------------------
-  console.log("leg D: middle message missing from the flow — R1 must FAIL (prefix diverges):");
+  // ---- leg D: stamped row tagged with ANOTHER rid's ref (R5 wrongTag tooth) --
+  console.log("leg D: a stamped row carries another rid's ref — R5 must FAIL (wrongTag):");
   {
     const dir = path.join(tmp, "d"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-        { id: "msg_u2", type: "user", seq: 3 }, { id: "msg_a2", type: "assistant", seq: 4 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        // msg_a1 NEVER recorded — the flow jumps straight to msg_a2.
-        echoOp(2, "msg_a2", "assistant", 1),
+        tagged(1, "user", 0),
+        rowOp({ rid: 2, role: "assistant", after: 1, tag: pad5(9) }), // tag m00009 on rid 2
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /PREFIX DIVERGED/.test(r1?.note ?? ""), "R1 FAIL (prefix diverges at the missing message)", r1?.note);
-    ok(r6?.ok === true, "R6 PASS (last reply msg_a2 IS converged)", r6?.note);
+    const r5 = r.by("R5 every stamped");
+    ok(r5?.ok === false && /wrongTag=1/.test(r5?.note ?? "") && /rid=2 tag=m00009/.test(r5?.note ?? ""), "R5 FAIL (wrongTag: rid=2 tagged m00009)", r5?.note);
     ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg E: pending tail contains a USER message (regression teeth) -------
-  console.log("leg E: pending tail contains a user message — R1 must FAIL even with a capture tail:");
+  // ---- leg E: foreign tag NOT leading (the ^-anchor tooth, #8856 F3) ---------
+  console.log("leg E: tag present but NOT leading — R5 must FAIL (^-anchor tooth):");
   {
-    const dir = path.join(tmp, "e"); fs.mkdirSync(dir);
+    const dir = path.join(tmp, "d2"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-        { id: "msg_u2", type: "user", seq: 3 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        echoOp(2, "msg_a1", "assistant", 1),
-        captureOp(3, "assistant", 2), // a capture tail exists...
-        // ...but the uncovered pending message is msg_u2 — a USER message.
-        // Generation-time captures cover assistant replies only; a pending
-        // user row means the ledger lost a host message (the check must not
-        // wave it through just because SOME capture tail exists).
+        tagged(1, "user", 0),
+        // A foreign tag sitting mid-text: an UNANCHORED tagRe would match it
+        // and false-pass this row (that was the pre-#8856-F3 weakness); the
+        // check anchors at ^ — same invariant the runtime assertion enforces.
+        rowOp({ rid: 2, role: "assistant", after: 1, text: `prefix noise <acp tokens="9" type="text">${pad5(2)}</acp> tail` }),
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /non-assistant=1/.test(r1?.note ?? ""), "R1 FAIL (pending non-assistant=1)", r1?.note);
-    ok(r6?.ok === true, "R6 PASS (last assistant msg_a1 converged)", r6?.note);
+    const r5 = r.by("R5 every stamped");
+    ok(r5?.ok === false && /missingTag=1/.test(r5?.note ?? ""), "R5 FAIL (non-leading tag does not count)", r5?.note);
     ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg F: capture tail covers FEWER pending messages than exist (A#2) ----
-  console.log("leg F: 1 capture tail vs 2 pending — R1/R6 must FAIL (count teeth):");
+  // ---- leg F: no stamped-type row at all (R5 checked=0 vacuity tooth) --------
+  console.log("leg F: only a tool-call row (untagged by design) — R5 must FAIL (checked=0):");
   {
     const dir = path.join(tmp, "f"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-        { id: "msg_u2", type: "user", seq: 3 }, { id: "msg_a2", type: "assistant", seq: 4 },
-        { id: "msg_a3", type: "assistant", seq: 5 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        captureOp(2, "assistant", 1),
-        { t: "D", start: 2, end: 2 },
-        echoOp(3, "msg_a1", "assistant", 1),
-        echoOp(4, "msg_u2", "user", 3),
-        captureOp(5, "assistant", 4),           // a2 captured...
-        // ...but a3 (seq 5) has NO capture and NO echo — one tail row cannot
-        // cover two pending messages.
+        rowOp({ rid: 1, role: "assistant", after: 0, contentType: "tool-call", tag: null, text: "{\"name\":\"bash\"}" }),
       ],
     });
     const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /pending=2/.test(r1?.note ?? "") && /capture-tail=1\(1-asst\)/.test(r1?.note ?? "") && /covers 1 of 2 pending/.test(r1?.note ?? ""), "R1 FAIL (tail covers 1 of 2 pending)", r1?.note);
-    ok(r6?.ok === false && /no idless capture tail coverage/.test(r6?.note ?? "") && /tail 1-asst vs pending=2/.test(r6?.note ?? ""), "R6 FAIL (last reply uncovered)", r6?.note);
+    const r5 = r.by("R5 every stamped"), r6 = r.by("R6 last assistant");
+    ok(r5?.ok === false && /checked=0/.test(r5?.note ?? ""), "R5 FAIL (checked=0 — an empty stamped set is not a green)", r5?.note);
+    ok(r6?.ok === true, "R6 PASS (the tool-call row still carries a rid)", r6?.note);
     ok(r.status === 1, "exit 1", `status=${r.status}`);
   }
 
-  // ---- leg G: tool-result row masquerading as the capture tail (B F2) --------
-  console.log("leg G: tail is ONLY a tool-result row — R1/R6 must FAIL (role teeth):");
+  // ---- leg G: R6 teeth (NULL rid / no assistant row) -------------------------
+  console.log("leg G: R6 teeth — NULL rid / missing assistant row must FAIL:");
   {
-    const dir = path.join(tmp, "g"); fs.mkdirSync(dir);
-    const { ocPath, biliPath } = buildFixture(dir, {
+    // G1: the last assistant row's rid is NULL (a recorder that dropped the
+    // server rid — the one identity post-#8804 has).
+    const dir = path.join(tmp, "g1"); fs.mkdirSync(dir);
+    const fx1 = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-        { id: "msg_a2", type: "assistant", seq: 3 },
       ],
       ops: [
         sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        captureOp(2, "assistant", 1),
-        { t: "D", start: 2, end: 2 },
-        echoOp(3, "msg_a1", "assistant", 1),
-        // a2's generation-time capture FAILS SILENTLY (handoff-response.ts:158
-        // try/catch swallows; the fallback recordEgressReply returns false for
-        // host sessions) — the only tail row is the client's tool result,
-        // which is idless too. Pre-fix ("any idless rid-bearing row") this
-        // false-passed; the role-checked tail must reject it.
-        { t: "I", rid: 4, msgid: "", role: "tool", after: 3, bytes: JSON.stringify({ id: "h_toolresult", role: "tool", contentType: "tool-result", text: "tool result payload" }) },
+        tagged(1, "user", 0),
+        rowOp({ rid: null, role: "assistant", after: 1, tag: null }),
       ],
     });
-    const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /capture-tail=1\(0-asst\)/.test(r1?.note ?? "") && /covers 0 of 1 pending/.test(r1?.note ?? ""), "R1 FAIL (tool row is not a reply capture)", r1?.note);
-    ok(r6?.ok === false && /no idless capture tail coverage/.test(r6?.note ?? "") && /tail 0-asst vs pending=1/.test(r6?.note ?? ""), "R6 FAIL (reply never recorded)", r6?.note);
-    ok(r.status === 1, "exit 1", `status=${r.status}`);
+    const r1 = runAssert({ ocPath: fx1.ocPath, biliPath: fx1.biliPath });
+    const r6a = r1.by("R6 last assistant");
+    ok(r6a?.ok === false && /rid is NULL/.test(r6a?.note ?? ""), "R6 FAIL (last assistant row rid is NULL)", r6a?.note);
+    ok(r1.status === 1, "G1 exit 1", `status=${r1.status}`);
+
+    // G2: the host ledger has an assistant message but the flow recorded NO
+    // assistant row at all — replies are not being recorded.
+    const dir2 = path.join(tmp, "g2"); fs.mkdirSync(dir2);
+    const fx2 = buildFixture(dir2, {
+      messages: [
+        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
+      ],
+      ops: [
+        sysOp(),
+        tagged(1, "user", 0),
+      ],
+    });
+    const r2 = runAssert({ ocPath: fx2.ocPath, biliPath: fx2.biliPath });
+    const r6b = r2.by("R6 last assistant");
+    ok(r6b?.ok === false && /NO assistant row/.test(r6b?.note ?? ""), "R6 FAIL (no assistant row in the flow)", r6b?.note);
+    ok(r2.status === 1, "G2 exit 1", `status=${r2.status}`);
   }
 
-  // ---- leg H: extra flow row not in the host ledger (B F4d) ------------------
-  console.log("leg H: flow has an EXTRA row — R1 must FAIL (prefix diverges):");
+  // ---- leg H: proxy smoke (--proxy path untouched by the fix) ----------------
+  console.log("leg H: proxy mode smoke — proxy R1/R6/R8 must PASS:");
   {
     const dir = path.join(tmp, "h"); fs.mkdirSync(dir);
-    const { ocPath, biliPath } = buildFixture(dir, {
-      messages: [
-        { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
-      ],
-      ops: [
-        sysOp(),
-        echoOp(1, "msg_u1", "user", 0),
-        echoOp(2, "msg_a1", "assistant", 1),
-        echoOp(3, "msg_ghost", "assistant", 2), // flow row the host never had
-      ],
-    });
-    const r = runAssert({ ocPath, biliPath });
-    const r1 = r.by("R1 opencode.db"), r6 = r.by("R6 last opencode");
-    ok(r1?.ok === false && /PREFIX DIVERGED/.test(r1?.note ?? "") && /position 2/.test(r1?.note ?? ""), "R1 FAIL (extra flow row breaks the exact prefix)", r1?.note);
-    ok(r6?.ok === true, "R6 PASS (last reply msg_a1 IS converged)", r6?.note);
-    ok(r.status === 1, "exit 1", `status=${r.status}`);
-  }
-
-  // ---- leg I: proxy smoke (--proxy path untouched by the fix) ----------------
-  console.log("leg I: proxy mode smoke — proxy R1/R6/R8 must PASS:");
-  {
-    const dir = path.join(tmp, "i"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },
@@ -407,22 +369,22 @@ try {
       debug: true,
     });
     const r = runAssert({ ocPath, biliPath, proxy: true });
-    const r1 = r.by("R1 proxy identity discipline"), r6 = r.by("R6 last assistant reply"), r8 = r.by("R8 egress_debug");
+    const r1 = r.by("R1 proxy identity discipline"), r6 = r.by("R6 last assistant"), r8 = r.by("R8 egress_debug");
     ok(r1?.ok === true && /leaked=0/.test(r1?.note ?? ""), "proxy R1 PASS (no host msgid leak)", r1?.note);
     ok(r6?.ok === true, "proxy R6 PASS (last assistant row carries a rid)", r6?.note);
     ok(r8?.ok === true, "proxy R8 PASS (egress_debug evidence, no plugin headers)", r8?.note);
     ok(r.status === 0, "exit 0 (all pass)", `status=${r.status} stderr=${r.stderr.slice(0, 200)}`);
   }
 
-  // ---- leg J: identity mode smoke (--identity / codexreview path) -------------
-  // Covers the identity R1 + R1b branches that legs A–I never exercise (they
-  // are native or --proxy). Shape mirrors leg I (which passes every shared
+  // ---- leg I: identity mode smoke (--identity / codexreview path) -------------
+  // Covers the identity R1 + R1b branches that legs A–G never exercise (they
+  // are native or --proxy). Shape mirrors leg H (which passes every shared
   // check R2–R8) but the request row carries a lifted wire id (msgid msg_…)
   // instead of being idless, plus an idless reply row (recorded idless by
   // design, #8514). R1b reconciles the wire ids against a codex rollout JSONL.
-  console.log("leg J: identity mode smoke — identity R1 + R1b must PASS (wire ids ride + reconcile):");
+  console.log("leg I: identity mode smoke — identity R1 + R1b must PASS (wire ids ride + reconcile):");
   {
-    const dir = path.join(tmp, "j"); fs.mkdirSync(dir);
+    const dir = path.join(tmp, "i"); fs.mkdirSync(dir);
     const { ocPath, biliPath } = buildFixture(dir, {
       messages: [
         { id: "msg_u1", type: "user", seq: 1 }, { id: "msg_a1", type: "assistant", seq: 2 },

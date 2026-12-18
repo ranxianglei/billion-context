@@ -260,8 +260,8 @@ export interface EgressViewRow {
      *  it to "req"); rows coming from the store always carry it. */
     direction?: "req" | "res";
     /** #8774: TRANSIENT (never persisted) — the rid the row's OWN leading
-     *  acp tag declares (the tag stampEgressCitations mints from the row's
-     *  rid, #8759). diffEgressView's rid-first pass reads it: a declared rid
+     *  acp tag declares (the tag stampEgressOpCitations mints from the row's
+     *  rid at record time — #8759, #8856). diffEgressView's rid-first pass reads it: a declared rid
      *  that hits a live prev row IS that row (identity first, change
      *  detection second); a miss or the absence of a tag falls through to
      *  the structural match. Set by buildEgressViewRows; rows read from the
@@ -628,7 +628,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     });
     // RID-FIRST IDENTITY (#8774): identity BEFORE change detection. A next
     // row whose text carries the server-issued rid in its own leading acp
-    // tag (the tag stampEgressCitations mints from the row's rid, #8759) IS
+    // tag (the tag stampEgressOpCitations mints from the row's rid at record
+    // time — #8759, #8856) IS
     // the live prev row with that rid — a rid hit means "same row, compare
     // the bytes", never "retire + re-insert". Five guards keep a foreign tag
     // (client ref-space collision) from binding the wrong row: the structural
